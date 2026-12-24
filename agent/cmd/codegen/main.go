@@ -187,6 +187,16 @@ func genRegistries(reportsDir, outDir string) error {
 					fl |= uint16(l&0x0F) << 6
 				}
 			}
+			switch s.Properties["facing"] {
+			case "north":
+				fl |= 1 << 10
+			case "south":
+				fl |= 2 << 10
+			case "west":
+				fl |= 3 << 10
+			case "east":
+				fl |= 4 << 10
+			}
 			stateFlags[s.ID] = fl
 		}
 	}
@@ -255,6 +265,12 @@ func genRegistries(reportsDir, outDir string) error {
 	BlockFlagOccupied    uint16 = 1 << 5
 	BlockFlagSnowShift          = 6
 	BlockFlagSnowMask    uint16 = 0x0F << 6
+	BlockFlagFacingShift        = 10
+	BlockFlagFacingMask  uint16 = 0x07 << 10
+	FacingNorth          uint16 = 1
+	FacingSouth          uint16 = 2
+	FacingWest           uint16 = 3
+	FacingEast           uint16 = 4
 )
 
 `)

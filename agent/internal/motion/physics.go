@@ -425,6 +425,45 @@ func (ctl *Controller) getSurroundingColliders(queryBB AABB) []blockCollider {
 				st := ctl.world.GetBlockState(bx, by, bz)
 				name := proto.BlockNameByState(st)
 				flags := proto.BlockFlagsByState(st)
+
+				// Exact 2-box vanilla Minecraft / prismarine-physics collision shape for stairs:
+				// Box 1: full 0.5-thick base slab; Box 2: 0.5-deep step on the facing side.
+				// This lets the player smoothly auto-step 0.0 -> 0.5 -> 1.0 without jumping or server rubberband.
+				if strings.HasSuffix(name, "_stairs") {
+					fx, fy, fz := float64(bx), float64(by), float64(bz)
+					facing := (flags & proto.BlockFlagFacingMask) >> proto.BlockFlagFacingShift
+					isTop := flags&proto.BlockFlagHalfTop != 0
+
+					var baseMinY, baseMaxY, stepMinY, stepMaxY float64
+					if isTop {
+						baseMinY, baseMaxY = 0.5, 1.0
+						stepMinY, stepMaxY = 0.0, 0.5
+					} else {
+						baseMinY, baseMaxY = 0.0, 0.5
+						stepMinY, stepMaxY = 0.5, 1.0
+					}
+					out = append(out, blockCollider{
+						bb: AABB{MinX: fx, MinY: fy + baseMinY, MinZ: fz, MaxX: fx + 1, MaxY: fy + baseMaxY, MaxZ: fz + 1},
+						bx: bx, by: by, bz: bz,
+					})
+					sMinX, sMaxX, sMinZ, sMaxZ := fx, fx+1, fz, fz+1
+					switch facing {
+					case proto.FacingNorth:
+						sMaxZ = fz + 0.5
+					case proto.FacingSouth:
+						sMinZ = fz + 0.5
+					case proto.FacingWest:
+						sMaxX = fx + 0.5
+					case proto.FacingEast:
+						sMinX = fx + 0.5
+					}
+					out = append(out, blockCollider{
+						bb: AABB{MinX: sMinX, MinY: fy + stepMinY, MinZ: sMinZ, MaxX: sMaxX, MaxY: fy + stepMaxY, MaxZ: sMaxZ},
+						bx: bx, by: by, bz: bz,
+					})
+					continue
+				}
+
 				bMinY, bMaxY, solid := blockCollisionBounds(name, flags)
 				if !solid || bMaxY <= bMinY {
 					continue
