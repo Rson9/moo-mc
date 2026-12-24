@@ -10,6 +10,7 @@ const BLOCK_RANGE = 24;
 const TICK_MS = 75; // > prismarine-viewer's 50ms TWEEN so consecutive tweens never overlap/fight
 const ENTITY_INTERVAL_MS = 180;
 const SELF_ENTITY_ID = -999;
+const MAX_VIEWER_CLIENTS = 15;
 
 function lerp(a, b, t) {
   return a + (b - a) * t;
@@ -52,6 +53,10 @@ function startFirstPersonViewer(bot, { port = 3007, viewDistance = 3, prefix = "
   const sockets = [];
 
   io.on("connection", (socket) => {
+    if (sockets.length >= MAX_VIEWER_CLIENTS) {
+      socket.disconnect(true);
+      return;
+    }
     let reqVd = Number(socket.handshake.query?.vd);
     let mode = String(socket.handshake.query?.mode || "tp");
     if (socket.handshake.headers?.referer) {
