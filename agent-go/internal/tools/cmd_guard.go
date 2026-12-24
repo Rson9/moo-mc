@@ -87,11 +87,18 @@ func ValidateMayorCommand(raw string) (bool, string) {
 		return false, fmt.Sprintf("command '%s' is strictly forbidden", root)
 	}
 
-	// Never modify minorcell directly via intrusive commands unless minorcell explicitly runs them
+	// Never modify minorcell directly via intrusive commands, except `clear minorcell <specific_item>` (never full-inventory clear)
 	if len(fields) >= 2 {
 		lowerAll := strings.ToLower(strings.Join(fields[1:], " "))
 		switch root {
-		case "clear", "gamemode", "tp", "teleport", "effect", "xp", "experience", "attribute", "spectate":
+		case "clear":
+			if strings.Contains(lowerAll, "@a") {
+				return false, "cannot run 'clear' targeting @a"
+			}
+			if strings.Contains(lowerAll, "minorcell") && len(fields) < 3 {
+				return false, "refusing full-inventory 'clear minorcell'; specify an exact item name"
+			}
+		case "gamemode", "tp", "teleport", "effect", "xp", "experience", "attribute", "spectate":
 			if strings.Contains(lowerAll, "minorcell") || strings.Contains(lowerAll, "@a") {
 				return false, fmt.Sprintf("cannot run '%s' targeting minorcell or @a without direct approval", root)
 			}
@@ -169,6 +176,6 @@ func (tb *Toolbox) RunMayorCmd(args map[string]any) map[string]any {
 	return map[string]any{
 		"ok":      true,
 		"command": rawCmd,
-		"output":  truncateRunes(resp, 400),
+		"output":  truncateRunes(resp, 1200),
 	}
 }

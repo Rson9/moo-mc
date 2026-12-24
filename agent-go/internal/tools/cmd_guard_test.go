@@ -19,6 +19,7 @@ func TestValidateMayorCommand(t *testing.T) {
 		"fill ~ ~ ~ ~5 ~5 ~5 stone",
 		"tp minorcell 0 100 0",
 		"clear @a",
+		"clear minorcell",
 		"clone 0 0 0 10 10 10 20 20 20",
 	}
 	for _, cmd := range blocked {
@@ -39,6 +40,7 @@ func TestValidateMayorCommand(t *testing.T) {
 		"summon minecraft:cow 345 66 -468",
 		"give Moo_Agent minecraft:torch 16",
 		"effect give Moo_Agent minecraft:night_vision 120 0 true",
+		"clear minorcell minecraft:poppy",
 	}
 	for _, cmd := range allowed {
 		if ok, reason := ValidateMayorCommand(cmd); !ok {
