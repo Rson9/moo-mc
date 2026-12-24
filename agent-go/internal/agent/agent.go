@@ -17,12 +17,10 @@ import (
 	pk "github.com/Tnze/go-mc/net/packet"
 	"github.com/minorcell/moo-mc/agent-go/internal/brain"
 	"github.com/minorcell/moo-mc/agent-go/internal/discord"
-	"github.com/minorcell/moo-mc/agent-go/internal/maprender"
 	"github.com/minorcell/moo-mc/agent-go/internal/motion"
 	"github.com/minorcell/moo-mc/agent-go/internal/proto"
 	"github.com/minorcell/moo-mc/agent-go/internal/rcon"
 	"github.com/minorcell/moo-mc/agent-go/internal/tools"
-	"github.com/minorcell/moo-mc/agent-go/internal/wecom"
 	"github.com/minorcell/moo-mc/agent-go/internal/world"
 )
 
@@ -37,15 +35,6 @@ type Config struct {
 	ThinkIntervalSec int
 	MaxContextTokens int
 	DataDir          string
-	PublicMapURL     string
-	WeComCorpID      string
-	WeComAgentID     int
-	WeComSecret      string
-	WeComToken       string
-	WeComAESKey      string
-	WeComDefaultUser string
-	WeComBotID       string
-	WeComBotSecret   string
 	DiscordToken     string
 	DiscordChannelID string
 	APIPort          int
@@ -63,8 +52,6 @@ type MooAgent struct {
 	marks    *tools.MarkStore
 	contacts *tools.ContactStore
 	brain    *brain.Brain
-	wecom    *wecom.Bridge
-	wsbot    *wecom.WSBot
 	discord  *discord.Bot
 
 	mu            sync.RWMutex
@@ -161,39 +148,6 @@ func New(cfg Config) *MooAgent {
 		MemoryPath:       filepath.Join(dataDir, "memory.json"),
 		OnLog:            a.Log,
 	})
-	if wb, err := wecom.NewBridge(wecom.Config{
-		CorpID:       cfg.WeComCorpID,
-		AgentID:      cfg.WeComAgentID,
-		Secret:       cfg.WeComSecret,
-		Token:        cfg.WeComToken,
-		AESKey:       cfg.WeComAESKey,
-		DefaultUser:  cfg.WeComDefaultUser,
-		InboxDir:     filepath.Join(dataDir, "inbox"),
-		PublicMapURL: cfg.PublicMapURL,
-		OnLog:        a.Log,
-		OnMessage: func(userID, chatID, chatType, text string) {
-			a.enqueueIMMessage("企微", userID, chatID, chatType, "", text)
-		},
-		GetStatus: a.wecomStatusSnapshot,
-	}); err != nil {
-		a.Log("WARN", "企微初始化失败: "+err.Error())
-	} else if wb != nil {
-		a.wecom = wb
-		a.Log("SYS", "企业微信双向桥接已启用 (/wecom/callback)")
-	}
-	if cfg.WeComBotID != "" && cfg.WeComBotSecret != "" {
-		a.wsbot = wecom.NewWSBot(wecom.WSBotConfig{
-			BotID:        cfg.WeComBotID,
-			Secret:       cfg.WeComBotSecret,
-			InboxDir:     filepath.Join(dataDir, "inbox"),
-			PublicMapURL: cfg.PublicMapURL,
-			OnLog:        a.Log,
-			OnMessage: func(userID, chatID, chatType, text string) {
-				a.enqueueIMMessage("企微", userID, chatID, chatType, "", text)
-			},
-			GetStatus: a.wecomStatusSnapshot,
-		})
-	}
 	if cfg.DiscordToken != "" {
 		a.discord = discord.New(discord.Config{
 			Token:            cfg.DiscordToken,
@@ -206,29 +160,6 @@ func New(cfg Config) *MooAgent {
 		})
 	}
 	return a
-}
-
-func (a *MooAgent) wecomStatusSnapshot() (string, string, []byte) {
-	a.mu.RLock()
-	w := a.world
-	action := a.currentAction
-	online := a.online
-	a.mu.RUnlock()
-	if !online || w == nil {
-		return "Moo_Agent 当前离线重连中。", "", nil
-	}
-	w.Mu.RLock()
-	rx, ry, rz := int(math.Floor(w.X)), int(math.Floor(w.Y)), int(math.Floor(w.Z))
-	hp, food := int(math.Round(float64(w.Health))), w.Food
-	dim := strings.TrimPrefix(w.Dimension, "minecraft:")
-	if dim == "" {
-		dim = "overworld"
-	}
-	w.Mu.RUnlock()
-
-	summary := fmt.Sprintf("Moo_Agent 状态\n当前动作：%s\n位置：%s (%d, %d, %d)\n生命：%d/20 | 饱食：%d/20", action, dim, rx, ry, rz, hp, food)
-	pngBytes, _ := maprender.RenderMinimapPNG(w)
-	return summary, "", pngBytes
 }
 
 func (a *MooAgent) Log(level, msg string) {
@@ -249,9 +180,6 @@ func (a *MooAgent) Log(level, msg string) {
 func (a *MooAgent) Run(ctx context.Context) {
 	go a.startAPIServer(ctx)
 	go a.pollTelemetryLoop(ctx)
-	if a.wsbot != nil {
-		go a.wsbot.Run(ctx)
-	}
 	if a.discord != nil {
 		go a.discord.Run(ctx)
 	}
@@ -412,10 +340,6 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 	var imBackend tools.IMBackend
 	if a.discord != nil {
 		imBackend = a.discord
-	} else if a.wsbot != nil {
-		imBackend = a.wsbot
-	} else if a.wecom != nil {
-		imBackend = a.wecom
 	}
 	ctrl := motion.NewController(client, w)
 	tb := &tools.Toolbox{
@@ -791,13 +715,6 @@ func (a *MooAgent) snapshot() map[string]any {
 
 func (a *MooAgent) startAPIServer(ctx context.Context) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/wecom/callback", func(w http.ResponseWriter, r *http.Request) {
-		if a.wecom == nil {
-			http.Error(w, "wecom not configured", http.StatusServiceUnavailable)
-			return
-		}
-		a.wecom.HandleCallback(w, r)
-	})
 	mux.HandleFunc("/api/overview", func(w http.ResponseWriter, r *http.Request) {
 		setCORS(w)
 		if r.Method == http.MethodOptions {

@@ -1,6 +1,8 @@
 .env
 data/
+agent-data/
 backups/
 node_modules/
 dashboard/dist/
+*.tsbuildinfo
 .DS_Store
