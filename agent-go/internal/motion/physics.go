@@ -957,6 +957,11 @@ func (ctl *Controller) step() {
 	}
 
 	ctl.world.Mu.Lock()
+	// Abort write-back if a server teleport/correction arrived mid-step so we never overwrite the new server position.
+	if !ctl.world.LastTeleportAt.Equal(lastTP) {
+		ctl.world.Mu.Unlock()
+		return
+	}
 	ctl.world.X, ctl.world.Y, ctl.world.Z = pos.X, pos.Y, pos.Z
 	ctl.world.VX, ctl.world.VY, ctl.world.VZ = vel.X, vel.Y, vel.Z
 	ctl.world.Yaw, ctl.world.Pitch = yaw, pitch
