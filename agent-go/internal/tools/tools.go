@@ -86,16 +86,17 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "go",
-				Description: "纯步行移动或转向（无瞬移）。point=A*寻路到x,z；target=走向玩家/生物；wander=自由巡视；turn=转身。",
+				Description: "移动、转向或传送。point=A*寻路到x,z；target=走向玩家/生物；wander=自由探索；turn=转身；tp=直接传送。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"description": desc,
-						"mode":        map[string]any{"type": "string", "enum": []string{"point", "target", "wander", "turn"}},
+						"mode":        map[string]any{"type": "string", "enum": []string{"point", "target", "wander", "turn", "tp"}},
 						"x":           map[string]any{"type": "number"},
 						"y":           map[string]any{"type": "number"},
 						"z":           map[string]any{"type": "number"},
 						"target":      map[string]any{"type": "string"},
+						"mark":        map[string]any{"type": "string"},
 						"radius":      map[string]any{"type": "number"},
 						"degrees":     map[string]any{"type": "number"},
 					},
@@ -187,12 +188,12 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "cmd",
-				Description: "镇长命令执行工具：可运行查询（data get / locate / execute if / list）、天气/时间（weather / time set）、小范围修缮（setblock / <=256格 fill）与日常维护命令（严禁 kill 与服管危险命令；拿不准的大变动先在 chat 里问 minorcell）。",
+				Description: "镇长全能命令工具：可执行几乎所有 Minecraft 命令（查询、环境、建造、实体、玩家协助等；仅服管开关服/白名单/OP 不可用）。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"description": desc,
-						"command":     map[string]any{"type": "string", "description": "要执行的 Minecraft 命令，如 data get block 311 66 -472 Items / weather clear / time set day"},
+						"command":     map[string]any{"type": "string", "description": "要执行的 Minecraft 命令"},
 						"reason":      map[string]any{"type": "string", "description": "简短说明用途"},
 					},
 					"required": []string{"description", "command"},
@@ -203,7 +204,7 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "chat",
-				Description: "在游戏公屏发言（仅在回应 minorcell、发现紧急异常、或重要变动需要请示时使用；平时不要打扰玩家）。",
+				Description: "在游戏公屏发言（回应玩家、重要汇报或需要口头确认时使用）。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -859,10 +860,56 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 		return map[string]any{"ok": true, "mode": "turn", "degrees": deg}
 
 	case "tp":
+		tb.Ctrl.Stop()
+		if tb.RCON == nil || tb.RCON.Password == "" {
+			return map[string]any{"ok": false, "reason": "rcon_unavailable", "hint": "RCON 未配置，无法传送。"}
+		}
+		var cmd string
+		if mk := strArg(args, "mark"); mk != "" {
+			m, ok := tb.Marks.Find(mk)
+			if !ok {
+				return map[string]any{"ok": false, "reason": "mark_not_found", "hint": "没有这个书签，先 mark(list) 查看。"}
+			}
+			ix, iz := m.Pos[0], m.Pos[2]
+			sy := tb.safeTeleportY(ix, iz, float64(m.Pos[1]), true)
+			cmd = fmt.Sprintf("tp %s %.1f %.1f %.1f", tb.Username, float64(ix)+0.5, sy, float64(iz)+0.5)
+		} else if tgt := strArg(args, "target"); tgt != "" {
+			if e := tb.findEntityByName(tgt, 256); e != nil {
+				ix, iz := int(math.Floor(e.X)), int(math.Floor(e.Z))
+				sy := tb.safeTeleportY(ix, iz, e.Y, true)
+				cmd = fmt.Sprintf("tp %s %.1f %.1f %.1f", tb.Username, float64(ix)+0.5, sy, float64(iz)+0.5)
+			} else {
+				clean := reNonIdent.ReplaceAllString(tgt, "")
+				if clean == "" {
+					return map[string]any{"ok": false, "reason": "target_not_found", "hint": "未找到传送目标。"}
+				}
+				cmd = fmt.Sprintf("tp %s %s", tb.Username, clean)
+			}
+		} else if _, hasX := args["x"]; hasX {
+			if _, hasZ := args["z"]; !hasZ {
+				return map[string]any{"ok": false, "reason": "invalid_coords", "hint": "请同时提供 x 和 z 坐标。"}
+			}
+			tx := numArg(args, "x", float64(HomePos[0]))
+			tz := numArg(args, "z", float64(HomePos[2]))
+			_, hasY := args["y"]
+			reqY := numArg(args, "y", float64(HomePos[1]))
+			ix, iz := int(math.Floor(tx)), int(math.Floor(tz))
+			sy := tb.safeTeleportY(ix, iz, reqY, hasY)
+			cmd = fmt.Sprintf("tp %s %.1f %.1f %.1f", tb.Username, float64(ix)+0.5, sy, float64(iz)+0.5)
+		} else {
+			ix, iz := HomePos[0], HomePos[2]
+			sy := tb.safeTeleportY(ix, iz, float64(HomePos[1]), true)
+			cmd = fmt.Sprintf("tp %s %.1f %.1f %.1f", tb.Username, float64(ix)+0.5, sy, float64(iz)+0.5)
+		}
+		resp := tb.RCON.ExecOne(cmd)
+		time.Sleep(400 * time.Millisecond)
+		nx, ny, nz := tb.World.Pos()
 		return map[string]any{
-			"ok":     false,
-			"reason": "tp_removed",
-			"hint":   "go(mode='tp') 已下线。请使用步行寻路（point/target/wander）在镇内巡视；仅在确实需要管理或脱困时使用 cmd 工具。",
+			"ok":   true,
+			"mode": "tp",
+			"pos":  [3]int{int(math.Round(nx)), int(math.Round(ny)), int(math.Round(nz))},
+			"rcon": strings.TrimSpace(resp),
+			"near": tb.nearSummary(),
 		}
 
 	case "target":
