@@ -104,15 +104,16 @@ export default function App() {
           <div className="flex items-center gap-2">
             <select
               className="mc-input text-xs px-2 py-1.5"
-              value={agent?.thinkIntervalSec ?? 90}
+              value={agent?.thinkIntervalSec ?? 5}
               onChange={(e) => handleControl({ thinkIntervalSec: Number(e.target.value) })}
               title="自主决策间隔"
             >
+              <option value={2}>间隔 2s</option>
+              <option value={3}>间隔 3s</option>
+              <option value={5}>间隔 5s</option>
+              <option value={15}>间隔 15s</option>
               <option value={30}>间隔 30s</option>
-              <option value={60}>间隔 60s</option>
               <option value={90}>间隔 90s</option>
-              <option value={180}>间隔 180s</option>
-              <option value={300}>间隔 300s</option>
             </select>
             <button
               onClick={() => handleControl({ paused: !agent?.paused })}

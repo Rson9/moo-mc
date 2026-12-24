@@ -17,8 +17,8 @@ const CFG = {
   model: process.env.OPENAI_MODEL || "deepseek-v4.1-flash",
   apiKey: process.env.OPENAI_API_KEY || "",
   sessionId: process.env.OPENCODE_SESSION || "moo-agent-session-1",
-  thinkIntervalSec: Number(process.env.THINK_INTERVAL_SEC || 90),
-  dailyTokenLimit: Number(process.env.DAILY_TOKEN_LIMIT || 150000),
+  thinkIntervalSec: Number(process.env.THINK_INTERVAL_SEC || 5),
+  dailyTokenLimit: Number(process.env.DAILY_TOKEN_LIMIT || 300000),
   apiPort: Number(process.env.API_PORT || 18081),
   viewerPort: Number(process.env.VIEWER_PORT || 3007),
 };
@@ -395,7 +395,7 @@ const server = http.createServer((req, res) => {
             paused = data.paused;
             pushLog("CTRL", paused ? "面板暂停自主行动" : "面板恢复自主行动");
           }
-          if (Number(data.thinkIntervalSec) >= 15 && Number(data.thinkIntervalSec) <= 600) {
+          if (Number(data.thinkIntervalSec) >= 2 && Number(data.thinkIntervalSec) <= 600) {
             CFG.thinkIntervalSec = Number(data.thinkIntervalSec);
             pushLog("CTRL", `决策间隔调整为 ${CFG.thinkIntervalSec}s`);
           }
