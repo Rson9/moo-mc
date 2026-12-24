@@ -16,7 +16,7 @@ services:
       DIFFICULTY: "${MC_DIFFICULTY:-hard}"
       MODE: "survival"
       FORCE_GAMEMODE: "FALSE"
-      MEMORY: "${MC_MEMORY:-4G}"
+      MEMORY: "${MC_MEMORY:-5500M}"
       USE_AIKAR_FLAGS: "true"
       ONLINE_MODE: "TRUE"
       ENFORCE_SECURE_PROFILE: "FALSE"
@@ -25,8 +25,8 @@ services:
       OVERRIDE_WHITELIST: "FALSE"
       OPS: "${MC_OPS:-minorcell}"
       MAX_PLAYERS: "12"
-      VIEW_DISTANCE: "10"
-      SIMULATION_DISTANCE: "8"
+      VIEW_DISTANCE: "${MC_VIEW_DISTANCE:-12}"
+      SIMULATION_DISTANCE: "${MC_SIM_DISTANCE:-10}"
       SPAWN_PROTECTION: "0"
       RESOURCE_PACK: "${MC_RESOURCE_PACK}"
       RESOURCE_PACK_SHA1: "${MC_RESOURCE_PACK_SHA1}"
@@ -34,7 +34,7 @@ services:
       TZ: "Asia/Shanghai"
     volumes:
       - "${MC_DATA_DIR:-./data}:/data"
-    mem_limit: 5g
+    mem_limit: 6300m
 
   viaproxy:
     build: ./viaproxy
@@ -56,7 +56,7 @@ services:
       - "${MC_VERSION:-26.4.1}"
       - --auth-method
       - NONE
-    mem_limit: 768m
+    mem_limit: 640m
 
   moo-agent:
     build: ./agent
@@ -82,7 +82,7 @@ services:
       API_PORT: "18081"
     volumes:
       - "${MC_DATA_DIR:-./data}/server.properties:/mc-data/server.properties:ro"
-    mem_limit: 768m
+    mem_limit: 384m
 
   moo-dashboard:
     build: ./dashboard
@@ -92,4 +92,4 @@ services:
       - moo-agent
     ports:
       - "${DASHBOARD_BIND:-127.0.0.1:18080}:80"
-    mem_limit: 128m
+    mem_limit: 64m
