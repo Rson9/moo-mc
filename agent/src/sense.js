@@ -11,6 +11,7 @@ const REL_DIRS = [
 const INTERESTING_BLOCK_KEYWORDS = [
   "chest", "barrel", "bed", "crafting_table", "furnace", "blast_furnace",
   "smoker", "enchanting_table", "anvil", "bell", "composter", "lectern",
+  "lever", "button", "cauldron",
   "sugar_cane", "melon", "wheat", "carrots", "potatoes", "nether_portal",
 ];
 
@@ -178,6 +179,8 @@ function buildRichObservation(bot, marks = []) {
       hp: Math.round(bot.health || 0),
       food: Math.round(bot.food || 0),
       standingOn: below?.name || "air",
+      heldItem: bot.heldItem?.name || null,
+      ...(bot.vehicle ? { riding: bot.vehicle.name || true } : {}),
       inv,
     },
     terrain: sampleTerrain8(bot),

@@ -18,12 +18,16 @@ const WORLD_RULES = `【7 个正交工具与组合约定】
    被挡住时工具会返回 self.ways 实测可走坐标，直接用它绕开。
 3. dig：破坏或采集方块（传坐标 x,y,z，或传方块关键词 block + count）。处于冒险模式（保护区）时无法破坏，需在生存模式区域采集。
 4. place：放置手中物品/方块（传 item 与可选坐标 x,y,z）。处于冒险模式（保护区）时无法放置，需在生存模式区域建造。
-5. use：交互与使用（action）：
+5. use：全能交互与使用（action）：
    - eat：吃食物回饱食；
-   - attack：拔钻石剑清理附近同高度敌怪；
+   - attack：拔剑清理附近敌怪；
    - sleep：夜晚在床边睡觉；
-   - chest：翻看(inspect)、取货(take)或存杂物(put)；
-   - craft：合成物品（如 oak_planks/stick/crafting_table/chest/torch）。
+   - chest：查(inspect)/取(take)/存(put)箱子或木桶，支持指定 item 与 count；
+   - craft：合成物品（自动利用 6 格内工作台）；
+   - smelt：用熔炉/高炉/烟熏炉烧炼（inspect/put/take，自动加燃料）；
+   - trade：与村民交易（list 查看 / buy 购买）；
+   - interact：通用右键交互——空桶对 water/lava 打水打岩浆、水桶倒水、空桶对 cow 挤奶、剪刀对 sheep 剪羊毛、小麦/胡萝卜喂动物繁殖、骨粉催熟、按按钮/拉杆/敲钟、上马/上船、钓鱼、丢雪球/鸡蛋/末影珍珠；
+   - equip / drop / dismount：切换装备/护甲/副手、丢弃或赠送物品给玩家、下坐骑。
 6. mark：保存/查看/删除自己命名的地点书签（最多 ${MARK_LIMIT} 个）。
 7. chat：仅在有玩家在场或回应玩家时发言；无人时不要刷 chat。
 
