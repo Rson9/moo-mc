@@ -94,6 +94,12 @@ func (tb *Toolbox) RunMayorCmd(args map[string]any) map[string]any {
 		return map[string]any{"ok": false, "reason": "rcon_unavailable", "hint": "RCON 未配置，无法执行命令"}
 	}
 	resp := strings.TrimSpace(tb.RCON.ExecOne(rawCmd))
+	// If the Mayor teleported itself (e.g. into an unloaded chunk or solid stone), auto-unstuck to safe standable ground.
+	lowerCmd := strings.ToLower(rawCmd)
+	if (strings.HasPrefix(lowerCmd, "tp ") || strings.HasPrefix(lowerCmd, "teleport ")) &&
+		strings.Contains(lowerCmd, strings.ToLower(tb.Username)) {
+		tb.ensureUnstuckAfterTP()
+	}
 	return map[string]any{
 		"ok":      true,
 		"command": rawCmd,

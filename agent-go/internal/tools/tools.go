@@ -902,7 +902,7 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 			cmd = fmt.Sprintf("tp %s %.1f %.1f %.1f", tb.Username, float64(ix)+0.5, sy, float64(iz)+0.5)
 		}
 		resp := tb.RCON.ExecOne(cmd)
-		time.Sleep(400 * time.Millisecond)
+		tb.ensureUnstuckAfterTP()
 		nx, ny, nz := tb.World.Pos()
 		return map[string]any{
 			"ok":   true,
@@ -971,6 +971,17 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 	}
 }
 
+// MC 26.4.1 ServerboundPlayerActionPacket$Action enum ordinals
+// (26.4 inserted CHANGE_DESTROY_DIRECTION at 1, shifting ABORT..STAB by +1).
+const (
+	actionStartDestroyBlock = 0
+	actionAbortDestroyBlock = 2
+	actionStopDestroyBlock  = 3
+	actionDropAllItems      = 4
+	actionDropItem          = 5
+	actionReleaseUseItem    = 6
+)
+
 func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, string) {
 	blk := tb.World.GetBlockName(bx, by, bz)
 	if world.IsAir(blk) || world.IsLiquid(blk) {
@@ -987,14 +998,14 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 	}
 	tb.Ctrl.LookAt(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5)
 	packedPos := pk.Long(world.EncodeBlockPos(bx, by, bz))
-	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(0), packedPos, pk.Byte(1), pk.VarInt(tb.Ctrl.NextSeq())))
+	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionStartDestroyBlock), packedPos, pk.Byte(1), pk.VarInt(tb.Ctrl.NextSeq())))
 	select {
 	case <-ctx.Done():
-		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(1), packedPos, pk.Byte(1), pk.VarInt(tb.Ctrl.NextSeq())))
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionAbortDestroyBlock), packedPos, pk.Byte(1), pk.VarInt(tb.Ctrl.NextSeq())))
 		return "", "cancelled"
 	case <-time.After(time.Duration(dur+150) * time.Millisecond):
 	}
-	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(2), packedPos, pk.Byte(1), pk.VarInt(tb.Ctrl.NextSeq())))
+	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionStopDestroyBlock), packedPos, pk.Byte(1), pk.VarInt(tb.Ctrl.NextSeq())))
 	// Verify server actually broke the block (S2CPlayBlockUpdate) instead of blindly claiming success.
 	for i := 0; i < 6; i++ {
 		time.Sleep(50 * time.Millisecond)
@@ -1254,7 +1265,7 @@ func (tb *Toolbox) useEat(ctx context.Context) map[string]any {
 	case <-ctx.Done():
 	case <-time.After(1800 * time.Millisecond):
 	}
-	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(5), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
 	tb.World.Mu.RLock()
 	newFood := tb.World.Food
 	tb.World.Mu.RUnlock()
@@ -1704,12 +1715,10 @@ func (tb *Toolbox) useDrop(args map[string]any) map[string]any {
 		cnt = int(held.Count)
 	}
 	if cnt >= int(held.Count) {
-		// Status 3 = drop entire stack
-		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(3), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionDropAllItems), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
 	} else {
-		// Status 4 = drop single item
 		for i := 0; i < cnt; i++ {
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(4), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionDropItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
 		}
 	}
 	return map[string]any{"ok": true, "dropped": held.Name, "count": cnt}
@@ -1939,4 +1948,47 @@ func truncateRunes(s string, maxRunes int) string {
 		return s
 	}
 	return string(r[:maxRunes])
+}
+
+// ensureUnstuckAfterTP waits briefly for the destination chunk to stream in after a teleport,
+// and if the bot landed inside solid blocks or mid-air, automatically nudges it to the nearest safe standable block.
+func (tb *Toolbox) ensureUnstuckAfterTP() {
+	if tb.RCON == nil || tb.RCON.Password == "" {
+		return
+	}
+	var ix, iy, iz int
+	for i := 0; i < 8; i++ {
+		time.Sleep(100 * time.Millisecond)
+		nx, ny, nz := tb.World.Pos()
+		ix, iy, iz = int(math.Floor(nx)), int(math.Floor(ny)), int(math.Floor(nz))
+		if tb.World.HasChunkAt(ix, iz) {
+			break
+		}
+	}
+	if !tb.World.HasChunkAt(ix, iz) {
+		return
+	}
+	if tb.isSafeStand(ix, iy, iz) {
+		return
+	}
+	// Search same column first, then nearby ±3 columns for a safe open standable spot
+	for r := 0; r <= 3; r++ {
+		for dx := -r; dx <= r; dx++ {
+			for dz := -r; dz <= r; dz++ {
+				if r > 0 && dx != r && dx != -r && dz != r && dz != -r {
+					continue
+				}
+				cx, cz := ix+dx, iz+dz
+				if !tb.World.HasChunkAt(cx, cz) {
+					continue
+				}
+				sy := int(tb.safeTeleportY(cx, cz, float64(iy), true))
+				if tb.isSafeStand(cx, sy, cz) {
+					tb.RCON.ExecOne(fmt.Sprintf("tp %s %.1f %d %.1f", tb.Username, float64(cx)+0.5, sy, float64(cz)+0.5))
+					time.Sleep(250 * time.Millisecond)
+					return
+				}
+			}
+		}
+	}
 }
