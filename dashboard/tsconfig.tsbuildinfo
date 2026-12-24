@@ -1,1 +1,1 @@
-{"root":["./src/app.tsx","./src/main.tsx","./src/mcicons.ts","./src/types.ts","./src/components/firstpersonview.tsx","./src/components/mchudbars.tsx","./src/components/productionpanel.tsx","./src/components/tokenchart.tsx"],"version":"5.9.3"}
+{"root":["./src/app.tsx","./src/main.tsx","./src/mcicons.ts","./src/types.ts","./src/components/mchudbars.tsx","./src/components/productionpanel.tsx","./src/components/tokenchart.tsx"],"version":"5.9.3"}

@@ -7,16 +7,26 @@ const { setupRoutes } = require("prismarine-viewer/lib/common");
 
 const ENTITY_RANGE = 28;
 const BLOCK_RANGE = 24;
-const POS_INTERVAL_MS = 80;
-const ENTITY_INTERVAL_MS = 200;
+const TICK_MS = 50; // 20Hz — matches Minecraft tick & prismarine-viewer 50ms TWEEN
+const ENTITY_INTERVAL_MS = 180;
 const SELF_ENTITY_ID = -999;
+
+function lerp(a, b, t) {
+  return a + (b - a) * t;
+}
+
+function lerpAngle(a, b, t) {
+  let diff = (b - a) % (Math.PI * 2);
+  if (diff > Math.PI) diff -= Math.PI * 2;
+  if (diff < -Math.PI) diff += Math.PI * 2;
+  return a + diff * t;
+}
 
 function computeBehindCamera(bot, pos, yaw, maxDist = 4.2, heightOffset = 1.45) {
   const backX = Math.sin(yaw);
   const backZ = Math.cos(yaw);
   let safeDist = maxDist;
 
-  // Step backward from head height and pull camera forward if a solid block is behind the agent
   for (let d = 0.8; d <= maxDist; d += 0.45) {
     const cx = pos.x + backX * d;
     const cy = pos.y + 1.6 + (heightOffset * d) / maxDist;
@@ -57,7 +67,6 @@ function startFirstPersonViewer(bot, { port = 3007, viewDistance = 3, prefix = "
       } catch {}
     }
     const vd = Number.isFinite(reqVd) && reqVd >= 2 && reqVd <= 5 ? Math.round(reqVd) : viewDistance;
-    // mode: "tp" = F5 over-the-shoulder follow cam, "fp" = first-person, "orbit" = free orbit
     const camMode = mode === "fp" || mode === "orbit" ? mode : "tp";
 
     socket.emit("version", bot.version);
@@ -69,28 +78,42 @@ function startFirstPersonViewer(bot, { port = 3007, viewDistance = 3, prefix = "
     worldView.init(bot.entity.position);
 
     let selfSpawned = false;
-    let lastPosEmit = 0;
-    let lastX = 0, lastY = 0, lastZ = 0, lastYaw = 0, lastPitch = 0;
+    let smoothYaw = bot.entity ? bot.entity.yaw : 0;
+    let smoothCam = bot.entity ? computeBehindCamera(bot, bot.entity.position, smoothYaw) : { x: 0, y: 66, z: 0 };
+    let lastEmitX = NaN, lastEmitY = NaN, lastEmitZ = NaN, lastEmitYaw = NaN, lastEmitPitch = NaN;
+    let tickCount = 0;
 
-    function botPosition(force = false) {
+    function emitTick(force = false) {
       if (!bot.entity) return;
-      const now = Date.now();
-      if (!force && now - lastPosEmit < POS_INTERVAL_MS) return;
+      tickCount += 1;
       const p = bot.entity.position;
-      const moved =
-        Math.abs(p.x - lastX) > 0.015 ||
-        Math.abs(p.y - lastY) > 0.015 ||
-        Math.abs(p.z - lastZ) > 0.015 ||
-        Math.abs(bot.entity.yaw - lastYaw) > 0.015 ||
-        Math.abs(bot.entity.pitch - lastPitch) > 0.015;
-      if (!force && !moved) return;
+      const rawYaw = bot.entity.yaw;
+      const rawPitch = bot.entity.pitch;
 
-      lastPosEmit = now;
-      lastX = p.x; lastY = p.y; lastZ = p.z;
-      lastYaw = bot.entity.yaw; lastPitch = bot.entity.pitch;
+      smoothYaw = force ? rawYaw : lerpAngle(smoothYaw, rawYaw, 0.22);
 
       if (camMode === "tp") {
-        // Render Moo_Agent's own 3D body mesh in front of the behind-the-back follow camera
+        const targetCam = computeBehindCamera(bot, p, smoothYaw);
+        if (force) {
+          smoothCam = targetCam;
+        } else {
+          smoothCam = {
+            x: lerp(smoothCam.x, targetCam.x, 0.35),
+            y: lerp(smoothCam.y, targetCam.y, 0.35),
+            z: lerp(smoothCam.z, targetCam.z, 0.35),
+          };
+        }
+
+        const changed =
+          force ||
+          Math.abs(smoothCam.x - lastEmitX) > 0.005 ||
+          Math.abs(smoothCam.y - lastEmitY) > 0.005 ||
+          Math.abs(smoothCam.z - lastEmitZ) > 0.005 ||
+          Math.abs(smoothYaw - lastEmitYaw) > 0.004;
+
+        if (!changed) return;
+        lastEmitX = smoothCam.x; lastEmitY = smoothCam.y; lastEmitZ = smoothCam.z; lastEmitYaw = smoothYaw;
+
         if (!selfSpawned) {
           selfSpawned = true;
           socket.emit("entity", {
@@ -98,8 +121,8 @@ function startFirstPersonViewer(bot, { port = 3007, viewDistance = 3, prefix = "
             name: "player",
             username: bot.username,
             pos: p,
-            yaw: bot.entity.yaw,
-            pitch: bot.entity.pitch,
+            yaw: rawYaw,
+            pitch: rawPitch,
             width: 0.6,
             height: 1.8,
           });
@@ -107,32 +130,44 @@ function startFirstPersonViewer(bot, { port = 3007, viewDistance = 3, prefix = "
           socket.emit("entity", {
             id: SELF_ENTITY_ID,
             pos: p,
-            yaw: bot.entity.yaw,
-            pitch: bot.entity.pitch,
+            yaw: rawYaw,
+            pitch: rawPitch,
           });
         }
 
-        const camPos = computeBehindCamera(bot, p, bot.entity.yaw);
         socket.emit("position", {
-          pos: camPos,
-          yaw: bot.entity.yaw,
-          pitch: -0.26,
+          pos: smoothCam,
+          yaw: smoothYaw,
+          pitch: -0.25,
         });
       } else if (camMode === "fp") {
-        socket.emit("position", {
-          pos: p,
-          yaw: bot.entity.yaw,
-          pitch: bot.entity.pitch,
-        });
+        const changed =
+          force ||
+          Math.abs(p.x - lastEmitX) > 0.005 ||
+          Math.abs(p.y - lastEmitY) > 0.005 ||
+          Math.abs(p.z - lastEmitZ) > 0.005 ||
+          Math.abs(smoothYaw - lastEmitYaw) > 0.004 ||
+          Math.abs(rawPitch - lastEmitPitch) > 0.004;
+        if (!changed) return;
+        lastEmitX = p.x; lastEmitY = p.y; lastEmitZ = p.z; lastEmitYaw = smoothYaw; lastEmitPitch = rawPitch;
+
+        socket.emit("position", { pos: p, yaw: smoothYaw, pitch: rawPitch });
       } else {
-        socket.emit("position", {
-          pos: p,
-          yaw: bot.entity.yaw,
-          addMesh: true,
-        });
+        const changed =
+          force ||
+          Math.abs(p.x - lastEmitX) > 0.01 ||
+          Math.abs(p.y - lastEmitY) > 0.01 ||
+          Math.abs(p.z - lastEmitZ) > 0.01 ||
+          Math.abs(rawYaw - lastEmitYaw) > 0.01;
+        if (!changed) return;
+        lastEmitX = p.x; lastEmitY = p.y; lastEmitZ = p.z; lastEmitYaw = rawYaw;
+
+        socket.emit("position", { pos: p, yaw: rawYaw, addMesh: true });
       }
 
-      worldView.updatePosition(p);
+      if (force || tickCount % 6 === 0) {
+        worldView.updatePosition(p);
+      }
     }
 
     const entityLastEmit = new Map();
@@ -196,11 +231,10 @@ function startFirstPersonViewer(bot, { port = 3007, viewDistance = 3, prefix = "
       worldView.loadChunk(pos);
     }
 
-    botPosition(true);
+    emitTick(true);
     for (const id in bot.entities) syncEntitySpawn(bot.entities[id]);
 
-    const onMove = () => botPosition(false);
-    bot.on("move", onMove);
+    const ticker = setInterval(() => emitTick(false), TICK_MS);
     bot.on("entitySpawn", syncEntitySpawn);
     bot.on("entityMoved", onEntityMoved);
     bot.on("entityGone", onEntityGone);
@@ -208,7 +242,7 @@ function startFirstPersonViewer(bot, { port = 3007, viewDistance = 3, prefix = "
     bot.on("chunkColumnLoad", onChunkLoad);
 
     socket.on("disconnect", () => {
-      bot.removeListener("move", onMove);
+      clearInterval(ticker);
       bot.removeListener("entitySpawn", syncEntitySpawn);
       bot.removeListener("entityMoved", onEntityMoved);
       bot.removeListener("entityGone", onEntityGone);
