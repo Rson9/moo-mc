@@ -10,10 +10,10 @@ import (
 	"strings"
 
 	pk "github.com/Tnze/go-mc/net/packet"
-	"github.com/minorcell/moo-mc/agent-go/internal/motion"
-	"github.com/minorcell/moo-mc/agent-go/internal/proto"
-	"github.com/minorcell/moo-mc/agent-go/internal/rcon"
-	"github.com/minorcell/moo-mc/agent-go/internal/world"
+	"github.com/minorcell/moo-mc/agent/internal/motion"
+	"github.com/minorcell/moo-mc/agent/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/rcon"
+	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
 var HomePos = [3]int{304, 66, -468}

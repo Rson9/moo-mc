@@ -12,7 +12,7 @@ Moo Town 全栈 Minecraft `26.4.1` 服务端、原生 Go 自主镇长 Agent（`m
 
 ## 目录结构
 
-- `agent-go/`：原生 Go Agent 核心代码（`proto`、`world`、`motion`、`rcon`、`tools`、`brain`、`maprender`、`discord`、`agent`）
+- `agent/`：原生 Go Agent 核心代码（`proto`、`world`、`motion`、`rcon`、`tools`、`brain`、`maprender`、`discord`、`agent`）
 - `dashboard/`：实时日志与状态观测页
 - `docker-compose.yml`：完整服务编排
 

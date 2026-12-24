@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/minorcell/moo-mc/agent-go/internal/maprender"
+	"github.com/minorcell/moo-mc/agent/internal/maprender"
 )
 
 // IMBackend abstracts an out-of-world IM transport (e.g. WeCom Bot).

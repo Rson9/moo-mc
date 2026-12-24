@@ -13,7 +13,7 @@ import (
 
 	pk "github.com/Tnze/go-mc/net/packet"
 	"github.com/google/uuid"
-	"github.com/minorcell/moo-mc/agent-go/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/proto"
 )
 
 type Slot struct {

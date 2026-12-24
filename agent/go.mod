@@ -1,4 +1,4 @@
-module github.com/minorcell/moo-mc/agent-go
+module github.com/minorcell/moo-mc/agent
 
 go 1.24
 

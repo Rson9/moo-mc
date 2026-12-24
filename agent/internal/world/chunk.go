@@ -7,7 +7,7 @@ import (
 	"io"
 
 	pk "github.com/Tnze/go-mc/net/packet"
-	"github.com/minorcell/moo-mc/agent-go/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/proto"
 )
 
 const (

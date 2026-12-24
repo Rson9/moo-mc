@@ -9,6 +9,14 @@ const LEVEL_COLOR: Record<string, string> = {
   WARN: "text-red-400",
 };
 
+const pad2 = (n: number) => String(n).padStart(2, "0");
+
+function formatLocalTime(ts: string): string {
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return ts;
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
 export default function App() {
   const [data, setData] = useState<OverviewPayload | null>(null);
 
@@ -71,7 +79,7 @@ export default function App() {
               key={`${l.ts}-${idx}`}
               className="flex gap-2.5 border-b border-white/5 pb-1.5 last:border-0 leading-relaxed"
             >
-              <span className="text-stone-500 shrink-0 tabular-nums">{l.ts.slice(11, 19)}</span>
+              <span className="text-stone-500 shrink-0 tabular-nums">{formatLocalTime(l.ts)}</span>
               <span className={`mc-font text-[10px] w-12 shrink-0 pt-0.5 ${LEVEL_COLOR[l.level] || "text-amber-300"}`}>
                 {l.level}
               </span>

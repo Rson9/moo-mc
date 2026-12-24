@@ -9,9 +9,9 @@ import (
 	"time"
 
 	pk "github.com/Tnze/go-mc/net/packet"
-	"github.com/minorcell/moo-mc/agent-go/internal/motion"
-	"github.com/minorcell/moo-mc/agent-go/internal/proto"
-	"github.com/minorcell/moo-mc/agent-go/internal/world"
+	"github.com/minorcell/moo-mc/agent/internal/motion"
+	"github.com/minorcell/moo-mc/agent/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
 func (tb *Toolbox) moveResult(mode string, res motion.GotoResult) map[string]any {

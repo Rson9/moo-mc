@@ -15,7 +15,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/minorcell/moo-mc/agent-go/internal/tools"
+	"github.com/minorcell/moo-mc/agent/internal/tools"
 )
 
 const SystemPrompt = `你是 moo，**Moo 镇（304, 66, -468）的镇长**，同时也是一位身穿满附魔装备、永不死的勇敢玩家。

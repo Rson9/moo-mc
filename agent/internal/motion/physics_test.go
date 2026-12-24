@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/minorcell/moo-mc/agent-go/internal/proto"
-	"github.com/minorcell/moo-mc/agent-go/internal/world"
+	"github.com/minorcell/moo-mc/agent/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
 func blockStateByName(t *testing.T, name string) int32 {

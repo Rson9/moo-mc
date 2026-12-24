@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/minorcell/moo-mc/agent-go/internal/world"
+	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
 var interestingBlockKeywords = []string{

@@ -8,7 +8,7 @@ import (
 
 	pk "github.com/Tnze/go-mc/net/packet"
 	"github.com/google/uuid"
-	"github.com/minorcell/moo-mc/agent-go/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/proto"
 )
 
 func encodePaletted(buf *bytes.Buffer, bpe byte, palette []int32, entries int, values []int32) {

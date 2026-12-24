@@ -15,13 +15,13 @@ import (
 	"time"
 
 	pk "github.com/Tnze/go-mc/net/packet"
-	"github.com/minorcell/moo-mc/agent-go/internal/brain"
-	"github.com/minorcell/moo-mc/agent-go/internal/discord"
-	"github.com/minorcell/moo-mc/agent-go/internal/motion"
-	"github.com/minorcell/moo-mc/agent-go/internal/proto"
-	"github.com/minorcell/moo-mc/agent-go/internal/rcon"
-	"github.com/minorcell/moo-mc/agent-go/internal/tools"
-	"github.com/minorcell/moo-mc/agent-go/internal/world"
+	"github.com/minorcell/moo-mc/agent/internal/brain"
+	"github.com/minorcell/moo-mc/agent/internal/discord"
+	"github.com/minorcell/moo-mc/agent/internal/motion"
+	"github.com/minorcell/moo-mc/agent/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/rcon"
+	"github.com/minorcell/moo-mc/agent/internal/tools"
+	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
 type Config struct {

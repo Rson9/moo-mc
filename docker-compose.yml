@@ -37,7 +37,7 @@ services:
     mem_limit: 6300m
 
   moo-agent:
-    build: ./agent-go
+    build: ./agent
     container_name: minorcell-agent
     restart: unless-stopped
     depends_on:

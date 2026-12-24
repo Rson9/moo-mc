@@ -3,7 +3,7 @@ package maprender
 import (
 	"testing"
 
-	"github.com/minorcell/moo-mc/agent-go/internal/world"
+	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
 func TestRenderMinimapPNG(t *testing.T) {
