@@ -16,6 +16,7 @@ import (
 
 	pk "github.com/Tnze/go-mc/net/packet"
 	"github.com/minorcell/moo-mc/agent-go/internal/brain"
+	"github.com/minorcell/moo-mc/agent-go/internal/discord"
 	"github.com/minorcell/moo-mc/agent-go/internal/maprender"
 	"github.com/minorcell/moo-mc/agent-go/internal/motion"
 	"github.com/minorcell/moo-mc/agent-go/internal/proto"
@@ -45,6 +46,8 @@ type Config struct {
 	WeComDefaultUser string
 	WeComBotID       string
 	WeComBotSecret   string
+	DiscordToken     string
+	DiscordChannelID string
 	APIPort          int
 }
 
@@ -62,6 +65,7 @@ type MooAgent struct {
 	brain    *brain.Brain
 	wecom    *wecom.Bridge
 	wsbot    *wecom.WSBot
+	discord  *discord.Bot
 
 	mu            sync.RWMutex
 	world         *world.World
@@ -108,13 +112,19 @@ func (a *MooAgent) enqueuePlayerChat(sender, body string) {
 	a.enqueueInput(fmt.Sprintf("[游戏公屏] %s：%s", sender, body))
 }
 
-func (a *MooAgent) enqueueIMMessage(userID, chatID, chatType, body string) {
+func (a *MooAgent) enqueueIMMessage(platform, userID, chatID, chatType, displayName, body string) {
 	a.contacts.RecordInbound(userID, chatID, chatType)
-	scope := "企微私聊"
+	scope := platform + "私聊"
 	if chatType == "group" {
-		scope = "企微群聊"
+		scope = platform + "群聊"
+		if platform == "Discord" {
+			scope = "Discord频道"
+		}
 	}
 	name := a.contacts.ResolveName(userID)
+	if name == "" && displayName != "" {
+		name = displayName
+	}
 	var header string
 	if name != "" {
 		header = fmt.Sprintf("[%s | %s (user_id=%s, chat_id=%s)]", scope, name, userID, chatID)
@@ -162,7 +172,7 @@ func New(cfg Config) *MooAgent {
 		PublicMapURL: cfg.PublicMapURL,
 		OnLog:        a.Log,
 		OnMessage: func(userID, chatID, chatType, text string) {
-			a.enqueueIMMessage(userID, chatID, chatType, text)
+			a.enqueueIMMessage("企微", userID, chatID, chatType, "", text)
 		},
 		GetStatus: a.wecomStatusSnapshot,
 	}); err != nil {
@@ -179,9 +189,20 @@ func New(cfg Config) *MooAgent {
 			PublicMapURL: cfg.PublicMapURL,
 			OnLog:        a.Log,
 			OnMessage: func(userID, chatID, chatType, text string) {
-				a.enqueueIMMessage(userID, chatID, chatType, text)
+				a.enqueueIMMessage("企微", userID, chatID, chatType, "", text)
 			},
 			GetStatus: a.wecomStatusSnapshot,
+		})
+	}
+	if cfg.DiscordToken != "" {
+		a.discord = discord.New(discord.Config{
+			Token:            cfg.DiscordToken,
+			AllowedChannelID: cfg.DiscordChannelID,
+			InboxDir:         filepath.Join(dataDir, "inbox"),
+			OnLog:            a.Log,
+			OnMessage: func(userID, chatID, chatType, displayName, text string) {
+				a.enqueueIMMessage("Discord", userID, chatID, chatType, displayName, text)
+			},
 		})
 	}
 	return a
@@ -230,6 +251,9 @@ func (a *MooAgent) Run(ctx context.Context) {
 	go a.pollTelemetryLoop(ctx)
 	if a.wsbot != nil {
 		go a.wsbot.Run(ctx)
+	}
+	if a.discord != nil {
+		go a.discord.Run(ctx)
 	}
 
 	for {
@@ -386,7 +410,9 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 	defer client.Close()
 
 	var imBackend tools.IMBackend
-	if a.wsbot != nil {
+	if a.discord != nil {
+		imBackend = a.discord
+	} else if a.wsbot != nil {
 		imBackend = a.wsbot
 	} else if a.wecom != nil {
 		imBackend = a.wecom

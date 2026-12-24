@@ -70,6 +70,8 @@ func main() {
 		WeComDefaultUser: os.Getenv("WECOM_TO_USER"),
 		WeComBotID:       os.Getenv("WECOM_BOT_ID"),
 		WeComBotSecret:   os.Getenv("WECOM_BOT_SECRET"),
+		DiscordToken:     os.Getenv("DISCORD_BOT_TOKEN"),
+		DiscordChannelID: os.Getenv("DISCORD_CHANNEL_ID"),
 		APIPort:          envInt("API_PORT", 18081),
 	}
 

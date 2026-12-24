@@ -202,7 +202,7 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "im",
-				Description: "世界外通信工具（企业微信）：与不在游戏内或通过企微联系你的玩家交流。支持 action=send(发消息/附带俯视小地图)、contacts(查看联系人列表)、bind(将企微 user_id 绑定到玩家名)。",
+				Description: "世界外通信工具（Discord / IM）：与不在游戏内或通过外部 IM 联系你的玩家交流。支持 action=send(发消息/附带俯视小地图)、contacts(查看联系人列表)、bind(将外部 user_id 绑定到玩家名)。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{

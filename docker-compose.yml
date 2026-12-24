@@ -65,6 +65,8 @@ services:
       WECOM_TO_USER: "${WECOM_TO_USER:-}"
       WECOM_BOT_ID: "${WECOM_BOT_ID:-}"
       WECOM_BOT_SECRET: "${WECOM_BOT_SECRET:-}"
+      DISCORD_BOT_TOKEN: "${DISCORD_BOT_TOKEN:-}"
+      DISCORD_CHANNEL_ID: "${DISCORD_CHANNEL_ID:-}"
       API_PORT: "18081"
     volumes:
       - "${MC_DATA_DIR:-./data}/server.properties:/mc-data/server.properties:ro"
