@@ -2,7 +2,7 @@ const { Vec3 } = require("vec3");
 const { goals } = require("mineflayer-pathfinder");
 const { HOSTILE_NAMES } = require("./world");
 const { MARK_LIMIT } = require("./prompt");
-const { buildRichObservation } = require("./sense");
+const { buildRichObservation, findWalkableWays } = require("./sense");
 
 const FOOD_NAMES = new Set([
   "cooked_beef", "cooked_porkchop", "cooked_chicken", "cooked_mutton",
@@ -19,7 +19,7 @@ const TOOL_SCHEMAS = [
     type: "function",
     function: {
       name: "observe",
-      description: "观察当前世界：8方向地形、周边生物、附近可交互方块（箱子/床/门/作物等）、自身状态与已记录地点。",
+      description: "观察当前世界：4方向地形、周边生物、附近可交互方块（箱子/床/工作台/作物等）、自身状态与已记录地点。",
       parameters: {
         type: "object",
         properties: { description: DESC_PROP },
@@ -30,50 +30,21 @@ const TOOL_SCHEMAS = [
   {
     type: "function",
     function: {
-      name: "move_to",
-      description: "平滑走到指定坐标 (x, y, z) 附近。",
+      name: "go",
+      description: "自动 A* 寻路移动或转身。mode=point 走到 x,z（自动贴地绕障、开关门）；mode=target 走向附近玩家/生物并面向它；mode=wander 自由探索；mode=turn 原地转身。",
       parameters: {
         type: "object",
         properties: {
           description: DESC_PROP,
-          x: { type: "number" },
-          y: { type: "number" },
-          z: { type: "number" },
-          range: { type: "number", description: "到达容差格数，默认2" },
+          mode: { type: "string", enum: ["point", "target", "wander", "turn"] },
+          x: { type: "number", description: "mode=point 或 turn 时的目标 x" },
+          z: { type: "number", description: "mode=point 或 turn 时的目标 z" },
+          y: { type: "number", description: "可选高度 y；一般平地走省略即可" },
+          target: { type: "string", description: "mode=target 时的玩家名或生物名（如 minorcell/villager/iron_golem）" },
+          radius: { type: "number", description: "mode=wander 时的探索半径(4-14)，默认8" },
+          degrees: { type: "number", description: "mode=turn 时的相对转身角度（正顺时针，负逆时针）" },
         },
-        required: ["description", "x", "y", "z"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "wander",
-      description: "自由探索：朝周围开阔方向漫步几格并自然转头张望。",
-      parameters: {
-        type: "object",
-        properties: {
-          description: DESC_PROP,
-          radius: { type: "number", description: "漫步半径(4-14格)，默认8" },
-        },
-        required: ["description"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "look_at",
-      description: "转头看向指定坐标或实体方向。",
-      parameters: {
-        type: "object",
-        properties: {
-          description: DESC_PROP,
-          x: { type: "number" },
-          y: { type: "number" },
-          z: { type: "number" },
-        },
-        required: ["description", "x", "y", "z"],
+        required: ["description", "mode"],
       },
     },
   },
@@ -150,7 +121,7 @@ const TOOL_SCHEMAS = [
         properties: {
           description: DESC_PROP,
           action: { type: "string", enum: ["save", "list", "delete"] },
-          name: { type: "string", description: "地点名称（save/delete 时填写，如「大仓库」「北门」）" },
+          name: { type: "string", description: "地点名称（save/delete 时填写）" },
           note: { type: "string", description: "可选简短备注" },
         },
         required: ["description", "action"],
@@ -174,27 +145,60 @@ const TOOL_SCHEMAS = [
   },
 ];
 
-async function gotoPos(bot, x, y, z, range = 2, timeoutMs = 16000) {
-  const goal = new goals.GoalNear(x, y, z, range);
+async function gotoGoal(bot, goal, timeoutMs = 14000) {
   return new Promise((resolve) => {
     let done = false;
+    let lastPos = bot.entity ? bot.entity.position.clone() : null;
+    let stuckSec = 0;
+
     const finish = (ok, reason = "reached") => {
       if (done) return;
       done = true;
       clearTimeout(t);
+      clearInterval(stuckCheck);
       bot.removeListener("goal_reached", onReached);
       bot.removeListener("path_update", onPath);
       bot.pathfinder.setGoal(null);
       resolve({ ok, reason });
     };
+
     const onReached = () => finish(true, "reached");
     const onPath = (r) => {
       if (r.status === "noPath") finish(false, "no_path");
     };
+
+    const stuckCheck = setInterval(() => {
+      if (!bot.entity || !lastPos) return;
+      const moved = bot.entity.position.distanceTo(lastPos);
+      if (moved < 0.25) {
+        stuckSec += 1;
+        if (stuckSec >= 3) finish(false, "stuck");
+      } else {
+        stuckSec = 0;
+        lastPos = bot.entity.position.clone();
+      }
+    }, 1000);
+
     const t = setTimeout(() => finish(false, "timeout"), timeoutMs);
     bot.once("goal_reached", onReached);
     bot.on("path_update", onPath);
     bot.pathfinder.setGoal(goal);
+  });
+}
+
+function goBlockedResponse(bot, reason) {
+  const p = bot.entity.position;
+  const ways = findWalkableWays(bot);
+  return JSON.stringify({
+    ok: false,
+    reason,
+    self: {
+      pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)],
+      ways,
+    },
+    hint: ways.length
+      ? "这条路被挡住了。self.ways 是实测可走的坐标，直接用 go(mode='point', x, z) 绕开，不要顶同一个方向。"
+      : "四周较挤，换个方向或先 observe 看看。",
   });
 }
 
@@ -217,48 +221,77 @@ async function executeTool(name, rawArgs, ctx) {
     return JSON.stringify({ ok: true, ...buildRichObservation(bot, marks.list()) });
   }
 
-  if (name === "move_to") {
-    const tx = Number(args.x), ty = Number(args.y), tz = Number(args.z);
-    if (!Number.isFinite(tx) || !Number.isFinite(ty) || !Number.isFinite(tz)) {
-      return JSON.stringify({ ok: false, reason: "invalid_coords", hint: "请先 observe 获取有效坐标" });
+  if (name === "go") {
+    const mode = args.mode || "point";
+
+    if (mode === "turn") {
+      if (Number.isFinite(Number(args.x)) && Number.isFinite(Number(args.z))) {
+        const y = Number.isFinite(Number(args.y)) ? Number(args.y) : bot.entity.position.y + 1.5;
+        await bot.lookAt(new Vec3(Number(args.x), y, Number(args.z)), false).catch(() => {});
+        return JSON.stringify({ ok: true, mode: "turn", lookedAt: [Math.round(args.x), Math.round(y), Math.round(args.z)] });
+      }
+      const deg = Number(args.degrees || 90);
+      const newYaw = bot.entity.yaw - (deg * Math.PI) / 180;
+      await bot.look(newYaw, 0, false).catch(() => {});
+      return JSON.stringify({ ok: true, mode: "turn", degrees: deg });
     }
-    const res = await gotoPos(bot, tx, ty, tz, Number(args.range || 2), 16000);
-    const p = bot.entity.position;
-    const pos = [Math.round(p.x), Math.round(p.y), Math.round(p.z)];
-    if (!res.ok) {
-      return JSON.stringify({
-        ok: false,
-        reason: res.reason,
-        pos,
-        hint: "这条路走不通或被挡住了，请先 observe 看 terrain 里 status 为 clear 的方向再换路。",
+
+    if (mode === "target") {
+      const wanted = String(args.target || "").toLowerCase();
+      const pos = bot.entity.position;
+      const ent = bot.nearestEntity((e) => {
+        if (!e || e === bot.entity) return false;
+        const label = e.type === "player" ? (e.username || "") : (e.name || "");
+        return label.toLowerCase().includes(wanted) && e.position.distanceTo(pos) <= 32;
       });
+      if (!ent) {
+        return JSON.stringify({ ok: false, reason: "not_found", hint: "附近没找到这个目标，先 observe 确认位置。" });
+      }
+      const res = await gotoGoal(bot, new goals.GoalNear(ent.position.x, ent.position.y, ent.position.z, 2), 12000);
+      if (bot.entities[ent.id]) {
+        await bot.lookAt(ent.position.offset(0, ent.height * 0.8, 0), false).catch(() => {});
+      }
+      if (!res.ok) return goBlockedResponse(bot, res.reason);
+      const p = bot.entity.position;
+      return JSON.stringify({ ok: true, mode: "target", pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)] });
     }
-    return JSON.stringify({ ok: true, pos });
-  }
 
-  if (name === "wander") {
-    const r = Math.max(4, Math.min(14, Number(args.radius || 8)));
+    if (mode === "wander") {
+      const ways = findWalkableWays(bot);
+      let tx, tz;
+      if (ways.length > 0 && Math.random() < 0.7) {
+        const pick = ways[Math.floor(Math.random() * ways.length)];
+        const r = Math.max(4, Math.min(12, Number(args.radius || 8)));
+        const dx = pick.x - bot.entity.position.x;
+        const dz = pick.z - bot.entity.position.z;
+        const len = Math.max(1, Math.hypot(dx, dz));
+        tx = Math.round(bot.entity.position.x + (dx / len) * r);
+        tz = Math.round(bot.entity.position.z + (dz / len) * r);
+      } else {
+        const r = Math.max(4, Math.min(12, Number(args.radius || 8)));
+        tx = Math.round(bot.entity.position.x + (Math.random() * 2 - 1) * r);
+        tz = Math.round(bot.entity.position.z + (Math.random() * 2 - 1) * r);
+      }
+      const res = await gotoGoal(bot, new goals.GoalXZ(tx, tz), 10000);
+      if (!res.ok) return goBlockedResponse(bot, res.reason);
+      const p = bot.entity.position;
+      return JSON.stringify({ ok: true, mode: "wander", pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)] });
+    }
+
+    // mode === "point"
+    const tx = Number(args.x), tz = Number(args.z);
+    if (!Number.isFinite(tx) || !Number.isFinite(tz)) {
+      return JSON.stringify({ ok: false, reason: "invalid_coords", hint: "请提供有效 x、z 坐标" });
+    }
+    const ty = Number(args.y);
+    const goal =
+      Number.isFinite(ty) && Math.abs(ty - bot.entity.position.y) <= 3
+        ? new goals.GoalNear(tx, ty, tz, 2)
+        : new goals.GoalXZ(tx, tz);
+    const res = await gotoGoal(bot, goal, 14000);
+    if (!res.ok) return goBlockedResponse(bot, res.reason);
     const p = bot.entity.position;
-    const tx = Math.round(p.x + (Math.random() * 2 - 1) * r);
-    const tz = Math.round(p.z + (Math.random() * 2 - 1) * r);
-    const res = await gotoPos(bot, tx, Math.round(p.y), tz, 2, 12000);
-    const lookYaw = bot.entity.yaw + (Math.random() - 0.5) * 1.4;
-    await bot.look(lookYaw, (Math.random() - 0.5) * 0.25, false).catch(() => {});
-    const np = bot.entity.position;
-    return JSON.stringify({
-      ok: res.ok,
-      pos: [Math.round(np.x), Math.round(np.y), Math.round(np.z)],
-      ...(res.ok ? {} : { hint: "附近有点挤，可以 observe 挑一个 clear 的方向走。" }),
-    });
-  }
-
-  if (name === "look_at") {
-    const x = Number(args.x), y = Number(args.y), z = Number(args.z);
-    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
-      return JSON.stringify({ ok: false, reason: "invalid_coords" });
-    }
-    await bot.lookAt(new Vec3(x, y, z), false).catch(() => {});
-    return JSON.stringify({ ok: true, lookedAt: [Math.round(x), Math.round(y), Math.round(z)] });
+    return JSON.stringify({ ok: true, mode: "point", pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)] });
   }
 
   if (name === "attack") {
@@ -283,12 +316,7 @@ async function executeTool(name, rawArgs, ctx) {
     }
     bot.pvp.stop();
     const defeated = !bot.entities[target.id];
-    return JSON.stringify({
-      ok: true,
-      target: target.name,
-      defeated,
-      hp: Math.round(bot.health),
-    });
+    return JSON.stringify({ ok: true, target: target.name, defeated, hp: Math.round(bot.health) });
   }
 
   if (name === "eat") {
@@ -308,7 +336,7 @@ async function executeTool(name, rawArgs, ctx) {
   if (name === "interact_chest") {
     const x = Math.round(Number(args.x)), y = Math.round(Number(args.y)), z = Math.round(Number(args.z));
     const act = args.action || "inspect";
-    await gotoPos(bot, x, y + 1, z, 2.5, 10000);
+    await gotoGoal(bot, new goals.GoalNear(x, y + 1, z, 2.5), 9000);
     const block = bot.blockAt(new Vec3(x, y, z));
     if (!block || (!block.name.includes("chest") && !block.name.includes("barrel"))) {
       return JSON.stringify({ ok: false, reason: "not_found", hint: "这里没有箱子或木桶，去别处逛逛吧。" });
@@ -361,7 +389,7 @@ async function executeTool(name, rawArgs, ctx) {
 
   if (name === "sleep") {
     const x = Math.round(Number(args.x)), y = Math.round(Number(args.y)), z = Math.round(Number(args.z));
-    await gotoPos(bot, x, y, z, 2, 14000);
+    await gotoGoal(bot, new goals.GoalNear(x, y, z, 2), 10000);
     const block = bot.blockAt(new Vec3(x, y, z));
     if (!block || !block.name.includes("bed")) {
       return JSON.stringify({ ok: false, reason: "not_a_bed", hint: "这里没有床，先 observe 找附近的 bed。" });

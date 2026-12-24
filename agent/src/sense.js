@@ -186,4 +186,44 @@ function buildRichObservation(bot, marks = []) {
   };
 }
 
-module.exports = { buildRichObservation, buildHeartbeat };
+function findWalkableWays(bot) {
+  const pos = bot.entity.position;
+  const baseY = Math.floor(pos.y);
+  const yaw = bot.entity.yaw;
+  const dirs = [
+    { name: "front", offset: 0 },
+    { name: "front_right", offset: -Math.PI / 4 },
+    { name: "right", offset: -Math.PI / 2 },
+    { name: "back_right", offset: (-3 * Math.PI) / 4 },
+    { name: "back", offset: Math.PI },
+    { name: "back_left", offset: (3 * Math.PI) / 4 },
+    { name: "left", offset: Math.PI / 2 },
+    { name: "front_left", offset: Math.PI / 4 },
+  ];
+  const ways = [];
+  for (const d of dirs) {
+    const angle = yaw + d.offset;
+    for (const dist of [4, 2.5]) {
+      const sx = Math.floor(pos.x - Math.sin(angle) * dist);
+      const sz = Math.floor(pos.z - Math.cos(angle) * dist);
+      let ok = false;
+      for (let y = baseY + 1; y >= baseY - 2; y--) {
+        const floor = bot.blockAt(new Vec3(sx, y - 1, sz));
+        const feet = bot.blockAt(new Vec3(sx, y, sz));
+        const head = bot.blockAt(new Vec3(sx, y + 1, sz));
+        if (floor && feet && head && floor.boundingBox === "block" && floor.name !== "water" && feet.boundingBox === "empty" && head.boundingBox === "empty") {
+          ok = true;
+          break;
+        }
+      }
+      if (ok) {
+        ways.push({ dir: d.name, x: sx, z: sz });
+        break;
+      }
+    }
+    if (ways.length >= 4) break;
+  }
+  return ways;
+}
+
+module.exports = { buildRichObservation, buildHeartbeat, findWalkableWays };

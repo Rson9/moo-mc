@@ -14,9 +14,7 @@ interface Props {
 
 const ACTION_LABELS: Record<string, string> = {
   observe: "观察",
-  move_to: "移动",
-  wander: "探索",
-  look_at: "张望",
+  go: "移动",
   attack: "迎战",
   eat: "进食",
   interact_chest: "箱子",

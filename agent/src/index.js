@@ -320,6 +320,7 @@ function startBot() {
     movements.allow1by1towers = false;
     movements.allowSprinting = false;
     movements.allowParkour = false;
+    movements.canOpenDoors = true;
     movements.maxDropDown = 2;
     bot.pathfinder.setMovements(movements);
     try {
