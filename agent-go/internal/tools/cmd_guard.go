@@ -126,15 +126,11 @@ func (tb *Toolbox) RunMayorCmd(args map[string]any) map[string]any {
 		}
 	}
 
-	// Batch execution over one RCON connection
-	batchMap := make(map[string]string, len(cmds))
-	for i, c := range cmds {
-		batchMap[fmt.Sprintf("%02d", i)] = c
-	}
-	resMap := tb.RCON.Exec(batchMap)
+	// Batch execution over one RCON connection in exact order
+	resList := tb.RCON.ExecBatch(cmds)
 	results := make([]map[string]any, 0, len(cmds))
 	for i, c := range cmds {
-		out := strings.TrimSpace(resMap[fmt.Sprintf("%02d", i)])
+		out := strings.TrimSpace(resList[i])
 		tb.maybeUnstuckCmd(c)
 		results = append(results, map[string]any{
 			"command": c,

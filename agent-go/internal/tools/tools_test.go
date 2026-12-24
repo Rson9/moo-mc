@@ -1,0 +1,83 @@
+package tools
+
+import "testing"
+
+func TestParseContainerSlots(t *testing.T) {
+	raw := `313, 66, -470 has the following block data: [{Slot: 0b, count: 64, id: "minecraft:cobblestone"}, {Slot: 5b, components: {"minecraft:enchantments": {levels: {"minecraft:efficiency": 5}}}, count: 1, id: "minecraft:netherite_pickaxe"}]`
+	slots := parseContainerSlots(raw)
+	if len(slots) != 2 {
+		t.Fatalf("expected 2 slots, got %d", len(slots))
+	}
+	if slots[0].Slot != 0 || slots[0].Name != "cobblestone" || slots[0].Count != 64 || slots[0].HasComps {
+		t.Fatalf("unexpected slot 0: %+v", slots[0])
+	}
+	if slots[1].Slot != 5 || slots[1].Name != "netherite_pickaxe" || slots[1].Count != 1 || !slots[1].HasComps {
+		t.Fatalf("unexpected slot 1: %+v", slots[1])
+	}
+	total, items := summarizeSlots(slots)
+	if total != 65 || items["cobblestone"] != 64 || items["netherite_pickaxe"] != 1 {
+		t.Fatalf("unexpected summary: total=%d items=%v", total, items)
+	}
+}
+
+func TestParseFurnaceSNBT(t *testing.T) {
+	raw := `[{Slot: 0b, count: 12, id: "minecraft:raw_iron"}, {Slot: 1b, count: 8, id: "minecraft:coal"}, {Slot: 2b, count: 4, id: "minecraft:iron_ingot"}]`
+	in, fuel, out := parseFurnaceSNBT(raw)
+	if in != "raw_ironx12" || fuel != "coalx8" || out != "iron_ingotx4" {
+		t.Fatalf("unexpected furnace parse: in=%v fuel=%v out=%v", in, fuel, out)
+	}
+}
+
+func TestParseVillagerTrades(t *testing.T) {
+	raw := `Villager has the following entity data: [{buy: {count: 20, id: "minecraft:wheat"}, maxUses: 16, sell: {count: 1, id: "minecraft:emerald"}, uses: 2}, {buy: {count: 1, id: "minecraft:emerald"}, buyB: {count: 1, id: "minecraft:book"}, maxUses: 12, sell: {count: 1, id: "minecraft:enchanted_book"}, uses: 0}]`
+	trades := parseVillagerTrades(raw)
+	if len(trades) != 2 {
+		t.Fatalf("expected 2 trades, got %d", len(trades))
+	}
+	if trades[0].BuyItem != "wheat" || trades[0].BuyCount != 20 || trades[0].SellItem != "emerald" || trades[0].Uses != 2 || trades[0].MaxUses != 16 {
+		t.Fatalf("unexpected trade 0: %+v", trades[0])
+	}
+	if trades[1].BuyItem != "emerald" || trades[1].BuyBItem != "book" || trades[1].SellItem != "enchanted_book" {
+		t.Fatalf("unexpected trade 1: %+v", trades[1])
+	}
+}
+
+func TestResolveCraftPlan(t *testing.T) {
+	inv := map[string]int{"oak_planks": 3, "spruce_planks": 5, "iron_ingot": 4, "stick": 2}
+	recs := findMatchingRecipes("chest")
+	if len(recs) == 0 {
+		t.Fatal("expected chest recipe")
+	}
+	plan, errMsg := resolveCraftPlan(inv, recs[0], 1)
+	if errMsg != "" {
+		t.Fatalf("unexpected error: %s", errMsg)
+	}
+	if plan["oak_planks"]+plan["spruce_planks"] != 8 {
+		t.Fatalf("expected 8 planks consumed, got %v", plan)
+	}
+
+	pickRecs := findMatchingRecipes("iron_pickaxe")
+	plan, errMsg = resolveCraftPlan(inv, pickRecs[0], 1)
+	if errMsg != "" || plan["iron_ingot"] != 3 || plan["stick"] != 2 {
+		t.Fatalf("unexpected iron_pickaxe plan: %v err=%s", plan, errMsg)
+	}
+}
+
+func TestPlayerInvSlotName(t *testing.T) {
+	cases := map[int]string{
+		5:  "armor.head",
+		6:  "armor.chest",
+		7:  "armor.legs",
+		8:  "armor.feet",
+		9:  "inventory.0",
+		35: "inventory.26",
+		36: "hotbar.0",
+		44: "hotbar.8",
+		45: "weapon.offhand",
+	}
+	for idx, want := range cases {
+		if got := playerInvSlotName(idx); got != want {
+			t.Errorf("playerInvSlotName(%d) = %q, want %q", idx, got, want)
+		}
+	}
+}

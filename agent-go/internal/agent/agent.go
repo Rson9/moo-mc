@@ -393,7 +393,7 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 		a.turnIsAutonomous = isAutonomous
 		a.mu.Unlock()
 
-		reply, err := a.brain.RunTurn(turnCtx, userInput, tb, 5)
+		reply, err := a.brain.RunTurn(turnCtx, userInput, tb, 12)
 
 		turnCancel()
 		a.mu.Lock()
@@ -440,15 +440,13 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 			a.Log("SYS", reply)
 		}
 
-		delay := 250 * time.Millisecond
 		if interval > 0 {
-			delay = time.Duration(interval) * time.Second
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-a.triggerCh:
-		case <-time.After(delay):
+			select {
+			case <-ctx.Done():
+				return
+			case <-a.triggerCh:
+			case <-time.After(time.Duration(interval) * time.Second):
+			}
 		}
 	}
 }

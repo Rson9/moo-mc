@@ -1,0 +1,430 @@
+package tools
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+
+	"github.com/minorcell/moo-mc/agent-go/internal/world"
+)
+
+var interestingBlockKeywords = []string{
+	"chest", "barrel", "bed", "crafting_table", "furnace", "blast_furnace",
+	"smoker", "enchanting_table", "anvil", "bell", "composter", "lectern",
+	"lever", "button", "cauldron", "sign",
+	"sugar_cane", "melon", "wheat", "carrots", "potatoes", "nether_portal",
+}
+
+// relativeDirection returns the 8-way direction of (dx, dz) relative to botYawDeg (Minecraft yaw in degrees).
+func relativeDirection(botYawDeg float32, dx, dz float64) string {
+	targetYawDeg := -math.Atan2(dx, dz) * 180.0 / math.Pi
+	diff := math.Mod(targetYawDeg-float64(botYawDeg), 360.0)
+	if diff > 180 {
+		diff -= 360
+	}
+	if diff < -180 {
+		diff += 360
+	}
+	switch {
+	case diff >= -22.5 && diff < 22.5:
+		return "front"
+	case diff >= 22.5 && diff < 67.5:
+		return "front_right"
+	case diff >= 67.5 && diff < 112.5:
+		return "right"
+	case diff >= 112.5 && diff < 157.5:
+		return "back_right"
+	case diff >= -67.5 && diff < -22.5:
+		return "front_left"
+	case diff >= -112.5 && diff < -67.5:
+		return "left"
+	case diff >= -157.5 && diff < -112.5:
+		return "back_left"
+	default:
+		return "back"
+	}
+}
+
+type terrainSample struct {
+	Dir     string `json:"dir"`
+	X       int    `json:"x"`
+	Z       int    `json:"z"`
+	Surface string `json:"surface,omitempty"`
+	Rise    int    `json:"rise,omitempty"`
+	By      string `json:"by,omitempty"`
+}
+
+func (tb *Toolbox) sampleTerrain4(px, py, pz float64, yawDeg float32) []terrainSample {
+	baseY := int(math.Floor(py))
+	relDirs := []struct {
+		name      string
+		offsetDeg float64
+	}{
+		{"front", 0},
+		{"right", 90},
+		{"back", 180},
+		{"left", -90},
+	}
+	out := make([]terrainSample, 0, 4)
+	for _, d := range relDirs {
+		rad := (float64(yawDeg) + d.offsetDeg) * math.Pi / 180.0
+		sx := int(math.Floor(px - math.Sin(rad)*4.0))
+		sz := int(math.Floor(pz + math.Cos(rad)*4.0))
+
+		foundY := math.MinInt
+		surface := "air"
+		for y := baseY + 2; y >= baseY-3; y-- {
+			fl := tb.World.GetBlockName(sx, y-1, sz)
+			ft := tb.World.GetBlockName(sx, y, sz)
+			hd := tb.World.GetBlockName(sx, y+1, sz)
+			if fl == "water" {
+				foundY = y
+				surface = "water"
+				break
+			}
+			if world.IsSolid(fl) && world.IsPassable(ft) && world.IsPassable(hd) {
+				foundY = y
+				surface = fl
+				break
+			}
+		}
+		if foundY == math.MinInt {
+			wall := tb.World.GetBlockName(sx, baseY+1, sz)
+			if world.IsAir(wall) {
+				wall = "wall"
+			}
+			out = append(out, terrainSample{Dir: d.name, X: sx, Z: sz, By: wall})
+		} else {
+			rise := foundY - baseY
+			entry := terrainSample{Dir: d.name, X: sx, Z: sz, Surface: surface, Rise: rise}
+			if surface == "water" {
+				entry.By = "water"
+			} else if rise > 0 {
+				entry.By = "step_up"
+			} else if rise <= -2 {
+				entry.By = "drop"
+			}
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+type walkableWay struct {
+	Dir string `json:"dir"`
+	X   int    `json:"x"`
+	Y   int    `json:"y"`
+	Z   int    `json:"z"`
+}
+
+func (tb *Toolbox) findWalkableWays() []walkableWay {
+	tb.World.Mu.RLock()
+	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+	yawDeg := tb.World.Yaw
+	tb.World.Mu.RUnlock()
+
+	baseY := int(math.Floor(py))
+	dirs := []struct {
+		name      string
+		offsetDeg float64
+	}{
+		{"front", 0},
+		{"front_right", 45},
+		{"right", 90},
+		{"back_right", 135},
+		{"back", 180},
+		{"back_left", -135},
+		{"left", -90},
+		{"front_left", -45},
+	}
+	ways := make([]walkableWay, 0, 4)
+	for _, d := range dirs {
+		rad := (float64(yawDeg) + d.offsetDeg) * math.Pi / 180.0
+		for _, dist := range []float64{4.0, 2.5} {
+			sx := int(math.Floor(px - math.Sin(rad)*dist))
+			sz := int(math.Floor(pz + math.Cos(rad)*dist))
+			foundY := math.MinInt
+			for y := baseY + 1; y >= baseY-2; y-- {
+				fl := tb.World.GetBlockName(sx, y-1, sz)
+				ft := tb.World.GetBlockName(sx, y, sz)
+				hd := tb.World.GetBlockName(sx, y+1, sz)
+				if world.IsSolid(fl) && !world.IsLiquid(fl) && world.IsPassable(ft) && !world.IsLiquid(ft) && world.IsPassable(hd) {
+					foundY = y
+					break
+				}
+			}
+			if foundY != math.MinInt {
+				ways = append(ways, walkableWay{Dir: d.name, X: sx, Y: foundY, Z: sz})
+				break
+			}
+		}
+		if len(ways) >= 4 {
+			break
+		}
+	}
+	return ways
+}
+
+type nearbyBlock struct {
+	Name string `json:"name"`
+	Dist int    `json:"dist"`
+	Rise int    `json:"rise"`
+	Pos  [3]int `json:"pos"`
+}
+
+func isInterestingBlock(name string) bool {
+	if world.IsAir(name) {
+		return false
+	}
+	if strings.HasSuffix(name, "_ore") || strings.HasSuffix(name, "_log") {
+		return true
+	}
+	for _, kw := range interestingBlockKeywords {
+		if strings.Contains(name, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func (tb *Toolbox) scanNearbyBlocks(radius, maxOut int) []nearbyBlock {
+	if radius < 4 {
+		radius = 4
+	} else if radius > 16 {
+		radius = 16
+	}
+	px, py, pz := tb.World.Pos()
+	bx, by, bz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
+
+	type cand struct {
+		name string
+		pos  [3]int
+		dist float64
+		rise int
+	}
+	var cands []cand
+	for dx := -radius; dx <= radius; dx++ {
+		for dy := -4; dy <= 6; dy++ {
+			for dz := -radius; dz <= radius; dz++ {
+				x, y, z := bx+dx, by+dy, bz+dz
+				name := tb.World.GetBlockName(x, y, z)
+				if !isInterestingBlock(name) {
+					continue
+				}
+				d := math.Sqrt(float64(dx*dx + dy*dy + dz*dz))
+				if d <= float64(radius) {
+					cands = append(cands, cand{
+						name: name,
+						pos:  [3]int{x, y, z},
+						dist: d,
+						rise: int(math.Round(float64(y) - py)),
+					})
+				}
+			}
+		}
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i].dist < cands[j].dist })
+
+	picked := make([]nearbyBlock, 0, maxOut)
+	for _, c := range cands {
+		tooClose := false
+		for _, p := range picked {
+			if p.Name == c.name && math.Hypot(float64(p.Pos[0]-c.pos[0]), float64(p.Pos[2]-c.pos[2])) < 3.5 {
+				tooClose = true
+				break
+			}
+		}
+		if tooClose {
+			continue
+		}
+		picked = append(picked, nearbyBlock{
+			Name: c.name,
+			Dist: int(math.Round(c.dist)),
+			Rise: c.rise,
+			Pos:  c.pos,
+		})
+		if len(picked) >= maxOut {
+			break
+		}
+	}
+	return picked
+}
+
+func (tb *Toolbox) nearSummary() map[string]any {
+	tb.World.Mu.RLock()
+	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+	type nearEnt struct {
+		Name string `json:"name"`
+		Dist int    `json:"dist"`
+		Pos  [3]int `json:"pos"`
+	}
+	var ents []nearEnt
+	for _, e := range tb.World.Entities {
+		if e.ID == tb.World.EntityID || e.TypeName == "item" || e.TypeName == "experience_orb" {
+			continue
+		}
+		d := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
+		if d > 12 {
+			continue
+		}
+		name := e.TypeName
+		if e.TypeName == "player" && e.PlayerName != "" {
+			name = e.PlayerName
+		}
+		ents = append(ents, nearEnt{
+			Name: name,
+			Dist: int(math.Round(d)),
+			Pos:  [3]int{int(math.Round(e.X)), int(math.Round(e.Y)), int(math.Round(e.Z))},
+		})
+	}
+	tb.World.Mu.RUnlock()
+
+	sort.Slice(ents, func(i, j int) bool { return ents[i].Dist < ents[j].Dist })
+	if len(ents) > 3 {
+		ents = ents[:3]
+	}
+	blocks := tb.scanNearbyBlocks(12, 3)
+
+	out := map[string]any{}
+	if len(ents) > 0 {
+		out["entities"] = ents
+	}
+	if len(blocks) > 0 {
+		out["blocks"] = blocks
+	}
+	return out
+}
+
+func (tb *Toolbox) Observe(radius int) map[string]any {
+	if radius < 4 || radius > 24 {
+		radius = 16
+	}
+	tb.World.Mu.RLock()
+	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+	yawDeg := tb.World.Yaw
+	rx, ry, rz := int(math.Round(px)), int(math.Round(py)), int(math.Round(pz))
+	hp, food := int(math.Round(float64(tb.World.Health))), tb.World.Food
+	gm := tb.World.GameMode
+	dim := strings.TrimPrefix(tb.World.Dimension, "minecraft:")
+	if dim == "" {
+		dim = "overworld"
+	}
+	dt := tb.World.DayTime
+	held := tb.World.Inv[36+tb.World.HeldSlot].Name
+	chunks := tb.World.ChunksLoaded
+
+	usedSlots := 0
+	for i := 9; i <= 44; i++ {
+		if tb.World.Inv[i].Count > 0 && tb.World.Inv[i].Name != "" {
+			usedSlots++
+		}
+	}
+	slotName := func(idx int) any {
+		if tb.World.Inv[idx].Count > 0 && tb.World.Inv[idx].Name != "" {
+			return tb.World.Inv[idx].Name
+		}
+		return nil
+	}
+	armor := map[string]any{
+		"head":    slotName(5),
+		"torso":   slotName(6),
+		"legs":    slotName(7),
+		"feet":    slotName(8),
+		"offHand": slotName(45),
+	}
+
+	type entView struct {
+		Name string `json:"name"`
+		Type string `json:"type"`
+		Dist int    `json:"dist"`
+		Rise int    `json:"rise"`
+		Dir  string `json:"dir"`
+		Pos  [3]int `json:"pos"`
+	}
+	var players, hostiles, others []entView
+	for _, e := range tb.World.Entities {
+		if e.ID == tb.World.EntityID {
+			continue
+		}
+		d := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
+		if d > float64(radius) {
+			continue
+		}
+		ev := entView{
+			Name: e.TypeName,
+			Type: "mob",
+			Dist: int(math.Round(d)),
+			Rise: int(math.Round(e.Y - py)),
+			Dir:  relativeDirection(yawDeg, e.X-px, e.Z-pz),
+			Pos:  [3]int{int(math.Round(e.X)), int(math.Round(e.Y)), int(math.Round(e.Z))},
+		}
+		if e.TypeName == "player" {
+			if e.PlayerName != "" {
+				ev.Name = e.PlayerName
+			}
+			ev.Type = "player"
+			players = append(players, ev)
+		} else if world.HostileNames[e.TypeName] {
+			ev.Type = "hostile"
+			hostiles = append(hostiles, ev)
+		} else if e.TypeName != "item" && e.TypeName != "experience_orb" {
+			others = append(others, ev)
+		}
+	}
+	tb.World.Mu.RUnlock()
+
+	sort.Slice(players, func(i, j int) bool { return players[i].Dist < players[j].Dist })
+	sort.Slice(hostiles, func(i, j int) bool { return hostiles[i].Dist < hostiles[j].Dist })
+	if len(hostiles) > 8 {
+		hostiles = hostiles[:8]
+	}
+	sort.Slice(others, func(i, j int) bool { return others[i].Dist < others[j].Dist })
+	if len(others) > 8 {
+		others = others[:8]
+	}
+
+	standingOn := tb.World.GetBlockName(int(math.Floor(px)), int(math.Floor(py-0.5)), int(math.Floor(pz)))
+	ways := tb.findWalkableWays()
+	terrain := tb.sampleTerrain4(px, py, pz, yawDeg)
+	blocks := tb.scanNearbyBlocks(radius, 8)
+
+	timeStr := "day"
+	if dt >= 12500 && dt <= 23500 {
+		timeStr = "night"
+	}
+	var heldVal any
+	if held != "" {
+		heldVal = held
+	}
+
+	return map[string]any{
+		"ok": true,
+		"world": map[string]any{
+			"time":      timeStr,
+			"timeOfDay": dt,
+			"dimension": dim,
+		},
+		"self": map[string]any{
+			"pos":          [3]int{rx, ry, rz},
+			"distFromHome": int(math.Round(math.Hypot(px-float64(HomePos[0]), pz-float64(HomePos[2])))),
+			"gameMode":     gm,
+			"hp":           hp,
+			"food":         food,
+			"standingOn":   standingOn,
+			"heldItem":     heldVal,
+			"armor":        armor,
+			"invSlots":     fmt.Sprintf("%d/36", usedSlots),
+			"time":         timeStr,
+			"chunks":       chunks,
+			"ways":         ways,
+		},
+		"terrain":  terrain,
+		"players":  players,
+		"hostiles": hostiles,
+		"mobs":     others,
+		"blocks":   blocks,
+		"inv":      tb.World.InvSummary(),
+		"marks":    tb.Marks.List(),
+	}
+}

@@ -177,6 +177,54 @@ func (c *Client) ExecOne(cmd string) string {
 	return res["one"]
 }
 
+// ExecBatch executes an ordered slice of RCON commands sequentially on a single connection.
+func (c *Client) ExecBatch(cmds []string) []string {
+	out := make([]string, len(cmds))
+	if c == nil || c.Password == "" || len(cmds) == 0 {
+		return out
+	}
+
+	conn, err := net.DialTimeout("tcp", c.Addr, rconDialTimeout)
+	if err != nil {
+		return out
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(rconTotalTimeout))
+
+	if _, err := conn.Write(encodePacket(1, 3, c.Password)); err != nil {
+		return out
+	}
+	authed := false
+	for !authed {
+		id, ptype, _, err := readPacket(conn)
+		if err != nil {
+			return out
+		}
+		if ptype == 2 {
+			if id == -1 {
+				return out
+			}
+			authed = true
+		}
+	}
+
+	var seq int32 = 10
+	for i, cmd := range cmds {
+		if _, err := conn.Write(encodePacket(seq, 2, cmd)); err != nil {
+			return out
+		}
+		id, _, body, err := readPacket(conn)
+		if err != nil {
+			return out
+		}
+		if id == seq {
+			out[i] = body
+		}
+		seq++
+	}
+	return out
+}
+
 var (
 	reAvg   = regexp.MustCompile(`Average time per tick:\s*([\d.]+)ms`)
 	reP95   = regexp.MustCompile(`P95:\s*([\d.]+)ms`)

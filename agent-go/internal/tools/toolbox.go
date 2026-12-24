@@ -1,0 +1,632 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"regexp"
+	"sort"
+	"strings"
+
+	pk "github.com/Tnze/go-mc/net/packet"
+	"github.com/minorcell/moo-mc/agent-go/internal/motion"
+	"github.com/minorcell/moo-mc/agent-go/internal/proto"
+	"github.com/minorcell/moo-mc/agent-go/internal/rcon"
+	"github.com/minorcell/moo-mc/agent-go/internal/world"
+)
+
+var HomePos = [3]int{304, 66, -468}
+
+var reNonIdent = regexp.MustCompile(`[^a-zA-Z0-9_]`)
+
+type ToolDef struct {
+	Type     string       `json:"type"`
+	Function ToolFunction `json:"function"`
+}
+
+type ToolFunction struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Parameters  map[string]any `json:"parameters"`
+}
+
+type Toolbox struct {
+	Client   *proto.Client
+	World    *world.World
+	Ctrl     *motion.Controller
+	RCON     *rcon.Client
+	Marks    *MarkStore
+	Username string
+	OnAction func(label string)
+}
+
+func Definitions() []ToolDef {
+	desc := map[string]any{"type": "string", "description": "用第一人称说一句你正在做什么，20字以内，不写坐标和工具名。"}
+	return []ToolDef{
+		{
+			Type: "function",
+			Function: ToolFunction{
+				Name:        "observe",
+				Description: "观察当前世界：4方向地形、周边生物、附近可交互方块、穿戴护甲、背包与书签。",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"description": desc,
+						"radius":      map[string]any{"type": "number", "description": "扫描半径，默认16"},
+					},
+					"required": []string{"description"},
+				},
+			},
+		},
+		{
+			Type: "function",
+			Function: ToolFunction{
+				Name:        "go",
+				Description: "移动、转向或传送。point=A*寻路到x,z；target=走向玩家/生物；wander=自由探索；turn=转身；tp=直接传送。",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"description": desc,
+						"mode":        map[string]any{"type": "string", "enum": []string{"point", "target", "wander", "turn", "tp"}},
+						"x":           map[string]any{"type": "number"},
+						"y":           map[string]any{"type": "number"},
+						"z":           map[string]any{"type": "number"},
+						"target":      map[string]any{"type": "string"},
+						"mark":        map[string]any{"type": "string"},
+						"radius":      map[string]any{"type": "number"},
+						"degrees":     map[string]any{"type": "number"},
+					},
+					"required": []string{"description", "mode"},
+				},
+			},
+		},
+		{
+			Type: "function",
+			Function: ToolFunction{
+				Name:        "dig",
+				Description: "破坏或采集方块（自动切最佳工具）。传具体坐标(x,y,z)或关键词 block + count 批量采集。",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"description": desc,
+						"x":           map[string]any{"type": "number"},
+						"y":           map[string]any{"type": "number"},
+						"z":           map[string]any{"type": "number"},
+						"block":       map[string]any{"type": "string", "description": "方块名关键词，如 oak_log / iron_ore / stone"},
+						"count":       map[string]any{"type": "number", "description": "采集数量 1~6"},
+					},
+					"required": []string{"description"},
+				},
+			},
+		},
+		{
+			Type: "function",
+			Function: ToolFunction{
+				Name:        "place",
+				Description: "放置背包里的方块或物品（插火把、补种、铺路、建造；自动从背包调到快捷栏）。不传坐标默认放在当前脚下或身旁。",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"description": desc,
+						"item":        map[string]any{"type": "string"},
+						"x":           map[string]any{"type": "number"},
+						"y":           map[string]any{"type": "number"},
+						"z":           map[string]any{"type": "number"},
+					},
+					"required": []string{"description", "item"},
+				},
+			},
+		},
+		{
+			Type: "function",
+			Function: ToolFunction{
+				Name:        "use",
+				Description: "全能交互：eat、attack、sleep、chest(inspect/take/put)、craft、smelt(inspect/put/take)、trade(list/buy)、interact(打水/倒水/挤奶/剪羊毛/喂动物/骨粉/开关/上马/钓鱼)、equip(hand/off-hand/head/torso/legs/feet)、drop、dismount。",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"description": desc,
+						"action":      map[string]any{"type": "string", "enum": []string{"eat", "attack", "sleep", "chest", "craft", "smelt", "trade", "interact", "equip", "drop", "dismount"}},
+						"op":          map[string]any{"type": "string", "description": "inspect / take / put / list / buy"},
+						"chest_op":    map[string]any{"type": "string", "enum": []string{"inspect", "take", "put"}},
+						"target":      map[string]any{"type": "string"},
+						"block":       map[string]any{"type": "string"},
+						"item":        map[string]any{"type": "string"},
+						"slot":        map[string]any{"type": "string", "enum": []string{"hand", "off-hand", "head", "torso", "legs", "feet", "input", "fuel"}},
+						"trade_index": map[string]any{"type": "number"},
+						"count":       map[string]any{"type": "number"},
+						"x":           map[string]any{"type": "number"},
+						"y":           map[string]any{"type": "number"},
+						"z":           map[string]any{"type": "number"},
+					},
+					"required": []string{"description", "action"},
+				},
+			},
+		},
+		{
+			Type: "function",
+			Function: ToolFunction{
+				Name:        "mark",
+				Description: fmt.Sprintf("保存、查看或删除自己命名的地点书签（最多%d个）。", MarkLimit),
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"description": desc,
+						"action":      map[string]any{"type": "string", "enum": []string{"save", "list", "delete"}},
+						"name":        map[string]any{"type": "string"},
+						"note":        map[string]any{"type": "string"},
+					},
+					"required": []string{"description", "action"},
+				},
+			},
+		},
+		{
+			Type: "function",
+			Function: ToolFunction{
+				Name:        "cmd",
+				Description: "镇长全能命令工具：支持单条 command 或批量 commands（一次最多 20 条，单次 RCON 批量顺序执行）。可执行几乎所有 Minecraft 命令（仅服管开关服/白名单/OP 不可用）。",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"description": desc,
+						"command":     map[string]any{"type": "string", "description": "单条 Minecraft 命令"},
+						"commands":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "批量 Minecraft 命令列表（一次最多 20 条）"},
+						"reason":      map[string]any{"type": "string", "description": "简短说明用途"},
+					},
+					"required": []string{"description"},
+				},
+			},
+		},
+		{
+			Type: "function",
+			Function: ToolFunction{
+				Name:        "chat",
+				Description: "在游戏公屏发言（回应玩家、重要汇报或需要口头确认时使用）。",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"description": desc,
+						"message":     map[string]any{"type": "string"},
+					},
+					"required": []string{"description", "message"},
+				},
+			},
+		},
+	}
+}
+
+func (tb *Toolbox) Heartbeat() map[string]any {
+	tb.World.Mu.RLock()
+	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+	x, y, z := int(math.Round(px)), int(math.Round(py)), int(math.Round(pz))
+	hp, food := int(math.Round(float64(tb.World.Health))), tb.World.Food
+	gm := tb.World.GameMode
+	dt := tb.World.DayTime
+	held := tb.World.Inv[36+tb.World.HeldSlot].Name
+
+	var players []string
+	var hostiles []string
+	for _, e := range tb.World.Entities {
+		if e.ID == tb.World.EntityID {
+			continue
+		}
+		d := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
+		if e.TypeName == "player" {
+			name := e.PlayerName
+			if name == "" {
+				name = "player"
+			}
+			players = append(players, fmt.Sprintf("%s(%dm)", name, int(math.Round(d))))
+		} else if world.HostileNames[e.TypeName] && d <= 16 && math.Abs(e.Y-py) <= 3.5 && len(hostiles) < 3 {
+			hostiles = append(hostiles, fmt.Sprintf("%s(%dm)", e.TypeName, int(math.Round(d))))
+		}
+	}
+	tb.World.Mu.RUnlock()
+
+	distHome := int(math.Round(math.Hypot(px-float64(HomePos[0]), pz-float64(HomePos[2]))))
+	timeStr := "day"
+	if dt >= 12500 && dt <= 23500 {
+		timeStr = "night"
+	}
+	out := map[string]any{
+		"pos":          [3]int{x, y, z},
+		"distFromHome": distHome,
+		"gameMode":     gm,
+		"hp":           hp,
+		"food":         food,
+		"held":         held,
+		"time":         timeStr,
+	}
+	if len(players) > 0 {
+		out["players"] = players
+	}
+	if len(hostiles) > 0 {
+		out["hostiles"] = hostiles
+	}
+	return out
+}
+
+func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) string {
+	var args map[string]any
+	if strings.TrimSpace(rawArgs) != "" {
+		if err := json.Unmarshal([]byte(rawArgs), &args); err != nil {
+			b, _ := json.Marshal(map[string]any{"ok": false, "reason": "bad_args", "hint": "请提供合法 JSON 参数"})
+			return string(b)
+		}
+	}
+	if args == nil {
+		args = map[string]any{}
+	}
+	if desc, _ := args["description"].(string); desc != "" && tb.OnAction != nil {
+		tb.OnAction(truncateRunes(desc, 36))
+	}
+
+	var res any
+	switch name {
+	case "observe":
+		res = tb.Observe(int(numArg(args, "radius", 16)))
+	case "go":
+		res = tb.Go(ctx, args)
+	case "dig":
+		res = tb.Dig(ctx, args)
+	case "place":
+		res = tb.Place(ctx, args)
+	case "use":
+		res = tb.Use(ctx, args)
+	case "mark":
+		res = tb.Mark(args)
+	case "cmd":
+		res = tb.RunMayorCmd(args)
+	case "chat":
+		msg := truncateRunes(strArg(args, "message"), 100)
+		if msg == "" {
+			res = map[string]any{"ok": false, "reason": "empty"}
+		} else if err := tb.Client.SendChat(msg); err != nil {
+			res = map[string]any{"ok": false, "error": err.Error()}
+		} else {
+			res = map[string]any{"ok": true, "said": msg}
+		}
+	default:
+		res = map[string]any{"ok": false, "reason": "unknown_tool:" + name}
+	}
+
+	b, _ := json.Marshal(res)
+	return string(b)
+}
+
+func (tb *Toolbox) Mark(args map[string]any) map[string]any {
+	act := strArg(args, "action")
+	switch act {
+	case "list":
+		return map[string]any{"ok": true, "marks": tb.Marks.List()}
+	case "save":
+		name := truncateRunes(strArg(args, "name"), 16)
+		if name == "" {
+			return map[string]any{"ok": false, "reason": "missing_name"}
+		}
+		x, y, z := tb.World.Pos()
+		note := truncateRunes(strArg(args, "note"), 40)
+		return tb.Marks.Save(name, [3]int{int(math.Round(x)), int(math.Round(y)), int(math.Round(z))}, note)
+	case "delete":
+		name := truncateRunes(strArg(args, "name"), 16)
+		return tb.Marks.Remove(name)
+	}
+	return map[string]any{"ok": false, "reason": "unknown_action"}
+}
+
+func (tb *Toolbox) isAdventure() bool {
+	tb.World.Mu.RLock()
+	defer tb.World.Mu.RUnlock()
+	return tb.World.GameMode == "adventure"
+}
+
+func (tb *Toolbox) selectHotbar(slot int) {
+	if slot < 0 || slot > 8 {
+		return
+	}
+	tb.World.Mu.Lock()
+	tb.World.HeldSlot = slot
+	tb.World.Mu.Unlock()
+	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlaySetCarriedItem, pk.Short(slot)))
+}
+
+// syncInventoryNow fetches live Inventory & equipment SNBT from the server in a single RCON batch.
+func (tb *Toolbox) syncInventoryNow() {
+	if tb.RCON == nil || tb.RCON.Password == "" || tb.World == nil {
+		return
+	}
+	res := tb.RCON.ExecBatch([]string{
+		"data get entity " + tb.Username + " Inventory",
+		"data get entity " + tb.Username + " equipment",
+	})
+	if len(res) >= 1 && res[0] != "" {
+		tb.World.SyncInventoryFromSNBT(res[0])
+	}
+	if len(res) >= 2 && res[1] != "" {
+		tb.World.SyncEquipmentFromSNBT(res[1])
+	}
+}
+
+// playerInvSlotName converts a World.Inv index (5..45) to its Minecraft `/item` slot name.
+func playerInvSlotName(invIdx int) string {
+	switch {
+	case invIdx >= 36 && invIdx <= 44:
+		return fmt.Sprintf("hotbar.%d", invIdx-36)
+	case invIdx >= 9 && invIdx <= 35:
+		return fmt.Sprintf("inventory.%d", invIdx-9)
+	case invIdx == 5:
+		return "armor.head"
+	case invIdx == 6:
+		return "armor.chest"
+	case invIdx == 7:
+		return "armor.legs"
+	case invIdx == 8:
+		return "armor.feet"
+	case invIdx == 45:
+		return "weapon.offhand"
+	default:
+		return ""
+	}
+}
+
+// findEmptyPlayerSlot finds an empty inventory slot index (preferring main inventory 9..35, then hotbar 36..44).
+func (tb *Toolbox) findEmptyPlayerSlot() int {
+	tb.World.Mu.RLock()
+	defer tb.World.Mu.RUnlock()
+	for i := 9; i <= 35; i++ {
+		if tb.World.Inv[i].Count == 0 || tb.World.Inv[i].Name == "" {
+			return i
+		}
+	}
+	for i := 36; i <= 44; i++ {
+		if tb.World.Inv[i].Count == 0 || tb.World.Inv[i].Name == "" {
+			return i
+		}
+	}
+	return -1
+}
+
+// findAnyPlayerSlot finds the first slot (hotbar first, then main inventory) matching pred.
+func (tb *Toolbox) findAnyPlayerSlot(pred func(name string) bool) int {
+	tb.World.Mu.RLock()
+	defer tb.World.Mu.RUnlock()
+	for i := 36; i <= 44; i++ {
+		if tb.World.Inv[i].Count > 0 && pred(tb.World.Inv[i].Name) {
+			return i
+		}
+	}
+	for i := 9; i <= 35; i++ {
+		if tb.World.Inv[i].Count > 0 && pred(tb.World.Inv[i].Name) {
+			return i
+		}
+	}
+	return -1
+}
+
+// movePlayerSlot moves or swaps srcIdx into dstIdx via atomic RCON `item replace` (preserving all NBT/enchantments).
+func (tb *Toolbox) movePlayerSlot(srcIdx, dstIdx int) bool {
+	if srcIdx == dstIdx {
+		return true
+	}
+	if tb.RCON == nil || tb.RCON.Password == "" {
+		return false
+	}
+	srcName := playerInvSlotName(srcIdx)
+	dstName := playerInvSlotName(dstIdx)
+	if srcName == "" || dstName == "" {
+		return false
+	}
+
+	tb.World.Mu.RLock()
+	dstEmpty := tb.World.Inv[dstIdx].Count == 0 || tb.World.Inv[dstIdx].Name == ""
+	tb.World.Mu.RUnlock()
+
+	if dstEmpty {
+		tb.RCON.ExecBatch([]string{
+			fmt.Sprintf("item replace entity %s %s from entity %s %s", tb.Username, dstName, tb.Username, srcName),
+			fmt.Sprintf("item replace entity %s %s with air", tb.Username, srcName),
+		})
+		tb.syncInventoryNow()
+		return true
+	}
+
+	// Swap using a temporary empty slot so nothing is ever lost or stripped of enchantments.
+	tmpIdx := tb.findEmptyPlayerSlot()
+	if tmpIdx < 0 {
+		return false
+	}
+	tmpName := playerInvSlotName(tmpIdx)
+	tb.RCON.ExecBatch([]string{
+		fmt.Sprintf("item replace entity %s %s from entity %s %s", tb.Username, tmpName, tb.Username, dstName),
+		fmt.Sprintf("item replace entity %s %s from entity %s %s", tb.Username, dstName, tb.Username, srcName),
+		fmt.Sprintf("item replace entity %s %s from entity %s %s", tb.Username, srcName, tb.Username, tmpName),
+		fmt.Sprintf("item replace entity %s %s with air", tb.Username, tmpName),
+	})
+	tb.syncInventoryNow()
+	return true
+}
+
+// ensureInHotbar finds a matching item in hotbar or main inventory; if in main inventory,
+// moves/swaps it into the hotbar automatically and returns the hotbar slot (0..8) or -1.
+func (tb *Toolbox) ensureInHotbar(pred func(string) bool) int {
+	if slot := tb.World.FindHotbarSlot(pred); slot >= 0 {
+		return slot
+	}
+	tb.syncInventoryNow()
+	if slot := tb.World.FindHotbarSlot(pred); slot >= 0 {
+		return slot
+	}
+	invIdx := tb.findAnyPlayerSlot(pred)
+	if invIdx < 0 {
+		return -1
+	}
+	if invIdx >= 36 && invIdx <= 44 {
+		return invIdx - 36
+	}
+	// Pick an empty hotbar slot first, otherwise swap with slot 8 (rightmost hotbar slot).
+	dstIdx := 44
+	tb.World.Mu.RLock()
+	for i := 36; i <= 44; i++ {
+		if tb.World.Inv[i].Count == 0 || tb.World.Inv[i].Name == "" {
+			dstIdx = i
+			break
+		}
+	}
+	tb.World.Mu.RUnlock()
+	if !tb.movePlayerSlot(invIdx, dstIdx) {
+		return -1
+	}
+	return dstIdx - 36
+}
+
+func (tb *Toolbox) findNearestPlayer(maxDist float64) *world.Entity {
+	px, py, pz := tb.World.Pos()
+	tb.World.Mu.RLock()
+	defer tb.World.Mu.RUnlock()
+	var best *world.Entity
+	bestDist := maxDist
+	for _, e := range tb.World.Entities {
+		if e.ID == tb.World.EntityID || e.TypeName != "player" {
+			continue
+		}
+		d := dist3(e.X, e.Y, e.Z, px, py, pz)
+		if d <= bestDist {
+			bestDist = d
+			cp := *e
+			best = &cp
+		}
+	}
+	return best
+}
+
+func (tb *Toolbox) findEntityByName(kw string, maxDist float64) *world.Entity {
+	kw = strings.ToLower(strings.TrimSpace(kw))
+	if kw == "" {
+		return nil
+	}
+	px, py, pz := tb.World.Pos()
+	tb.World.Mu.RLock()
+	defer tb.World.Mu.RUnlock()
+	var best *world.Entity
+	bestDist := maxDist
+	for _, e := range tb.World.Entities {
+		if e.ID == tb.World.EntityID {
+			continue
+		}
+		if strings.Contains(strings.ToLower(e.PlayerName), kw) || strings.Contains(strings.ToLower(e.TypeName), kw) {
+			d := dist3(e.X, e.Y, e.Z, px, py, pz)
+			if d <= bestDist {
+				bestDist = d
+				cp := *e
+				best = &cp
+			}
+		}
+	}
+	return best
+}
+
+func (tb *Toolbox) findNearestHostile(maxDist float64, wanted string) *world.Entity {
+	px, py, pz := tb.World.Pos()
+	tb.World.Mu.RLock()
+	defer tb.World.Mu.RUnlock()
+	var best *world.Entity
+	bestDist := maxDist
+	for _, e := range tb.World.Entities {
+		if !world.HostileNames[e.TypeName] {
+			continue
+		}
+		if math.Abs(e.Y-py) > 5 {
+			continue
+		}
+		if wanted != "" && !strings.Contains(strings.ToLower(e.TypeName), wanted) {
+			continue
+		}
+		d := dist3(e.X, e.Y, e.Z, px, py, pz)
+		if d <= bestDist {
+			bestDist = d
+			cp := *e
+			best = &cp
+		}
+	}
+	return best
+}
+
+func (tb *Toolbox) findBlocksMatching(match func(string) bool, radius, limit int) [][3]int {
+	px, py, pz := tb.World.Pos()
+	bx, by, bz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
+	type cand struct {
+		pos  [3]int
+		dist float64
+	}
+	var cands []cand
+	for dx := -radius; dx <= radius; dx++ {
+		for dy := -4; dy <= 5; dy++ {
+			for dz := -radius; dz <= radius; dz++ {
+				name := tb.World.GetBlockName(bx+dx, by+dy, bz+dz)
+				if match(name) {
+					d := math.Sqrt(float64(dx*dx + dy*dy + dz*dz))
+					if d <= float64(radius) {
+						cands = append(cands, cand{pos: [3]int{bx + dx, by + dy, bz + dz}, dist: d})
+					}
+				}
+			}
+		}
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i].dist < cands[j].dist })
+	out := make([][3]int, 0, min(limit, len(cands)))
+	for i := 0; i < len(cands) && i < limit; i++ {
+		out = append(out, cands[i].pos)
+	}
+	return out
+}
+
+func (tb *Toolbox) findBlocksByKeyword(kw string, radius, limit int) [][3]int {
+	kw = strings.ToLower(kw)
+	return tb.findBlocksMatching(func(name string) bool {
+		return strings.Contains(name, kw)
+	}, radius, limit)
+}
+
+func (tb *Toolbox) surfaceY(x, refY, z int) int {
+	for y := refY + 8; y >= refY-8; y-- {
+		if world.IsPassable(tb.World.GetBlockName(x, y, z)) &&
+			world.IsPassable(tb.World.GetBlockName(x, y+1, z)) &&
+			world.IsSolid(tb.World.GetBlockName(x, y-1, z)) {
+			return y
+		}
+	}
+	return refY
+}
+
+func dist3(x1, y1, z1, x2, y2, z2 float64) float64 {
+	dx, dy, dz := x1-x2, y1-y2, z1-z2
+	return math.Sqrt(dx*dx + dy*dy + dz*dz)
+}
+
+func hasXYZ(m map[string]any) bool {
+	_, hx := m["x"]
+	_, hy := m["y"]
+	_, hz := m["z"]
+	return hx && hy && hz
+}
+
+func strArg(m map[string]any, k string) string {
+	s, _ := m[k].(string)
+	return strings.TrimSpace(s)
+}
+
+func numArg(m map[string]any, k string, def float64) float64 {
+	if v, ok := m[k].(float64); ok && !math.IsNaN(v) && !math.IsInf(v, 0) {
+		return v
+	}
+	return def
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes])
+}

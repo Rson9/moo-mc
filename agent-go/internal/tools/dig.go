@@ -1,0 +1,166 @@
+package tools
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	pk "github.com/Tnze/go-mc/net/packet"
+	"github.com/minorcell/moo-mc/agent-go/internal/proto"
+	"github.com/minorcell/moo-mc/agent-go/internal/world"
+)
+
+// MC 26.4.1 ServerboundPlayerActionPacket$Action enum ordinals
+// (26.4 inserted CHANGE_DESTROY_DIRECTION at 1, shifting ABORT..STAB by +1).
+const (
+	actionStartDestroyBlock = 0
+	actionAbortDestroyBlock = 2
+	actionStopDestroyBlock  = 3
+	actionDropAllItems      = 4
+	actionDropItem          = 5
+	actionReleaseUseItem    = 6
+)
+
+func (tb *Toolbox) equipBestToolFor(blockName string) {
+	var match func(string) bool
+	switch {
+	case strings.Contains(blockName, "log") || strings.Contains(blockName, "plank") || strings.Contains(blockName, "wood"):
+		match = func(n string) bool { return strings.Contains(n, "axe") && !strings.Contains(n, "pickaxe") }
+	case strings.Contains(blockName, "ore") || strings.Contains(blockName, "stone") || strings.Contains(blockName, "cobble") ||
+		strings.Contains(blockName, "deepslate") || strings.Contains(blockName, "brick"):
+		match = func(n string) bool { return strings.Contains(n, "pickaxe") }
+	case strings.Contains(blockName, "dirt") || strings.Contains(blockName, "sand") || strings.Contains(blockName, "gravel") ||
+		strings.Contains(blockName, "grass") || strings.Contains(blockName, "clay") || strings.Contains(blockName, "snow"):
+		match = func(n string) bool { return strings.Contains(n, "shovel") }
+	case strings.Contains(blockName, "leaves") || strings.Contains(blockName, "hay") || strings.Contains(blockName, "sculk"):
+		match = func(n string) bool { return strings.Contains(n, "hoe") }
+	default:
+		return
+	}
+	tiers := []string{"netherite_", "diamond_", "iron_", "stone_", "golden_", "wooden_", ""}
+	for _, tier := range tiers {
+		slot := tb.ensureInHotbar(func(n string) bool {
+			return (tier == "" || strings.HasPrefix(n, tier)) && match(n)
+		})
+		if slot >= 0 {
+			tb.selectHotbar(slot)
+			return
+		}
+	}
+}
+
+func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, string) {
+	blk := tb.World.GetBlockName(bx, by, bz)
+	if world.IsAir(blk) || world.IsLiquid(blk) {
+		return "", "air"
+	}
+	px, py, pz := tb.World.Pos()
+	if dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py+1.62, pz) > 4.6 {
+		return "", "out_of_reach"
+	}
+	tb.equipBestToolFor(blk)
+	dur := world.DigDurationMs(blk, tb.World.HeldItem().Name)
+	if dur < 0 {
+		return "", "unbreakable"
+	}
+	tb.Ctrl.LookAt(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5)
+	packedPos := pk.Long(world.EncodeBlockPos(bx, by, bz))
+	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionStartDestroyBlock), packedPos, pk.Byte(1), pk.VarInt(tb.Ctrl.NextSeq())))
+	select {
+	case <-ctx.Done():
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionAbortDestroyBlock), packedPos, pk.Byte(1), pk.VarInt(tb.Ctrl.NextSeq())))
+		return "", "cancelled"
+	case <-time.After(time.Duration(dur+150) * time.Millisecond):
+	}
+	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionStopDestroyBlock), packedPos, pk.Byte(1), pk.VarInt(tb.Ctrl.NextSeq())))
+	for i := 0; i < 6; i++ {
+		time.Sleep(50 * time.Millisecond)
+		if tb.World.GetBlockName(bx, by, bz) != blk {
+			return blk, ""
+		}
+	}
+	return "", "not_broken"
+}
+
+func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any {
+	if tb.isAdventure() {
+		return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式保护区，无法破坏方块；如需采集请离开保护区。"}
+	}
+
+	if hasXYZ(args) {
+		bx, by, bz := int(math.Round(numArg(args, "x", 0))), int(math.Round(numArg(args, "y", 0))), int(math.Round(numArg(args, "z", 0)))
+		px, py, pz := tb.World.Pos()
+		if dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py+1.62, pz) > 4.4 {
+			tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 3.0, 9*time.Second)
+		}
+		if tb.isAdventure() {
+			return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式保护区，无法破坏方块。"}
+		}
+		dugName, reason := tb.digBlockAt(ctx, bx, by, bz)
+		if reason != "" {
+			hint := "未能破坏该方块。"
+			if reason == "out_of_reach" {
+				hint = "目标方块超过 4.5 格够不到，请先走近或先挖掉脚下/表层的方块再往下挖。"
+			} else if reason == "not_broken" {
+				hint = "服务端未确认方块被破坏（可能被挡住、距离过远或工具不对），请不要假设已挖通。"
+			}
+			return map[string]any{"ok": false, "reason": reason, "pos": [3]int{bx, by, bz}, "hint": hint}
+		}
+		return map[string]any{"ok": true, "dug": dugName, "pos": [3]int{bx, by, bz}}
+	}
+
+	kw := strings.ToLower(strArg(args, "block"))
+	if kw == "" {
+		return map[string]any{"ok": false, "reason": "missing_target", "hint": "请提供坐标或 block 关键词"}
+	}
+	maxCount := int(numArg(args, "count", 3))
+	if maxCount < 1 {
+		maxCount = 1
+	} else if maxCount > 6 {
+		maxCount = 6
+	}
+
+	cands := tb.findBlocksByKeyword(kw, 16, 24)
+	if len(cands) == 0 {
+		return map[string]any{"ok": false, "reason": "none_dug", "hint": fmt.Sprintf("附近没找到可采集的 %s。", kw)}
+	}
+
+	dug := 0
+	summary := map[string]int{}
+	for _, pos := range cands {
+		if dug >= maxCount {
+			break
+		}
+		blk := tb.World.GetBlockName(pos[0], pos[1], pos[2])
+		if world.IsAir(blk) || world.IsLiquid(blk) {
+			continue
+		}
+		if blk == "sugar_cane" && tb.World.GetBlockName(pos[0], pos[1]-1, pos[2]) != "sugar_cane" {
+			continue
+		}
+		px, py, pz := tb.World.Pos()
+		if dist3(float64(pos[0])+0.5, float64(pos[1])+0.5, float64(pos[2])+0.5, px, py, pz) > 4.2 {
+			res := tb.Ctrl.Goto(ctx, float64(pos[0])+0.5, float64(pos[1]), float64(pos[2])+0.5, 2.8, 7*time.Second)
+			if !res.OK {
+				continue
+			}
+		}
+		if tb.isAdventure() {
+			break
+		}
+		dugName, reason := tb.digBlockAt(ctx, pos[0], pos[1], pos[2])
+		if reason == "cancelled" {
+			break
+		}
+		if reason == "" {
+			dug++
+			summary[dugName]++
+		}
+	}
+	if dug == 0 {
+		return map[string]any{"ok": false, "reason": "none_dug", "hint": fmt.Sprintf("附近没找到可采集的 %s。", kw)}
+	}
+	return map[string]any{"ok": true, "dug": dug, "items": summary}
+}
