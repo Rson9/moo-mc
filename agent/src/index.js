@@ -217,6 +217,7 @@ function startBot() {
   let thinkTimer = null;
   let waitingLongIdle = false;
   let initialized = false;
+  let awayTurns = 0;
 
   function isActiveAudience() {
     const hasPlayers = bot?.players
@@ -275,12 +276,20 @@ function startBot() {
     busy = true;
     try {
       const pulse = buildHeartbeat(bot);
+      if (pulse.distFromHome > 55) awayTurns += 1;
+      else awayTurns = 0;
+      const homeNudge =
+        awayTurns >= 16
+          ? "\n提示：你已经在野外离家 Moo 镇较久了，请尽快回 Moo 镇（304, 66, -468）存货、休息或巡视家园。"
+          : pulse.distFromHome > 55 && pulse.time === "night"
+          ? "\n提示：天黑了且你还在城外，记得回 Moo 镇（304, 66, -468）睡床过夜。"
+          : "";
       const queued = pendingInputs.splice(0, 5);
       const userInput = forcedPrompt
         ? `状态：${JSON.stringify(pulse)}\n玩家指令：${forcedPrompt}`
         : queued.length > 0
         ? `状态：${JSON.stringify(pulse)}\n收到消息：\n${queued.join("\n")}`
-        : `状态：${JSON.stringify(pulse)}\n自由决定你现在想做什么。`;
+        : `状态：${JSON.stringify(pulse)}${homeNudge}\n自由决定你现在想做什么。`;
 
       const llmCfg = {
         baseUrl: CFG.baseUrl,

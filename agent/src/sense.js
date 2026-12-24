@@ -114,6 +114,12 @@ function scanNearbyBlocks(bot) {
   return picked.sort((a, b) => a.dist - b.dist);
 }
 
+const HOME_POS = { x: 304, y: 66, z: -468 };
+
+function distFromHome(pos) {
+  return Math.round(Math.hypot(pos.x - HOME_POS.x, pos.z - HOME_POS.z));
+}
+
 function buildHeartbeat(bot) {
   const pos = bot.entity.position;
   const isNight = bot.time ? (bot.time.timeOfDay >= 12500 && bot.time.timeOfDay <= 23500) : false;
@@ -126,6 +132,7 @@ function buildHeartbeat(bot) {
     .slice(0, 3);
   return {
     pos: [Math.round(pos.x), Math.round(pos.y), Math.round(pos.z)],
+    distFromHome: distFromHome(pos),
     hp: Math.round(bot.health || 0),
     food: Math.round(bot.food || 0),
     time: isNight ? "night" : "day",
@@ -184,6 +191,7 @@ function buildRichObservation(bot, marks = []) {
     },
     self: {
       pos: [Math.round(pos.x), Math.round(pos.y), Math.round(pos.z)],
+      distFromHome: distFromHome(pos),
       gameMode: bot.game?.gameMode || "unknown",
       hp: Math.round(bot.health || 0),
       food: Math.round(bot.food || 0),
