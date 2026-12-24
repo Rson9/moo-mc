@@ -79,6 +79,49 @@ const TOOL_SCHEMAS = [
   {
     type: "function",
     function: {
+      name: "harvest_crop",
+      description: "自动寻找并收割附近成熟的农作物（小麦/胡萝卜/土豆/甘蔗/西瓜），并自动补种。",
+      parameters: {
+        type: "object",
+        properties: {
+          description: DESC_PROP,
+          max_count: { type: "number", description: "最多收割几株(1-8)，默认5" },
+        },
+        required: ["description"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "gather_resource",
+      description: "用钻石斧/镐采集附近指定的自然资源（如 oak_log/birch_log/coal_ore/iron_ore/stone）。",
+      parameters: {
+        type: "object",
+        properties: {
+          description: DESC_PROP,
+          block: { type: "string", description: "方块关键词，如 log、ore、coal_ore、iron_ore、stone" },
+          max_count: { type: "number", description: "最多采集几块(1-5)，默认3" },
+        },
+        required: ["description", "block"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "place_torch",
+      description: "在当前位置插一根火把照明。",
+      parameters: {
+        type: "object",
+        properties: { description: DESC_PROP },
+        required: ["description"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "interact_chest",
       description: "走到指定箱子/木桶旁查看(inspect)、取物(take)或存入杂物(put)。",
       parameters: {
@@ -319,7 +362,9 @@ async function executeTool(name, rawArgs, ctx) {
     if (!target) {
       return JSON.stringify({ ok: false, reason: "no_target", hint: "附近同高度没有可攻击的敌怪，先 observe 确认周围情况。" });
     }
-    const sword = bot.inventory.items().find((i) => i.name.includes("sword"));
+    const sword =
+      bot.inventory.items().find((i) => i.name === "diamond_sword") ||
+      bot.inventory.items().find((i) => i.name.includes("sword"));
     if (sword) await bot.equip(sword, "hand").catch(() => {});
     bot.pvp.attack(target);
     const maxMs = Math.max(3, Math.min(10, Number(args.max_sec || 7))) * 1000;
@@ -342,6 +387,106 @@ async function executeTool(name, rawArgs, ctx) {
       await bot.equip(food, "hand");
       await bot.consume();
       return JSON.stringify({ ok: true, ate: food.name, hp: Math.round(bot.health), food: Math.round(bot.food) });
+    } catch (e) {
+      return JSON.stringify({ ok: false, reason: e.message });
+    }
+  }
+
+  if (name === "harvest_crop") {
+    const maxCount = Math.max(1, Math.min(8, Number(args.max_count || 5)));
+    const mcData = require("minecraft-data")(bot.version);
+    const cropNames = ["wheat", "carrots", "potatoes", "beetroots", "melon", "sugar_cane"];
+    const ids = cropNames.map((n) => mcData.blocksByName[n]?.id).filter(Boolean);
+    const found = bot.findBlocks({ matching: ids, maxDistance: 16, count: 32 });
+
+    let harvested = 0;
+    const picked = {};
+    for (const bp of found) {
+      if (harvested >= maxCount) break;
+      const blk = bot.blockAt(bp);
+      if (!blk) continue;
+      // Only harvest mature crops (age 7 for wheat/carrots/potatoes, age 3 for beetroots, or upper sugar_cane, or melon)
+      if (blk.name === "wheat" || blk.name === "carrots" || blk.name === "potatoes") {
+        if ((blk.metadata ?? 0) < 7) continue;
+      } else if (blk.name === "beetroots") {
+        if ((blk.metadata ?? 0) < 3) continue;
+      } else if (blk.name === "sugar_cane") {
+        const below = bot.blockAt(bp.offset(0, -1, 0));
+        if (!below || below.name !== "sugar_cane") continue; // keep base stalk
+      }
+
+      const goRes = await gotoGoal(bot, new goals.GoalNear(bp.x, bp.y, bp.z, 2.5), 7000);
+      if (!goRes.ok) continue;
+      const fresh = bot.blockAt(bp);
+      if (!fresh || fresh.name === "air") continue;
+      try {
+        await bot.dig(fresh);
+        harvested += 1;
+        picked[fresh.name] = (picked[fresh.name] || 0) + 1;
+        // Replant if farmland below
+        const seedMap = { wheat: "wheat_seeds", carrots: "carrot", potatoes: "potato", beetroots: "beetroot_seeds" };
+        const seedName = seedMap[fresh.name];
+        if (seedName) {
+          const soil = bot.blockAt(bp.offset(0, -1, 0));
+          const seed = bot.inventory.items().find((i) => i.name === seedName);
+          if (soil && soil.name === "farmland" && seed) {
+            await bot.equip(seed, "hand").catch(() => {});
+            await bot.placeBlock(soil, new Vec3(0, 1, 0)).catch(() => {});
+          }
+        }
+      } catch {}
+    }
+    if (harvested === 0) {
+      return JSON.stringify({ ok: false, reason: "no_mature_crops", hint: "附近 16 格内暂无成熟作物，可以去别处探索、挖矿或翻箱子。" });
+    }
+    return JSON.stringify({ ok: true, harvested, crops: picked });
+  }
+
+  if (name === "gather_resource") {
+    const kw = String(args.block || "log").toLowerCase();
+    const maxCount = Math.max(1, Math.min(5, Number(args.max_count || 3)));
+    const mcData = require("minecraft-data")(bot.version);
+    const ids = Object.values(mcData.blocksByName)
+      .filter((b) => b.name.includes(kw))
+      .map((b) => b.id);
+    if (ids.length === 0) {
+      return JSON.stringify({ ok: false, reason: "unknown_block", hint: "未识别的资源名，可用 log / coal_ore / iron_ore / stone。" });
+    }
+    const found = bot.findBlocks({ matching: ids, maxDistance: 18, count: 20 });
+    if (found.length === 0) {
+      return JSON.stringify({ ok: false, reason: "not_found", hint: `附近 18 格内没有找到 ${kw}，用 go(mode='wander', radius=16) 往城外或山边找找。` });
+    }
+    const toolItem = kw.includes("log") || kw.includes("wood")
+      ? bot.inventory.items().find((i) => i.name.includes("axe"))
+      : bot.inventory.items().find((i) => i.name.includes("pickaxe"));
+    if (toolItem) await bot.equip(toolItem, "hand").catch(() => {});
+
+    let dug = 0;
+    for (const bp of found) {
+      if (dug >= maxCount) break;
+      const res = await gotoGoal(bot, new goals.GoalNear(bp.x, bp.y, bp.z, 2.5), 8000);
+      if (!res.ok) continue;
+      const blk = bot.blockAt(bp);
+      if (!blk || blk.name === "air") continue;
+      try {
+        await bot.dig(blk);
+        dug += 1;
+      } catch {}
+    }
+    return JSON.stringify({ ok: dug > 0, gathered: dug, block: kw });
+  }
+
+  if (name === "place_torch") {
+    const torch = bot.inventory.items().find((i) => i.name === "torch");
+    if (!torch) return JSON.stringify({ ok: false, reason: "no_torch" });
+    const ground = bot.blockAt(bot.entity.position.offset(0, -1, 0));
+    if (!ground || ground.boundingBox !== "block") {
+      return JSON.stringify({ ok: false, reason: "no_solid_ground" });
+    }
+    try {
+      await bot.equip(torch, "hand");
+      await bot.placeBlock(ground, new Vec3(0, 1, 0));
+      return JSON.stringify({ ok: true, placedAt: [Math.round(bot.entity.position.x), Math.round(bot.entity.position.y), Math.round(bot.entity.position.z)] });
     } catch (e) {
       return JSON.stringify({ ok: false, reason: e.message });
     }
@@ -383,7 +528,15 @@ async function executeTool(name, rawArgs, ctx) {
       if (act === "put") {
         let put = 0;
         for (const item of bot.inventory.items()) {
-          if (item.name.includes("sword") || item.name.includes("pickaxe") || FOOD_NAMES.has(item.name)) continue;
+          if (
+            item.name.includes("sword") ||
+            item.name.includes("pickaxe") ||
+            item.name.includes("axe") ||
+            item.name.includes("hoe") ||
+            item.name.includes("shield") ||
+            item.name === "torch" ||
+            FOOD_NAMES.has(item.name)
+          ) continue;
           await chest.deposit(item.type, null, item.count).catch(() => {});
           put += item.count;
         }
