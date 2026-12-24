@@ -225,6 +225,23 @@ func Definitions() []ToolDef {
 				},
 			},
 		},
+		{
+			Type: "function",
+			Function: ToolFunction{
+				Name:        "wiki",
+				Description: "查询官方 Minecraft Wiki（中文 zh.minecraft.wiki / 英文 minecraft.wiki）及本地合成配方表：适合查物品机制、红石特性、矿石分布、生物行为或命令语法。",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"description": desc,
+						"query":       map[string]any{"type": "string", "description": "词条名或关键词（中文自动查中文 Wiki，英文自动查英文 Wiki）"},
+						"section":     map[string]any{"type": "string", "description": "可选：只截取指定章节，如 用途 / 获取 / Crafting / Usage"},
+						"lang":        map[string]any{"type": "string", "enum": []string{"zh", "en"}, "description": "可选：强制指定中文或英文 Wiki"},
+					},
+					"required": []string{"description", "query"},
+				},
+			},
+		},
 	}
 }
 
@@ -364,6 +381,8 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 		}
 	case "im":
 		res = tb.IM(args)
+	case "wiki":
+		res = tb.Wiki(ctx, args)
 	default:
 		res = map[string]any{"ok": false, "reason": "unknown_tool:" + name}
 	}
