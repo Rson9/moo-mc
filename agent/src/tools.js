@@ -10,6 +10,34 @@ const FOOD_NAMES = new Set([
   "bread", "baked_potato", "golden_carrot", "apple", "melon_slice", "carrot",
 ]);
 
+// Hard-protected Moo Town perimeter (surface, walls, water elevators, redstone layer, sky villa)
+const TOWN_PROTECTED = { minX: 268, maxX: 340, minZ: -500, maxZ: -428 };
+const TOWN_DIG_ALLOW = new Set([
+  "wheat", "carrots", "potatoes", "beetroots", "sugar_cane", "melon", "pumpkin",
+]);
+const NATURAL_LOGS = new Set([
+  "oak_log", "spruce_log", "birch_log", "jungle_log", "acacia_log", "dark_oak_log", "cherry_log", "mangrove_log",
+]);
+
+function isInProtectedTown(x, z) {
+  return (
+    x >= TOWN_PROTECTED.minX &&
+    x <= TOWN_PROTECTED.maxX &&
+    z >= TOWN_PROTECTED.minZ &&
+    z <= TOWN_PROTECTED.maxZ
+  );
+}
+
+function isAllowedNaturalDig(blockName, x, z) {
+  if (isInProtectedTown(x, z)) {
+    return TOWN_DIG_ALLOW.has(blockName);
+  }
+  if (TOWN_DIG_ALLOW.has(blockName) || NATURAL_LOGS.has(blockName)) return true;
+  if (blockName === "stone" || blockName === "deepslate" || blockName === "gravel" || blockName === "sand" || blockName === "dirt" || blockName === "grass_block") return true;
+  if (blockName.endsWith("_ore")) return true;
+  return false;
+}
+
 const DESC_PROP = {
   type: "string",
   description: "用第一人称说一句你正在做什么，20字以内，不写坐标和工具名。",
@@ -325,9 +353,22 @@ async function executeTool(name, rawArgs, ctx) {
     // Specific block coordinate
     if (Number.isFinite(Number(args.x)) && Number.isFinite(Number(args.y)) && Number.isFinite(Number(args.z))) {
       const bp = new Vec3(Math.round(args.x), Math.round(args.y), Math.round(args.z));
+      const peek = bot.blockAt(bp);
+      if (!peek || peek.name === "air") return JSON.stringify({ ok: false, reason: "air" });
+      if (!isAllowedNaturalDig(peek.name, bp.x, bp.z)) {
+        return JSON.stringify({
+          ok: false,
+          reason: "town_protected",
+          hint: isInProtectedTown(bp.x, bp.z)
+            ? "城内建筑与设施受严格保护，禁止破坏！城内只能收割农作物，想挖矿或砍树请到城墙外（x<268 或 x>340 或 z<-500 或 z>-428）。"
+            : `禁止破坏建筑类方块 (${peek.name})，只允许采集自然原木、矿石、原石或农作物。`,
+        });
+      }
       await gotoGoal(bot, new goals.GoalNear(bp.x, bp.y, bp.z, 3), 9000);
       const blk = bot.blockAt(bp);
-      if (!blk || blk.name === "air") return JSON.stringify({ ok: false, reason: "air" });
+      if (!blk || blk.name === "air" || !isAllowedNaturalDig(blk.name, bp.x, bp.z)) {
+        return JSON.stringify({ ok: false, reason: "protected_or_air" });
+      }
       await equipBestToolFor(bot, blk.name);
       try {
         await bot.dig(blk);
@@ -342,16 +383,25 @@ async function executeTool(name, rawArgs, ctx) {
     if (!kw) return JSON.stringify({ ok: false, reason: "missing_target", hint: "请提供坐标或 block 关键词" });
     const maxCount = Math.max(1, Math.min(6, Number(args.count || 3)));
     const mcData = require("minecraft-data")(bot.version);
-    const ids = Object.values(mcData.blocksByName).filter((b) => b.name.includes(kw)).map((b) => b.id);
-    if (!ids.length) return JSON.stringify({ ok: false, reason: "unknown_block" });
+    const ids = Object.values(mcData.blocksByName)
+      .filter((b) => {
+        if (!b.name.includes(kw)) return false;
+        // Never match architectural blocks (stone_bricks, stripped_log, planks, stairs, slabs, walls)
+        if (b.name.includes("brick") || b.name.includes("stripped") || b.name.includes("plank") || b.name.includes("stair") || b.name.includes("slab") || b.name.includes("wall") || b.name.includes("smooth")) {
+          return false;
+        }
+        return true;
+      })
+      .map((b) => b.id);
+    if (!ids.length) return JSON.stringify({ ok: false, reason: "unknown_or_protected_block", hint: "只能采集自然资源（wheat/carrots/sugar_cane/oak_log/coal_ore/iron_ore/stone）。" });
 
-    const found = bot.findBlocks({ matching: ids, maxDistance: 16, count: 28 });
+    const found = bot.findBlocks({ matching: ids, maxDistance: 16, count: 32 });
     let dug = 0;
     const summary = {};
     for (const bp of found) {
       if (dug >= maxCount) break;
       const blk = bot.blockAt(bp);
-      if (!blk) continue;
+      if (!blk || !isAllowedNaturalDig(blk.name, bp.x, bp.z)) continue;
       if ((blk.name === "wheat" || blk.name === "carrots" || blk.name === "potatoes") && (blk.metadata ?? 0) < 7) continue;
       if (blk.name === "sugar_cane") {
         const below = bot.blockAt(bp.offset(0, -1, 0));
@@ -360,7 +410,7 @@ async function executeTool(name, rawArgs, ctx) {
       const goRes = await gotoGoal(bot, new goals.GoalNear(bp.x, bp.y, bp.z, 2.5), 7000);
       if (!goRes.ok) continue;
       const fresh = bot.blockAt(bp);
-      if (!fresh || fresh.name === "air") continue;
+      if (!fresh || fresh.name === "air" || !isAllowedNaturalDig(fresh.name, bp.x, bp.z)) continue;
       await equipBestToolFor(bot, fresh.name);
       try {
         await bot.dig(fresh);
@@ -368,7 +418,13 @@ async function executeTool(name, rawArgs, ctx) {
         summary[fresh.name] = (summary[fresh.name] || 0) + 1;
       } catch {}
     }
-    if (dug === 0) return JSON.stringify({ ok: false, reason: "none_dug", hint: `附近没挖到可采集的 ${kw}，换个地方找找。` });
+    if (dug === 0) {
+      return JSON.stringify({
+        ok: false,
+        reason: "none_dug",
+        hint: `附近没找到允许采集的 ${kw}（城内建筑受保护仅可收割作物，砍树挖矿请先去城墙外）。`,
+      });
+    }
     return JSON.stringify({ ok: true, dug, items: summary });
   }
 
@@ -418,6 +474,14 @@ async function executeTool(name, rawArgs, ctx) {
               Math.floor(p.y),
               Math.floor(p.z - Math.cos(bot.entity.yaw) * 1.5)
             );
+    }
+
+    if (isInProtectedTown(targetPos.x, targetPos.z) && !isSeed && item.name !== "torch") {
+      return JSON.stringify({
+        ok: false,
+        reason: "town_protected",
+        hint: "城内建筑布局受保护，只允许补种农作物和插火把；想自由搭建筑请到城墙外空地（x<268 或 x>340 或 z<-500 或 z>-428）！",
+      });
     }
 
     const below = bot.blockAt(targetPos.offset(0, -1, 0));
