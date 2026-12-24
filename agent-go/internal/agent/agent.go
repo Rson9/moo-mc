@@ -268,10 +268,19 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 		ctrl.Run(sessionCtx)
 	}()
 
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		for {
-			if raw := a.rcon.ExecOne("data get entity " + a.cfg.Username + " Inventory"); raw != "" {
+			res := a.rcon.Exec(map[string]string{
+				"inv": "data get entity " + a.cfg.Username + " Inventory",
+				"eq":  "data get entity " + a.cfg.Username + " equipment",
+			})
+			if raw := res["inv"]; raw != "" {
 				w.SyncInventoryFromSNBT(raw)
+			}
+			if raw := res["eq"]; raw != "" {
+				w.SyncEquipmentFromSNBT(raw)
 			}
 			select {
 			case <-sessionCtx.Done():

@@ -942,12 +942,15 @@ func splitTopLevelSNBT(s string) []string {
 	return out
 }
 
-// SyncInventoryFromSNBT updates player inventory slots from RCON `data get entity <user> Inventory`.
+// SyncInventoryFromSNBT updates player main/hotbar inventory slots from RCON `data get entity <user> Inventory`.
+// Preserves armor (5..8) and offhand (45) slots populated by SyncEquipmentFromSNBT (MC 26.4.1 stores them in `equipment`).
 func (w *World) SyncInventoryFromSNBT(snbt string) {
 	if snbt == "" {
 		return
 	}
+	w.Mu.Lock()
 	var next [46]Slot
+	next[5], next[6], next[7], next[8], next[45] = w.Inv[5], w.Inv[6], w.Inv[7], w.Inv[8], w.Inv[45]
 	for _, obj := range splitTopLevelSNBT(snbt) {
 		ms := reSNBTSlot.FindStringSubmatch(obj)
 		mc := reSNBTCount.FindStringSubmatch(obj)
@@ -979,7 +982,51 @@ func (w *World) SyncInventoryFromSNBT(snbt string) {
 		}
 		next[winSlot] = Slot{Name: name, Count: int32(cnt)}
 	}
-	w.Mu.Lock()
 	w.Inv = next
 	w.Mu.Unlock()
+}
+
+// SyncEquipmentFromSNBT updates worn armor (5..8) and offhand (45) from MC 26.4.1 `data get entity <user> equipment`.
+func (w *World) SyncEquipmentFromSNBT(snbt string) {
+	if snbt == "" {
+		return
+	}
+	idx := strings.IndexByte(snbt, '{')
+	if idx < 0 {
+		return
+	}
+	inner := snbt[idx+1:]
+	slotMap := map[string]int{
+		"head":    5,
+		"chest":   6,
+		"legs":    7,
+		"feet":    8,
+		"offhand": 45,
+	}
+	w.Mu.Lock()
+	defer w.Mu.Unlock()
+	for _, sIdx := range slotMap {
+		w.Inv[sIdx] = Slot{}
+	}
+	for key, winSlot := range slotMap {
+		needle := key + ":"
+		pos := strings.Index(inner, needle)
+		if pos < 0 {
+			continue
+		}
+		sub := inner[pos+len(needle):]
+		objs := splitTopLevelSNBT(sub)
+		if len(objs) == 0 {
+			continue
+		}
+		mi := reSNBTID.FindStringSubmatch(objs[0])
+		if len(mi) < 2 {
+			continue
+		}
+		cnt := 1
+		if mc := reSNBTCount.FindStringSubmatch(objs[0]); len(mc) >= 2 {
+			cnt, _ = strconv.Atoi(mc[1])
+		}
+		w.Inv[winSlot] = Slot{Name: mi[1], Count: int32(cnt)}
+	}
 }
