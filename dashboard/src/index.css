@@ -30,16 +30,6 @@
   image-rendering: pixelated;
 }
 
-.mc-header {
-  background-color: #202227;
-  background-image:
-    linear-gradient(rgba(22, 24, 28, 0.78), rgba(22, 24, 28, 0.88)),
-    url("/mc/block/deepslate_tiles.png");
-  background-size: auto, 48px 48px;
-  border-bottom: 3px solid #0b0c0e;
-  box-shadow: inset 0 -2px 0 rgba(255, 255, 255, 0.08);
-}
-
 .mc-panel {
   background-color: #282a30;
   border: 2px solid #0d0e11;
@@ -47,94 +37,4 @@
     inset 2px 2px 0 rgba(255, 255, 255, 0.11),
     inset -2px -2px 0 rgba(0, 0, 0, 0.48),
     0 4px 0 rgba(0, 0, 0, 0.38);
-}
-
-.mc-panel-inset {
-  background-color: #1b1d22;
-  border: 2px solid #0d0e11;
-  box-shadow:
-    inset 2px 2px 0 rgba(0, 0, 0, 0.55),
-    inset -2px -2px 0 rgba(255, 255, 255, 0.08);
-}
-
-.mc-slot {
-  background-color: #3a3d45;
-  border: 2px solid #14161a;
-  box-shadow:
-    inset 2px 2px 0 #1b1d22,
-    inset -2px -2px 0 #5b5f6a;
-  transition: background-color 80ms ease;
-}
-
-.mc-slot:hover {
-  background-color: #4f535e;
-}
-
-.mc-btn {
-  background-color: #545760;
-  color: #f9fafb;
-  border: 2px solid #0d0e11;
-  box-shadow:
-    inset 2px 2px 0 #787c88,
-    inset -2px -2px 0 #35373e;
-  text-shadow: 1px 1px 0 rgba(0, 0, 0, 0.75);
-  transition: filter 80ms ease, transform 60ms ease;
-}
-
-.mc-btn:hover {
-  filter: brightness(1.12);
-}
-
-.mc-btn:active {
-  transform: translateY(1px);
-  box-shadow:
-    inset 2px 2px 0 #35373e,
-    inset -2px -2px 0 #787c88;
-}
-
-.mc-btn-emerald {
-  background-color: #3c8527;
-  color: #ffffff;
-  border: 2px solid #0d0e11;
-  box-shadow:
-    inset 2px 2px 0 #59b83d,
-    inset -2px -2px 0 #265918;
-  text-shadow: 1px 1px 0 rgba(0, 0, 0, 0.8);
-  transition: filter 80ms ease, transform 60ms ease;
-}
-
-.mc-btn-emerald:hover {
-  filter: brightness(1.1);
-}
-
-.mc-btn-emerald:active {
-  transform: translateY(1px);
-}
-
-.mc-btn-redstone {
-  background-color: #9e2a2b;
-  color: #ffffff;
-  border: 2px solid #0d0e11;
-  box-shadow:
-    inset 2px 2px 0 #d14949,
-    inset -2px -2px 0 #661718;
-  text-shadow: 1px 1px 0 rgba(0, 0, 0, 0.8);
-}
-
-.mc-btn-redstone:hover {
-  filter: brightness(1.1);
-}
-
-.mc-input {
-  background-color: #14161a;
-  color: #f3f4f6;
-  border: 2px solid #0a0b0d;
-  box-shadow:
-    inset 2px 2px 0 rgba(0, 0, 0, 0.7),
-    inset -2px -2px 0 rgba(255, 255, 255, 0.08);
-}
-
-.mc-input:focus {
-  outline: none;
-  border-color: #59b83d;
 }
