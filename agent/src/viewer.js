@@ -7,7 +7,7 @@ const { setupRoutes } = require("prismarine-viewer/lib/common");
 
 const ENTITY_RANGE = 28;
 const BLOCK_RANGE = 24;
-const TICK_MS = 50; // 20Hz — matches Minecraft tick & prismarine-viewer 50ms TWEEN
+const TICK_MS = 75; // > prismarine-viewer's 50ms TWEEN so consecutive tweens never overlap/fight
 const ENTITY_INTERVAL_MS = 180;
 const SELF_ENTITY_ID = -999;
 
@@ -15,14 +15,14 @@ function lerp(a, b, t) {
   return a + (b - a) * t;
 }
 
-function lerpAngle(a, b, t) {
+function angleDiff(a, b) {
   let diff = (b - a) % (Math.PI * 2);
   if (diff > Math.PI) diff -= Math.PI * 2;
   if (diff < -Math.PI) diff += Math.PI * 2;
-  return a + diff * t;
+  return diff;
 }
 
-function computeBehindCamera(bot, pos, yaw, maxDist = 4.2, heightOffset = 1.45) {
+function computeSafeDist(bot, pos, yaw, maxDist = 4.0, heightOffset = 1.35) {
   const backX = Math.sin(yaw);
   const backZ = Math.cos(yaw);
   let safeDist = maxDist;
@@ -33,16 +33,11 @@ function computeBehindCamera(bot, pos, yaw, maxDist = 4.2, heightOffset = 1.45) 
     const cz = pos.z + backZ * d;
     const blk = bot.blockAt(new Vec3(Math.floor(cx), Math.floor(cy), Math.floor(cz)));
     if (blk && blk.boundingBox === "block") {
-      safeDist = Math.max(0.8, d - 0.5);
+      safeDist = Math.max(1.0, d - 0.45);
       break;
     }
   }
-
-  return {
-    x: pos.x + backX * safeDist,
-    y: pos.y + (heightOffset * safeDist) / maxDist,
-    z: pos.z + backZ * safeDist,
-  };
+  return safeDist;
 }
 
 function startFirstPersonViewer(bot, { port = 3007, viewDistance = 3, prefix = "/viewer" } = {}) {
@@ -79,8 +74,12 @@ function startFirstPersonViewer(bot, { port = 3007, viewDistance = 3, prefix = "
 
     let selfSpawned = false;
     let smoothYaw = bot.entity ? bot.entity.yaw : 0;
-    let smoothCam = bot.entity ? computeBehindCamera(bot, bot.entity.position, smoothYaw) : { x: 0, y: 66, z: 0 };
+    let smoothDist = 4.0;
+    let smoothCam = bot.entity
+      ? { x: bot.entity.position.x, y: bot.entity.position.y + 1.35, z: bot.entity.position.z }
+      : { x: 0, y: 66, z: 0 };
     let lastEmitX = NaN, lastEmitY = NaN, lastEmitZ = NaN, lastEmitYaw = NaN, lastEmitPitch = NaN;
+    let lastSelfX = NaN, lastSelfY = NaN, lastSelfZ = NaN, lastSelfYaw = NaN;
     let tickCount = 0;
 
     function emitTick(force = false) {
@@ -90,78 +89,99 @@ function startFirstPersonViewer(bot, { port = 3007, viewDistance = 3, prefix = "
       const rawYaw = bot.entity.yaw;
       const rawPitch = bot.entity.pitch;
 
-      smoothYaw = force ? rawYaw : lerpAngle(smoothYaw, rawYaw, 0.22);
+      const dYaw = angleDiff(smoothYaw, rawYaw);
+      if (force) {
+        smoothYaw = rawYaw;
+      } else if (Math.abs(dYaw) > 0.025) {
+        smoothYaw += dYaw * 0.18;
+      }
 
       if (camMode === "tp") {
-        const targetCam = computeBehindCamera(bot, p, smoothYaw);
+        const targetDist = computeSafeDist(bot, p, smoothYaw, 4.0, 1.35);
+        smoothDist = force ? targetDist : lerp(smoothDist, targetDist, 0.16);
+
+        const targetCam = {
+          x: p.x + Math.sin(smoothYaw) * smoothDist,
+          y: p.y + (1.35 * smoothDist) / 4.0,
+          z: p.z + Math.cos(smoothYaw) * smoothDist,
+        };
+
         if (force) {
           smoothCam = targetCam;
         } else {
           smoothCam = {
-            x: lerp(smoothCam.x, targetCam.x, 0.35),
-            y: lerp(smoothCam.y, targetCam.y, 0.35),
-            z: lerp(smoothCam.z, targetCam.z, 0.35),
+            x: lerp(smoothCam.x, targetCam.x, 0.28),
+            y: lerp(smoothCam.y, targetCam.y, 0.28),
+            z: lerp(smoothCam.z, targetCam.z, 0.28),
           };
         }
 
-        const changed =
+        // Emit self character mesh WITHOUT username (avoids prismarine-viewer's 5:1 stretched nametag bug)
+        const selfChanged =
           force ||
-          Math.abs(smoothCam.x - lastEmitX) > 0.005 ||
-          Math.abs(smoothCam.y - lastEmitY) > 0.005 ||
-          Math.abs(smoothCam.z - lastEmitZ) > 0.005 ||
-          Math.abs(smoothYaw - lastEmitYaw) > 0.004;
+          Math.abs(p.x - lastSelfX) > 0.015 ||
+          Math.abs(p.y - lastSelfY) > 0.015 ||
+          Math.abs(p.z - lastSelfZ) > 0.015 ||
+          Math.abs(angleDiff(lastSelfYaw, rawYaw)) > 0.02;
 
-        if (!changed) return;
-        lastEmitX = smoothCam.x; lastEmitY = smoothCam.y; lastEmitZ = smoothCam.z; lastEmitYaw = smoothYaw;
-
-        if (!selfSpawned) {
-          selfSpawned = true;
-          socket.emit("entity", {
-            id: SELF_ENTITY_ID,
-            name: "player",
-            username: bot.username,
-            pos: p,
-            yaw: rawYaw,
-            pitch: rawPitch,
-            width: 0.6,
-            height: 1.8,
-          });
-        } else {
-          socket.emit("entity", {
-            id: SELF_ENTITY_ID,
-            pos: p,
-            yaw: rawYaw,
-            pitch: rawPitch,
-          });
+        if (selfChanged) {
+          lastSelfX = p.x; lastSelfY = p.y; lastSelfZ = p.z; lastSelfYaw = rawYaw;
+          if (!selfSpawned) {
+            selfSpawned = true;
+            socket.emit("entity", {
+              id: SELF_ENTITY_ID,
+              name: "player",
+              pos: p,
+              yaw: rawYaw,
+              pitch: rawPitch,
+              width: 0.6,
+              height: 1.8,
+            });
+          } else {
+            socket.emit("entity", {
+              id: SELF_ENTITY_ID,
+              pos: p,
+              yaw: rawYaw,
+              pitch: rawPitch,
+            });
+          }
         }
 
-        socket.emit("position", {
-          pos: smoothCam,
-          yaw: smoothYaw,
-          pitch: -0.25,
-        });
-      } else if (camMode === "fp") {
-        const changed =
+        const camChanged =
           force ||
-          Math.abs(p.x - lastEmitX) > 0.005 ||
-          Math.abs(p.y - lastEmitY) > 0.005 ||
-          Math.abs(p.z - lastEmitZ) > 0.005 ||
-          Math.abs(smoothYaw - lastEmitYaw) > 0.004 ||
-          Math.abs(rawPitch - lastEmitPitch) > 0.004;
-        if (!changed) return;
-        lastEmitX = p.x; lastEmitY = p.y; lastEmitZ = p.z; lastEmitYaw = smoothYaw; lastEmitPitch = rawPitch;
+          Math.abs(smoothCam.x - lastEmitX) > 0.015 ||
+          Math.abs(smoothCam.y - lastEmitY) > 0.015 ||
+          Math.abs(smoothCam.z - lastEmitZ) > 0.015 ||
+          Math.abs(angleDiff(lastEmitYaw, smoothYaw)) > 0.01;
 
-        socket.emit("position", { pos: p, yaw: smoothYaw, pitch: rawPitch });
-      } else {
+        if (camChanged) {
+          lastEmitX = smoothCam.x; lastEmitY = smoothCam.y; lastEmitZ = smoothCam.z; lastEmitYaw = smoothYaw;
+          socket.emit("position", {
+            pos: smoothCam,
+            yaw: smoothYaw,
+            pitch: -0.24,
+          });
+        }
+      } else if (camMode === "fp") {
         const changed =
           force ||
           Math.abs(p.x - lastEmitX) > 0.01 ||
           Math.abs(p.y - lastEmitY) > 0.01 ||
           Math.abs(p.z - lastEmitZ) > 0.01 ||
-          Math.abs(rawYaw - lastEmitYaw) > 0.01;
+          Math.abs(angleDiff(lastEmitYaw, smoothYaw)) > 0.01 ||
+          Math.abs(rawPitch - lastEmitPitch) > 0.01;
+        if (!changed) return;
+        lastEmitX = p.x; lastEmitY = p.y; lastEmitZ = p.z; lastEmitYaw = smoothYaw; lastEmitPitch = rawPitch;
+        socket.emit("position", { pos: p, yaw: smoothYaw, pitch: rawPitch });
+      } else {
+        const changed =
+          force ||
+          Math.abs(p.x - lastEmitX) > 0.015 ||
+          Math.abs(p.y - lastEmitY) > 0.015 ||
+          Math.abs(p.z - lastEmitZ) > 0.015 ||
+          Math.abs(angleDiff(lastEmitYaw, rawYaw)) > 0.015;
         if (!changed) return;
         lastEmitX = p.x; lastEmitY = p.y; lastEmitZ = p.z; lastEmitYaw = rawYaw;
-
         socket.emit("position", { pos: p, yaw: rawYaw, addMesh: true });
       }
 
@@ -183,7 +203,6 @@ function startFirstPersonViewer(bot, { port = 3007, viewDistance = 3, prefix = "
         pos: e.position,
         width: e.width,
         height: e.height,
-        username: e.username,
       });
     }
 
