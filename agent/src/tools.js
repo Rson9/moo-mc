@@ -308,13 +308,19 @@ async function executeTool(name, rawArgs, ctx) {
   if (name === "interact_chest") {
     const x = Math.round(Number(args.x)), y = Math.round(Number(args.y)), z = Math.round(Number(args.z));
     const act = args.action || "inspect";
-    await gotoPos(bot, x, y + 1, z, 3, 14000);
+    await gotoPos(bot, x, y + 1, z, 2.5, 10000);
     const block = bot.blockAt(new Vec3(x, y, z));
     if (!block || (!block.name.includes("chest") && !block.name.includes("barrel"))) {
-      return JSON.stringify({ ok: false, reason: "not_found", hint: "这里没有箱子或木桶，先 observe 看看 nearby_blocks。" });
+      return JSON.stringify({ ok: false, reason: "not_found", hint: "这里没有箱子或木桶，去别处逛逛吧。" });
+    }
+    if (bot.entity.position.distanceTo(block.position) > 4.5) {
+      return JSON.stringify({ ok: false, reason: "too_far", hint: "走不到这个箱子旁边，别再试它了，换个方向探索吧。" });
     }
     try {
-      const chest = await bot.openContainer(block);
+      const chest = await Promise.race([
+        bot.openContainer(block),
+        new Promise((_, rej) => setTimeout(() => rej(new Error("open_timeout")), 4000)),
+      ]);
       const summary = {};
       for (const item of chest.containerItems()) {
         summary[item.name] = (summary[item.name] || 0) + item.count;
@@ -345,7 +351,11 @@ async function executeTool(name, rawArgs, ctx) {
       chest.close();
       return JSON.stringify({ ok: false, reason: "unknown_action" });
     } catch (e) {
-      return JSON.stringify({ ok: false, reason: e.message, hint: "离箱子太远或被挡住了，可以靠近一点再试。" });
+      return JSON.stringify({
+        ok: false,
+        reason: e.message,
+        hint: "这个箱子上方可能被方块压住或被隔断打不开，别再重复试这个箱子，去别的地方探索吧。",
+      });
     }
   }
 

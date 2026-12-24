@@ -416,7 +416,9 @@ const server = http.createServer((req, res) => {
           const fn = QUICK_PROMPTS[data.action];
           const promptText = fn ? fn(data.target) : `执行：${data.action} ${data.target || ""}`;
           pushLog("CTRL", `快捷指令 -> ${promptText}`);
-          if (triggerNowFn) triggerNowFn(promptText);
+          pendingInputs.push(`minorcell(快捷指令): ${promptText}`);
+          if (botRef?.pathfinder) botRef.pathfinder.setGoal(null);
+          if (triggerNowFn) triggerNowFn(null);
           return res.end(JSON.stringify({ ok: true }));
         }
         if (req.url === "/api/command") {
@@ -424,6 +426,7 @@ const server = http.createServer((req, res) => {
           if (text) {
             pushLog("CMD", `面板指令: ${text}`);
             pendingInputs.push(`minorcell(面板指令): ${text}`);
+            if (botRef?.pathfinder) botRef.pathfinder.setGoal(null);
             if (triggerNowFn) triggerNowFn(null);
           }
           return res.end(JSON.stringify({ ok: true }));
