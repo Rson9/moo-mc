@@ -114,7 +114,7 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 
 func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any {
 	if tb.isAdventure() {
-		return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式保护区，无法破坏方块；如需采集请离开保护区。"}
+		return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式，无法破坏方块。"}
 	}
 
 	if hasXYZ(args) {
@@ -124,7 +124,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 			tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 3.0, 9*time.Second)
 		}
 		if tb.isAdventure() {
-			return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式保护区，无法破坏方块。"}
+			return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式，无法破坏方块。"}
 		}
 		dugName, reason := tb.digBlockAt(ctx, bx, by, bz)
 		if reason != "" {

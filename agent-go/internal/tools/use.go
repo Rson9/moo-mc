@@ -366,7 +366,7 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 		isBlockSwitch := world.IsDoor(fresh) || world.IsFenceGate(fresh) || strings.HasSuffix(fresh, "_trapdoor") ||
 			strings.HasSuffix(fresh, "_button") || fresh == "lever" || fresh == "bell" || fresh == "cauldron" || fresh == "note_block"
 		if tb.isAdventure() && !isBlockSwitch && (held == "bucket" || held == "water_bucket" || held == "lava_bucket") {
-			return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "冒险模式保护区内不能用桶打水或倒水。"}
+			return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式，不能用桶打水或倒水。"}
 		}
 		tb.Ctrl.LookAt(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5)
 		time.Sleep(60 * time.Millisecond)

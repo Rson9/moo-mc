@@ -43,7 +43,7 @@ func (tb *Toolbox) findPlaceSupport(tx, ty, tz int, onlyBelow bool) (placeSuppor
 
 func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]any {
 	if tb.isAdventure() {
-		return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式保护区，无法放置方块；如需建造请离开保护区。"}
+		return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式，无法放置方块。"}
 	}
 	itemKw := strings.ToLower(strArg(args, "item"))
 	if itemKw == "" {
@@ -101,7 +101,7 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 		tb.Ctrl.Goto(ctx, float64(tx)+0.5, float64(ty), float64(tz)+0.5, 2.5, 8*time.Second)
 	}
 	if tb.isAdventure() {
-		return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式保护区，无法放置方块。"}
+		return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式，无法放置方块。"}
 	}
 
 	px, py, pz = tb.World.Pos()
