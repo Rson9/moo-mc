@@ -1,9 +1,118 @@
+const fs = require("fs");
+const path = require("path");
 const http = require("http");
 const express = require("express");
 const socketio = require("socket.io");
 const { Vec3 } = require("vec3");
 const { WorldView } = require("prismarine-viewer/viewer/lib/worldView");
 const { setupRoutes } = require("prismarine-viewer/lib/common");
+
+const PV_PUBLIC = path.join(path.dirname(require.resolve("prismarine-viewer/package.json")), "public");
+const patchedStatesCache = new Map();
+
+function pickDonorFaces(bs, donorName) {
+  const entry = bs[donorName];
+  if (!entry) return null;
+  const variants = entry.variants ? Object.values(entry.variants) : [];
+  for (const v of variants) {
+    const model = Array.isArray(v) ? v[0]?.model : v?.model;
+    const el = model?.elements?.[0];
+    if (el?.faces) {
+      const clean = {};
+      for (const [dir, face] of Object.entries(el.faces)) {
+        if (face?.texture) clean[dir] = { texture: face.texture };
+      }
+      if (Object.keys(clean).length) return clean;
+    }
+  }
+  return null;
+}
+
+function makeBox(from, to, faces) {
+  return { from, to, faces };
+}
+
+function buildPatchedBlockStates(ver) {
+  if (patchedStatesCache.has(ver)) return patchedStatesCache.get(ver);
+  const filePath = path.join(PV_PUBLIC, "blocksStates", `${ver}.json`);
+  if (!fs.existsSync(filePath)) return null;
+  const bs = JSON.parse(fs.readFileSync(filePath, "utf8"));
+  const oakFaces = pickDonorFaces(bs, "oak_planks");
+  const barrelFaces = pickDonorFaces(bs, "barrel") || oakFaces;
+  const obsidianFaces = pickDonorFaces(bs, "obsidian") || oakFaces;
+  const terraFaces = pickDonorFaces(bs, "terracotta") || oakFaces;
+  const boneFaces = pickDonorFaces(bs, "bone_block") || oakFaces;
+  const prismarineFaces = pickDonorFaces(bs, "prismarine") || oakFaces;
+
+  const setElements = (name, elements) => {
+    const entry = bs[name];
+    if (!entry?.variants) return;
+    for (const v of Object.values(entry.variants)) {
+      const list = Array.isArray(v) ? v : [v];
+      for (const item of list) {
+        if (item?.model && (!item.model.elements || item.model.elements.length === 0)) {
+          item.model.elements = elements;
+        }
+      }
+    }
+  };
+
+  for (const name of Object.keys(bs)) {
+    if (name === "water" || name === "lava") continue;
+    const entry = bs[name];
+    if (!entry?.variants) continue;
+    const first = Object.values(entry.variants)[0];
+    const firstModel = Array.isArray(first) ? first[0]?.model : first?.model;
+    if (!firstModel || (firstModel.elements && firstModel.elements.length > 0)) continue;
+
+    if (name === "chest" || name === "trapped_chest") {
+      if (barrelFaces) setElements(name, [makeBox([1, 0, 1], [15, 14, 15], barrelFaces)]);
+    } else if (name === "ender_chest") {
+      if (obsidianFaces) setElements(name, [makeBox([1, 0, 1], [15, 14, 15], obsidianFaces)]);
+    } else if (name.endsWith("_bed")) {
+      const color = name.slice(0, -4);
+      const wool = pickDonorFaces(bs, `${color}_wool`) || oakFaces;
+      if (wool && oakFaces) {
+        setElements(name, [
+          makeBox([0, 3, 0], [16, 9, 16], wool),
+          makeBox([0, 0, 0], [3, 3, 3], oakFaces),
+          makeBox([13, 0, 0], [16, 3, 3], oakFaces),
+          makeBox([0, 0, 13], [3, 3, 16], oakFaces),
+          makeBox([13, 0, 13], [16, 3, 16], oakFaces),
+        ]);
+      }
+    } else if (name.endsWith("_sign")) {
+      const wood = name.replace(/_(wall_|hanging_|wall_hanging_)?sign$/, "");
+      const woodFaces = pickDonorFaces(bs, `${wood}_planks`) || oakFaces;
+      if (woodFaces) {
+        setElements(
+          name,
+          name.includes("wall") || name.includes("hanging")
+            ? [makeBox([1, 5, 7], [15, 13, 9], woodFaces)]
+            : [makeBox([7, 0, 7], [9, 8, 9], woodFaces), makeBox([1, 8, 7], [15, 16, 9], woodFaces)]
+        );
+      }
+    } else if (name.endsWith("_banner")) {
+      const color = name.replace(/_(wall_)?banner$/, "");
+      const wool = pickDonorFaces(bs, `${color}_wool`) || oakFaces;
+      if (wool) setElements(name, [makeBox([1, 2, 7], [15, 16, 9], wool)]);
+    } else if (name.endsWith("shulker_box")) {
+      const color = name.replace(/_?shulker_box$/, "");
+      const shell = (color && pickDonorFaces(bs, `${color}_wool`)) || pickDonorFaces(bs, "purple_wool") || oakFaces;
+      if (shell) setElements(name, [makeBox([0, 0, 0], [16, 16, 16], shell)]);
+    } else if (name === "decorated_pot" && terraFaces) {
+      setElements(name, [makeBox([1, 0, 1], [15, 16, 15], terraFaces)]);
+    } else if (name === "conduit" && prismarineFaces) {
+      setElements(name, [makeBox([5, 5, 5], [11, 11, 11], prismarineFaces)]);
+    } else if ((name.endsWith("_head") || name.endsWith("_skull")) && boneFaces) {
+      setElements(name, [makeBox([4, 0, 4], [12, 8, 12], boneFaces)]);
+    }
+  }
+
+  const serialized = JSON.stringify(bs);
+  patchedStatesCache.set(ver, serialized);
+  return serialized;
+}
 
 const ENTITY_RANGE = 28;
 const BLOCK_RANGE = 24;
@@ -41,12 +150,20 @@ function computeSafeDist(bot, pos, yaw, maxDist = 4.0, heightOffset = 1.35) {
   return safeDist;
 }
 
-function startFirstPersonViewer(bot, { port = 3007, viewDistance = 3, prefix = "/viewer" } = {}) {
+function startFirstPersonViewer(bot, { port = 3007, viewDistance = 4, prefix = "/viewer" } = {}) {
   const app = express();
   const server = http.createServer(app);
   const io = socketio(server, {
     path: prefix + "/socket.io",
     perMessageDeflate: { threshold: 512 },
+  });
+  app.get(`${prefix}/blocksStates/:ver.json`, (req, res, next) => {
+    const ver = String(req.params.ver || "").replace(/[^0-9a-zA-Z._-]/g, "");
+    const patched = buildPatchedBlockStates(ver);
+    if (!patched) return next();
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Cache-Control", "public, max-age=3600");
+    return res.send(patched);
   });
   setupRoutes(app, prefix);
 
@@ -74,7 +191,7 @@ function startFirstPersonViewer(bot, { port = 3007, viewDistance = 3, prefix = "
 
     const worldView = new WorldView(bot.world, vd, bot.entity.position, socket);
     const origLoadChunks = worldView._loadChunks.bind(worldView);
-    worldView._loadChunks = (positions) => origLoadChunks(positions, 2, 35);
+    worldView._loadChunks = (positions) => origLoadChunks(positions, 3, 25);
     worldView.init(bot.entity.position);
 
     let selfSpawned = false;
@@ -240,15 +357,24 @@ function startFirstPersonViewer(bot, { port = 3007, viewDistance = 3, prefix = "
       socket.emit("entity", { id: e.id, delete: true });
     }
 
-    let lastBlockEmit = 0;
+    const pendingBlocks = new Map();
+    let blockFlushTimer = null;
+    function flushPendingBlocks() {
+      blockFlushTimer = null;
+      for (const payload of pendingBlocks.values()) {
+        socket.emit("blockUpdate", payload);
+      }
+      pendingBlocks.clear();
+    }
     function onBlockUpdate(oldBlock, newBlock) {
       if (!oldBlock || !newBlock || !bot.entity) return;
       if (oldBlock.position.distanceTo(bot.entity.position) > BLOCK_RANGE) return;
-      const now = Date.now();
-      if (now - lastBlockEmit < 80) return;
-      lastBlockEmit = now;
       const stateId = newBlock.stateId ? newBlock.stateId : ((newBlock.type << 4) | newBlock.metadata);
-      socket.emit("blockUpdate", { pos: oldBlock.position, stateId });
+      const p = oldBlock.position;
+      pendingBlocks.set(`${p.x},${p.y},${p.z}`, { pos: p, stateId });
+      if (!blockFlushTimer) {
+        blockFlushTimer = setTimeout(flushPendingBlocks, 60);
+      }
     }
 
     function onChunkLoad(pos) {
@@ -267,6 +393,7 @@ function startFirstPersonViewer(bot, { port = 3007, viewDistance = 3, prefix = "
 
     socket.on("disconnect", () => {
       clearInterval(ticker);
+      if (blockFlushTimer) clearTimeout(blockFlushTimer);
       bot.removeListener("entitySpawn", syncEntitySpawn);
       bot.removeListener("entityMoved", onEntityMoved);
       bot.removeListener("entityGone", onEntityGone);

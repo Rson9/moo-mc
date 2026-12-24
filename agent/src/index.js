@@ -13,7 +13,7 @@ const { pollServerTelemetry } = require("./rcon");
 const CFG = {
   host: process.env.MC_HOST || "viaproxy",
   port: Number(process.env.MC_PORT || 25568),
-  version: process.env.MC_VERSION || "1.20.1",
+  version: process.env.MC_VERSION || "1.21.4",
   username: process.env.MC_USERNAME || "Moo_Agent",
   authPass: process.env.BOT_AUTH_PASS || "MooAgent2026",
   baseUrl: (process.env.OPENAI_BASE_URL || "https://opencode.ai/zen/go/v1").replace(/\/$/, ""),
@@ -374,7 +374,7 @@ function startBot() {
     try {
       viewerHandle = startFirstPersonViewer(bot, {
         port: CFG.viewerPort,
-        viewDistance: Number(process.env.VIEWER_DISTANCE || 3),
+        viewDistance: Number(process.env.VIEWER_DISTANCE || 4),
         prefix: "/viewer",
       });
       viewerReady = true;

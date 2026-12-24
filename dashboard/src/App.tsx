@@ -52,7 +52,7 @@ export default function App() {
         {agent?.online && agent?.viewerReady ? (
           <>
             <iframe
-              src="/viewer/?mode=fp&vd=3"
+              src="/viewer/?mode=fp&vd=4"
               title="Moo_Agent First-Person Live View"
               className="w-full h-full border-0 block"
             />
