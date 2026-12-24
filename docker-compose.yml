@@ -44,7 +44,7 @@ services:
       - mc
     command:
       - java
-      - -Xmx384m
+      - -Xmx512m
       - -jar
       - /app/ViaProxy.jar
       - cli
@@ -56,7 +56,7 @@ services:
       - "${MC_VERSION:-26.4.1}"
       - --auth-method
       - NONE
-    mem_limit: 512m
+    mem_limit: 768m
 
   moo-agent:
     build: ./agent

@@ -26,6 +26,8 @@ export function FirstPersonView({
   currentAction,
 }: Props) {
   const [reloadKey, setReloadKey] = useState(0);
+  const [viewDist, setViewDist] = useState<number>(3);
+  const viewerUrl = `/viewer/?vd=${viewDist}`;
 
   return (
     <div className="mc-panel overflow-hidden">
@@ -47,6 +49,19 @@ export function FirstPersonView({
         </div>
 
         <div className="flex items-center gap-1.5">
+          <select
+            className="mc-input text-[11px] px-1.5 py-1"
+            value={viewDist}
+            onChange={(e) => {
+              setViewDist(Number(e.target.value));
+              setReloadKey((k) => k + 1);
+            }}
+            title="3D 渲染视距（区块）"
+          >
+            <option value={2}>极速 2区块</option>
+            <option value={3}>标准 3区块</option>
+            <option value={4}>远景 4区块</option>
+          </select>
           <button
             onClick={() => setReloadKey((k) => k + 1)}
             className="mc-btn inline-flex items-center gap-1 text-xs px-2 py-1"
@@ -56,7 +71,7 @@ export function FirstPersonView({
             刷新
           </button>
           <a
-            href="/viewer/"
+            href={viewerUrl}
             target="_blank"
             rel="noreferrer"
             className="mc-btn inline-flex items-center gap-1 text-xs px-2 py-1"
@@ -73,8 +88,8 @@ export function FirstPersonView({
         {online && viewerReady ? (
           <>
             <iframe
-              key={reloadKey}
-              src="/viewer/"
+              key={`${viewDist}-${reloadKey}`}
+              src={viewerUrl}
               title="Moo_Agent First-Person 3D View"
               className="w-full h-full border-0 block"
               allow="fullscreen"

@@ -322,7 +322,7 @@ function startBot() {
     try {
       viewerHandle = startFirstPersonViewer(bot, {
         port: CFG.viewerPort,
-        viewDistance: 4,
+        viewDistance: Number(process.env.VIEWER_DISTANCE || 3),
         prefix: "/viewer",
       });
       viewerReady = true;
