@@ -377,24 +377,47 @@ async function executeTool(name, rawArgs, ctx) {
     const item = bot.inventory.items().find((i) => i.name === itemName || i.name.includes(itemName));
     if (!item) return JSON.stringify({ ok: false, reason: "no_item", hint: `背包里没有 ${itemName}，先 observe 看背包或用 use(craft) 合成。` });
 
+    const isSeed = item.name.includes("seed") || item.name === "carrot" || item.name === "potato";
     let targetPos;
-    if (Number.isFinite(Number(args.x)) && Number.isFinite(Number(args.y)) && Number.isFinite(Number(args.z))) {
+    if (isSeed) {
+      // Auto-snap to nearest empty farmland (farmland with air above) within 6 blocks if requested spot isn't empty farmland
+      const reqPos =
+        Number.isFinite(Number(args.x)) && Number.isFinite(Number(args.y)) && Number.isFinite(Number(args.z))
+          ? new Vec3(Math.round(args.x), Math.round(args.y), Math.round(args.z))
+          : null;
+      const reqOk =
+        reqPos &&
+        bot.blockAt(reqPos)?.name === "air" &&
+        bot.blockAt(reqPos.offset(0, -1, 0))?.name === "farmland";
+      if (reqOk) {
+        targetPos = reqPos;
+      } else {
+        const mcData = require("minecraft-data")(bot.version);
+        const soils = bot.findBlocks({ matching: mcData.blocksByName.farmland?.id, maxDistance: 6, count: 24 });
+        const emptySoil = soils.find((s) => bot.blockAt(s.offset(0, 1, 0))?.name === "air");
+        if (!emptySoil) {
+          return JSON.stringify({ ok: false, reason: "no_empty_farmland", hint: "附近 6 格内没有空耕地了，不用再补种，去干别的事吧。" });
+        }
+        targetPos = emptySoil.offset(0, 1, 0);
+      }
+      if (bot.entity.position.distanceTo(targetPos) > 4) {
+        await gotoGoal(bot, new goals.GoalNear(targetPos.x, targetPos.y, targetPos.z, 2.5), 7000);
+      }
+    } else if (Number.isFinite(Number(args.x)) && Number.isFinite(Number(args.y)) && Number.isFinite(Number(args.z))) {
       targetPos = new Vec3(Math.round(args.x), Math.round(args.y), Math.round(args.z));
       if (bot.entity.position.distanceTo(targetPos) > 4) {
         await gotoGoal(bot, new goals.GoalNear(targetPos.x, targetPos.y, targetPos.z, 2.5), 8000);
       }
     } else {
-      // Place at feet for torch/seeds, or 1 block ahead for solid blocks
       const p = bot.entity.position;
-      if (item.name === "torch" || item.name.includes("seed") || item.name === "carrot" || item.name === "potato") {
-        targetPos = new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z));
-      } else {
-        targetPos = new Vec3(
-          Math.floor(p.x - Math.sin(bot.entity.yaw) * 1.5),
-          Math.floor(p.y),
-          Math.floor(p.z - Math.cos(bot.entity.yaw) * 1.5)
-        );
-      }
+      targetPos =
+        item.name === "torch"
+          ? new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+          : new Vec3(
+              Math.floor(p.x - Math.sin(bot.entity.yaw) * 1.5),
+              Math.floor(p.y),
+              Math.floor(p.z - Math.cos(bot.entity.yaw) * 1.5)
+            );
     }
 
     const below = bot.blockAt(targetPos.offset(0, -1, 0));
