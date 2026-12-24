@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -463,8 +464,43 @@ func (tb *Toolbox) Observe(radius int) map[string]any {
 	return out
 }
 
+func blockStateProps(flags uint16) map[string]any {
+	props := map[string]any{}
+	if flags&proto.BlockFlagOpen != 0 {
+		props["open"] = true
+	}
+	if flags&proto.BlockFlagHalfTop != 0 {
+		props["half"] = "top"
+	}
+	if flags&proto.BlockFlagSlabTop != 0 {
+		props["type"] = "top"
+	} else if flags&proto.BlockFlagSlabDouble != 0 {
+		props["type"] = "double"
+	}
+	if flags&proto.BlockFlagWaterlogged != 0 {
+		props["waterlogged"] = true
+	}
+	if flags&proto.BlockFlagOccupied != 0 {
+		props["occupied"] = true
+	}
+	if layers := (flags & proto.BlockFlagSnowMask) >> proto.BlockFlagSnowShift; layers > 0 {
+		props["layers"] = int(layers)
+	}
+	switch (flags & proto.BlockFlagFacingMask) >> proto.BlockFlagFacingShift {
+	case proto.FacingNorth:
+		props["facing"] = "north"
+	case proto.FacingSouth:
+		props["facing"] = "south"
+	case proto.FacingWest:
+		props["facing"] = "west"
+	case proto.FacingEast:
+		props["facing"] = "east"
+	}
+	return props
+}
+
 // ObserveBlock inspects a specific (x, y, z) block directly from loaded chunk memory
-// along with its vertical column (y-3..y+2) and 4 horizontal neighbors.
+// along with its block state properties, vertical column (y-3..y+2), and 4 horizontal neighbors.
 func (tb *Toolbox) ObserveBlock(x, y, z int) map[string]any {
 	if !tb.World.HasChunkAt(x, z) {
 		return map[string]any{
@@ -475,7 +511,9 @@ func (tb *Toolbox) ObserveBlock(x, y, z int) map[string]any {
 			"hint":        "该坐标所在区块尚未加载，先靠近或传送到附近再观察。",
 		}
 	}
-	name := tb.World.GetBlockName(x, y, z)
+	st := tb.World.GetBlockState(x, y, z)
+	name := proto.BlockNameByState(st)
+	props := blockStateProps(proto.BlockFlagsByState(st))
 	col := make([]map[string]any, 0, 6)
 	for dy := 2; dy >= -3; dy-- {
 		col = append(col, map[string]any{
@@ -489,7 +527,7 @@ func (tb *Toolbox) ObserveBlock(x, y, z int) map[string]any {
 		"west":  tb.World.GetBlockName(x-1, y, z),
 		"east":  tb.World.GetBlockName(x+1, y, z),
 	}
-	return map[string]any{
+	out := map[string]any{
 		"ok":          true,
 		"pos":         [3]int{x, y, z},
 		"chunkLoaded": true,
@@ -499,4 +537,202 @@ func (tb *Toolbox) ObserveBlock(x, y, z int) map[string]any {
 		"column":      col,
 		"neighbors":   neighbors,
 	}
+	if len(props) > 0 {
+		out["properties"] = props
+	}
+	return out
+}
+
+// ObserveSearch searches loaded chunks around (cx, cy, cz) for blocks matching keyword (read-only, 0ms).
+func (tb *Toolbox) ObserveSearch(cx, cy, cz, radius int, blockKW string) map[string]any {
+	if radius <= 0 {
+		radius = 16
+	}
+	if radius > 24 {
+		radius = 24
+	}
+	kw := strings.ToLower(strings.TrimSpace(blockKW))
+	exactAir := kw == "air" || kw == "minecraft:air"
+	kw = strings.TrimPrefix(kw, "minecraft:")
+
+	type hit struct {
+		pos  [3]int
+		name string
+		dist float64
+	}
+	counts := map[string]int{}
+	var hits []hit
+	total := 0
+	yMin := max(world.OverworldMinY, cy-8)
+	yMax := min(319, cy+12)
+
+	for x := cx - radius; x <= cx+radius; x++ {
+		for z := cz - radius; z <= cz+radius; z++ {
+			if !tb.World.HasChunkAt(x, z) {
+				continue
+			}
+			for y := yMin; y <= yMax; y++ {
+				name := tb.World.GetBlockName(x, y, z)
+				matched := false
+				if exactAir {
+					matched = name == "air" || name == "cave_air"
+				} else {
+					matched = strings.Contains(name, kw)
+				}
+				if !matched {
+					continue
+				}
+				total++
+				counts[name]++
+				if len(hits) < 256 {
+					d := math.Sqrt(float64((x-cx)*(x-cx) + (y-cy)*(y-cy) + (z-cz)*(z-cz)))
+					hits = append(hits, hit{pos: [3]int{x, y, z}, name: name, dist: d})
+				}
+			}
+		}
+	}
+	sort.Slice(hits, func(i, j int) bool { return hits[i].dist < hits[j].dist })
+	limit := min(40, len(hits))
+	matches := make([]map[string]any, 0, limit)
+	for i := 0; i < limit; i++ {
+		matches = append(matches, map[string]any{
+			"pos":   hits[i].pos,
+			"block": hits[i].name,
+			"dist":  int(math.Round(hits[i].dist)),
+		})
+	}
+	return map[string]any{
+		"ok":      true,
+		"mode":    "search",
+		"query":   blockKW,
+		"center":  [3]int{cx, cy, cz},
+		"radius":  radius,
+		"total":   total,
+		"counts":  counts,
+		"matches": matches,
+	}
+}
+
+// ObserveRegion inspects a 3D bounding box [x1..x2, y1..y2, z1..z2] directly from loaded chunk memory.
+// Returns block counts histogram, optional filtered coordinates, and a 2D ASCII slice if flat (1 block thick, <=20x20).
+func (tb *Toolbox) ObserveRegion(x1, y1, z1, x2, y2, z2 int, blockKW string) map[string]any {
+	if x1 > x2 {
+		x1, x2 = x2, x1
+	}
+	if y1 > y2 {
+		y1, y2 = y2, y1
+	}
+	if z1 > z2 {
+		z1, z2 = z2, z1
+	}
+	dx, dy, dz := x2-x1+1, y2-y1+1, z2-z1+1
+	vol := dx * dy * dz
+	if vol > 32768 {
+		return map[string]any{
+			"ok":     false,
+			"reason": "region_too_large",
+			"volume": vol,
+			"hint":   "单次区域扫描上限 32768 格（如 32x32x32），请缩小范围后分片查看。",
+		}
+	}
+
+	kw := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(blockKW)), "minecraft:")
+	exactAir := kw == "air"
+
+	counts := map[string]int{}
+	var matches [][3]int
+	matchTotal := 0
+	unloaded := 0
+
+	for x := x1; x <= x2; x++ {
+		for z := z1; z <= z2; z++ {
+			if !tb.World.HasChunkAt(x, z) {
+				unloaded += dy
+				continue
+			}
+			for y := y1; y <= y2; y++ {
+				name := tb.World.GetBlockName(x, y, z)
+				counts[name]++
+				if kw != "" {
+					ok := (exactAir && (name == "air" || name == "cave_air")) || (!exactAir && strings.Contains(name, kw))
+					if ok {
+						matchTotal++
+						if len(matches) < 60 {
+							matches = append(matches, [3]int{x, y, z})
+						}
+					}
+				}
+			}
+		}
+	}
+
+	out := map[string]any{
+		"ok":     true,
+		"mode":   "region",
+		"from":   [3]int{x1, y1, z1},
+		"to":     [3]int{x2, y2, z2},
+		"volume": vol,
+		"counts": counts,
+	}
+	if unloaded > 0 {
+		out["unloadedBlocks"] = unloaded
+	}
+	if kw != "" {
+		out["query"] = blockKW
+		out["matchTotal"] = matchTotal
+		out["matches"] = matches
+	}
+
+	// For 1-block-thick slices <= 20x20, emit a compact 2D ASCII floorplan / cross-section!
+	if (dy == 1 && dx <= 20 && dz <= 20) || (dx == 1 && dy <= 20 && dz <= 20) || (dz == 1 && dx <= 20 && dy <= 20) {
+		const symbols = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#@$%&*"
+		symMap := map[string]byte{"air": '.', "cave_air": '.'}
+		legend := map[string]string{".": "air"}
+		nextSym := 0
+		symFor := func(name string) byte {
+			if b, ok := symMap[name]; ok {
+				return b
+			}
+			if nextSym < len(symbols) {
+				b := symbols[nextSym]
+				nextSym++
+				symMap[name] = b
+				legend[string(b)] = name
+				return b
+			}
+			return '?'
+		}
+		var rows []string
+		if dy == 1 {
+			for z := z1; z <= z2; z++ {
+				var sb strings.Builder
+				for x := x1; x <= x2; x++ {
+					sb.WriteByte(symFor(tb.World.GetBlockName(x, y1, z)))
+				}
+				rows = append(rows, fmt.Sprintf("z=%d: %s", z, sb.String()))
+			}
+			out["sliceAxis"] = fmt.Sprintf("horizontal y=%d (cols x=%d..%d)", y1, x1, x2)
+		} else if dz == 1 {
+			for y := y2; y >= y1; y-- {
+				var sb strings.Builder
+				for x := x1; x <= x2; x++ {
+					sb.WriteByte(symFor(tb.World.GetBlockName(x, y, z1)))
+				}
+				rows = append(rows, fmt.Sprintf("y=%d: %s", y, sb.String()))
+			}
+			out["sliceAxis"] = fmt.Sprintf("vertical z=%d (cols x=%d..%d)", z1, x1, x2)
+		} else {
+			for y := y2; y >= y1; y-- {
+				var sb strings.Builder
+				for z := z1; z <= z2; z++ {
+					sb.WriteByte(symFor(tb.World.GetBlockName(x1, y, z)))
+				}
+				rows = append(rows, fmt.Sprintf("y=%d: %s", y, sb.String()))
+			}
+			out["sliceAxis"] = fmt.Sprintf("vertical x=%d (cols z=%d..%d)", x1, z1, z2)
+		}
+		out["slice"] = rows
+		out["legend"] = legend
+	}
+	return out
 }

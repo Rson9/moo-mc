@@ -1,6 +1,11 @@
 package tools
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/minorcell/moo-mc/agent/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/world"
+)
 
 func TestParseContainerSlots(t *testing.T) {
 	raw := `313, 66, -470 has the following block data: [{Slot: 0b, count: 64, id: "minecraft:cobblestone"}, {Slot: 5b, components: {"minecraft:enchantments": {levels: {"minecraft:efficiency": 5}}}, count: 1, id: "minecraft:netherite_pickaxe"}]`
@@ -136,5 +141,42 @@ func TestNumArgParsesStringsAndNumbers(t *testing.T) {
 	}
 	if got := numArg(args, "null", 9); got != 9 {
 		t.Fatalf("null: got %v, want fallback 9", got)
+	}
+}
+
+func TestObserveSearchAndRegionSlice(t *testing.T) {
+	w := world.New()
+	key := world.ChunkKey{X: 0, Z: 0}
+	ch := &world.Chunk{X: 0, Z: 0, MinY: world.OverworldMinY, Sections: make([]*world.Section, world.OverworldSections)}
+	w.Chunks[key] = ch
+
+	var glassState, oakState int32
+	for st, bi := range proto.BlockStateToBlock {
+		switch proto.BlockNames[bi] {
+		case "glass_pane":
+			if glassState == 0 {
+				glassState = int32(st)
+			}
+		case "oak_planks":
+			if oakState == 0 {
+				oakState = int32(st)
+			}
+		}
+	}
+	ch.SetBlockState(2, 66, 2, glassState)
+	ch.SetBlockState(3, 66, 2, glassState)
+	ch.SetBlockState(4, 66, 2, oakState)
+
+	tb := &Toolbox{World: w}
+	sr := tb.ObserveSearch(2, 66, 2, 6, "glass")
+	if sr["total"] != 2 {
+		t.Fatalf("ObserveSearch total = %v, want 2", sr["total"])
+	}
+	rr := tb.ObserveRegion(1, 66, 1, 5, 66, 3, "glass")
+	if rr["matchTotal"] != 2 {
+		t.Fatalf("ObserveRegion matchTotal = %v, want 2", rr["matchTotal"])
+	}
+	if _, hasSlice := rr["slice"]; !hasSlice {
+		t.Fatalf("expected 2D slice for horizontal 1-block-thick region")
 	}
 }

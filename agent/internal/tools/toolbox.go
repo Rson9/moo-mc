@@ -51,15 +51,19 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "observe",
-				Description: "观察当前世界：默认扫描4方向地形、周边生物、可交互方块、护甲、背包与书签；传入 x,y,z 时直接精确查看该坐标及上下邻近方块（只读零破坏）。",
+				Description: "全能只读世界观测（零破坏、0ms 内存读取）：①默认扫描四周地形/生物/背包/书签；②传 x,y,z 精确查看单格方块属性与上下柱体；③传 block(+radius) 搜索附近指定方块坐标（如 glass / oak_planks / air）；④传 x,y,z 与 x2,y2,z2 扫描 3D 区域方块统计（单层切片附带 2D 平面/立面图，可加 block 过滤）。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"description": desc,
-						"radius":      map[string]any{"type": "number", "description": "扫描半径，默认16"},
-						"x":           map[string]any{"type": "number", "description": "可选：精确查询指定方块 X 坐标"},
-						"y":           map[string]any{"type": "number", "description": "可选：精确查询指定方块 Y 坐标"},
-						"z":           map[string]any{"type": "number", "description": "可选：精确查询指定方块 Z 坐标"},
+						"radius":      map[string]any{"type": "number", "description": "扫描或搜索半径，默认16（最大24）"},
+						"block":       map[string]any{"type": "string", "description": "可选：按方块名关键词只读搜索坐标（如 glass / oak_planks / chest / air）"},
+						"x":           map[string]any{"type": "number", "description": "可选：起点或单点 X"},
+						"y":           map[string]any{"type": "number", "description": "可选：起点或单点 Y"},
+						"z":           map[string]any{"type": "number", "description": "可选：起点或单点 Z"},
+						"x2":          map[string]any{"type": "number", "description": "可选：区域扫描终点 X2"},
+						"y2":          map[string]any{"type": "number", "description": "可选：区域扫描终点 Y2"},
+						"z2":          map[string]any{"type": "number", "description": "可选：区域扫描终点 Z2"},
 					},
 					"required": []string{"description"},
 				},
@@ -306,7 +310,30 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 	var res any
 	switch name {
 	case "observe":
-		if hasXYZ(args) {
+		blockKW := strArg(args, "block")
+		_, hx2 := args["x2"]
+		_, hy2 := args["y2"]
+		_, hz2 := args["z2"]
+		if hasXYZ(args) && hx2 && hy2 && hz2 {
+			res = tb.ObserveRegion(
+				int(math.Floor(numArg(args, "x", 0))),
+				int(math.Floor(numArg(args, "y", 0))),
+				int(math.Floor(numArg(args, "z", 0))),
+				int(math.Floor(numArg(args, "x2", 0))),
+				int(math.Floor(numArg(args, "y2", 0))),
+				int(math.Floor(numArg(args, "z2", 0))),
+				blockKW,
+			)
+		} else if blockKW != "" {
+			px, py, pz := tb.World.Pos()
+			cx, cy, cz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
+			if hasXYZ(args) {
+				cx = int(math.Floor(numArg(args, "x", px)))
+				cy = int(math.Floor(numArg(args, "y", py)))
+				cz = int(math.Floor(numArg(args, "z", pz)))
+			}
+			res = tb.ObserveSearch(cx, cy, cz, int(numArg(args, "radius", 16)), blockKW)
+		} else if hasXYZ(args) {
 			res = tb.ObserveBlock(
 				int(math.Floor(numArg(args, "x", 0))),
 				int(math.Floor(numArg(args, "y", 0))),
