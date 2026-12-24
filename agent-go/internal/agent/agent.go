@@ -331,7 +331,8 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 		if err != nil {
 			a.Log("ERR", "Loop 执行异常: "+err.Error())
 			low := strings.ToLower(err.Error())
-			if strings.Contains(low, "http 400") || strings.Contains(low, "context") || strings.Contains(low, "token") {
+			if !strings.Contains(low, "context canceled") &&
+				(strings.Contains(low, "http 400") || strings.Contains(low, "context_length") || strings.Contains(low, "maximum context") || strings.Contains(low, "too many tokens")) {
 				a.brain.ClearHistory()
 				a.Log("WARN", "检测到上下文格式或长度错误，已清空历史重试")
 			}

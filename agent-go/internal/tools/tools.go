@@ -404,7 +404,7 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 		if !found {
 			tx, ty, tz = float64(HomePos[0]), float64(HomePos[1]), float64(HomePos[2])
 		}
-		resp := tb.RCON.ExecOne(fmt.Sprintf("tp %s %.1f %.1f %.1f", tb.Username, tx, ty, tz))
+		resp := tb.RCON.ExecOne(fmt.Sprintf("tp %s %.1f %.1f %.1f", tb.Username, math.Floor(tx)+0.5, ty, math.Floor(tz)+0.5))
 		time.Sleep(400 * time.Millisecond)
 		nx, ny, nz := tb.World.Pos()
 		return map[string]any{

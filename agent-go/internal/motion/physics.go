@@ -202,20 +202,28 @@ func (ctl *Controller) step() {
 		nz = z
 		horizColl = true
 	}
-	// Move Y with AABB collision (integrate BEFORE applying next-tick gravity so jumps reach full 1.25 blocks!)
+	// Move Y with AABB collision (only test the vertical leading slice so side-wall overlap never causes mid-air "landing")
 	ny := y + vy
 	newOnGround := false
-	if ctl.collides(nx, ny, nz) {
-		if vy < 0 {
-			ny = math.Floor(ny) + 1.0
-			if ctl.collides(nx, ny, nz) {
-				ny = y
-			}
+	if vy < 0 {
+		footY := int(math.Floor(ny + 0.001))
+		if ctl.collidesSliceY(nx, footY, nz) {
+			ny = float64(footY) + 1.0
 			newOnGround = true
-		} else {
-			ny = y
+			vy = 0
 		}
-		vy = 0
+	} else if vy > 0 {
+		headY := int(math.Floor(ny + PlayerHeight - 0.001))
+		if ctl.collidesSliceY(nx, headY, nz) {
+			ny = float64(headY) - PlayerHeight
+			vy = 0
+		}
+	} else {
+		// vy == 0: check if there is solid ground right under feet
+		footY := int(math.Floor(ny - 0.05))
+		if ctl.collidesSliceY(nx, footY, nz) {
+			newOnGround = true
+		}
 	}
 
 	// Apply gravity/drag for next tick
@@ -274,6 +282,22 @@ func (ctl *Controller) collides(x, y, z float64) bool {
 				if world.IsSolid(name) && !world.IsDoor(name) && !world.IsFenceGate(name) {
 					return true
 				}
+			}
+		}
+	}
+	return false
+}
+
+func (ctl *Controller) collidesSliceY(x float64, by int, z float64) bool {
+	minX := int(math.Floor(x - PlayerHalfWidth))
+	maxX := int(math.Floor(x + PlayerHalfWidth))
+	minZ := int(math.Floor(z - PlayerHalfWidth))
+	maxZ := int(math.Floor(z + PlayerHalfWidth))
+	for bx := minX; bx <= maxX; bx++ {
+		for bz := minZ; bz <= maxZ; bz++ {
+			name := ctl.world.GetBlockName(bx, by, bz)
+			if world.IsSolid(name) && !world.IsDoor(name) && !world.IsFenceGate(name) {
+				return true
 			}
 		}
 	}
