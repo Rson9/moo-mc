@@ -184,13 +184,13 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "chat",
-				Description: "发送回复消息（同步到游戏公屏和企业微信）。当对方想看你当前所在位置、俯瞰图或 3D 实时视角时，可将 send_map 设为 true 附带实时小地图与 3D 地图链接。",
+				Description: "发送回复消息（同步到游戏公屏和企业微信）。当对方想看你当前所在位置或周围地形图时，可将 send_map 设为 true 附带实时俯视小地图 PNG 图片。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"description": desc,
 						"message":     map[string]any{"type": "string"},
-						"send_map":    map[string]any{"type": "boolean", "description": "是否同时向企业微信附带当前俯视小地图 PNG 图片与 BlueMap 3D 视角链接"},
+						"send_map":    map[string]any{"type": "boolean", "description": "是否同时向企业微信附带当前俯视小地图 PNG 图片"},
 					},
 					"required": []string{"description", "message"},
 				},

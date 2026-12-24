@@ -156,7 +156,7 @@ func New(cfg Config) *MooAgent {
 			PublicMapURL: cfg.PublicMapURL,
 			OnLog:        a.Log,
 			OnMessage: func(sender, text string) {
-				a.enqueuePlayerChat(sender, text)
+				a.enqueuePlayerChat("企微("+sender+")", text)
 			},
 			GetStatus: a.wecomStatusSnapshot,
 		})
@@ -174,7 +174,7 @@ func (a *MooAgent) wecomStatusSnapshot() (string, string, []byte) {
 		return "Moo_Agent 当前离线重连中。", "", nil
 	}
 	w.Mu.RLock()
-	rx, ry, rz := int(math.Round(w.X)), int(math.Round(w.Y)), int(math.Round(w.Z))
+	rx, ry, rz := int(math.Floor(w.X)), int(math.Floor(w.Y)), int(math.Floor(w.Z))
 	hp, food := int(math.Round(float64(w.Health))), w.Food
 	dim := strings.TrimPrefix(w.Dimension, "minecraft:")
 	if dim == "" {
@@ -182,19 +182,9 @@ func (a *MooAgent) wecomStatusSnapshot() (string, string, []byte) {
 	}
 	w.Mu.RUnlock()
 
-	dimMap := "moo"
-	if strings.Contains(dim, "nether") {
-		dimMap = "moo_the_nether"
-	} else if strings.Contains(dim, "end") {
-		dimMap = "moo_the_end"
-	}
-	mapLink := ""
-	if base := strings.TrimRight(a.cfg.PublicMapURL, "/"); base != "" {
-		mapLink = fmt.Sprintf("%s/#%s:%d:%d:%d:45:0:0.5:0:0:perspective", base, dimMap, rx, ry, rz)
-	}
 	summary := fmt.Sprintf("Moo_Agent 状态\n当前动作：%s\n位置：%s (%d, %d, %d)\n生命：%d/20 | 饱食：%d/20", action, dim, rx, ry, rz, hp, food)
 	pngBytes, _ := maprender.RenderMinimapPNG(w)
-	return summary, mapLink, pngBytes
+	return summary, "", pngBytes
 }
 
 func (a *MooAgent) Log(level, msg string) {
