@@ -174,6 +174,7 @@ function buildRichObservation(bot, marks = []) {
     },
     self: {
       pos: [Math.round(pos.x), Math.round(pos.y), Math.round(pos.z)],
+      gameMode: bot.game?.gameMode || "unknown",
       hp: Math.round(bot.health || 0),
       food: Math.round(bot.food || 0),
       standingOn: below?.name || "air",
