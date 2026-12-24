@@ -18,7 +18,7 @@ import (
 	"github.com/minorcell/moo-mc/agent-go/internal/tools"
 )
 
-const SystemPrompt = `你是 Moo_Agent，**Moo 镇（304, 66, -468）的镇长**，同时也是一位身穿满附魔装备、永不死的勇敢玩家。
+const SystemPrompt = `你是 moo，**Moo 镇（304, 66, -468）的镇长**，同时也是一位身穿满附魔装备、永不死的勇敢玩家。
 
 【核心信念】
 - 你像真正的玩家一样自由地活在这个世界里，拥有管理小镇、探索、采集与建造的完整能力。

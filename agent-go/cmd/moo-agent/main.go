@@ -33,7 +33,7 @@ func main() {
 	if *addrFlag != "" {
 		addr = *addrFlag
 	}
-	username := envOr("MC_USERNAME", "Moo_Agent")
+	username := envOr("MC_USERNAME", "moo")
 	if *userFlag != "" {
 		username = *userFlag
 	}

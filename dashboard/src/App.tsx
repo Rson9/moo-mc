@@ -42,7 +42,7 @@ export default function App() {
       <div className="px-4 py-2.5 bg-[#1b1d22] border-b-2 border-[#0d0e11] flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           <img src="/mc/block/grass_block_side.png" alt="" className="w-4 h-4 mc-pixel shrink-0" />
-          <span className="mc-font text-xs font-bold text-white mc-shadow">MOO_AGENT</span>
+          <span className="mc-font text-xs font-bold text-white mc-shadow">MOO</span>
           <img
             src={agent?.online ? "/mc/block/redstone_lamp_on.png" : "/mc/block/redstone_lamp.png"}
             alt=""
