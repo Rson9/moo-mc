@@ -56,9 +56,11 @@ services:
       OPENCODE_SESSION: "${OPENCODE_SESSION:-moo-agent-session-1}"
       THINK_INTERVAL_SEC: "${THINK_INTERVAL_SEC:-0}"
       MAX_CONTEXT_TOKENS: "${MAX_CONTEXT_TOKENS:-250000}"
+      AGENT_DATA_DIR: "/agent-data"
       API_PORT: "18081"
     volumes:
       - "${MC_DATA_DIR:-./data}/server.properties:/mc-data/server.properties:ro"
+      - "./agent-data:/agent-data"
     mem_limit: 192m
 
   moo-dashboard:

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 )
 
@@ -40,7 +41,11 @@ func NewMarkStore(filePath string) *MarkStore {
 
 func (ms *MarkStore) persistLocked() {
 	if raw, err := json.MarshalIndent(ms.items, "", "  "); err == nil {
-		_ = os.WriteFile(ms.filePath, raw, 0644)
+		_ = os.MkdirAll(filepath.Dir(ms.filePath), 0755)
+		tmp := ms.filePath + ".tmp"
+		if os.WriteFile(tmp, raw, 0644) == nil {
+			_ = os.Rename(tmp, ms.filePath)
+		}
 	}
 }
 

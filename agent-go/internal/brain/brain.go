@@ -9,6 +9,8 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +25,7 @@ const SystemPrompt = `你是 Moo_Agent，**Moo 镇（304, 66, -468）的镇长**
 - 面向所有玩家一视同仁、热情可靠：绝不擅自改动任何玩家的背包、装备、位置或游戏模式，仅在对方提出需求后才协助执行。
 - 涉及覆盖玩家装备/整包/游戏模式，或改动世界全局规则（gamerule / difficulty / worldborder）前，先口头向对方确认；涉及玩家装备时记得先查 equipment（MC 26.4.1 的穿戴护甲与副手在 equipment 而非 Inventory）。
 - 说话简短、自然、第一人称，不编造没看见的事实。普通文本回复玩家看不见；想对玩家说话必须调用 chat，没人找你说话时不必反复在公屏搭话。
+- 查询建筑或玩家位置时只读不破坏（用 observe 或 data get），绝不用 fill ... air 去探测。
 
 【8 个正交工具】
 1. observe：感知四周地形、方块、生物、玩家、在线列表、护甲、背包与书签。
@@ -45,6 +48,7 @@ type Config struct {
 	APIKey           string
 	SessionID        string
 	MaxContextTokens int
+	MemoryPath       string
 	OnLog            func(level, msg string)
 }
 
@@ -101,11 +105,50 @@ func New(cfg Config) *Brain {
 	if cfg.MaxContextTokens <= 0 {
 		cfg.MaxContextTokens = 250000
 	}
-	return &Brain{
+	b := &Brain{
 		cfg:          cfg,
 		httpClient:   &http.Client{},
 		day:          time.Now().UTC().Format("2006-01-02"),
 		actionCounts: make(map[string]int),
+	}
+	b.loadMemory()
+	return b
+}
+
+func (b *Brain) loadMemory() {
+	if b.cfg.MemoryPath == "" {
+		return
+	}
+	raw, err := os.ReadFile(b.cfg.MemoryPath)
+	if err != nil {
+		return
+	}
+	var saved []Message
+	if err := json.Unmarshal(raw, &saved); err != nil || len(saved) == 0 {
+		return
+	}
+	// Trim any leading non-user messages so history starts cleanly.
+	for len(saved) > 0 && saved[0].Role != "user" {
+		saved = saved[1:]
+	}
+	if len(saved) > 0 {
+		b.history = saved
+		b.log("SYS", fmt.Sprintf("已恢复持久化记忆（%d 条历史消息）", len(saved)))
+	}
+}
+
+func (b *Brain) saveMemoryLocked() {
+	if b.cfg.MemoryPath == "" {
+		return
+	}
+	raw, err := json.Marshal(b.history)
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(b.cfg.MemoryPath), 0755)
+	tmp := b.cfg.MemoryPath + ".tmp"
+	if os.WriteFile(tmp, raw, 0644) == nil {
+		_ = os.Rename(tmp, b.cfg.MemoryPath)
 	}
 }
 
@@ -120,6 +163,7 @@ func (b *Brain) ClearHistory() {
 	b.history = nil
 	b.lastPromptTokens = 0
 	b.recentOutcomes = nil
+	b.saveMemoryLocked()
 	b.mu.Unlock()
 }
 
@@ -429,6 +473,7 @@ func (b *Brain) compactIfNeeded(ctx context.Context, keepRecent int) {
 	} else {
 		b.history = recent
 	}
+	b.saveMemoryLocked()
 	b.mu.Unlock()
 	b.log("SYS", fmt.Sprintf("上下文触达压缩阈值，已自动摘要压缩 (%d tok)", res.Usage.TotalTokens))
 }
@@ -595,6 +640,7 @@ func (b *Brain) RunTurn(ctx context.Context, userInput string, tb *tools.Toolbox
 		// Commit completed (assistant + all tool responses) incrementally so preemption never erases past actions.
 		b.mu.Lock()
 		b.history = append(b.history, stepMsgs...)
+		b.saveMemoryLocked()
 		b.mu.Unlock()
 	}
 

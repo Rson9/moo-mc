@@ -8,6 +8,8 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +33,7 @@ type Config struct {
 	SessionID        string
 	ThinkIntervalSec int
 	MaxContextTokens int
+	DataDir          string
 	APIPort          int
 }
 
@@ -88,10 +91,17 @@ func (a *MooAgent) enqueuePlayerChat(sender, body string) {
 }
 
 func New(cfg Config) *MooAgent {
+	dataDir := cfg.DataDir
+	if dataDir == "" {
+		dataDir = "/tmp/moo-agent-data"
+	}
+	if err := os.MkdirAll(dataDir, 0755); err != nil {
+		dataDir = "/tmp"
+	}
 	a := &MooAgent{
 		cfg:           cfg,
 		rcon:          rcon.NewFromEnv(),
-		marks:         tools.NewMarkStore("/tmp/moo-agent-marks.json"),
+		marks:         tools.NewMarkStore(filepath.Join(dataDir, "marks.json")),
 		currentAction: "初始化中",
 		telemetry:     rcon.Telemetry{Production: []rcon.ProductionItem{}},
 		triggerCh:     make(chan struct{}, 4),
@@ -102,6 +112,7 @@ func New(cfg Config) *MooAgent {
 		APIKey:           cfg.APIKey,
 		SessionID:        cfg.SessionID,
 		MaxContextTokens: cfg.MaxContextTokens,
+		MemoryPath:       filepath.Join(dataDir, "memory.json"),
 		OnLog:            a.Log,
 	})
 	return a

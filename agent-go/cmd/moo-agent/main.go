@@ -60,6 +60,7 @@ func main() {
 		SessionID:        envOr("OPENCODE_SESSION", "moo-agent-session-1"),
 		ThinkIntervalSec: envInt("THINK_INTERVAL_SEC", 0),
 		MaxContextTokens: envInt("MAX_CONTEXT_TOKENS", 250000),
+		DataDir:          envOr("AGENT_DATA_DIR", "/agent-data"),
 		APIPort:          envInt("API_PORT", 18081),
 	}
 
