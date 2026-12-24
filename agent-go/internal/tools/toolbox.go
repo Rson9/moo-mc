@@ -38,8 +38,9 @@ type Toolbox struct {
 	RCON     *rcon.Client
 	Marks    *MarkStore
 	Username string
-	OnAction func(label string)
-	OnChat   func(msg string)
+	OnAction  func(label string)
+	OnChat    func(msg string)
+	OnSendMap func() (string, error)
 }
 
 func Definitions() []ToolDef {
@@ -183,12 +184,13 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "chat",
-				Description: "在游戏公屏发言（回应玩家或需要沟通确认时使用）。",
+				Description: "发送回复消息（同步到游戏公屏和企业微信）。当对方想看你当前所在位置、俯瞰图或 3D 实时视角时，可将 send_map 设为 true 附带实时小地图与 3D 地图链接。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"description": desc,
 						"message":     map[string]any{"type": "string"},
+						"send_map":    map[string]any{"type": "boolean", "description": "是否同时向企业微信附带当前俯视小地图 PNG 图片与 BlueMap 3D 视角链接"},
 					},
 					"required": []string{"description", "message"},
 				},
@@ -294,16 +296,37 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 	case "cmd":
 		res = tb.RunMayorCmd(args)
 	case "chat":
-		msg := truncateRunes(strArg(args, "message"), 100)
-		if msg == "" {
+		rawMsg := strArg(args, "message")
+		sendMap, _ := args["send_map"].(bool)
+		if rawMsg == "" && !sendMap {
 			res = map[string]any{"ok": false, "reason": "empty"}
-		} else if err := tb.Client.SendChat(msg); err != nil {
-			res = map[string]any{"ok": false, "error": err.Error()}
 		} else {
-			if tb.OnChat != nil {
-				tb.OnChat(msg)
+			out := map[string]any{"ok": true}
+			if rawMsg != "" {
+				mcMsg := truncateRunes(rawMsg, 100)
+				if err := tb.Client.SendChat(mcMsg); err != nil {
+					res = map[string]any{"ok": false, "error": err.Error()}
+					break
+				}
+				if tb.OnChat != nil {
+					tb.OnChat(rawMsg)
+				}
+				out["said"] = mcMsg
 			}
-			res = map[string]any{"ok": true, "said": msg}
+			if sendMap {
+				if tb.OnSendMap != nil {
+					if link, err := tb.OnSendMap(); err != nil {
+						out["map_sent"] = false
+						out["map_error"] = err.Error()
+					} else {
+						out["map_sent"] = true
+						out["map_link"] = link
+					}
+				} else {
+					out["map_sent"] = false
+				}
+			}
+			res = out
 		}
 	default:
 		res = map[string]any{"ok": false, "reason": "unknown_tool:" + name}

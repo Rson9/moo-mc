@@ -149,15 +149,6 @@ func (b *Bridge) processDecryptedXML(plain []byte) {
 			return
 		}
 		b.log("CHAT", fmt.Sprintf("[企微:%s] %s", msg.FromUserName, text))
-
-		// Fast instant visual status + minimap PNG + BlueMap 3D link on screenshot/status requests
-		low := strings.ToLower(text)
-		if low == "/status" || low == "/map" || strings.Contains(text, "截个图") || strings.Contains(text, "截图") || strings.Contains(text, "发张图") || strings.Contains(text, "看看你在哪") {
-			b.SendSnapshot(msg.FromUserName)
-			if low == "/status" || low == "/map" {
-				return
-			}
-		}
 		if b.cfg.OnMessage != nil {
 			b.cfg.OnMessage(msg.FromUserName, text)
 		}

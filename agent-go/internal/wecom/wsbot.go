@@ -362,15 +362,6 @@ func (b *WSBot) handleMsgCallback(f wsFrame) {
 
 	b.log("CHAT", fmt.Sprintf("[企微:%s] %s", sender, content))
 
-	low := strings.ToLower(content)
-	if low == "/status" || low == "/map" || strings.Contains(content, "截个图") || strings.Contains(content, "截图") ||
-		strings.Contains(content, "发张图") || strings.Contains(content, "看看你在哪") || strings.Contains(content, "发个图") {
-		b.SendSnapshot(chatID)
-		if low == "/status" || low == "/map" {
-			return
-		}
-	}
-
 	if b.cfg.OnMessage != nil {
 		b.cfg.OnMessage(sender, content)
 	}

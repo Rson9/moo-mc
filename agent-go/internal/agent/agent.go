@@ -139,7 +139,7 @@ func New(cfg Config) *MooAgent {
 		PublicMapURL: cfg.PublicMapURL,
 		OnLog:        a.Log,
 		OnMessage: func(sender, text string) {
-			a.enqueuePlayerChat(sender, text)
+			a.enqueuePlayerChat(sender+"(企微)", text)
 		},
 		GetStatus: a.wecomStatusSnapshot,
 	}); err != nil {
@@ -392,6 +392,18 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			if a.wsbot != nil {
 				a.wsbot.ForwardAgentReply(msg)
 			}
+		},
+		OnSendMap: func() (string, error) {
+			_, mapLink, _ := a.wecomStatusSnapshot()
+			if a.wsbot != nil {
+				go a.wsbot.SendSnapshot("")
+				return mapLink, nil
+			}
+			if a.wecom != nil {
+				go a.wecom.SendSnapshot("")
+				return mapLink, nil
+			}
+			return mapLink, fmt.Errorf("wecom not configured")
 		},
 	}
 
