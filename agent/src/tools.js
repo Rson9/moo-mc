@@ -409,10 +409,12 @@ class Toolbox {
   }
 
   async useEat() {
+    if (this.bot.food >= 20) return json({ ok: true, alreadyFull: true, food: 20, hint: "饱食度已满，不用再吃了。" });
     const food = this.bot.inventory.items().find((i) => FOOD_NAMES.has(i.name));
     if (!food) return json({ ok: false, reason: "no_food" });
+    this.bot.pathfinder.setGoal(null);
     try { await this.bot.equip(food, "hand"); await this.bot.consume(); return json({ ok: true, ate: food.name, food: Math.round(this.bot.food) }); }
-    catch (e) { return json({ ok: false, reason: e.message }); }
+    catch (e) { return json({ ok: false, reason: e.message, hint: "暂时无法进食，先去干别的事，不要连续重试吃东西。" }); }
   }
 
   async useAttack(args) {
