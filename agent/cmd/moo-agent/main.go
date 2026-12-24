@@ -60,6 +60,8 @@ func main() {
 		APIKey:           os.Getenv("OPENAI_API_KEY"),
 		SessionID:        envOr("OPENCODE_SESSION", "moo-agent-session-1"),
 		ThinkIntervalSec: envInt("THINK_INTERVAL_SEC", 0),
+		IdleMinSec:       envInt("IDLE_MIN_SEC", 20),
+		IdleMaxSec:       envInt("IDLE_MAX_SEC", 60),
 		MaxContextTokens: envInt("MAX_CONTEXT_TOKENS", 250000),
 		DataDir:          envOr("AGENT_DATA_DIR", "/agent-data"),
 		DiscordToken:     os.Getenv("DISCORD_BOT_TOKEN"),

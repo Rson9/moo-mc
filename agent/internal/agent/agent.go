@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"math/rand"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -34,6 +35,8 @@ type Config struct {
 	APIKey           string
 	SessionID        string
 	ThinkIntervalSec int
+	IdleMinSec       int
+	IdleMaxSec       int
 	MaxContextTokens int
 	DataDir          string
 	DiscordToken     string
@@ -71,6 +74,7 @@ type MooAgent struct {
 	triggerCh        chan struct{}
 	turnCancel       context.CancelFunc
 	turnIsAutonomous bool
+	lastIMAt         time.Time
 }
 
 func (a *MooAgent) enqueueInput(line string) {
@@ -101,6 +105,9 @@ func (a *MooAgent) enqueuePlayerChat(sender, body string) {
 }
 
 func (a *MooAgent) enqueueIMMessage(platform, userID, chatID, chatType, displayName, body string) {
+	a.mu.Lock()
+	a.lastIMAt = time.Now()
+	a.mu.Unlock()
 	a.contacts.RecordInbound(userID, chatID, chatType)
 	scope := platform + "私聊"
 	if chatType == "group" {
@@ -576,12 +583,67 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 		a.mu.RLock()
 		hasPending := len(a.pendingInputs) > 0
 		a.mu.RUnlock()
-		if interval > 0 && !hasPending {
-			select {
-			case <-ctx.Done():
+		if !hasPending {
+			waitSec := interval
+			if !a.hasActivePresence(tb.World) {
+				minS, maxS := a.cfg.IdleMinSec, a.cfg.IdleMaxSec
+				if maxS < minS {
+					maxS = minS
+				}
+				if maxS > 0 {
+					waitSec = minS
+					if maxS > minS {
+						waitSec += rand.Intn(maxS - minS + 1)
+					}
+				}
+			}
+			if waitSec > 0 {
+				a.sleepOrWake(ctx, tb.World, time.Duration(waitSec)*time.Second)
+			}
+		}
+	}
+}
+
+func (a *MooAgent) hasActivePresence(w *world.World) bool {
+	a.mu.RLock()
+	recentIM := !a.lastIMAt.IsZero() && time.Since(a.lastIMAt) <= 10*time.Minute
+	a.mu.RUnlock()
+	if recentIM {
+		return true
+	}
+	if w == nil {
+		return false
+	}
+	w.Mu.RLock()
+	defer w.Mu.RUnlock()
+	for _, name := range w.Players {
+		if name != "" && !strings.EqualFold(name, a.cfg.Username) {
+			return true
+		}
+	}
+	return false
+}
+
+// sleepOrWake waits up to dur, waking immediately on triggerCh (chat/IM) or within 5s if a player joins MC.
+func (a *MooAgent) sleepOrWake(ctx context.Context, w *world.World, dur time.Duration) {
+	deadline := time.Now().Add(dur)
+	for {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return
+		}
+		step := rem
+		if step > 5*time.Second {
+			step = 5 * time.Second
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-a.triggerCh:
+			return
+		case <-time.After(step):
+			if a.hasActivePresence(w) {
 				return
-			case <-a.triggerCh:
-			case <-time.After(time.Duration(interval) * time.Second):
 			}
 		}
 	}
