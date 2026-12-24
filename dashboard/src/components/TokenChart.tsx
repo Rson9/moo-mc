@@ -1,4 +1,5 @@
 import type { BrainCallRecord } from "../types";
+import { XpBar } from "./McHudBars";
 
 interface Props {
   history: BrainCallRecord[];
@@ -19,48 +20,55 @@ const ACTION_LABELS: Record<string, string> = {
   chat: "对话",
 };
 
-export function TokenChart({ history, dailyTokens, dailyTokenLimit, avgTokens, cacheRate, actionCounts }: Props) {
+export function TokenChart({
+  history,
+  dailyTokens,
+  dailyTokenLimit,
+  avgTokens,
+  cacheRate,
+  actionCounts,
+}: Props) {
   const maxTok = Math.max(300, ...history.map((h) => h.tokens));
   const pct = Math.min(100, (dailyTokens / Math.max(1, dailyTokenLimit)) * 100);
   const actions = Object.entries(actionCounts).sort((a, b) => b[1] - a[1]);
 
   return (
-    <div className="border border-slate-200 rounded-lg bg-white p-4">
-      <div className="flex items-center justify-between mb-3">
-        <h2 className="text-sm font-semibold text-slate-900">Token 消耗与决策效率</h2>
-        <span className="text-xs text-slate-500 tabular-nums">
-          均耗 {avgTokens} tok/次 · 缓存命中 {cacheRate}%
+    <div className="mc-panel p-3.5">
+      <div className="flex items-center justify-between gap-2 mb-2.5">
+        <div className="flex items-center gap-2">
+          <img src="/mc/item/experience_bottle.png" alt="" className="w-5 h-5 mc-pixel" />
+          <h2 className="text-sm font-bold text-stone-100 mc-shadow">Token 消耗与决策效率</h2>
+        </div>
+        <span className="mc-font text-[10px] text-stone-300 tabular-nums">
+          AVG {avgTokens} · CACHE {cacheRate}%
         </span>
       </div>
 
-      {/* Budget bar */}
+      {/* Minecraft XP Bar for Daily Token Budget */}
       <div className="mb-3">
-        <div className="flex justify-between text-xs text-slate-600 mb-1 tabular-nums">
-          <span>今日累计 {dailyTokens.toLocaleString()} tok</span>
-          <span>日限额 {dailyTokenLimit.toLocaleString()} ({pct.toFixed(1)}%)</span>
-        </div>
-        <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
-          <div className="h-full bg-slate-900 transition-all" style={{ width: `${pct}%` }} />
-        </div>
+        <XpBar
+          pct={pct}
+          label={`${dailyTokens.toLocaleString()} / ${dailyTokenLimit.toLocaleString()} TOK (${pct.toFixed(1)}%)`}
+        />
       </div>
 
-      {/* Per-call SVG bar chart */}
-      <div className="h-24 border border-slate-100 rounded bg-slate-50/50 p-2 flex items-end gap-1">
+      {/* Per-call pixel bar chart */}
+      <div className="h-24 mc-panel-inset p-2 flex items-end gap-1">
         {history.length === 0 ? (
-          <div className="w-full h-full flex items-center justify-center text-xs text-slate-400">
+          <div className="w-full h-full flex items-center justify-center text-xs text-stone-500">
             等待首次模型决策...
           </div>
         ) : (
           history.slice(-32).map((h, i) => {
-            const barH = Math.max(6, Math.round((h.tokens / maxTok) * 100));
+            const barH = Math.max(8, Math.round((h.tokens / maxTok) * 100));
             return (
               <div
                 key={`${h.ts}-${i}`}
-                className="flex-1 flex flex-col justify-end h-full group relative"
+                className="flex-1 flex flex-col justify-end h-full group"
                 title={`${h.ts.slice(11, 19)} · ${h.action}(${h.target}) · ${h.tokens} tok · ${h.latencyMs}ms`}
               >
                 <div
-                  className="w-full rounded-t bg-blue-600/80 group-hover:bg-blue-700 transition-colors"
+                  className="w-full bg-[#4ca82e] border-t-2 border-[#80ff20] group-hover:bg-[#62c93f] transition-colors"
                   style={{ height: `${barH}%` }}
                 />
               </div>
@@ -72,14 +80,15 @@ export function TokenChart({ history, dailyTokens, dailyTokenLimit, avgTokens, c
       {/* Action breakdown */}
       <div className="flex flex-wrap gap-1.5 mt-3">
         {actions.length === 0 ? (
-          <span className="text-xs text-slate-400">暂无行动分布</span>
+          <span className="text-xs text-stone-500">暂无行动分布</span>
         ) : (
           actions.map(([act, cnt]) => (
             <span
               key={act}
-              className="text-xs px-2 py-0.5 rounded border border-slate-200 bg-slate-50 text-slate-700 tabular-nums"
+              className="mc-slot text-xs px-2 py-0.5 text-stone-100 tabular-nums"
             >
-              {ACTION_LABELS[act] || act} · {cnt}
+              {ACTION_LABELS[act] || act}{" "}
+              <span className="mc-font text-[#80ff20] ml-1">{cnt}</span>
             </span>
           ))
         )}
