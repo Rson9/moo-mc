@@ -3,13 +3,9 @@ const { HOSTILE_NAMES } = require("./world");
 
 const REL_DIRS = [
   { name: "front", offset: 0 },
-  { name: "front_right", offset: -Math.PI / 4 },
   { name: "right", offset: -Math.PI / 2 },
-  { name: "back_right", offset: (-3 * Math.PI) / 4 },
   { name: "back", offset: Math.PI },
-  { name: "back_left", offset: (3 * Math.PI) / 4 },
   { name: "left", offset: Math.PI / 2 },
-  { name: "front_left", offset: Math.PI / 4 },
 ];
 
 const INTERESTING_BLOCK_KEYWORDS = [
@@ -68,14 +64,15 @@ function sampleTerrain8(bot) {
 
     if (foundY === null) {
       const wall = bot.blockAt(new Vec3(sx, baseY + 1, sz));
-      out.push({ dir: d.name, x: sx, z: sz, status: "blocked", surface: wall?.name || "wall" });
+      out.push({ dir: d.name, x: sx, z: sz, by: wall?.name || "wall" });
     } else {
       const rise = foundY - baseY;
-      let status = "clear";
-      if (surface === "water") status = "water";
-      else if (rise > 0) status = "step_up";
-      else if (rise <= -2) status = "drop";
-      out.push({ dir: d.name, x: sx, z: sz, rise, surface, status });
+      const entry = { dir: d.name, x: sx, z: sz, surface };
+      if (rise !== 0) entry.rise = rise;
+      if (surface === "water") entry.by = "water";
+      else if (rise > 0) entry.by = "step_up";
+      else if (rise <= -2) entry.by = "drop";
+      out.push(entry);
     }
   }
   return out;
@@ -111,9 +108,29 @@ function scanNearbyBlocks(bot) {
       rise: Math.round(bp.y - pos.y),
       pos: [bp.x, bp.y, bp.z],
     });
-    if (picked.length >= 12) break;
+    if (picked.length >= 6) break;
   }
   return picked.sort((a, b) => a.dist - b.dist);
+}
+
+function buildHeartbeat(bot) {
+  const pos = bot.entity.position;
+  const isNight = bot.time ? (bot.time.timeOfDay >= 12500 && bot.time.timeOfDay <= 23500) : false;
+  const players = Object.values(bot.players)
+    .filter((p) => p.username !== bot.username && p.entity)
+    .map((p) => `${p.username}(${Math.round(p.entity.position.distanceTo(pos))}m)`);
+  const hostiles = Object.values(bot.entities)
+    .filter((e) => e && HOSTILE_NAMES.has(e.name) && e.position.distanceTo(pos) <= 16 && Math.abs(e.position.y - pos.y) <= 3.5)
+    .map((e) => `${e.name}(${Math.round(e.position.distanceTo(pos))}m)`)
+    .slice(0, 3);
+  return {
+    pos: [Math.round(pos.x), Math.round(pos.y), Math.round(pos.z)],
+    hp: Math.round(bot.health || 0),
+    food: Math.round(bot.food || 0),
+    time: isNight ? "night" : "day",
+    ...(players.length ? { players } : {}),
+    ...(hostiles.length ? { hostiles } : {}),
+  };
 }
 
 function buildRichObservation(bot, marks = []) {
@@ -141,7 +158,7 @@ function buildRichObservation(bot, marks = []) {
       };
     })
     .sort((a, b) => a.dist - b.dist)
-    .slice(0, 14);
+    .slice(0, 6);
 
   const inv = {};
   for (const item of bot.inventory.items()) {
@@ -169,4 +186,4 @@ function buildRichObservation(bot, marks = []) {
   };
 }
 
-module.exports = { buildRichObservation };
+module.exports = { buildRichObservation, buildHeartbeat };

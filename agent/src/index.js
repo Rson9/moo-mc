@@ -7,7 +7,7 @@ const { HOSTILE_NAMES } = require("./world");
 const { runAgentTurn } = require("./loop");
 const { compactHistory } = require("./compact");
 const { MarkStore } = require("./marks");
-const { buildRichObservation } = require("./sense");
+const { buildHeartbeat } = require("./sense");
 const { pollServerTelemetry } = require("./rcon");
 
 const CFG = {
@@ -227,13 +227,13 @@ function startBot() {
 
     busy = true;
     try {
-      const obs = buildRichObservation(bot, markStore.list());
+      const pulse = buildHeartbeat(bot);
       const queued = pendingInputs.splice(0, 5);
       const userInput = forcedPrompt
-        ? `当前感知：${JSON.stringify(obs)}\n玩家指令：${forcedPrompt}`
+        ? `状态：${JSON.stringify(pulse)}\n玩家指令：${forcedPrompt}`
         : queued.length > 0
-        ? `当前感知：${JSON.stringify(obs)}\n收到消息：\n${queued.join("\n")}`
-        : `当前感知：${JSON.stringify(obs)}\n自由决定你现在想做什么，像正常玩家一样自然行动。`;
+        ? `状态：${JSON.stringify(pulse)}\n收到消息：\n${queued.join("\n")}`
+        : `状态：${JSON.stringify(pulse)}\n自由决定你现在想做什么。`;
 
       const llmCfg = {
         baseUrl: CFG.baseUrl,
