@@ -11,13 +11,16 @@ interface Props {
 }
 
 const ACTION_LABELS: Record<string, string> = {
-  patrol: "巡逻",
-  collect_farms: "收菜",
-  deposit_storage: "入库",
-  fight: "迎战",
-  follow: "跟随",
-  rest: "歇息",
-  chat: "对话",
+  observe: "观察",
+  move_to: "移动",
+  wander: "漫步",
+  look_at: "张望",
+  attack: "迎战",
+  eat: "进食",
+  chest_take: "取货",
+  chest_put: "存货",
+  chat: "发言",
+  reply: "小结",
 };
 
 export function TokenChart({

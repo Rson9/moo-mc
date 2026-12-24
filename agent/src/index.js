@@ -1,10 +1,11 @@
 const http = require("http");
 const mineflayer = require("mineflayer");
-const { pathfinder, Movements, goals } = require("mineflayer-pathfinder");
+const { pathfinder, Movements } = require("mineflayer-pathfinder");
 const pvp = require("mineflayer-pvp").plugin;
 const { startFirstPersonViewer } = require("./viewer");
-const { LANDMARKS, FARM_CHESTS, STORAGE_CHEST, HOSTILE_NAMES } = require("./world");
-const { Brain } = require("./brain");
+const { LANDMARKS, HOSTILE_NAMES } = require("./world");
+const { runAgentTurn, trimHistory } = require("./loop");
+const { buildObservation } = require("./tools");
 const { pollServerTelemetry } = require("./rcon");
 
 const CFG = {
@@ -23,7 +24,63 @@ const CFG = {
   viewerPort: Number(process.env.VIEWER_PORT || 3007),
 };
 
-const brain = new Brain(CFG);
+// Usage / metrics tracker
+const metrics = {
+  day: new Date().toISOString().slice(0, 10),
+  dailyTokens: 0,
+  dailyPromptTokens: 0,
+  dailyCachedTokens: 0,
+  callCountToday: 0,
+  actionCounts: {},
+  history: [],
+};
+
+function resetMetricsIfNewDay() {
+  const today = new Date().toISOString().slice(0, 10);
+  if (today !== metrics.day) {
+    metrics.day = today;
+    metrics.dailyTokens = 0;
+    metrics.dailyPromptTokens = 0;
+    metrics.dailyCachedTokens = 0;
+    metrics.callCountToday = 0;
+    metrics.actionCounts = {};
+  }
+}
+
+function recordUsage(usage, latencyMs, action, target) {
+  resetMetricsIfNewDay();
+  metrics.dailyTokens += usage.totalTokens;
+  metrics.dailyPromptTokens += usage.promptTokens;
+  metrics.dailyCachedTokens += usage.cachedTokens;
+  metrics.callCountToday += 1;
+  metrics.actionCounts[action] = (metrics.actionCounts[action] || 0) + 1;
+  metrics.history.push({
+    ts: new Date().toISOString(),
+    action,
+    target,
+    tokens: usage.totalTokens,
+    cached: usage.cachedTokens,
+    latencyMs,
+  });
+  if (metrics.history.length > 40) metrics.history.shift();
+}
+
+function getBrainMetrics() {
+  resetMetricsIfNewDay();
+  const avgTokens = metrics.callCountToday > 0 ? Math.round(metrics.dailyTokens / metrics.callCountToday) : 0;
+  const cacheRate = metrics.dailyPromptTokens > 0 ? Math.round((metrics.dailyCachedTokens / metrics.dailyPromptTokens) * 100) : 0;
+  return {
+    model: CFG.model,
+    dailyTokens: metrics.dailyTokens,
+    dailyTokenLimit: CFG.dailyTokenLimit,
+    callCountToday: metrics.callCountToday,
+    avgTokens,
+    cacheRate,
+    actionCounts: metrics.actionCounts,
+    history: metrics.history,
+  };
+}
+
 let paused = false;
 let online = false;
 let viewerReady = false;
@@ -31,8 +88,9 @@ let viewerHandle = null;
 let currentAction = "初始化中";
 let botRef = null;
 let logs = [];
-let pendingChats = [];
+let pendingInputs = [];
 let recentSummary = [];
+let loopHistory = [];
 let triggerNowFn = null;
 let serverTelemetry = {
   updatedAt: null, tps: null, mspt: null, p95Mspt: null,
@@ -47,9 +105,7 @@ function pushLog(level, msg) {
 }
 
 setInterval(async () => {
-  try {
-    serverTelemetry = await pollServerTelemetry();
-  } catch {}
+  try { serverTelemetry = await pollServerTelemetry(); } catch {}
 }, 15000);
 setTimeout(() => pollServerTelemetry().then((t) => { serverTelemetry = t; }).catch(() => {}), 3000);
 
@@ -117,7 +173,7 @@ function getSnapshot() {
       inv,
       recent: recentSummary,
     },
-    brain: brain.getMetrics(),
+    brain: getBrainMetrics(),
     server: serverTelemetry,
     logs: logs.slice(-80),
   };
@@ -147,164 +203,79 @@ function startBot() {
   let thinkTimer = null;
   let initialized = false;
 
-  function record(line) {
-    recentSummary.push(line);
-    if (recentSummary.length > 6) recentSummary.shift();
-  }
-
-  function scheduleThink(delayMs) {
+  function scheduleNext(delayMs) {
     if (thinkTimer) clearTimeout(thinkTimer);
-    thinkTimer = setTimeout(() => runCycle().catch((e) => pushLog("ERR", e.message)), delayMs);
+    thinkTimer = setTimeout(() => runLoopTurn().catch((e) => pushLog("ERR", e.message)), delayMs);
   }
 
-  async function gotoPos(x, y, z, range = 2, timeoutMs = 25000) {
-    const goal = new goals.GoalNear(x, y, z, range);
-    return new Promise((resolve) => {
-      let done = false;
-      const finish = (ok) => {
-        if (done) return;
-        done = true;
-        clearTimeout(t);
-        bot.removeListener("goal_reached", onReached);
-        bot.pathfinder.setGoal(null);
-        resolve(ok);
-      };
-      const onReached = () => finish(true);
-      const t = setTimeout(() => finish(false), timeoutMs);
-      bot.once("goal_reached", onReached);
-      bot.pathfinder.setGoal(goal);
-    });
-  }
-
-  async function equipBestWeapon() {
-    const sword = bot.inventory.items().find((i) => i.name.includes("sword"));
-    if (sword) await bot.equip(sword, "hand").catch(() => {});
-  }
-
-  async function collectFarms() {
-    let taken = 0;
-    for (const fc of FARM_CHESTS.filter((c) => !c.rconOnly)) {
-      currentAction = `前往 ${fc.name} 收货`;
-      await gotoPos(fc.pos.x, fc.pos.y + 1, fc.pos.z, 3, 20000);
-      const block = bot.blockAt(fc.pos);
-      if (!block || !block.name.includes("chest")) continue;
-      try {
-        const chest = await bot.openContainer(block);
-        for (const item of chest.containerItems()) {
-          await chest.withdraw(item.type, null, item.count).catch(() => {});
-          taken += item.count;
-        }
-        chest.close();
-      } catch {}
-    }
-    record(`收菜(${taken}件)`);
-    pushLog("ACT", `农场巡收完成，收取 ${taken} 件物资`);
-  }
-
-  async function depositStorage() {
-    currentAction = "前往西南大仓库存货";
-    await gotoPos(STORAGE_CHEST.x + 1, STORAGE_CHEST.y, STORAGE_CHEST.z, 2, 20000);
-    const block = bot.blockAt(STORAGE_CHEST);
-    if (!block || !block.name.includes("chest")) {
-      record("未找到仓库箱");
-      return;
-    }
-    let put = 0;
-    try {
-      const chest = await bot.openContainer(block);
-      for (const item of bot.inventory.items()) {
-        if (item.name.includes("sword") || item.name.includes("pickaxe") || item.name.includes("beef") || item.name.includes("bread")) continue;
-        await chest.deposit(item.type, null, item.count).catch(() => {});
-        put += item.count;
-      }
-      chest.close();
-    } catch {}
-    record(`入库(${put}件)`);
-    pushLog("ACT", `物资入库完成，存入 ${put} 件`);
-  }
-
-  async function fightNearest() {
-    const pos = bot.entity.position;
-    const target = bot.nearestEntity((e) => e && HOSTILE_NAMES.has(e.name) && e.position.distanceTo(pos) <= 18);
-    if (!target) {
-      record("附近无怪");
-      return;
-    }
-    currentAction = `迎战 ${target.name}`;
-    await equipBestWeapon();
-    bot.pvp.attack(target);
-    await new Promise((r) => setTimeout(r, 8000));
-    bot.pvp.stop();
-    record(`迎战${target.name}`);
-  }
-
-  async function executeDecision(decision, hasPlayers) {
-    if (decision.say && hasPlayers) {
-      bot.chat(String(decision.say).slice(0, 100));
-    }
-    const act = decision.action || "rest";
-    const tgt = String(decision.target || "");
-    if (act === "patrol") {
-      const lm = LANDMARKS[tgt] || LANDMARKS.plaza;
-      currentAction = `巡逻 ${lm.label}`;
-      const ok = await gotoPos(lm.x, lm.y, lm.z, 2, 25000);
-      record(`巡逻${lm.label}`);
-      pushLog("ACT", `巡逻 ${lm.label} (${ok ? "到达" : "到达附近"})`);
-    } else if (act === "collect_farms") {
-      await collectFarms();
-    } else if (act === "deposit_storage") {
-      await depositStorage();
-    } else if (act === "fight") {
-      await fightNearest();
-    } else if (act === "follow") {
-      const p = bot.players[tgt]?.entity;
-      if (p) {
-        currentAction = `跟随 ${tgt}`;
-        await gotoPos(p.position.x, p.position.y, p.position.z, 3, 15000);
-        record(`跟随${tgt}`);
-      }
-    } else if (act === "chat") {
-      record("聊天回应");
-    } else {
-      currentAction = "原地歇息";
-      record("原地歇息");
-    }
-  }
-
-  async function runCycle(manualDecision = null) {
+  async function runLoopTurn(forcedPrompt = null) {
     if (busy || !bot.entity) return;
-    if (paused && !manualDecision) {
+    if (paused && !forcedPrompt) {
       currentAction = "已暂停";
-      scheduleThink(5000);
+      scheduleNext(3000);
       return;
     }
+    resetMetricsIfNewDay();
+    if (!CFG.apiKey || metrics.dailyTokens >= CFG.dailyTokenLimit) {
+      currentAction = "已达今日 Token 限额";
+      scheduleNext(30000);
+      return;
+    }
+
     busy = true;
     try {
-      const snap = getSnapshot().agent;
-      const stateForLlm = {
-        pos: snap.pos, hp: snap.hp, food: snap.food, time: snap.time,
-        players: snap.players.map((p) => ({ name: p.name, dist: p.dist })),
-        hostiles: snap.hostiles.slice(0, 5).map((h) => ({ name: h.name, dist: h.dist })),
-        inv: snap.inv, recent: snap.recent, chat: pendingChats.splice(0, 5),
-      };
-      const decision = manualDecision || await brain.decide(stateForLlm);
-      if (decision.meta && !decision.meta.skipped) {
-        pushLog("BRAIN", `${decision.action}(${decision.target || ""}) | ${decision.meta.tokens} tok (${decision.meta.latencyMs}ms)`);
+      const obs = buildObservation(bot);
+      const queued = pendingInputs.splice(0, 5);
+      const userInput = forcedPrompt
+        ? `当前状态：${JSON.stringify(obs)}\n指令：${forcedPrompt}`
+        : queued.length > 0
+        ? `当前状态：${JSON.stringify(obs)}\n收到消息：\n${queued.join("\n")}`
+        : `当前状态：${JSON.stringify(obs)}\n请自主决定并连贯执行本轮行动。`;
+
+      const result = await runAgentTurn({
+        config: {
+          baseUrl: CFG.baseUrl,
+          model: CFG.model,
+          apiKey: CFG.apiKey,
+          sessionId: CFG.sessionId,
+        },
+        username: CFG.username,
+        history: loopHistory,
+        userInput,
+        ctx: {
+          bot,
+          setAction: (label) => { currentAction = label; },
+        },
+        maxSteps: 5,
+        onUsage: (usage, latencyMs, act, tgt) => {
+          recordUsage(usage, latencyMs, act, tgt);
+          pushLog("BRAIN", `${tgt || act} | ${usage.totalTokens} tok (cache ${usage.cachedTokens}, ${latencyMs}ms)`);
+        },
+        onToolResult: (toolName, output) => {
+          pushLog("ACT", `${toolName} -> ${output}`);
+        },
+      });
+
+      loopHistory = trimHistory([...loopHistory, ...result.newMessages], 14);
+      if (result.reply) {
+        recentSummary.push(result.reply);
+        if (recentSummary.length > 6) recentSummary.shift();
+        pushLog("SYS", `本轮小结: ${result.reply}`);
       }
-      await executeDecision(decision, snap.players.length > 0);
     } catch (e) {
-      pushLog("ERR", "执行异常: " + e.message);
-      record("执行异常");
+      pushLog("ERR", "Loop 执行异常: " + e.message);
+      // Reset potentially broken history slice on API format errors
+      loopHistory = [];
     } finally {
       busy = false;
       if (!paused) currentAction = `待机冷却 (${CFG.thinkIntervalSec}s)`;
-      scheduleThink(CFG.thinkIntervalSec * 1000);
+      scheduleNext(CFG.thinkIntervalSec * 1000);
     }
   }
 
-  triggerNowFn = (manualDecision = null) => {
-    if (manualDecision) return runCycle(manualDecision);
-    scheduleThink(200);
+  triggerNowFn = (promptText = null) => {
+    if (promptText) return runLoopTurn(promptText);
+    scheduleNext(100);
   };
 
   function ensureInit() {
@@ -331,7 +302,7 @@ function startBot() {
       viewerReady = false;
       pushLog("WARN", `3D 渲染服务启动失败: ${e.message}`);
     }
-    scheduleThink(6000);
+    scheduleNext(3000);
   }
   bot.once("spawn", ensureInit);
   bot.on("health", ensureInit);
@@ -356,8 +327,8 @@ function startBot() {
   bot.on("chat", (username, message) => {
     if (username === bot.username) return;
     pushLog("CHAT", `<${username}> ${message}`);
-    pendingChats.push(`${username}: ${message}`);
-    if (!busy && !paused) scheduleThink(1500);
+    pendingInputs.push(`${username} 说：${message}`);
+    if (!busy && !paused) scheduleNext(500);
   });
 
   bot.on("kicked", (reason) => pushLog("WARN", "被踢出: " + JSON.stringify(reason).slice(0, 200)));
@@ -373,6 +344,14 @@ function startBot() {
     setTimeout(startBot, 12000);
   });
 }
+
+const QUICK_PROMPTS = {
+  patrol: (t) => `前往 ${LANDMARKS[t]?.label || t || "中央广场"} 巡逻并张望周围情况`,
+  collect_farms: () => "去检查并收取地面自动甘蔗机、瓜田、剪羊毛机箱子里的物资",
+  deposit_storage: () => "前往西南大仓库把背包里的农牧和杂物存进箱子",
+  fight: () => "清理附近最近的敌对怪物，如果血量偏低先吃东西",
+  rest: () => "在附近轻松漫步张望一下即可",
+};
 
 const server = http.createServer((req, res) => {
   res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -404,21 +383,23 @@ const server = http.createServer((req, res) => {
             pushLog("CTRL", `每日 Token 上限调整为 ${CFG.dailyTokenLimit}`);
           }
           if (data.triggerNow && triggerNowFn) {
-            pushLog("CTRL", "手动触发一次自主决策");
+            pushLog("CTRL", "手动触发新一轮 Agent Loop");
             triggerNowFn(null);
           }
           return res.end(JSON.stringify({ ok: true }));
         }
         if (req.url === "/api/action") {
-          pushLog("CTRL", `面板直接派发: ${data.action}(${data.target || ""})`);
-          if (triggerNowFn) triggerNowFn({ action: data.action, target: data.target || "", say: data.say || "" });
+          const fn = QUICK_PROMPTS[data.action];
+          const promptText = fn ? fn(data.target) : `执行：${data.action} ${data.target || ""}`;
+          pushLog("CTRL", `快捷指令 -> ${promptText}`);
+          if (triggerNowFn) triggerNowFn(promptText);
           return res.end(JSON.stringify({ ok: true }));
         }
         if (req.url === "/api/command") {
           const text = String(data.text || "").trim();
           if (text) {
             pushLog("CMD", `面板指令: ${text}`);
-            pendingChats.push(`minorcell(面板): ${text}`);
+            pendingInputs.push(`minorcell(面板指令): ${text}`);
             if (triggerNowFn) triggerNowFn(null);
           }
           return res.end(JSON.stringify({ ok: true }));
