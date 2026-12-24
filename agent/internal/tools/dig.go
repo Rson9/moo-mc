@@ -118,7 +118,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 	}
 
 	if hasXYZ(args) {
-		bx, by, bz := int(math.Round(numArg(args, "x", 0))), int(math.Round(numArg(args, "y", 0))), int(math.Round(numArg(args, "z", 0)))
+		bx, by, bz := int(math.Floor(numArg(args, "x", 0))), int(math.Floor(numArg(args, "y", 0))), int(math.Floor(numArg(args, "z", 0)))
 		px, py, pz := tb.World.Pos()
 		if dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py+1.62, pz) > 4.4 {
 			tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 3.0, 9*time.Second)
@@ -126,17 +126,54 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 		if tb.isAdventure() {
 			return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式，无法破坏方块。"}
 		}
+		beforeInv := tb.World.InvSummary()
 		dugName, reason := tb.digBlockAt(ctx, bx, by, bz)
 		if reason != "" {
+			px, py, pz = tb.World.Pos()
+			d := math.Round(dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py+1.62, pz)*10) / 10
 			hint := "未能破坏该方块。"
 			if reason == "out_of_reach" {
-				hint = "目标方块超过 4.5 格够不到，请先走近或先挖掉脚下/表层的方块再往下挖。"
+				hint = fmt.Sprintf("目标距离 %.1f 格（上限 4.5 格），请先走近或先挖脚下/表层方块。", d)
 			} else if reason == "not_broken" {
 				hint = "服务端未确认方块被破坏（可能被挡住、距离过远或工具不对），请不要假设已挖通。"
 			}
-			return map[string]any{"ok": false, "reason": reason, "pos": [3]int{bx, by, bz}, "hint": hint}
+			return map[string]any{
+				"ok":      false,
+				"reason":  reason,
+				"pos":     [3]int{bx, by, bz},
+				"selfPos": [3]int{int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))},
+				"dist":    d,
+				"hint":    hint,
+			}
 		}
-		return map[string]any{"ok": true, "dug": dugName, "pos": [3]int{bx, by, bz}}
+		// Give nearby drop 150ms to be picked up, then sync inventory diff so the agent knows what entered its bag.
+		time.Sleep(150 * time.Millisecond)
+		tb.syncInventoryNow()
+		afterInv := tb.World.InvSummary()
+		gained := map[string]int{}
+		for k, v := range afterInv {
+			if diff := v - beforeInv[k]; diff > 0 {
+				gained[k] = diff
+			}
+		}
+		out := map[string]any{"ok": true, "dug": dugName, "pos": [3]int{bx, by, bz}}
+		if len(gained) > 0 {
+			out["gained"] = gained
+		} else {
+			used := 0
+			tb.World.Mu.RLock()
+			for i := 9; i <= 44; i++ {
+				if tb.World.Inv[i].Count > 0 && tb.World.Inv[i].Name != "" {
+					used++
+				}
+			}
+			tb.World.Mu.RUnlock()
+			if used >= 36 {
+				out["invFull"] = true
+				out["lootHint"] = fmt.Sprintf("背包已满(36/36)，掉落物留在 (%d,%d,%d) 地上未捡起。", bx, by, bz)
+			}
+		}
+		return out
 	}
 
 	kw := strings.ToLower(strArg(args, "block"))

@@ -409,10 +409,7 @@ func (tb *Toolbox) Observe(radius int) map[string]any {
 	terrain := tb.sampleTerrain4(px, py, pz, yawDeg)
 	blocks := tb.scanNearbyBlocks(radius, 8)
 
-	timeStr := "day"
-	if dt >= 12500 && dt <= 23500 {
-		timeStr = "night"
-	}
+	timeStr, nextPhase := formatTimePhase(dt)
 	var heldVal any
 	if held != "" {
 		heldVal = held
@@ -422,6 +419,7 @@ func (tb *Toolbox) Observe(radius int) map[string]any {
 		"ok": true,
 		"world": map[string]any{
 			"time":          timeStr,
+			"nextPhase":     nextPhase,
 			"timeOfDay":     dt,
 			"dimension":     dim,
 			"onlinePlayers": onlinePlayers,

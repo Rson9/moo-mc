@@ -175,13 +175,14 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "cmd",
-				Description: "镇长全能命令工具：支持单条 command 或批量 commands（一次最多 20 条，单次 RCON 批量顺序执行）。可执行几乎所有 Minecraft 命令（仅服管开关服/白名单/OP 不可用）。",
+				Description: "镇长全能命令工具：支持单条 command 或批量 commands（一次最多 20 条，单次 RCON 批量顺序执行）。可执行几乎所有 Minecraft 命令（仅服管开关服/白名单/OP 不可用）。对 fill 可先设 dry_run=true 零破坏预览影响的方块和矿石/箱子告警。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"description": desc,
 						"command":     map[string]any{"type": "string", "description": "单条 Minecraft 命令"},
 						"commands":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "批量 Minecraft 命令列表（一次最多 20 条）"},
+						"dry_run":     map[string]any{"type": "boolean", "description": "仅对 fill 生效：设为 true 时不真执行，先只读预览将覆盖哪些方块"},
 						"reason":      map[string]any{"type": "string", "description": "简短说明用途"},
 					},
 					"required": []string{"description"},
@@ -266,10 +267,7 @@ func (tb *Toolbox) Heartbeat() map[string]any {
 	tb.World.Mu.RUnlock()
 
 	distHome := int(math.Round(math.Hypot(px-float64(HomePos[0]), pz-float64(HomePos[2]))))
-	timeStr := "day"
-	if dt >= 12500 && dt <= 23500 {
-		timeStr = "night"
-	}
+	timeStr, nextPhase := formatTimePhase(dt)
 	out := map[string]any{
 		"pos":          [3]int{x, y, z},
 		"dimension":    dim,
@@ -279,6 +277,7 @@ func (tb *Toolbox) Heartbeat() map[string]any {
 		"food":         food,
 		"held":         held,
 		"time":         timeStr,
+		"nextPhase":    nextPhase,
 	}
 	if usedSlots >= 36 {
 		out["invFull"] = true
@@ -740,6 +739,22 @@ func numArg(m map[string]any, k string, def float64) float64 {
 		return def
 	}
 	return f
+}
+
+// formatTimePhase converts Minecraft dayTime (0..23999) into "day"/"night" plus a human-readable countdown.
+func formatTimePhase(dt int64) (string, string) {
+	dt = ((dt % 24000) + 24000) % 24000
+	if dt >= 12500 && dt <= 23500 {
+		mins := float64(23500-dt) / 1200.0
+		return "night", fmt.Sprintf("距离天亮约 %.1f 分钟", mins)
+	}
+	var ticksToNight int64
+	if dt < 12500 {
+		ticksToNight = 12500 - dt
+	} else {
+		ticksToNight = (24000 - dt) + 12500
+	}
+	return "day", fmt.Sprintf("距离天黑约 %.1f 分钟", float64(ticksToNight)/1200.0)
 }
 
 func truncateRunes(s string, maxRunes int) string {

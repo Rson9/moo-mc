@@ -229,7 +229,7 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 		}
 
 	case "take":
-		kw := strings.ToLower(strArg(args, "item"))
+		kw := strings.TrimPrefix(strings.ToLower(strArg(args, "item")), "minecraft:")
 		if kw == "" {
 			return map[string]any{"ok": false, "op": "take", "reason": "missing_item", "hint": "请指定要拿取的物品名称 item。"}
 		}
@@ -239,6 +239,30 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 		}
 		tb.syncInventoryNow()
 
+		// Exact match only; if absent, report similar candidates without silently grabbing the wrong item (e.g. coal vs coal_ore).
+		hasExact := false
+		candSet := map[string]int{}
+		for _, s := range slots {
+			if s.Name == kw {
+				hasExact = true
+			} else if strings.Contains(s.Name, kw) {
+				candSet[s.Name] += s.Count
+			}
+		}
+		if !hasExact {
+			if len(candSet) > 0 {
+				return map[string]any{
+					"ok":         false,
+					"op":         "take",
+					"reason":     "no_exact_match",
+					"pos":        [3]int{bx, by, bz},
+					"candidates": candSet,
+					"hint":       fmt.Sprintf("箱子里没有精确叫 %s 的物品，但有相似物品，请确认后用精确英文名再拿。", kw),
+				}
+			}
+			return map[string]any{"ok": false, "op": "take", "reason": "item_not_in_chest", "pos": [3]int{bx, by, bz}, "items": items, "hint": fmt.Sprintf("箱子里没有 %s。", kw)}
+		}
+
 		taken := 0
 		var takenName string
 		var batch []string
@@ -246,7 +270,7 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 			if taken >= want {
 				break
 			}
-			if s.Name != kw && !strings.Contains(s.Name, kw) {
+			if s.Name != kw {
 				continue
 			}
 			need := want - taken
@@ -291,7 +315,7 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 			}
 		}
 		if taken == 0 {
-			return map[string]any{"ok": false, "op": "take", "reason": "item_not_in_chest", "pos": [3]int{bx, by, bz}, "items": items, "hint": fmt.Sprintf("箱子里没有 %s 或背包已满。", kw)}
+			return map[string]any{"ok": false, "op": "take", "reason": "inv_full", "pos": [3]int{bx, by, bz}, "hint": "自己背包已满，腾出空位后再拿。"}
 		}
 		if _, err := tb.RCON.ExecBatch(batch); err != nil {
 			return map[string]any{"ok": false, "op": "take", "reason": "rcon_error", "error": err.Error()}
@@ -300,7 +324,7 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 		return map[string]any{"ok": true, "op": "take", "pos": [3]int{bx, by, bz}, "item": takenName, "count": taken}
 
 	case "put":
-		kw := strings.ToLower(strArg(args, "item"))
+		kw := strings.TrimPrefix(strings.ToLower(strArg(args, "item")), "minecraft:")
 		if kw == "" {
 			return map[string]any{"ok": false, "op": "put", "reason": "missing_item", "hint": "请指定要存入的物品名称 item。"}
 		}
@@ -309,6 +333,35 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 			want = 1
 		}
 		tb.syncInventoryNow()
+
+		hasExact := false
+		candSet := map[string]int{}
+		tb.World.Mu.RLock()
+		for i := 9; i <= 44; i++ {
+			sl := tb.World.Inv[i]
+			if sl.Count <= 0 || sl.Name == "" {
+				continue
+			}
+			if sl.Name == kw {
+				hasExact = true
+			} else if strings.Contains(sl.Name, kw) {
+				candSet[sl.Name] += int(sl.Count)
+			}
+		}
+		tb.World.Mu.RUnlock()
+		if !hasExact {
+			if len(candSet) > 0 {
+				return map[string]any{
+					"ok":         false,
+					"op":         "put",
+					"reason":     "no_exact_match",
+					"pos":        [3]int{bx, by, bz},
+					"candidates": candSet,
+					"hint":       fmt.Sprintf("背包里没有精确叫 %s 的物品，但有相似物品，请用精确英文名再存。", kw),
+				}
+			}
+			return map[string]any{"ok": false, "op": "put", "reason": "item_not_in_inv", "pos": [3]int{bx, by, bz}, "hint": fmt.Sprintf("背包里没有 %s。", kw)}
+		}
 
 		// Track occupied slots per chest half for both stack-merging and empty-slot allocation.
 		type chestKey struct {
@@ -353,7 +406,7 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 			if sl.Count <= 0 || sl.Name == "" {
 				continue
 			}
-			if sl.Name != kw && !strings.Contains(sl.Name, kw) {
+			if sl.Name != kw {
 				continue
 			}
 			pSlotName := playerInvSlotName(idx)
@@ -414,7 +467,7 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 			}
 		}
 		if put == 0 {
-			return map[string]any{"ok": false, "op": "put", "reason": "cannot_put", "pos": [3]int{bx, by, bz}, "hint": fmt.Sprintf("背包里没有 %s 或箱子已满。", kw)}
+			return map[string]any{"ok": false, "op": "put", "reason": "chest_full", "pos": [3]int{bx, by, bz}, "hint": "箱子已满，换一个有空位的箱子。"}
 		}
 		if _, err := tb.RCON.ExecBatch(batch); err != nil {
 			return map[string]any{"ok": false, "op": "put", "reason": "rcon_error", "error": err.Error()}

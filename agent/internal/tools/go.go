@@ -38,6 +38,8 @@ func (tb *Toolbox) moveResult(mode string, res motion.GotoResult) map[string]any
 		"ok":     false,
 		"mode":   mode,
 		"reason": res.Reason,
+		"moved":  res.Moved,
+		"pos":    res.Pos,
 		"self": map[string]any{
 			"pos":  res.Pos,
 			"ways": ways,

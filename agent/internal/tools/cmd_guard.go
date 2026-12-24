@@ -2,6 +2,7 @@ package tools
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -120,6 +121,18 @@ func (tb *Toolbox) RunMayorCmd(args map[string]any) map[string]any {
 			}
 		}
 	}
+	if dryRun, _ := args["dry_run"].(bool); dryRun {
+		previews := make([]map[string]any, 0, len(cmds))
+		for _, c := range cmds {
+			previews = append(previews, tb.previewFillCommand(c))
+		}
+		return map[string]any{
+			"ok":       true,
+			"dry_run":  true,
+			"previews": previews,
+		}
+	}
+
 	if tb.RCON == nil || tb.RCON.Password == "" {
 		return map[string]any{"ok": false, "reason": "rcon_unavailable", "hint": "RCON 未配置，无法执行命令"}
 	}
@@ -179,4 +192,95 @@ func (tb *Toolbox) afterMayorCmdCheck(rawCmd string) bool {
 		return true
 	}
 	return false
+}
+
+// previewFillCommand parses a `fill x1 y1 z1 x2 y2 z2 <block> [replace <filter>]` command
+// (including `execute ... run fill ...`) and previews affected blocks from loaded chunk memory without mutating the world.
+func (tb *Toolbox) previewFillCommand(rawCmd string) map[string]any {
+	fields := strings.Fields(rawCmd)
+	fillIdx := -1
+	for i, f := range fields {
+		if strings.ToLower(strings.TrimPrefix(f, "/")) == "fill" {
+			fillIdx = i
+			break
+		}
+	}
+	if fillIdx < 0 || fillIdx+7 >= len(fields) {
+		return map[string]any{"command": rawCmd, "previewable": false, "hint": "dry_run 仅支持带绝对坐标的 fill 命令"}
+	}
+	coords := make([]int, 6)
+	for i := 0; i < 6; i++ {
+		v, err := strconv.Atoi(fields[fillIdx+1+i])
+		if err != nil {
+			return map[string]any{"command": rawCmd, "previewable": false, "hint": "dry_run 仅支持绝对整数坐标，不支持 ~ 相对坐标"}
+		}
+		coords[i] = v
+	}
+	x1, y1, z1, x2, y2, z2 := coords[0], coords[1], coords[2], coords[3], coords[4], coords[5]
+	if x1 > x2 {
+		x1, x2 = x2, x1
+	}
+	if y1 > y2 {
+		y1, y2 = y2, y1
+	}
+	if z1 > z2 {
+		z1, z2 = z2, z1
+	}
+	vol := (x2 - x1 + 1) * (y2 - y1 + 1) * (z2 - z1 + 1)
+	if vol > 32768 {
+		return map[string]any{"command": rawCmd, "previewable": false, "volume": vol, "hint": "区域超过 32768 格"}
+	}
+
+	filter := ""
+	if fillIdx+9 < len(fields) && strings.ToLower(fields[fillIdx+8]) == "replace" {
+		filter = strings.TrimPrefix(strings.ToLower(fields[fillIdx+9]), "minecraft:")
+		if idx := strings.IndexByte(filter, '['); idx >= 0 {
+			filter = filter[:idx]
+		}
+	}
+	targetBlk := strings.TrimPrefix(strings.ToLower(fields[fillIdx+7]), "minecraft:")
+	if idx := strings.IndexByte(targetBlk, '['); idx >= 0 {
+		targetBlk = targetBlk[:idx]
+	}
+
+	counts := map[string]int{}
+	affected := 0
+	warnings := []string{}
+	warnCounts := map[string]int{}
+	for x := x1; x <= x2; x++ {
+		for z := z1; z <= z2; z++ {
+			if tb.World == nil || !tb.World.HasChunkAt(x, z) {
+				continue
+			}
+			for y := y1; y <= y2; y++ {
+				cur := tb.World.GetBlockName(x, y, z)
+				if filter != "" && cur != filter {
+					continue
+				}
+				if cur == targetBlk {
+					continue
+				}
+				affected++
+				counts[cur]++
+				if strings.Contains(cur, "_ore") || strings.Contains(cur, "chest") || strings.Contains(cur, "bed") ||
+					cur == "furnace" || cur == "blast_furnace" || cur == "hopper" || cur == "crafting_table" || strings.Contains(cur, "glass") {
+					warnCounts[cur]++
+				}
+			}
+		}
+	}
+	for k, n := range warnCounts {
+		warnings = append(warnings, fmt.Sprintf("%s×%d", k, n))
+	}
+	out := map[string]any{
+		"command":        rawCmd,
+		"previewable":    true,
+		"volume":         vol,
+		"affectedBlocks": affected,
+		"willOverwrite":  counts,
+	}
+	if len(warnings) > 0 {
+		out["warning"] = "将覆盖重要方块：" + strings.Join(warnings, ", ")
+	}
+	return out
 }

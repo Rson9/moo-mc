@@ -275,14 +275,38 @@ func (tb *Toolbox) useSleep(ctx context.Context, args map[string]any) map[string
 			if strings.Contains(raw, "[I;") {
 				return map[string]any{"ok": true, "sleeping": true, "bed": [3]int{bx, by, bz}}
 			}
-			// Not sleeping: return exact server reason!
+			// Not sleeping: return exact server reason + nearby hostiles within 8 blocks!
+			var nearbyHostiles []string
+			tb.World.Mu.RLock()
+			dt := tb.World.DayTime
+			for _, e := range tb.World.Entities {
+				if world.HostileNames[e.TypeName] &&
+					math.Abs(e.X-(float64(bx)+0.5)) <= 8.5 &&
+					math.Abs(e.Z-(float64(bz)+0.5)) <= 8.5 &&
+					math.Abs(e.Y-float64(by)) <= 5.5 {
+					nearbyHostiles = append(nearbyHostiles, e.TypeName)
+				}
+			}
+			tb.World.Mu.RUnlock()
+			timeStr, nextPhase := formatTimePhase(dt)
 			hint := "未能躺上床。"
 			if overlayMsg != "" {
 				hint = "服务端拒绝睡觉：" + overlayMsg
+			} else if len(nearbyHostiles) > 0 {
+				hint = fmt.Sprintf("附近 8 格内有敌对生物(%s)，清理后再睡。", strings.Join(nearbyHostiles, ","))
+			} else if timeStr == "day" {
+				hint = "现在是白天（" + nextPhase + "），需要等到夜晚或雷暴才能睡。"
 			} else {
-				hint = "未能躺上床（可能是白天、附近有怪物、或该床已被占用）。"
+				hint = "未能躺上床（可能是床被占用或有遮挡）。"
 			}
-			return map[string]any{"ok": false, "reason": "sleep_rejected", "bed": [3]int{bx, by, bz}, "serverMsg": overlayMsg, "hint": hint}
+			res := map[string]any{"ok": false, "reason": "sleep_rejected", "bed": [3]int{bx, by, bz}, "time": timeStr, "nextPhase": nextPhase, "hint": hint}
+			if overlayMsg != "" {
+				res["serverMsg"] = overlayMsg
+			}
+			if len(nearbyHostiles) > 0 {
+				res["nearbyHostiles"] = nearbyHostiles
+			}
+			return res
 		}
 	}
 	if overlayMsg != "" {
