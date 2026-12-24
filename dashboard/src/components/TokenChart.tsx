@@ -47,7 +47,7 @@ export function TokenChart({
       <div className="flex items-center justify-between gap-2 mb-2.5">
         <div className="flex items-center gap-2">
           <img src="/mc/item/experience_bottle.png" alt="" className="w-5 h-5 mc-pixel" />
-          <h2 className="text-sm font-bold text-stone-100 mc-shadow">上下文水位与 Token 效率</h2>
+          <h2 className="text-sm font-bold text-stone-100 mc-shadow">脑容量与决策效率</h2>
         </div>
         <span className="mc-font text-[10px] text-stone-300 tabular-nums">
           今日 {dailyTokens.toLocaleString()} · CACHE {cacheRate}%
@@ -58,7 +58,7 @@ export function TokenChart({
       <div className="mb-3">
         <XpBar
           pct={pct}
-          label={`CTX ${lastPromptTokens.toLocaleString()} / ${ctxLimit.toLocaleString()} (${pct.toFixed(1)}%)`}
+          label={`脑容量 ${lastPromptTokens.toLocaleString()} / ${ctxLimit.toLocaleString()} (${pct.toFixed(1)}%)`}
         />
       </div>
 

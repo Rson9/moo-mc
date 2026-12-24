@@ -309,7 +309,7 @@ export default function App() {
 
             <XpBar
               pct={ctxPct}
-              label={`CTX ${ctxUsed.toLocaleString()} / ${ctxMax.toLocaleString()} (${ctxPct.toFixed(1)}%)`}
+              label={`脑容量 ${ctxUsed.toLocaleString()} / ${ctxMax.toLocaleString()} (${ctxPct.toFixed(1)}%)`}
             />
 
             {/* 9-Slot Minecraft Hotbar */}
