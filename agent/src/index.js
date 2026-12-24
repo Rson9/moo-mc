@@ -20,8 +20,8 @@ const CFG = {
   model: process.env.OPENAI_MODEL || "deepseek-v4.1-flash",
   apiKey: process.env.OPENAI_API_KEY || "",
   sessionId: process.env.OPENCODE_SESSION || "moo-agent-session-1",
-  // -1 = adaptive (0.5-2.5s when watched/players online, 10-20s when idle in background)
-  thinkIntervalSec: Number(process.env.THINK_INTERVAL_SEC ?? -1),
+  // 0 = full speed (no idle throttling); -1 = adaptive
+  thinkIntervalSec: Number(process.env.THINK_INTERVAL_SEC ?? 0),
   maxContextTokens: Number(process.env.MAX_CONTEXT_TOKENS || 250000),
   apiPort: Number(process.env.API_PORT || 18081),
   viewerPort: Number(process.env.VIEWER_PORT || 3007),
