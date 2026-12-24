@@ -22,13 +22,16 @@ function startFirstPersonViewer(bot, { port = 3007, viewDistance = 3, prefix = "
 
   io.on("connection", (socket) => {
     let reqVd = Number(socket.handshake.query?.vd);
-    if (!Number.isFinite(reqVd) && socket.handshake.headers?.referer) {
+    let mode = String(socket.handshake.query?.mode || "tp");
+    if (socket.handshake.headers?.referer) {
       try {
         const u = new URL(socket.handshake.headers.referer);
-        reqVd = Number(u.searchParams.get("vd"));
+        if (!Number.isFinite(reqVd)) reqVd = Number(u.searchParams.get("vd"));
+        if (u.searchParams.get("mode")) mode = u.searchParams.get("mode");
       } catch {}
     }
     const vd = Number.isFinite(reqVd) && reqVd >= 2 && reqVd <= 5 ? Math.round(reqVd) : viewDistance;
+    const isFirstPerson = mode === "fp";
 
     socket.emit("version", bot.version);
     sockets.push(socket);
@@ -58,12 +61,13 @@ function startFirstPersonViewer(bot, { port = 3007, viewDistance = 3, prefix = "
       lastX = p.x; lastY = p.y; lastZ = p.z;
       lastYaw = bot.entity.yaw; lastPitch = bot.entity.pitch;
 
-      socket.emit("position", {
+      const packet = {
         pos: p,
         yaw: bot.entity.yaw,
-        pitch: bot.entity.pitch,
         addMesh: true,
-      });
+      };
+      if (isFirstPerson) packet.pitch = bot.entity.pitch;
+      socket.emit("position", packet);
       worldView.updatePosition(p);
     }
 

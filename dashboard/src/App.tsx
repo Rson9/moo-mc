@@ -4,7 +4,7 @@ import type { OverviewPayload } from "./types";
 import { FirstPersonView } from "./components/FirstPersonView";
 import { TokenChart } from "./components/TokenChart";
 import { ProductionPanel } from "./components/ProductionPanel";
-import { getEntityIcon, getItemIcon } from "./mcIcons";
+import { getItemIcon } from "./mcIcons";
 
 async function apiPost(path: string, body: Record<string, unknown>) {
   await fetch(path, {
@@ -140,8 +140,21 @@ export default function App() {
           </div>
         )}
 
-        {/* KPI Row — authentic MC icon cards */}
-        <section className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        {/* Full-Width Immersive 3D Third-Person Theater */}
+        <FirstPersonView
+          online={Boolean(agent?.online)}
+          viewerReady={Boolean(agent?.viewerReady)}
+          pos={agent?.pos ?? null}
+          yaw={agent?.yaw ?? null}
+          pitch={agent?.pitch ?? null}
+          dimension={agent?.dimension ?? null}
+          hp={agent?.hp ?? 0}
+          food={agent?.food ?? 0}
+          currentAction={agent?.currentAction || "-"}
+        />
+
+        {/* Compact KPI Row */}
+        <section className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <div className="mc-panel p-3.5 flex items-start gap-3">
             <div className="mc-slot w-10 h-10 flex items-center justify-center shrink-0">
               <img src="/mc/item/compass_16.png" alt="" className="w-7 h-7 mc-pixel" />
@@ -174,21 +187,6 @@ export default function App() {
 
           <div className="mc-panel p-3.5 flex items-start gap-3">
             <div className="mc-slot w-10 h-10 flex items-center justify-center shrink-0">
-              <img src="/mc/item/diamond_sword.png" alt="" className="w-7 h-7 mc-pixel" />
-            </div>
-            <div className="min-w-0">
-              <div className="text-[11px] text-stone-400">周边 24 格态势</div>
-              <div className="mc-font text-base font-bold text-white mc-shadow mt-0.5 tabular-nums">
-                {agent?.hostiles.length ?? 0} 敌怪 · {agent?.players.length ?? 0} 玩家
-              </div>
-              <div className="text-[11px] text-stone-400 mt-0.5 tabular-nums">
-                HP {agent?.hp ?? 0}/20 · Food {agent?.food ?? 0}/20
-              </div>
-            </div>
-          </div>
-
-          <div className="mc-panel p-3.5 flex items-start gap-3">
-            <div className="mc-slot w-10 h-10 flex items-center justify-center shrink-0">
               <img src="/mc/item/emerald.png" alt="" className="w-7 h-7 mc-pixel" />
             </div>
             <div className="min-w-0">
@@ -203,62 +201,10 @@ export default function App() {
           </div>
         </section>
 
-        {/* Main 2-column workspace */}
+        {/* Bottom 2-column telemetry & command workspace */}
         <section className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          {/* Left: 3D First-Person POV + Nearby Entities + Minecraft Inventory Grid */}
+          {/* Left: Inventory + Production Chests + Token XP */}
           <div className="lg:col-span-6 space-y-5">
-            <FirstPersonView
-              online={Boolean(agent?.online)}
-              viewerReady={Boolean(agent?.viewerReady)}
-              pos={agent?.pos ?? null}
-              yaw={agent?.yaw ?? null}
-              pitch={agent?.pitch ?? null}
-              dimension={agent?.dimension ?? null}
-              hp={agent?.hp ?? 0}
-              food={agent?.food ?? 0}
-              currentAction={agent?.currentAction || "-"}
-            />
-
-            {/* Real nearby entities */}
-            <div className="mc-panel p-3.5">
-              <div className="flex items-center justify-between mb-2.5">
-                <div className="flex items-center gap-2">
-                  <img src="/mc/item/spyglass.png" alt="" className="w-5 h-5 mc-pixel" />
-                  <h2 className="text-sm font-bold text-stone-100 mc-shadow">周边 24 格内实测生物</h2>
-                </div>
-                <span className="mc-font text-[10px] text-stone-400 tabular-nums">
-                  {agent?.nearbyEntities?.length ?? 0} ENTITIES
-                </span>
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {(agent?.nearbyEntities || []).length === 0 ? (
-                  <span className="text-xs text-stone-500">周围 24 格内暂无其他生物</span>
-                ) : (
-                  agent!.nearbyEntities.map((e, i) => (
-                    <span
-                      key={`${e.name}-${i}`}
-                      className={`inline-flex items-center gap-1.5 text-xs px-2 py-1 border border-black tabular-nums ${
-                        e.type === "player"
-                          ? "bg-[#1e3a5f] text-sky-200"
-                          : e.type === "hostile"
-                          ? "bg-[#4a1d1f] text-red-200"
-                          : "bg-[#2f333a] text-stone-200"
-                      }`}
-                      title={`坐标 [${e.pos.join(", ")}]`}
-                    >
-                      <img
-                        src={getEntityIcon(e.name, e.type)}
-                        alt=""
-                        className="w-4 h-4 mc-pixel"
-                      />
-                      <span>{e.name}</span>
-                      <span className="mc-font text-[10px] opacity-80">{e.dist}m</span>
-                    </span>
-                  ))
-                )}
-              </div>
-            </div>
-
             {/* Authentic Minecraft 9-column Inventory Grid */}
             <div className="mc-panel p-3.5">
               <div className="flex items-center justify-between mb-2.5">
@@ -292,10 +238,7 @@ export default function App() {
                 })}
               </div>
             </div>
-          </div>
 
-          {/* Right: Production + Token XP Analytics + Minecraft Chat & Command Console */}
-          <div className="lg:col-span-6 space-y-5">
             <ProductionPanel
               production={srv?.production || []}
               updatedAt={srv?.updatedAt || null}
@@ -311,9 +254,11 @@ export default function App() {
                 actionCounts={brain.actionCounts}
               />
             )}
+          </div>
 
-            {/* Minecraft Chat & Action Console */}
-            <div className="mc-panel p-3.5">
+          {/* Right: Minecraft Chat & Tool-Call Loop Stream */}
+          <div className="lg:col-span-6">
+            <div className="mc-panel p-3.5 h-full flex flex-col">
               <div className="flex items-center gap-2 mb-3">
                 <img src="/mc/item/writable_book.png" alt="" className="w-5 h-5 mc-pixel" />
                 <h2 className="text-sm font-bold text-stone-100 mc-shadow">指令下发与实时决策流</h2>
@@ -344,7 +289,7 @@ export default function App() {
                   ["农场收菜", "collect_farms", "", "/mc/item/wheat.png"],
                   ["仓库存货", "deposit_storage", "", "/mc/block/barrel_top.png"],
                   ["清理敌怪", "fight", "", "/mc/item/iron_sword.png"],
-                  ["原地歇息", "rest", "", "/mc/item/bread.png"],
+                  ["随便逛逛", "rest", "", "/mc/item/bread.png"],
                 ].map(([label, act, tgt, icon]) => (
                   <button
                     key={label}
@@ -357,7 +302,7 @@ export default function App() {
                 ))}
               </div>
 
-              <div className="h-64 overflow-y-auto mc-panel-inset p-2.5 font-mono text-[11px] space-y-1">
+              <div className="flex-1 min-h-[340px] max-h-[520px] overflow-y-auto mc-panel-inset p-2.5 font-mono text-[11px] space-y-1">
                 {(data?.logs || [])
                   .slice()
                   .reverse()

@@ -162,7 +162,7 @@ function buildObservation(bot) {
       dist: Math.round(p.entity.position.distanceTo(pos)),
     }));
   const hostiles = Object.values(bot.entities)
-    .filter((e) => e && HOSTILE_NAMES.has(e.name) && e.position.distanceTo(pos) <= 20)
+    .filter((e) => e && HOSTILE_NAMES.has(e.name) && e.position.distanceTo(pos) <= 20 && Math.abs(e.position.y - pos.y) <= 3.5)
     .map((e) => ({
       name: e.name,
       pos: [Math.round(e.position.x), Math.round(e.position.y), Math.round(e.position.z)],
@@ -245,7 +245,7 @@ async function executeTool(name, rawArgs, ctx) {
     const pos = bot.entity.position;
     const wanted = args.target ? String(args.target).toLowerCase() : "";
     const target = bot.nearestEntity((e) => {
-      if (!e || !HOSTILE_NAMES.has(e.name) || e.position.distanceTo(pos) > 18) return false;
+      if (!e || !HOSTILE_NAMES.has(e.name) || e.position.distanceTo(pos) > 18 || Math.abs(e.position.y - pos.y) > 3.5) return false;
       return !wanted || e.name.toLowerCase().includes(wanted);
     });
     if (!target) return "附近 18 格内没有可攻击的敌对目标";

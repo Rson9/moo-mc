@@ -27,15 +27,16 @@ export function FirstPersonView({
 }: Props) {
   const [reloadKey, setReloadKey] = useState(0);
   const [viewDist, setViewDist] = useState<number>(3);
-  const viewerUrl = `/viewer/?vd=${viewDist}`;
+  const [mode, setMode] = useState<"tp" | "fp">("tp");
+  const viewerUrl = `/viewer/?mode=${mode}&vd=${viewDist}`;
 
   return (
     <div className="mc-panel overflow-hidden">
-      <div className="px-3.5 py-2.5 border-b-2 border-[#0d0e11] bg-[#202227] flex items-center justify-between gap-2">
+      <div className="px-3.5 py-2.5 border-b-2 border-[#0d0e11] bg-[#202227] flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <img src="/mc/item/ender_eye.png" alt="" className="w-5 h-5 mc-pixel shrink-0" />
           <h2 className="text-sm font-bold tracking-wide text-stone-100 mc-shadow truncate">
-            第一人称 3D 实景
+            {mode === "tp" ? "Agent 沉浸式第三人称 3D 视角" : "Agent 第一人称 3D 视角"}
           </h2>
           <span
             className={`mc-font text-[10px] px-1.5 py-0.5 border border-black ${
@@ -46,9 +47,24 @@ export function FirstPersonView({
           >
             {online && viewerReady ? "LIVE 3D" : "INIT"}
           </span>
+          {mode === "tp" && (
+            <span className="hidden md:inline text-[11px] text-stone-400">
+              拖拽旋转 · 滚轮缩放
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-1.5">
+          <button
+            onClick={() => {
+              setMode((m) => (m === "tp" ? "fp" : "tp"));
+              setReloadKey((k) => k + 1);
+            }}
+            className="mc-btn text-[11px] px-2 py-1"
+            title="切换第三人称 / 第一人称"
+          >
+            {mode === "tp" ? "切第一人称" : "切第三人称"}
+          </button>
           <select
             className="mc-input text-[11px] px-1.5 py-1"
             value={viewDist}
@@ -83,27 +99,28 @@ export function FirstPersonView({
         </div>
       </div>
 
-      {/* 3D WebGL Viewport with subtle MC crosshair */}
-      <div className="relative w-full aspect-[16/10] bg-[#0b0d10] border-b-2 border-[#0d0e11]">
+      {/* Immersive 3D WebGL Theater */}
+      <div className="relative w-full h-[420px] sm:h-[500px] bg-[#0b0d10] border-b-2 border-[#0d0e11]">
         {online && viewerReady ? (
           <>
             <iframe
-              key={`${viewDist}-${reloadKey}`}
+              key={`${mode}-${viewDist}-${reloadKey}`}
               src={viewerUrl}
-              title="Moo_Agent First-Person 3D View"
+              title="Moo_Agent 3D View"
               className="w-full h-full border-0 block"
               allow="fullscreen"
             />
-            <img
-              src="/mc/hud/crosshair.png"
-              alt=""
-              className="pointer-events-none w-5 h-5 mc-pixel absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 opacity-75"
-            />
-            {/* F3-style top-left translucent coords badge */}
-            <div className="pointer-events-none absolute top-2 left-2 px-2 py-1 bg-black/55 border border-white/10 text-[11px] mc-font text-stone-100 mc-shadow tabular-nums">
+            {mode === "fp" && (
+              <img
+                src="/mc/hud/crosshair.png"
+                alt=""
+                className="pointer-events-none w-5 h-5 mc-pixel absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 opacity-75"
+              />
+            )}
+            <div className="pointer-events-none absolute top-2.5 left-2.5 px-2.5 py-1 bg-black/60 border border-white/10 text-[11px] mc-font text-stone-100 mc-shadow tabular-nums">
               XYZ: {pos ? `${pos[0]} / ${pos[1]} / ${pos[2]}` : "--"}
             </div>
-            <div className="pointer-events-none absolute top-2 right-2 px-2 py-1 bg-black/55 border border-white/10 text-[11px] text-[#80ff20] mc-shadow max-w-[55%] truncate">
+            <div className="pointer-events-none absolute top-2.5 right-2.5 px-2.5 py-1 bg-black/60 border border-white/10 text-xs text-[#80ff20] mc-shadow max-w-[55%] truncate">
               {currentAction}
             </div>
           </>
