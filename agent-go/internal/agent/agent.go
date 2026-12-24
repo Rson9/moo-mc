@@ -43,6 +43,8 @@ type Config struct {
 	WeComToken       string
 	WeComAESKey      string
 	WeComDefaultUser string
+	WeComBotID       string
+	WeComBotSecret   string
 	APIPort          int
 }
 
@@ -58,6 +60,7 @@ type MooAgent struct {
 	marks *tools.MarkStore
 	brain *brain.Brain
 	wecom *wecom.Bridge
+	wsbot *wecom.WSBot
 
 	mu            sync.RWMutex
 	world         *world.World
@@ -145,6 +148,19 @@ func New(cfg Config) *MooAgent {
 		a.wecom = wb
 		a.Log("SYS", "企业微信双向桥接已启用 (/wecom/callback)")
 	}
+	if cfg.WeComBotID != "" && cfg.WeComBotSecret != "" {
+		a.wsbot = wecom.NewWSBot(wecom.WSBotConfig{
+			BotID:        cfg.WeComBotID,
+			Secret:       cfg.WeComBotSecret,
+			InboxDir:     filepath.Join(dataDir, "inbox"),
+			PublicMapURL: cfg.PublicMapURL,
+			OnLog:        a.Log,
+			OnMessage: func(sender, text string) {
+				a.enqueuePlayerChat(sender, text)
+			},
+			GetStatus: a.wecomStatusSnapshot,
+		})
+	}
 	return a
 }
 
@@ -166,11 +182,11 @@ func (a *MooAgent) wecomStatusSnapshot() (string, string, []byte) {
 	}
 	w.Mu.RUnlock()
 
-	dimMap := "world"
+	dimMap := "moo"
 	if strings.Contains(dim, "nether") {
-		dimMap = "world_nether"
+		dimMap = "moo_the_nether"
 	} else if strings.Contains(dim, "end") {
-		dimMap = "world_the_end"
+		dimMap = "moo_the_end"
 	}
 	mapLink := ""
 	if base := strings.TrimRight(a.cfg.PublicMapURL, "/"); base != "" {
@@ -199,6 +215,9 @@ func (a *MooAgent) Log(level, msg string) {
 func (a *MooAgent) Run(ctx context.Context) {
 	go a.startAPIServer(ctx)
 	go a.pollTelemetryLoop(ctx)
+	if a.wsbot != nil {
+		go a.wsbot.Run(ctx)
+	}
 
 	for {
 		if ctx.Err() != nil {
@@ -369,6 +388,9 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 		OnChat: func(msg string) {
 			if a.wecom != nil {
 				a.wecom.ForwardAgentReply(msg)
+			}
+			if a.wsbot != nil {
+				a.wsbot.ForwardAgentReply(msg)
 			}
 		},
 	}

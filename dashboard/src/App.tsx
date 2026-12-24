@@ -14,7 +14,7 @@ type ViewMode = "map" | "logs";
 export default function App() {
   const [data, setData] = useState<OverviewPayload | null>(null);
   const [mode, setMode] = useState<ViewMode>("map");
-  const [mapHash, setMapHash] = useState<string>("#world:304:66:-468:90:0:0.6:0:0:perspective");
+  const [mapHash, setMapHash] = useState<string>("#moo:304:66:-468:90:0:0.6:0:0:perspective");
 
   useEffect(() => {
     let active = true;
@@ -45,10 +45,10 @@ export default function App() {
     if (!agent?.pos) return;
     const [x, y, z] = agent.pos;
     const dimMap = agent.dimension?.includes("nether")
-      ? "world_nether"
+      ? "moo_the_nether"
       : agent.dimension?.includes("end")
-      ? "world_the_end"
-      : "world";
+      ? "moo_the_end"
+      : "moo";
     setMapHash(`#${dimMap}:${x}:${y}:${z}:45:0:0.5:0:0:perspective`);
     setMode("map");
   };
