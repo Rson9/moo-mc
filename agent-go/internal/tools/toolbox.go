@@ -50,12 +50,15 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "observe",
-				Description: "观察当前世界：4方向地形、周边生物、附近可交互方块、穿戴护甲、背包与书签。",
+				Description: "观察当前世界：默认扫描4方向地形、周边生物、可交互方块、护甲、背包与书签；传入 x,y,z 时直接精确查看该坐标及上下邻近方块（只读零破坏）。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"description": desc,
 						"radius":      map[string]any{"type": "number", "description": "扫描半径，默认16"},
+						"x":           map[string]any{"type": "number", "description": "可选：精确查询指定方块 X 坐标"},
+						"y":           map[string]any{"type": "number", "description": "可选：精确查询指定方块 Y 坐标"},
+						"z":           map[string]any{"type": "number", "description": "可选：精确查询指定方块 Z 坐标"},
 					},
 					"required": []string{"description"},
 				},
@@ -302,7 +305,15 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 	var res any
 	switch name {
 	case "observe":
-		res = tb.Observe(int(numArg(args, "radius", 16)))
+		if hasXYZ(args) {
+			res = tb.ObserveBlock(
+				int(math.Floor(numArg(args, "x", 0))),
+				int(math.Floor(numArg(args, "y", 0))),
+				int(math.Floor(numArg(args, "z", 0))),
+			)
+		} else {
+			res = tb.Observe(int(numArg(args, "radius", 16)))
+		}
 	case "go":
 		res = tb.Go(ctx, args)
 	case "dig":

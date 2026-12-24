@@ -462,3 +462,41 @@ func (tb *Toolbox) Observe(radius int) map[string]any {
 	}
 	return out
 }
+
+// ObserveBlock inspects a specific (x, y, z) block directly from loaded chunk memory
+// along with its vertical column (y-3..y+2) and 4 horizontal neighbors.
+func (tb *Toolbox) ObserveBlock(x, y, z int) map[string]any {
+	if !tb.World.HasChunkAt(x, z) {
+		return map[string]any{
+			"ok":          false,
+			"pos":         [3]int{x, y, z},
+			"chunkLoaded": false,
+			"reason":      "chunk_not_loaded",
+			"hint":        "该坐标所在区块尚未加载，先靠近或传送到附近再观察。",
+		}
+	}
+	name := tb.World.GetBlockName(x, y, z)
+	col := make([]map[string]any, 0, 6)
+	for dy := 2; dy >= -3; dy-- {
+		col = append(col, map[string]any{
+			"y":     y + dy,
+			"block": tb.World.GetBlockName(x, y+dy, z),
+		})
+	}
+	neighbors := map[string]string{
+		"north": tb.World.GetBlockName(x, y, z-1),
+		"south": tb.World.GetBlockName(x, y, z+1),
+		"west":  tb.World.GetBlockName(x-1, y, z),
+		"east":  tb.World.GetBlockName(x+1, y, z),
+	}
+	return map[string]any{
+		"ok":          true,
+		"pos":         [3]int{x, y, z},
+		"chunkLoaded": true,
+		"block":       name,
+		"solid":       world.IsSolid(name),
+		"passable":    world.IsPassable(name),
+		"column":      col,
+		"neighbors":   neighbors,
+	}
+}
