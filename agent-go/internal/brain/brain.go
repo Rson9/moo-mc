@@ -87,6 +87,8 @@ type Brain struct {
 	callCountToday    int
 	actionCounts      map[string]int
 	callHistory       []HistoryEntry
+	lastToolSig       string
+	repeatCount       int
 }
 
 func New(cfg Config) *Brain {
@@ -111,6 +113,8 @@ func (b *Brain) ClearHistory() {
 	b.mu.Lock()
 	b.history = nil
 	b.lastPromptTokens = 0
+	b.lastToolSig = ""
+	b.repeatCount = 0
 	b.mu.Unlock()
 }
 
@@ -424,7 +428,23 @@ func (b *Brain) RunTurn(ctx context.Context, userInput string, tb *tools.Toolbox
 			}
 			_ = json.Unmarshal([]byte(raw), &meta)
 
-			out := tb.Execute(ctx, fn, raw)
+			sig := normalizedToolSig(fn, raw)
+			b.mu.Lock()
+			if sig == b.lastToolSig {
+				b.repeatCount++
+			} else {
+				b.lastToolSig = sig
+				b.repeatCount = 1
+			}
+			dup := b.repeatCount >= 3
+			b.mu.Unlock()
+
+			var out string
+			if dup {
+				out = `{"ok":false,"reason":"duplicate_call","hint":"你刚刚已经连续执行过完全相同的操作且结果未变，请换一种方式或直接去做别的事。"}`
+			} else {
+				out = tb.Execute(ctx, fn, raw)
+			}
 			shortOut := truncateRunes(out, 140)
 			if meta.Description != "" {
 				b.log("ACT", fmt.Sprintf("%s (%s) -> %s", meta.Description, fn, shortOut))
@@ -454,4 +474,15 @@ func truncateRunes(s string, n int) string {
 		return s
 	}
 	return string(r[:n]) + "..."
+}
+
+// normalizedToolSig builds a canonical signature for (toolName, args without description) to catch identical repeat loops.
+func normalizedToolSig(name, rawArgs string) string {
+	var m map[string]any
+	if err := json.Unmarshal([]byte(rawArgs), &m); err != nil || m == nil {
+		return name + ":" + strings.TrimSpace(rawArgs)
+	}
+	delete(m, "description")
+	b, _ := json.Marshal(m)
+	return name + ":" + string(b)
 }
