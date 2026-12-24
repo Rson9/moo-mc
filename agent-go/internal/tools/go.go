@@ -311,7 +311,7 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 		} else {
 			ty = float64(tb.surfaceY(int(math.Floor(tx)), int(math.Floor(py)), int(math.Floor(tz))))
 		}
-		res := tb.Ctrl.Goto(ctx, tx, ty, tz, 0.85, 15*time.Second)
+		res := tb.Ctrl.Goto(ctx, tx, ty, tz, 0.45, 15*time.Second)
 		return tb.moveResult("point", res)
 	}
 }
