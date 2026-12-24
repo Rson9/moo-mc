@@ -30,6 +30,7 @@ type Config struct {
 	AuthPass         string
 	BaseURL          string
 	Model            string
+	ReasoningEffort  string
 	APIKey           string
 	SessionID        string
 	ThinkIntervalSec int
@@ -142,6 +143,7 @@ func New(cfg Config) *MooAgent {
 	a.brain = brain.New(brain.Config{
 		BaseURL:          cfg.BaseURL,
 		Model:            cfg.Model,
+		ReasoningEffort:  cfg.ReasoningEffort,
 		APIKey:           cfg.APIKey,
 		SessionID:        cfg.SessionID,
 		MaxContextTokens: cfg.MaxContextTokens,

@@ -56,6 +56,7 @@ func main() {
 		AuthPass:         authPass,
 		BaseURL:          envOr("OPENAI_BASE_URL", "https://opencode.ai/zen/go/v1"),
 		Model:            envOr("OPENAI_MODEL", "deepseek-v4.1-flash"),
+		ReasoningEffort:  envOr("REASONING_EFFORT", "low"),
 		APIKey:           os.Getenv("OPENAI_API_KEY"),
 		SessionID:        envOr("OPENCODE_SESSION", "moo-agent-session-1"),
 		ThinkIntervalSec: envInt("THINK_INTERVAL_SEC", 0),

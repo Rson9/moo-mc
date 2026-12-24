@@ -46,6 +46,7 @@ const summaryPrompt = "请为接手后续行动的模型生成一份简洁、结
 type Config struct {
 	BaseURL          string
 	Model            string
+	ReasoningEffort  string
 	APIKey           string
 	SessionID        string
 	MaxContextTokens int
@@ -105,6 +106,9 @@ type Brain struct {
 func New(cfg Config) *Brain {
 	if cfg.MaxContextTokens <= 0 {
 		cfg.MaxContextTokens = 250000
+	}
+	if cfg.ReasoningEffort == "" {
+		cfg.ReasoningEffort = "low"
 	}
 	b := &Brain{
 		cfg:          cfg,
@@ -249,7 +253,7 @@ func (b *Brain) chat(ctx context.Context, messages []Message, toolDefs []tools.T
 		"model":            b.cfg.Model,
 		"temperature":      0.4,
 		"max_tokens":       maxTokens,
-		"reasoning_effort": "none",
+		"reasoning_effort": b.cfg.ReasoningEffort,
 		"messages":         messages,
 	}
 	if len(toolDefs) > 0 {
@@ -507,7 +511,7 @@ func (b *Brain) RunTurn(ctx context.Context, userInput string, tb *tools.Toolbox
 		msgs = append(msgs, b.history...)
 		b.mu.Unlock()
 
-		res, err := b.chat(ctx, msgs, toolDefs, toolChoice, 1024, 18*time.Second)
+		res, err := b.chat(ctx, msgs, toolDefs, toolChoice, 2048, 25*time.Second)
 		if err != nil && ctx.Err() == nil && isRetryableLLMError(err) {
 			b.log("WARN", fmt.Sprintf("LLM 请求异常(%v)，500ms 后重试一次...", truncateRunes(err.Error(), 60)))
 			select {
@@ -515,7 +519,7 @@ func (b *Brain) RunTurn(ctx context.Context, userInput string, tb *tools.Toolbox
 				return "", ctx.Err()
 			case <-time.After(500 * time.Millisecond):
 			}
-			res, err = b.chat(ctx, msgs, toolDefs, toolChoice, 1024, 18*time.Second)
+			res, err = b.chat(ctx, msgs, toolDefs, toolChoice, 2048, 25*time.Second)
 		}
 		if err != nil {
 			return "", err

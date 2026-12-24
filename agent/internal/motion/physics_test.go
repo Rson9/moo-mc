@@ -428,3 +428,22 @@ func TestFindPathOneBlockJumpTwoBlockDropAndClimb(t *testing.T) {
 		t.Fatalf("expected water swim-up path to (2,63,2), got %v", waterPath)
 	}
 }
+
+func TestClimbStairsToUpperFloor(t *testing.T) {
+	w, ctl := newTestWorldAndCtrl(t, 0.5, 64.0, 0.5)
+	fillTestBox(t, w, -2, 63, -2, 8, 63, 2, "stone")
+	setTestBlock(t, w, 2, 64, 0, "oak_stairs")
+	fillTestBox(t, w, 3, 64, -2, 6, 64, 2, "oak_planks")
+	w.OnGround = true
+
+	target := Vec3{X: 4.5, Y: 65.0, Z: 0.5}
+	ctl.SetTarget(&target)
+	for i := 0; i < 60; i++ {
+		ctl.Step()
+	}
+
+	x, y, _ := w.Pos()
+	if x < 3.5 || math.Abs(y-65.0) > 0.05 {
+		t.Fatalf("expected bot to climb oak_stairs onto y=65 floor, got pos=(%.2f, %.2f)", x, y)
+	}
+}

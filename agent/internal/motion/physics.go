@@ -338,10 +338,9 @@ func blockCollisionBounds(name string, flags uint16) (minY, maxY float64, solid 
 		return 0, 0.5, true
 	}
 	if strings.HasSuffix(name, "_stairs") {
-		if flags&proto.BlockFlagHalfTop != 0 {
-			return 0.5, 1.0, true
-		}
-		return 0, 0.5, true
+		// Stairs have both a 0..0.5 base and a 0.5..1.0 step; at block center (0.5),
+		// a player's 0.6-wide AABB always overlaps the upper step, so standing height is 1.0.
+		return 0, 1.0, true
 	}
 	if strings.HasSuffix(name, "_trapdoor") {
 		if flags&proto.BlockFlagOpen != 0 {
