@@ -2,7 +2,7 @@ const http = require("http");
 const mineflayer = require("mineflayer");
 const { pathfinder, Movements, goals } = require("mineflayer-pathfinder");
 const pvp = require("mineflayer-pvp").plugin;
-const { mineflayer: mineflayerViewer } = require("prismarine-viewer");
+const { startFirstPersonViewer } = require("./viewer");
 const { LANDMARKS, FARM_CHESTS, STORAGE_CHEST, HOSTILE_NAMES } = require("./world");
 const { Brain } = require("./brain");
 const { pollServerTelemetry } = require("./rcon");
@@ -27,6 +27,7 @@ const brain = new Brain(CFG);
 let paused = false;
 let online = false;
 let viewerReady = false;
+let viewerHandle = null;
 let currentAction = "初始化中";
 let botRef = null;
 let logs = [];
@@ -319,9 +320,8 @@ function startBot() {
     movements.allowSprinting = false;
     bot.pathfinder.setMovements(movements);
     try {
-      mineflayerViewer(bot, {
+      viewerHandle = startFirstPersonViewer(bot, {
         port: CFG.viewerPort,
-        firstPerson: true,
         viewDistance: 4,
         prefix: "/viewer",
       });
@@ -365,7 +365,8 @@ function startBot() {
   bot.on("end", (reason) => {
     online = false;
     viewerReady = false;
-    try { bot.viewer?.close?.(); } catch {}
+    try { viewerHandle?.close?.(); } catch {}
+    viewerHandle = null;
     currentAction = "断线重连中...";
     pushLog("SYS", `连接断开 (${reason})，12秒后重连...`);
     if (thinkTimer) clearTimeout(thinkTimer);
