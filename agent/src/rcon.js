@@ -144,4 +144,4 @@ async function pollServerTelemetry() {
   };
 }
 
-module.exports = { pollServerTelemetry };
+module.exports = { pollServerTelemetry, rconExec };

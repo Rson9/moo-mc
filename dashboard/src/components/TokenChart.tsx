@@ -14,14 +14,10 @@ interface Props {
 
 const ACTION_LABELS: Record<string, string> = {
   observe: "观察",
-  go: "移动",
-  attack: "迎战",
-  eat: "进食",
-  harvest_crop: "收割种地",
-  gather_resource: "采集挖矿",
-  place_torch: "插火把",
-  interact_chest: "箱子",
-  sleep: "睡觉",
+  go: "移动/传送",
+  dig: "挖掘采集",
+  place: "放置建造",
+  use: "交互使用",
   mark: "记地标",
   chat: "发言",
   compact: "摘要压缩",

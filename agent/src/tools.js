@@ -3,6 +3,7 @@ const { goals } = require("mineflayer-pathfinder");
 const { HOSTILE_NAMES } = require("./world");
 const { MARK_LIMIT } = require("./prompt");
 const { buildRichObservation, findWalkableWays, buildNearSummary } = require("./sense");
+const { rconExec } = require("./rcon");
 
 const FOOD_NAMES = new Set([
   "cooked_beef", "cooked_porkchop", "cooked_chicken", "cooked_mutton",
@@ -19,7 +20,7 @@ const TOOL_SCHEMAS = [
     type: "function",
     function: {
       name: "observe",
-      description: "观察当前世界：4方向地形、周边生物、附近可交互方块（箱子/床/工作台/作物等）、自身状态与已记录地点。",
+      description: "观察当前世界：4方向地形、周边生物、附近可交互方块、背包与书签。",
       parameters: {
         type: "object",
         properties: { description: DESC_PROP },
@@ -31,18 +32,19 @@ const TOOL_SCHEMAS = [
     type: "function",
     function: {
       name: "go",
-      description: "自动 A* 寻路移动或转身。mode=point 走到 x,z（自动贴地绕障、开关门）；mode=target 走向附近玩家/生物并面向它；mode=wander 自由探索；mode=turn 原地转身。",
+      description: "移动、转向或传送。point=A*寻路到x,z；target=走向玩家/生物；wander=自由探索；turn=转身；tp=直接传送（掉水/卡死/回书签/找玩家）。",
       parameters: {
         type: "object",
         properties: {
           description: DESC_PROP,
-          mode: { type: "string", enum: ["point", "target", "wander", "turn"] },
-          x: { type: "number", description: "mode=point 或 turn 时的目标 x" },
-          z: { type: "number", description: "mode=point 或 turn 时的目标 z" },
-          y: { type: "number", description: "可选高度 y；一般平地走省略即可" },
-          target: { type: "string", description: "mode=target 时的玩家名或生物名（如 minorcell/villager/iron_golem）" },
-          radius: { type: "number", description: "mode=wander 时的探索半径(6-20)，默认12" },
-          degrees: { type: "number", description: "mode=turn 时的相对转身角度（正顺时针，负逆时针）" },
+          mode: { type: "string", enum: ["point", "target", "wander", "turn", "tp"] },
+          x: { type: "number" },
+          y: { type: "number" },
+          z: { type: "number" },
+          target: { type: "string", description: "target/tp 时的玩家或生物名" },
+          mark: { type: "string", description: "tp 时的书签名" },
+          radius: { type: "number", description: "wander 半径(6-20)，默认12" },
+          degrees: { type: "number", description: "turn 相对角度" },
         },
         required: ["description", "mode"],
       },
@@ -51,97 +53,8 @@ const TOOL_SCHEMAS = [
   {
     type: "function",
     function: {
-      name: "attack",
-      description: "装备武器迎战附近同高度的敌对生物。",
-      parameters: {
-        type: "object",
-        properties: {
-          description: DESC_PROP,
-          target: { type: "string", description: "可选怪物名，如 zombie/skeleton/creeper" },
-          max_sec: { type: "number", description: "最长交战秒数(3-10)，默认7" },
-        },
-        required: ["description"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "eat",
-      description: "食用背包中的食物恢复生命或饱食度。",
-      parameters: {
-        type: "object",
-        properties: { description: DESC_PROP },
-        required: ["description"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "harvest_crop",
-      description: "自动寻找并收割附近成熟的农作物（小麦/胡萝卜/土豆/甘蔗/西瓜），并自动补种。",
-      parameters: {
-        type: "object",
-        properties: {
-          description: DESC_PROP,
-          max_count: { type: "number", description: "最多收割几株(1-8)，默认5" },
-        },
-        required: ["description"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "gather_resource",
-      description: "用钻石斧/镐采集附近指定的自然资源（如 oak_log/birch_log/coal_ore/iron_ore/stone）。",
-      parameters: {
-        type: "object",
-        properties: {
-          description: DESC_PROP,
-          block: { type: "string", description: "方块关键词，如 log、ore、coal_ore、iron_ore、stone" },
-          max_count: { type: "number", description: "最多采集几块(1-5)，默认3" },
-        },
-        required: ["description", "block"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "place_torch",
-      description: "在当前位置插一根火把照明。",
-      parameters: {
-        type: "object",
-        properties: { description: DESC_PROP },
-        required: ["description"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "interact_chest",
-      description: "走到指定箱子/木桶旁查看(inspect)、取物(take)或存入杂物(put)。",
-      parameters: {
-        type: "object",
-        properties: {
-          description: DESC_PROP,
-          action: { type: "string", enum: ["inspect", "take", "put"] },
-          x: { type: "number" },
-          y: { type: "number" },
-          z: { type: "number" },
-        },
-        required: ["description", "action", "x", "y", "z"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "sleep",
-      description: "夜晚时走到指定床铺旁尝试睡觉。",
+      name: "dig",
+      description: "破坏或采集方块（自动切最佳工具）。可传具体坐标(x,y,z)，或传方块关键词 block + count 批量采集。",
       parameters: {
         type: "object",
         properties: {
@@ -149,8 +62,50 @@ const TOOL_SCHEMAS = [
           x: { type: "number" },
           y: { type: "number" },
           z: { type: "number" },
+          block: { type: "string", description: "按关键词寻找采集，如 wheat/carrots/sugar_cane/log/coal_ore/iron_ore/stone" },
+          count: { type: "number", description: "采集数量(1-6)，默认3" },
         },
-        required: ["description", "x", "y", "z"],
+        required: ["description"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "place",
+      description: "放置背包里的方块或物品（插火把、补种、铺路、建造）。不传坐标时默认放在当前脚下或身旁。",
+      parameters: {
+        type: "object",
+        properties: {
+          description: DESC_PROP,
+          item: { type: "string", description: "物品名，如 torch/oak_planks/cobblestone/wheat_seeds/carrot/crafting_table" },
+          x: { type: "number" },
+          y: { type: "number" },
+          z: { type: "number" },
+        },
+        required: ["description", "item"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "use",
+      description: "交互与使用：eat(进食)、attack(打怪)、sleep(睡床)、chest(翻/取/存箱子)、craft(合成物品)。",
+      parameters: {
+        type: "object",
+        properties: {
+          description: DESC_PROP,
+          action: { type: "string", enum: ["eat", "attack", "sleep", "chest", "craft"] },
+          target: { type: "string", description: "attack 的怪物名" },
+          chest_op: { type: "string", enum: ["inspect", "take", "put"], description: "chest 操作类型" },
+          item: { type: "string", description: "craft 的目标物品名，如 oak_planks/stick/torch/chest/crafting_table" },
+          count: { type: "number", description: "craft 次数或 attack 秒数" },
+          x: { type: "number" },
+          y: { type: "number" },
+          z: { type: "number" },
+        },
+        required: ["description", "action"],
       },
     },
   },
@@ -158,14 +113,14 @@ const TOOL_SCHEMAS = [
     type: "function",
     function: {
       name: "mark",
-      description: `记住、查看或删除你自己命名的地点书签（最多${MARK_LIMIT}个）。`,
+      description: `保存、查看或删除自己命名的地点书签（最多${MARK_LIMIT}个）。`,
       parameters: {
         type: "object",
         properties: {
           description: DESC_PROP,
           action: { type: "string", enum: ["save", "list", "delete"] },
-          name: { type: "string", description: "地点名称（save/delete 时填写）" },
-          note: { type: "string", description: "可选简短备注" },
+          name: { type: "string" },
+          note: { type: "string" },
         },
         required: ["description", "action"],
       },
@@ -180,7 +135,7 @@ const TOOL_SCHEMAS = [
         type: "object",
         properties: {
           description: DESC_PROP,
-          message: { type: "string", description: "简短自然的第一人称中文发言" },
+          message: { type: "string" },
         },
         required: ["description", "message"],
       },
@@ -212,8 +167,7 @@ async function gotoGoal(bot, goal, timeoutMs = 14000) {
 
     const stuckCheck = setInterval(() => {
       if (!bot.entity || !lastPos) return;
-      const moved = bot.entity.position.distanceTo(lastPos);
-      if (moved < 0.25) {
+      if (bot.entity.position.distanceTo(lastPos) < 0.25) {
         stuckSec += 1;
         if (stuckSec >= 3) finish(false, "stuck");
       } else {
@@ -235,14 +189,22 @@ function goBlockedResponse(bot, reason) {
   return JSON.stringify({
     ok: false,
     reason,
-    self: {
-      pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)],
-      ways,
-    },
+    self: { pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)], ways },
     hint: ways.length
-      ? "这条路被挡住了。self.ways 是实测可走的坐标，直接用 go(mode='point', x, z) 绕开，不要顶同一个方向。"
-      : "四周较挤，换个方向或先 observe 看看。",
+      ? "被挡住了。可用 self.ways 里的坐标绕开，或掉水/卡死时直接用 go(mode='tp') 脱困。"
+      : "周围卡住了，可直接用 go(mode='tp') 传送到空地或已保存的书签。",
   });
+}
+
+async function equipBestToolFor(bot, blockName) {
+  const items = bot.inventory.items();
+  let tool = null;
+  if (blockName.includes("log") || blockName.includes("plank") || blockName.includes("wood")) {
+    tool = items.find((i) => i.name.includes("axe"));
+  } else if (blockName.includes("ore") || blockName.includes("stone") || blockName.includes("cobble") || blockName.includes("deepslate")) {
+    tool = items.find((i) => i.name.includes("pickaxe"));
+  }
+  if (tool) await bot.equip(tool, "hand").catch(() => {});
 }
 
 async function executeTool(name, rawArgs, ctx) {
@@ -256,9 +218,7 @@ async function executeTool(name, rawArgs, ctx) {
     return JSON.stringify({ ok: false, reason: "bad_args", hint: "请提供合法 JSON 参数" });
   }
 
-  if (args.description) {
-    setAction(String(args.description).slice(0, 36));
-  }
+  if (args.description) setAction(String(args.description).slice(0, 36));
 
   if (name === "observe") {
     return JSON.stringify({ ok: true, ...buildRichObservation(bot, marks.list()) });
@@ -267,15 +227,45 @@ async function executeTool(name, rawArgs, ctx) {
   if (name === "go") {
     const mode = args.mode || "point";
 
+    if (mode === "tp") {
+      bot.pathfinder.setGoal(null);
+      let tpCmd = "";
+      if (args.mark) {
+        const m = marks.list().find((x) => x.name === args.mark);
+        if (!m) return JSON.stringify({ ok: false, reason: "mark_not_found", hint: "没有这个书签，先 mark(list) 查看。" });
+        tpCmd = `tp ${bot.username} ${m.pos[0]} ${m.pos[1]} ${m.pos[2]}`;
+      } else if (args.target) {
+        tpCmd = `tp ${bot.username} ${String(args.target).replace(/[^a-zA-Z0-9_]/g, "")}`;
+      } else if (Number.isFinite(Number(args.x)) && Number.isFinite(Number(args.z))) {
+        const ty = Number.isFinite(Number(args.y)) ? Math.round(Number(args.y)) : 66;
+        tpCmd = `tp ${bot.username} ${Math.round(Number(args.x))} ${ty} ${Math.round(Number(args.z))}`;
+      } else {
+        // Default rescue teleport to dry nearby ground or first mark
+        const firstMark = marks.list()[0];
+        tpCmd = firstMark
+          ? `tp ${bot.username} ${firstMark.pos[0]} ${firstMark.pos[1]} ${firstMark.pos[2]}`
+          : `tp ${bot.username} 304 66 -468`;
+      }
+      const res = await rconExec({ tp: tpCmd });
+      await new Promise((r) => setTimeout(r, 400));
+      const p = bot.entity.position;
+      return JSON.stringify({
+        ok: true,
+        mode: "tp",
+        pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)],
+        result: (res.tp || "").trim(),
+        near: buildNearSummary(bot),
+      });
+    }
+
     if (mode === "turn") {
       if (Number.isFinite(Number(args.x)) && Number.isFinite(Number(args.z))) {
         const y = Number.isFinite(Number(args.y)) ? Number(args.y) : bot.entity.position.y + 1.5;
         await bot.lookAt(new Vec3(Number(args.x), y, Number(args.z)), false).catch(() => {});
-        return JSON.stringify({ ok: true, mode: "turn", lookedAt: [Math.round(args.x), Math.round(y), Math.round(args.z)] });
+        return JSON.stringify({ ok: true, mode: "turn" });
       }
       const deg = Number(args.degrees || 90);
-      const newYaw = bot.entity.yaw - (deg * Math.PI) / 180;
-      await bot.look(newYaw, 0, false).catch(() => {});
+      await bot.look(bot.entity.yaw - (deg * Math.PI) / 180, 0, false).catch(() => {});
       return JSON.stringify({ ok: true, mode: "turn", degrees: deg });
     }
 
@@ -287,21 +277,12 @@ async function executeTool(name, rawArgs, ctx) {
         const label = e.type === "player" ? (e.username || "") : (e.name || "");
         return label.toLowerCase().includes(wanted) && e.position.distanceTo(pos) <= 32;
       });
-      if (!ent) {
-        return JSON.stringify({ ok: false, reason: "not_found", hint: "附近没找到这个目标，先 observe 确认位置。" });
-      }
+      if (!ent) return JSON.stringify({ ok: false, reason: "not_found", hint: "附近没找到目标，先 observe 看看。" });
       const res = await gotoGoal(bot, new goals.GoalNear(ent.position.x, ent.position.y, ent.position.z, 2), 12000);
-      if (bot.entities[ent.id]) {
-        await bot.lookAt(ent.position.offset(0, ent.height * 0.8, 0), false).catch(() => {});
-      }
+      if (bot.entities[ent.id]) await bot.lookAt(ent.position.offset(0, ent.height * 0.8, 0), false).catch(() => {});
       if (!res.ok) return goBlockedResponse(bot, res.reason);
       const p = bot.entity.position;
-      return JSON.stringify({
-        ok: true,
-        mode: "target",
-        pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)],
-        near: buildNearSummary(bot),
-      });
+      return JSON.stringify({ ok: true, mode: "target", pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)], near: buildNearSummary(bot) });
     }
 
     if (mode === "wander") {
@@ -322,252 +303,239 @@ async function executeTool(name, rawArgs, ctx) {
       const res = await gotoGoal(bot, new goals.GoalXZ(tx, tz), 14000);
       if (!res.ok) return goBlockedResponse(bot, res.reason);
       const p = bot.entity.position;
-      return JSON.stringify({
-        ok: true,
-        mode: "wander",
-        pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)],
-        near: buildNearSummary(bot),
-      });
+      return JSON.stringify({ ok: true, mode: "wander", pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)], near: buildNearSummary(bot) });
     }
 
-    // mode === "point"
+    // point
     const tx = Number(args.x), tz = Number(args.z);
     if (!Number.isFinite(tx) || !Number.isFinite(tz)) {
       return JSON.stringify({ ok: false, reason: "invalid_coords", hint: "请提供有效 x、z 坐标" });
     }
     const ty = Number(args.y);
-    const goal =
-      Number.isFinite(ty) && Math.abs(ty - bot.entity.position.y) <= 3
-        ? new goals.GoalNear(tx, ty, tz, 2)
-        : new goals.GoalXZ(tx, tz);
-    const res = await gotoGoal(bot, goal, 16000);
+    const goal = Number.isFinite(ty) && Math.abs(ty - bot.entity.position.y) <= 3
+      ? new goals.GoalNear(tx, ty, tz, 2)
+      : new goals.GoalXZ(tx, tz);
+    const res = await gotoGoal(bot, goal, 15000);
     if (!res.ok) return goBlockedResponse(bot, res.reason);
     const p = bot.entity.position;
-    return JSON.stringify({
-      ok: true,
-      mode: "point",
-      pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)],
-      near: buildNearSummary(bot),
-    });
+    return JSON.stringify({ ok: true, mode: "point", pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)], near: buildNearSummary(bot) });
   }
 
-  if (name === "attack") {
-    const pos = bot.entity.position;
-    const wanted = args.target ? String(args.target).toLowerCase() : "";
-    const target = bot.nearestEntity((e) => {
-      if (!e || !HOSTILE_NAMES.has(e.name)) return false;
-      if (e.position.distanceTo(pos) > 18 || Math.abs(e.position.y - pos.y) > 3.5) return false;
-      return !wanted || e.name.toLowerCase().includes(wanted);
-    });
-    if (!target) {
-      return JSON.stringify({ ok: false, reason: "no_target", hint: "附近同高度没有可攻击的敌怪，先 observe 确认周围情况。" });
+  if (name === "dig") {
+    // Specific block coordinate
+    if (Number.isFinite(Number(args.x)) && Number.isFinite(Number(args.y)) && Number.isFinite(Number(args.z))) {
+      const bp = new Vec3(Math.round(args.x), Math.round(args.y), Math.round(args.z));
+      await gotoGoal(bot, new goals.GoalNear(bp.x, bp.y, bp.z, 3), 9000);
+      const blk = bot.blockAt(bp);
+      if (!blk || blk.name === "air") return JSON.stringify({ ok: false, reason: "air" });
+      await equipBestToolFor(bot, blk.name);
+      try {
+        await bot.dig(blk);
+        return JSON.stringify({ ok: true, dug: blk.name, pos: [bp.x, bp.y, bp.z] });
+      } catch (e) {
+        return JSON.stringify({ ok: false, reason: e.message });
+      }
     }
-    const sword =
-      bot.inventory.items().find((i) => i.name === "diamond_sword") ||
-      bot.inventory.items().find((i) => i.name.includes("sword"));
-    if (sword) await bot.equip(sword, "hand").catch(() => {});
-    bot.pvp.attack(target);
-    const maxMs = Math.max(3, Math.min(10, Number(args.max_sec || 7))) * 1000;
-    const start = Date.now();
-    while (Date.now() - start < maxMs && bot.entities[target.id]) {
-      if (bot.entity.position.distanceTo(target.position) > 20) break;
-      await new Promise((r) => setTimeout(r, 350));
-    }
-    bot.pvp.stop();
-    const defeated = !bot.entities[target.id];
-    return JSON.stringify({ ok: true, target: target.name, defeated, hp: Math.round(bot.health) });
-  }
 
-  if (name === "eat") {
-    const food = bot.inventory.items().find((i) => FOOD_NAMES.has(i.name));
-    if (!food) {
-      return JSON.stringify({ ok: false, reason: "no_food", hint: "背包里没有食物，去看看附近的箱子或农田吧。" });
-    }
-    try {
-      await bot.equip(food, "hand");
-      await bot.consume();
-      return JSON.stringify({ ok: true, ate: food.name, hp: Math.round(bot.health), food: Math.round(bot.food) });
-    } catch (e) {
-      return JSON.stringify({ ok: false, reason: e.message });
-    }
-  }
-
-  if (name === "harvest_crop") {
-    const maxCount = Math.max(1, Math.min(8, Number(args.max_count || 5)));
+    // Keyword batch dig
+    const kw = String(args.block || "").toLowerCase();
+    if (!kw) return JSON.stringify({ ok: false, reason: "missing_target", hint: "请提供坐标或 block 关键词" });
+    const maxCount = Math.max(1, Math.min(6, Number(args.count || 3)));
     const mcData = require("minecraft-data")(bot.version);
-    const cropNames = ["wheat", "carrots", "potatoes", "beetroots", "melon", "sugar_cane"];
-    const ids = cropNames.map((n) => mcData.blocksByName[n]?.id).filter(Boolean);
-    const found = bot.findBlocks({ matching: ids, maxDistance: 16, count: 32 });
+    const ids = Object.values(mcData.blocksByName).filter((b) => b.name.includes(kw)).map((b) => b.id);
+    if (!ids.length) return JSON.stringify({ ok: false, reason: "unknown_block" });
 
-    let harvested = 0;
-    const picked = {};
+    const found = bot.findBlocks({ matching: ids, maxDistance: 16, count: 28 });
+    let dug = 0;
+    const summary = {};
     for (const bp of found) {
-      if (harvested >= maxCount) break;
+      if (dug >= maxCount) break;
       const blk = bot.blockAt(bp);
       if (!blk) continue;
-      // Only harvest mature crops (age 7 for wheat/carrots/potatoes, age 3 for beetroots, or upper sugar_cane, or melon)
-      if (blk.name === "wheat" || blk.name === "carrots" || blk.name === "potatoes") {
-        if ((blk.metadata ?? 0) < 7) continue;
-      } else if (blk.name === "beetroots") {
-        if ((blk.metadata ?? 0) < 3) continue;
-      } else if (blk.name === "sugar_cane") {
+      if ((blk.name === "wheat" || blk.name === "carrots" || blk.name === "potatoes") && (blk.metadata ?? 0) < 7) continue;
+      if (blk.name === "sugar_cane") {
         const below = bot.blockAt(bp.offset(0, -1, 0));
-        if (!below || below.name !== "sugar_cane") continue; // keep base stalk
+        if (!below || below.name !== "sugar_cane") continue;
       }
-
       const goRes = await gotoGoal(bot, new goals.GoalNear(bp.x, bp.y, bp.z, 2.5), 7000);
       if (!goRes.ok) continue;
       const fresh = bot.blockAt(bp);
       if (!fresh || fresh.name === "air") continue;
+      await equipBestToolFor(bot, fresh.name);
       try {
         await bot.dig(fresh);
-        harvested += 1;
-        picked[fresh.name] = (picked[fresh.name] || 0) + 1;
-        // Replant if farmland below
-        const seedMap = { wheat: "wheat_seeds", carrots: "carrot", potatoes: "potato", beetroots: "beetroot_seeds" };
-        const seedName = seedMap[fresh.name];
-        if (seedName) {
-          const soil = bot.blockAt(bp.offset(0, -1, 0));
-          const seed = bot.inventory.items().find((i) => i.name === seedName);
-          if (soil && soil.name === "farmland" && seed) {
-            await bot.equip(seed, "hand").catch(() => {});
-            await bot.placeBlock(soil, new Vec3(0, 1, 0)).catch(() => {});
-          }
-        }
-      } catch {}
-    }
-    if (harvested === 0) {
-      return JSON.stringify({ ok: false, reason: "no_mature_crops", hint: "附近 16 格内暂无成熟作物，可以去别处探索、挖矿或翻箱子。" });
-    }
-    return JSON.stringify({ ok: true, harvested, crops: picked });
-  }
-
-  if (name === "gather_resource") {
-    const kw = String(args.block || "log").toLowerCase();
-    const maxCount = Math.max(1, Math.min(5, Number(args.max_count || 3)));
-    const mcData = require("minecraft-data")(bot.version);
-    const ids = Object.values(mcData.blocksByName)
-      .filter((b) => b.name.includes(kw))
-      .map((b) => b.id);
-    if (ids.length === 0) {
-      return JSON.stringify({ ok: false, reason: "unknown_block", hint: "未识别的资源名，可用 log / coal_ore / iron_ore / stone。" });
-    }
-    const found = bot.findBlocks({ matching: ids, maxDistance: 18, count: 20 });
-    if (found.length === 0) {
-      return JSON.stringify({ ok: false, reason: "not_found", hint: `附近 18 格内没有找到 ${kw}，用 go(mode='wander', radius=16) 往城外或山边找找。` });
-    }
-    const toolItem = kw.includes("log") || kw.includes("wood")
-      ? bot.inventory.items().find((i) => i.name.includes("axe"))
-      : bot.inventory.items().find((i) => i.name.includes("pickaxe"));
-    if (toolItem) await bot.equip(toolItem, "hand").catch(() => {});
-
-    let dug = 0;
-    for (const bp of found) {
-      if (dug >= maxCount) break;
-      const res = await gotoGoal(bot, new goals.GoalNear(bp.x, bp.y, bp.z, 2.5), 8000);
-      if (!res.ok) continue;
-      const blk = bot.blockAt(bp);
-      if (!blk || blk.name === "air") continue;
-      try {
-        await bot.dig(blk);
         dug += 1;
+        summary[fresh.name] = (summary[fresh.name] || 0) + 1;
       } catch {}
     }
-    return JSON.stringify({ ok: dug > 0, gathered: dug, block: kw });
+    if (dug === 0) return JSON.stringify({ ok: false, reason: "none_dug", hint: `附近没挖到可采集的 ${kw}，换个地方找找。` });
+    return JSON.stringify({ ok: true, dug, items: summary });
   }
 
-  if (name === "place_torch") {
-    const torch = bot.inventory.items().find((i) => i.name === "torch");
-    if (!torch) return JSON.stringify({ ok: false, reason: "no_torch" });
-    const ground = bot.blockAt(bot.entity.position.offset(0, -1, 0));
-    if (!ground || ground.boundingBox !== "block") {
-      return JSON.stringify({ ok: false, reason: "no_solid_ground" });
+  if (name === "place") {
+    const itemName = String(args.item || "").toLowerCase();
+    const item = bot.inventory.items().find((i) => i.name === itemName || i.name.includes(itemName));
+    if (!item) return JSON.stringify({ ok: false, reason: "no_item", hint: `背包里没有 ${itemName}，先 observe 看背包或用 use(craft) 合成。` });
+
+    let targetPos;
+    if (Number.isFinite(Number(args.x)) && Number.isFinite(Number(args.y)) && Number.isFinite(Number(args.z))) {
+      targetPos = new Vec3(Math.round(args.x), Math.round(args.y), Math.round(args.z));
+      if (bot.entity.position.distanceTo(targetPos) > 4) {
+        await gotoGoal(bot, new goals.GoalNear(targetPos.x, targetPos.y, targetPos.z, 2.5), 8000);
+      }
+    } else {
+      // Place at feet for torch/seeds, or 1 block ahead for solid blocks
+      const p = bot.entity.position;
+      if (item.name === "torch" || item.name.includes("seed") || item.name === "carrot" || item.name === "potato") {
+        targetPos = new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z));
+      } else {
+        targetPos = new Vec3(
+          Math.floor(p.x - Math.sin(bot.entity.yaw) * 1.5),
+          Math.floor(p.y),
+          Math.floor(p.z - Math.cos(bot.entity.yaw) * 1.5)
+        );
+      }
+    }
+
+    const below = bot.blockAt(targetPos.offset(0, -1, 0));
+    if (!below || below.boundingBox !== "block") {
+      return JSON.stringify({ ok: false, reason: "no_support", hint: "目标下方没有实体支撑方块，换个平地坐标再放。" });
     }
     try {
-      await bot.equip(torch, "hand");
-      await bot.placeBlock(ground, new Vec3(0, 1, 0));
-      return JSON.stringify({ ok: true, placedAt: [Math.round(bot.entity.position.x), Math.round(bot.entity.position.y), Math.round(bot.entity.position.z)] });
+      await bot.equip(item, "hand");
+      await bot.placeBlock(below, new Vec3(0, 1, 0));
+      return JSON.stringify({ ok: true, placed: item.name, pos: [targetPos.x, targetPos.y, targetPos.z] });
     } catch (e) {
-      return JSON.stringify({ ok: false, reason: e.message });
+      return JSON.stringify({ ok: false, reason: e.message, hint: "这个位置放不下，可以走开一格再放。" });
     }
   }
 
-  if (name === "interact_chest") {
-    const x = Math.round(Number(args.x)), y = Math.round(Number(args.y)), z = Math.round(Number(args.z));
-    const act = args.action || "inspect";
-    await gotoGoal(bot, new goals.GoalNear(x, y + 1, z, 2.5), 9000);
-    const block = bot.blockAt(new Vec3(x, y, z));
-    if (!block || (!block.name.includes("chest") && !block.name.includes("barrel"))) {
-      return JSON.stringify({ ok: false, reason: "not_found", hint: "这里没有箱子或木桶，去别处逛逛吧。" });
+  if (name === "use") {
+    const act = args.action;
+
+    if (act === "eat") {
+      const food = bot.inventory.items().find((i) => FOOD_NAMES.has(i.name));
+      if (!food) return JSON.stringify({ ok: false, reason: "no_food" });
+      try {
+        await bot.equip(food, "hand");
+        await bot.consume();
+        return JSON.stringify({ ok: true, ate: food.name, hp: Math.round(bot.health), food: Math.round(bot.food) });
+      } catch (e) {
+        return JSON.stringify({ ok: false, reason: e.message });
+      }
     }
-    if (bot.entity.position.distanceTo(block.position) > 4.5) {
-      return JSON.stringify({ ok: false, reason: "too_far", hint: "走不到这个箱子旁边，别再试它了，换个方向探索吧。" });
-    }
-    try {
-      const chest = await Promise.race([
-        bot.openContainer(block),
-        new Promise((_, rej) => setTimeout(() => rej(new Error("open_timeout")), 4000)),
-      ]);
-      const summary = {};
-      for (const item of chest.containerItems()) {
-        summary[item.name] = (summary[item.name] || 0) + item.count;
-      }
-      if (act === "inspect") {
-        chest.close();
-        return JSON.stringify({ ok: true, action: "inspect", items: summary });
-      }
-      if (act === "take") {
-        let taken = 0;
-        for (const item of chest.containerItems()) {
-          await chest.withdraw(item.type, null, item.count).catch(() => {});
-          taken += item.count;
-        }
-        chest.close();
-        return JSON.stringify({ ok: true, action: "take", taken, items: summary });
-      }
-      if (act === "put") {
-        let put = 0;
-        for (const item of bot.inventory.items()) {
-          if (
-            item.name.includes("sword") ||
-            item.name.includes("pickaxe") ||
-            item.name.includes("axe") ||
-            item.name.includes("hoe") ||
-            item.name.includes("shield") ||
-            item.name === "torch" ||
-            FOOD_NAMES.has(item.name)
-          ) continue;
-          await chest.deposit(item.type, null, item.count).catch(() => {});
-          put += item.count;
-        }
-        chest.close();
-        return JSON.stringify({ ok: true, action: "put", put });
-      }
-      chest.close();
-      return JSON.stringify({ ok: false, reason: "unknown_action" });
-    } catch (e) {
-      return JSON.stringify({
-        ok: false,
-        reason: e.message,
-        hint: "这个箱子上方可能被方块压住或被隔断打不开，别再重复试这个箱子，去别的地方探索吧。",
+
+    if (act === "attack") {
+      const pos = bot.entity.position;
+      const wanted = args.target ? String(args.target).toLowerCase() : "";
+      const target = bot.nearestEntity((e) => {
+        if (!e || !HOSTILE_NAMES.has(e.name)) return false;
+        if (e.position.distanceTo(pos) > 18 || Math.abs(e.position.y - pos.y) > 3.5) return false;
+        return !wanted || e.name.toLowerCase().includes(wanted);
       });
+      if (!target) return JSON.stringify({ ok: false, reason: "no_target", hint: "附近同高度没有敌怪。" });
+      const sword =
+        bot.inventory.items().find((i) => i.name === "diamond_sword") ||
+        bot.inventory.items().find((i) => i.name.includes("sword"));
+      if (sword) await bot.equip(sword, "hand").catch(() => {});
+      bot.pvp.attack(target);
+      const maxMs = Math.max(3, Math.min(10, Number(args.count || 7))) * 1000;
+      const start = Date.now();
+      while (Date.now() - start < maxMs && bot.entities[target.id]) {
+        if (bot.entity.position.distanceTo(target.position) > 20) break;
+        await new Promise((r) => setTimeout(r, 350));
+      }
+      bot.pvp.stop();
+      return JSON.stringify({ ok: true, target: target.name, defeated: !bot.entities[target.id], hp: Math.round(bot.health) });
     }
-  }
 
-  if (name === "sleep") {
-    const x = Math.round(Number(args.x)), y = Math.round(Number(args.y)), z = Math.round(Number(args.z));
-    await gotoGoal(bot, new goals.GoalNear(x, y, z, 2), 10000);
-    const block = bot.blockAt(new Vec3(x, y, z));
-    if (!block || !block.name.includes("bed")) {
-      return JSON.stringify({ ok: false, reason: "not_a_bed", hint: "这里没有床，先 observe 找附近的 bed。" });
+    if (act === "sleep") {
+      const x = Math.round(Number(args.x)), y = Math.round(Number(args.y)), z = Math.round(Number(args.z));
+      await gotoGoal(bot, new goals.GoalNear(x, y, z, 2), 10000);
+      const block = bot.blockAt(new Vec3(x, y, z));
+      if (!block || !block.name.includes("bed")) return JSON.stringify({ ok: false, reason: "not_a_bed" });
+      try {
+        await bot.sleep(block);
+        await new Promise((r) => setTimeout(r, 3000));
+        return JSON.stringify({ ok: true, sleeping: Boolean(bot.isSleeping) });
+      } catch (e) {
+        return JSON.stringify({ ok: false, reason: e.message });
+      }
     }
-    try {
-      await bot.sleep(block);
-      await new Promise((r) => setTimeout(r, 3000));
-      return JSON.stringify({ ok: true, sleeping: Boolean(bot.isSleeping) });
-    } catch (e) {
-      return JSON.stringify({ ok: false, reason: e.message, hint: "现在可能不是晚上或附近有怪，稍后再试。" });
+
+    if (act === "chest") {
+      const x = Math.round(Number(args.x)), y = Math.round(Number(args.y)), z = Math.round(Number(args.z));
+      const op = args.chest_op || "inspect";
+      await gotoGoal(bot, new goals.GoalNear(x, y + 1, z, 2.5), 9000);
+      const block = bot.blockAt(new Vec3(x, y, z));
+      if (!block || (!block.name.includes("chest") && !block.name.includes("barrel"))) {
+        return JSON.stringify({ ok: false, reason: "not_found" });
+      }
+      if (bot.entity.position.distanceTo(block.position) > 4.5) {
+        return JSON.stringify({ ok: false, reason: "too_far", hint: "走不到箱子旁，别再试它了。" });
+      }
+      try {
+        const chest = await Promise.race([
+          bot.openContainer(block),
+          new Promise((_, rej) => setTimeout(() => rej(new Error("open_timeout")), 4000)),
+        ]);
+        const summary = {};
+        for (const item of chest.containerItems()) summary[item.name] = (summary[item.name] || 0) + item.count;
+        if (op === "inspect") {
+          chest.close();
+          return JSON.stringify({ ok: true, op, items: summary });
+        }
+        if (op === "take") {
+          let taken = 0;
+          for (const item of chest.containerItems()) {
+            await chest.withdraw(item.type, null, item.count).catch(() => {});
+            taken += item.count;
+          }
+          chest.close();
+          return JSON.stringify({ ok: true, op, taken, items: summary });
+        }
+        if (op === "put") {
+          let put = 0;
+          for (const item of bot.inventory.items()) {
+            if (
+              item.name.includes("sword") || item.name.includes("pickaxe") ||
+              item.name.includes("axe") || item.name.includes("hoe") ||
+              item.name.includes("shield") || item.name === "torch" ||
+              item.name === "oak_planks" || item.name === "cobblestone" ||
+              FOOD_NAMES.has(item.name)
+            ) continue;
+            await chest.deposit(item.type, null, item.count).catch(() => {});
+            put += item.count;
+          }
+          chest.close();
+          return JSON.stringify({ ok: true, op, put });
+        }
+        chest.close();
+        return JSON.stringify({ ok: false, reason: "unknown_op" });
+      } catch (e) {
+        return JSON.stringify({ ok: false, reason: e.message, hint: "箱子打不开，别再试这个箱子。" });
+      }
     }
+
+    if (act === "craft") {
+      const mcData = require("minecraft-data")(bot.version);
+      const itemInfo = mcData.itemsByName[String(args.item || "").toLowerCase()];
+      if (!itemInfo) return JSON.stringify({ ok: false, reason: "unknown_item" });
+      const cnt = Math.max(1, Math.min(8, Number(args.count || 1)));
+      const tablePos = bot.findBlock({ matching: mcData.blocksByName.crafting_table?.id, maxDistance: 6 });
+      const recipes = bot.recipesFor(itemInfo.id, null, 1, tablePos || null);
+      if (!recipes || recipes.length === 0) {
+        return JSON.stringify({ ok: false, reason: "no_recipe_or_materials", hint: "材料不足或附近 6 格内需要工作台。" });
+      }
+      try {
+        await bot.craft(recipes[0], cnt, tablePos || null);
+        return JSON.stringify({ ok: true, crafted: itemInfo.name, count: cnt });
+      } catch (e) {
+        return JSON.stringify({ ok: false, reason: e.message });
+      }
+    }
+
+    return JSON.stringify({ ok: false, reason: `unknown_use:${act}` });
   }
 
   if (name === "mark") {
@@ -575,15 +543,11 @@ async function executeTool(name, rawArgs, ctx) {
     if (act === "list") return JSON.stringify({ ok: true, marks: marks.list() });
     if (act === "save") {
       const label = String(args.name || "").trim().slice(0, 16);
-      if (!label) return JSON.stringify({ ok: false, reason: "missing_name", hint: "请给地点起一个简短名字" });
+      if (!label) return JSON.stringify({ ok: false, reason: "missing_name" });
       const p = bot.entity.position;
-      const saved = marks.save(label, [Math.round(p.x), Math.round(p.y), Math.round(p.z)], String(args.note || "").slice(0, 40));
-      return JSON.stringify(saved);
+      return JSON.stringify(marks.save(label, [Math.round(p.x), Math.round(p.y), Math.round(p.z)], String(args.note || "").slice(0, 40)));
     }
-    if (act === "delete") {
-      const label = String(args.name || "").trim();
-      return JSON.stringify(marks.remove(label));
-    }
+    if (act === "delete") return JSON.stringify(marks.remove(String(args.name || "").trim()));
     return JSON.stringify({ ok: false, reason: "unknown_action" });
   }
 
