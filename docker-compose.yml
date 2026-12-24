@@ -67,7 +67,7 @@ services:
     environment:
       MC_HOST: "viaproxy"
       MC_PORT: "25568"
-      MC_VERSION: "${AGENT_MC_PROTOCOL:-1.21.4}"
+      MC_VERSION: "${AGENT_MC_PROTOCOL:-1.20.1}"
       MC_USERNAME: "${AGENT_USERNAME:-Moo_Agent}"
       BOT_AUTH_PASS: "${AGENT_AUTH_PASS}"
       RCON_HOST: "mc"
