@@ -933,16 +933,41 @@ func (ctl *Controller) openDoorAt(bp BlockPos, curPos Vec3, openedDoors map[[2]i
 	ctl.fullStop()
 	ctl.LookAt(doorCenter.X, doorCenter.Y, doorCenter.Z)
 	if ctl.client != nil {
+		// Pick the horizontal face pointing back toward the player (2=North, 3=South, 4=West, 5=East).
+		dx := curPos.X - doorCenter.X
+		dz := curPos.Z - doorCenter.Z
+		face := int32(1)
+		if math.Abs(dx) >= math.Abs(dz) {
+			if dx < 0 {
+				face = 4 // West
+			} else {
+				face = 5 // East
+			}
+		} else {
+			if dz < 0 {
+				face = 2 // North
+			} else {
+				face = 3 // South
+			}
+		}
 		_ = ctl.client.WritePacket(pk.Marshal(
 			proto.C2SPlayUseItemOn,
 			pk.VarInt(0), // main hand
 			pk.Long(world.EncodeBlockPos(bp.X, bp.Y, bp.Z)),
-			pk.VarInt(1), // top face
+			pk.VarInt(face),
 			pk.Float(0.5), pk.Float(0.5), pk.Float(0.5),
 			pk.Boolean(false), // inside
 			pk.Boolean(false), // worldBorderHit
 			pk.VarInt(ctl.NextSeq()),
 		))
+		// Wait up to 250ms for the server BlockUpdate to confirm the door is open before walking in.
+		deadline := time.Now().Add(250 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if proto.BlockFlagsByState(ctl.world.GetBlockState(bp.X, bp.Y, bp.Z))&proto.BlockFlagOpen != 0 {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
 	}
 	return true
 }
