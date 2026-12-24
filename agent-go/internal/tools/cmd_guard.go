@@ -87,7 +87,8 @@ func ValidateMayorCommand(raw string) (bool, string) {
 		return false, fmt.Sprintf("command '%s' is strictly forbidden", root)
 	}
 
-	// Never modify minorcell directly via intrusive commands, except `clear minorcell <specific_item>` (never full-inventory clear)
+	// Protect minorcell from destructive/overwriting commands (`item replace`, `gamemode`, full `clear`, etc.).
+	// Allow `tp minorcell ...` (so Mayor can bring minorcell home when asked) and targeted `clear minorcell <item>`.
 	if len(fields) >= 2 {
 		lowerAll := strings.ToLower(strings.Join(fields[1:], " "))
 		switch root {
@@ -98,9 +99,13 @@ func ValidateMayorCommand(raw string) (bool, string) {
 			if strings.Contains(lowerAll, "minorcell") && len(fields) < 3 {
 				return false, "refusing full-inventory 'clear minorcell'; specify an exact item name"
 			}
-		case "gamemode", "tp", "teleport", "effect", "xp", "experience", "attribute", "spectate":
+		case "tp", "teleport":
+			if strings.Contains(lowerAll, "@a") {
+				return false, "cannot teleport @a"
+			}
+		case "item", "gamemode", "effect", "xp", "experience", "attribute", "spectate":
 			if strings.Contains(lowerAll, "minorcell") || strings.Contains(lowerAll, "@a") {
-				return false, fmt.Sprintf("cannot run '%s' targeting minorcell or @a without direct approval", root)
+				return false, fmt.Sprintf("cannot run '%s' targeting minorcell or @a (prevents overwriting player gear/state)", root)
 			}
 		}
 	}
