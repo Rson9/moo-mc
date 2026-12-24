@@ -3,9 +3,21 @@ import type { OverviewPayload } from "./types";
 import { FoodBar, HeartBar, XpBar } from "./components/McHudBars";
 import { getItemIcon } from "./mcIcons";
 
+function calcHudScale() {
+  if (typeof window === "undefined") return 1;
+  return Math.max(0.5, Math.min(1, window.innerWidth / 820, window.innerHeight / 520));
+}
+
 export default function App() {
   const [data, setData] = useState<OverviewPayload | null>(null);
   const [viewMode, setViewMode] = useState<"screen" | "logs">("screen");
+  const [hudScale, setHudScale] = useState<number>(calcHudScale);
+
+  useEffect(() => {
+    const onResize = () => setHudScale(calcHudScale());
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -110,10 +122,13 @@ export default function App() {
         </div>
       )}
 
-      {/* MINIMAL FLOATING TOP BAR (Always visible in both fullscreen modes) */}
-      <div className="fixed top-3 left-3 right-3 z-20 pointer-events-none flex items-start justify-between gap-2">
+      {/* MINIMAL FLOATING TOP BAR (Auto-scales cleanly in small moyu windows) */}
+      <div className="fixed top-2.5 left-2.5 right-2.5 z-20 pointer-events-none flex items-start justify-between gap-2">
         {/* Top-Left: Minimal Status Pill */}
-        <div className="bg-black/55 backdrop-blur-[2px] border-2 border-black/80 px-3 py-1.5 space-y-0.5 max-w-[70vw]">
+        <div
+          className="bg-black/55 backdrop-blur-[2px] border-2 border-black/80 px-3 py-1.5 space-y-0.5 max-w-[70vw] origin-top-left"
+          style={{ transform: `scale(${hudScale})` }}
+        >
           <div className="flex items-center gap-2">
             <img src="/mc/block/grass_block_side.png" alt="" className="w-4 h-4 mc-pixel" />
             <span className="mc-font text-xs font-bold text-white mc-shadow">MOO_AGENT</span>
@@ -135,7 +150,10 @@ export default function App() {
         </div>
 
         {/* Top-Right: ONLY the View / Log Mode Switch */}
-        <div className="pointer-events-auto flex items-center bg-black/65 border-2 border-black p-0.5 gap-0.5">
+        <div
+          className="pointer-events-auto flex items-center bg-black/65 border-2 border-black p-0.5 gap-0.5 origin-top-right"
+          style={{ transform: `scale(${hudScale})` }}
+        >
           <button
             onClick={() => setViewMode("screen")}
             className={`px-3 py-1 text-xs inline-flex items-center gap-1.5 ${
@@ -157,9 +175,12 @@ export default function App() {
         </div>
       </div>
 
-      {/* BOTTOM READ-ONLY MINECRAFT IN-GAME HUD (Only in Screen Mode) */}
+      {/* BOTTOM READ-ONLY MINECRAFT IN-GAME HUD (Auto-scales proportionally with window size) */}
       {viewMode === "screen" && (
-        <div className="pointer-events-none fixed bottom-3 left-1/2 -translate-x-1/2 z-20 w-[calc(100vw-24px)] max-w-[420px] space-y-1.5">
+        <div
+          className="pointer-events-none fixed bottom-2.5 left-1/2 z-20 w-[420px] space-y-1.5 origin-bottom"
+          style={{ transform: `translateX(-50%) scale(${hudScale})` }}
+        >
           <div className="flex items-center justify-between px-0.5">
             <HeartBar value={agent?.hp ?? 0} />
             <FoodBar value={agent?.food ?? 0} />
