@@ -162,9 +162,18 @@ function buildRichObservation(bot, marks = []) {
     .slice(0, 6);
 
   const inv = {};
-  for (const item of bot.inventory.items()) {
+  const invItems = bot.inventory.items();
+  for (const item of invItems) {
     inv[item.name] = (inv[item.name] || 0) + item.count;
   }
+  const slots = bot.inventory.slots || [];
+  const armor = {
+    head: slots[5]?.name || null,
+    torso: slots[6]?.name || null,
+    legs: slots[7]?.name || null,
+    feet: slots[8]?.name || null,
+    offHand: slots[45]?.name || null,
+  };
 
   return {
     world: {
@@ -180,6 +189,8 @@ function buildRichObservation(bot, marks = []) {
       food: Math.round(bot.food || 0),
       standingOn: below?.name || "air",
       heldItem: bot.heldItem?.name || null,
+      armor,
+      invSlots: `${invItems.length}/36`,
       ...(bot.vehicle ? { riding: bot.vehicle.name || true } : {}),
       inv,
     },
