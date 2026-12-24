@@ -13,8 +13,7 @@ async function chat({ config, messages, tools }) {
       max_tokens: 220,
       reasoning_effort: "none",
       messages,
-      tools,
-      tool_choice: "auto",
+      ...(tools && tools.length > 0 ? { tools, tool_choice: "auto" } : {}),
     }),
   });
   const latencyMs = Date.now() - t0;

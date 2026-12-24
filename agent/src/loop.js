@@ -2,27 +2,8 @@ const { chat } = require("./llm");
 const { buildSystemPrompt } = require("./prompt");
 const { TOOL_SCHEMAS, executeTool } = require("./tools");
 
-/**
- * Trim rolling conversation history while keeping assistant(tool_calls) + tool pairs intact.
- */
-function trimHistory(history, maxMessages = 14) {
-  if (history.length <= maxMessages) return history;
-  let start = history.length - maxMessages;
-  while (start < history.length && history[start].role !== "user") {
-    start += 1;
-  }
-  return history.slice(start);
-}
-
-/**
- * Explicit mini-claude-code style Tool-Calling Agent Loop:
- *   1. Send [system, ...history, user] + TOOL_SCHEMAS to the LLM.
- *   2. If the LLM returns tool_calls, execute each tool and append role:"tool" results.
- *   3. Repeat until the LLM responds with plain text (no tool_calls) or maxSteps is reached.
- */
 async function runAgentTurn({
   config,
-  username,
   history,
   userInput,
   ctx,
@@ -33,7 +14,7 @@ async function runAgentTurn({
 }) {
   const systemMessage = {
     role: "system",
-    content: buildSystemPrompt(username),
+    content: buildSystemPrompt(),
   };
 
   const newMessages = [{ role: "user", content: userInput }];
@@ -68,8 +49,10 @@ async function runAgentTurn({
     for (const call of response.toolCalls) {
       const fnName = call.function?.name || "";
       const fnArgs = call.function?.arguments || "{}";
+      let desc = "";
+      try { desc = JSON.parse(fnArgs)?.description || ""; } catch {}
       const output = await executeTool(fnName, fnArgs, ctx);
-      onToolResult?.(fnName, output);
+      onToolResult?.(fnName, desc, output);
       newMessages.push({
         role: "tool",
         tool_call_id: call.id,
@@ -80,10 +63,10 @@ async function runAgentTurn({
   }
 
   return {
-    reply: "本轮连续行动已达上限，稍后继续。",
+    reply: "",
     newMessages,
     steps: maxSteps,
   };
 }
 
-module.exports = { runAgentTurn, trimHistory };
+module.exports = { runAgentTurn };

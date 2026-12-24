@@ -13,13 +13,15 @@ interface Props {
 const ACTION_LABELS: Record<string, string> = {
   observe: "观察",
   move_to: "移动",
-  wander: "漫步",
+  wander: "探索",
   look_at: "张望",
   attack: "迎战",
   eat: "进食",
-  chest_take: "取货",
-  chest_put: "存货",
+  interact_chest: "箱子",
+  sleep: "睡觉",
+  mark: "记地标",
   chat: "发言",
+  compact: "摘要压缩",
   reply: "小结",
 };
 

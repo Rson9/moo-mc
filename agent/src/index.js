@@ -3,9 +3,11 @@ const mineflayer = require("mineflayer");
 const { pathfinder, Movements } = require("mineflayer-pathfinder");
 const pvp = require("mineflayer-pvp").plugin;
 const { startFirstPersonViewer } = require("./viewer");
-const { LANDMARKS, HOSTILE_NAMES } = require("./world");
-const { runAgentTurn, trimHistory } = require("./loop");
-const { buildObservation } = require("./tools");
+const { HOSTILE_NAMES } = require("./world");
+const { runAgentTurn } = require("./loop");
+const { compactHistory } = require("./compact");
+const { MarkStore } = require("./marks");
+const { buildRichObservation } = require("./sense");
 const { pollServerTelemetry } = require("./rcon");
 
 const CFG = {
@@ -91,6 +93,7 @@ let logs = [];
 let pendingInputs = [];
 let recentSummary = [];
 let loopHistory = [];
+const markStore = new MarkStore();
 let triggerNowFn = null;
 let serverTelemetry = {
   updatedAt: null, tps: null, mspt: null, p95Mspt: null,
@@ -224,26 +227,28 @@ function startBot() {
 
     busy = true;
     try {
-      const obs = buildObservation(bot);
+      const obs = buildRichObservation(bot, markStore.list());
       const queued = pendingInputs.splice(0, 5);
       const userInput = forcedPrompt
-        ? `当前状态：${JSON.stringify(obs)}\n指令：${forcedPrompt}`
+        ? `当前感知：${JSON.stringify(obs)}\n玩家指令：${forcedPrompt}`
         : queued.length > 0
-        ? `当前状态：${JSON.stringify(obs)}\n收到消息：\n${queued.join("\n")}`
-        : `当前状态：${JSON.stringify(obs)}\n请自主决定并连贯执行本轮行动。`;
+        ? `当前感知：${JSON.stringify(obs)}\n收到消息：\n${queued.join("\n")}`
+        : `当前感知：${JSON.stringify(obs)}\n自由决定你现在想做什么，像正常玩家一样自然行动。`;
+
+      const llmCfg = {
+        baseUrl: CFG.baseUrl,
+        model: CFG.model,
+        apiKey: CFG.apiKey,
+        sessionId: CFG.sessionId,
+      };
 
       const result = await runAgentTurn({
-        config: {
-          baseUrl: CFG.baseUrl,
-          model: CFG.model,
-          apiKey: CFG.apiKey,
-          sessionId: CFG.sessionId,
-        },
-        username: CFG.username,
+        config: llmCfg,
         history: loopHistory,
         userInput,
         ctx: {
           bot,
+          marks: markStore,
           setAction: (label) => { currentAction = label; },
         },
         maxSteps: 5,
@@ -251,16 +256,27 @@ function startBot() {
           recordUsage(usage, latencyMs, act, tgt);
           pushLog("BRAIN", `${tgt || act} | ${usage.totalTokens} tok (cache ${usage.cachedTokens}, ${latencyMs}ms)`);
         },
-        onToolResult: (toolName, output) => {
-          pushLog("ACT", `${toolName} -> ${output}`);
+        onToolResult: (toolName, desc, output) => {
+          const shortOut = String(output).length > 140 ? String(output).slice(0, 140) + "..." : String(output);
+          pushLog("ACT", `${desc ? `${desc} (${toolName})` : toolName} -> ${shortOut}`);
         },
       });
 
-      loopHistory = trimHistory([...loopHistory, ...result.newMessages], 14);
+      loopHistory = await compactHistory({
+        config: llmCfg,
+        history: [...loopHistory, ...result.newMessages],
+        maxMessages: 18,
+        keepRecent: 8,
+        onUsage: (usage, latencyMs, act, tgt) => {
+          recordUsage(usage, latencyMs, act, tgt);
+          pushLog("SYS", `上下文已压缩摘要 (${usage.totalTokens} tok)`);
+        },
+      });
+
       if (result.reply) {
         recentSummary.push(result.reply);
         if (recentSummary.length > 6) recentSummary.shift();
-        pushLog("SYS", `本轮小结: ${result.reply}`);
+        pushLog("SYS", result.reply);
       }
     } catch (e) {
       pushLog("ERR", "Loop 执行异常: " + e.message);
@@ -289,6 +305,8 @@ function startBot() {
     movements.canDig = false;
     movements.allow1by1towers = false;
     movements.allowSprinting = false;
+    movements.allowParkour = false;
+    movements.maxDropDown = 2;
     bot.pathfinder.setMovements(movements);
     try {
       viewerHandle = startFirstPersonViewer(bot, {
@@ -346,11 +364,11 @@ function startBot() {
 }
 
 const QUICK_PROMPTS = {
-  patrol: (t) => `前往 ${LANDMARKS[t]?.label || t || "中央广场"} 巡逻并张望周围情况`,
-  collect_farms: () => "去检查并收取地面自动甘蔗机、瓜田、剪羊毛机箱子里的物资",
-  deposit_storage: () => "前往西南大仓库把背包里的农牧和杂物存进箱子",
-  fight: () => "清理附近最近的敌对怪物，如果血量偏低先吃东西",
-  rest: () => "在附近轻松漫步张望一下即可",
+  patrol: () => "四处观察一下周围环境，挑个有意思的方向去逛逛",
+  collect_farms: () => "找找附近有没有箱子或农田，过去看看里面有什么物资",
+  deposit_storage: () => "找个附近的箱子，把背包里多余的杂物存进去",
+  fight: () => "看看附近有没有威胁到你的敌对怪物，有的话清理一下",
+  rest: () => "在附近轻松漫步张望一下，如果天黑且附近有床也可以去睡一觉",
 };
 
 const server = http.createServer((req, res) => {
