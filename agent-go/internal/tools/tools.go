@@ -929,6 +929,10 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 	if world.IsAir(blk) || world.IsLiquid(blk) {
 		return "", "air"
 	}
+	px, py, pz := tb.World.Pos()
+	if dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py+1.62, pz) > 4.6 {
+		return "", "out_of_reach"
+	}
 	tb.equipBestToolFor(blk)
 	dur := world.DigDurationMs(blk, tb.World.HeldItem().Name)
 	if dur < 0 {
@@ -941,11 +945,17 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 	case <-ctx.Done():
 		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(1), packedPos, pk.Byte(1), pk.VarInt(tb.Ctrl.NextSeq())))
 		return "", "cancelled"
-	case <-time.After(time.Duration(dur+120) * time.Millisecond):
+	case <-time.After(time.Duration(dur+150) * time.Millisecond):
 	}
 	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(2), packedPos, pk.Byte(1), pk.VarInt(tb.Ctrl.NextSeq())))
-	time.Sleep(150 * time.Millisecond)
-	return blk, ""
+	// Verify server actually broke the block (S2CPlayBlockUpdate) instead of blindly claiming success.
+	for i := 0; i < 6; i++ {
+		time.Sleep(50 * time.Millisecond)
+		if tb.World.GetBlockName(bx, by, bz) != blk {
+			return blk, ""
+		}
+	}
+	return "", "not_broken"
 }
 
 func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any {
@@ -956,7 +966,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 	if hasXYZ(args) {
 		bx, by, bz := int(math.Round(numArg(args, "x", 0))), int(math.Round(numArg(args, "y", 0))), int(math.Round(numArg(args, "z", 0)))
 		px, py, pz := tb.World.Pos()
-		if dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py, pz) > 4.2 {
+		if dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py+1.62, pz) > 4.4 {
 			tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 3.0, 9*time.Second)
 		}
 		if tb.isAdventure() {
@@ -964,7 +974,13 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 		}
 		dugName, reason := tb.digBlockAt(ctx, bx, by, bz)
 		if reason != "" {
-			return map[string]any{"ok": false, "reason": reason}
+			hint := "未能破坏该方块。"
+			if reason == "out_of_reach" {
+				hint = "目标方块超过 4.5 格够不到，请先走近或先挖掉脚下/表层的方块再往下挖。"
+			} else if reason == "not_broken" {
+				hint = "服务端未确认方块被破坏（可能被挡住、距离过远或工具不对），请不要假设已挖通。"
+			}
+			return map[string]any{"ok": false, "reason": reason, "pos": [3]int{bx, by, bz}, "hint": hint}
 		}
 		return map[string]any{"ok": true, "dug": dugName, "pos": [3]int{bx, by, bz}}
 	}
