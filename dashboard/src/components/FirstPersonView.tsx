@@ -27,8 +27,15 @@ export function FirstPersonView({
 }: Props) {
   const [reloadKey, setReloadKey] = useState(0);
   const [viewDist, setViewDist] = useState<number>(3);
-  const [mode, setMode] = useState<"tp" | "fp">("tp");
+  const [mode, setMode] = useState<"tp" | "fp" | "orbit">("tp");
   const viewerUrl = `/viewer/?mode=${mode}&vd=${viewDist}`;
+
+  const modeTitle =
+    mode === "tp"
+      ? "Agent 背后跟随 3D 视角（F5）"
+      : mode === "fp"
+      ? "Agent 第一人称 3D 视角"
+      : "自由上帝 3D 视角";
 
   return (
     <div className="mc-panel overflow-hidden">
@@ -36,7 +43,7 @@ export function FirstPersonView({
         <div className="flex items-center gap-2 min-w-0">
           <img src="/mc/item/ender_eye.png" alt="" className="w-5 h-5 mc-pixel shrink-0" />
           <h2 className="text-sm font-bold tracking-wide text-stone-100 mc-shadow truncate">
-            {mode === "tp" ? "Agent 沉浸式第三人称 3D 视角" : "Agent 第一人称 3D 视角"}
+            {modeTitle}
           </h2>
           <span
             className={`mc-font text-[10px] px-1.5 py-0.5 border border-black ${
@@ -47,7 +54,7 @@ export function FirstPersonView({
           >
             {online && viewerReady ? "LIVE 3D" : "INIT"}
           </span>
-          {mode === "tp" && (
+          {mode === "orbit" && (
             <span className="hidden md:inline text-[11px] text-stone-400">
               拖拽旋转 · 滚轮缩放
             </span>
@@ -55,16 +62,19 @@ export function FirstPersonView({
         </div>
 
         <div className="flex items-center gap-1.5">
-          <button
-            onClick={() => {
-              setMode((m) => (m === "tp" ? "fp" : "tp"));
+          <select
+            className="mc-input text-[11px] px-1.5 py-1"
+            value={mode}
+            onChange={(e) => {
+              setMode(e.target.value as "tp" | "fp" | "orbit");
               setReloadKey((k) => k + 1);
             }}
-            className="mc-btn text-[11px] px-2 py-1"
-            title="切换第三人称 / 第一人称"
+            title="切换镜头模式"
           >
-            {mode === "tp" ? "切第一人称" : "切第三人称"}
-          </button>
+            <option value="tp">背后跟随 (F5)</option>
+            <option value="fp">第一人称</option>
+            <option value="orbit">自由旋转</option>
+          </select>
           <select
             className="mc-input text-[11px] px-1.5 py-1"
             value={viewDist}

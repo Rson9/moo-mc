@@ -1,13 +1,39 @@
 const http = require("http");
 const express = require("express");
 const socketio = require("socket.io");
+const { Vec3 } = require("vec3");
 const { WorldView } = require("prismarine-viewer/viewer/lib/worldView");
 const { setupRoutes } = require("prismarine-viewer/lib/common");
 
 const ENTITY_RANGE = 28;
 const BLOCK_RANGE = 24;
-const POS_INTERVAL_MS = 100;
+const POS_INTERVAL_MS = 80;
 const ENTITY_INTERVAL_MS = 200;
+const SELF_ENTITY_ID = -999;
+
+function computeBehindCamera(bot, pos, yaw, maxDist = 4.2, heightOffset = 1.45) {
+  const backX = Math.sin(yaw);
+  const backZ = Math.cos(yaw);
+  let safeDist = maxDist;
+
+  // Step backward from head height and pull camera forward if a solid block is behind the agent
+  for (let d = 0.8; d <= maxDist; d += 0.45) {
+    const cx = pos.x + backX * d;
+    const cy = pos.y + 1.6 + (heightOffset * d) / maxDist;
+    const cz = pos.z + backZ * d;
+    const blk = bot.blockAt(new Vec3(Math.floor(cx), Math.floor(cy), Math.floor(cz)));
+    if (blk && blk.boundingBox === "block") {
+      safeDist = Math.max(0.8, d - 0.5);
+      break;
+    }
+  }
+
+  return {
+    x: pos.x + backX * safeDist,
+    y: pos.y + (heightOffset * safeDist) / maxDist,
+    z: pos.z + backZ * safeDist,
+  };
+}
 
 function startFirstPersonViewer(bot, { port = 3007, viewDistance = 3, prefix = "/viewer" } = {}) {
   const app = express();
@@ -31,47 +57,84 @@ function startFirstPersonViewer(bot, { port = 3007, viewDistance = 3, prefix = "
       } catch {}
     }
     const vd = Number.isFinite(reqVd) && reqVd >= 2 && reqVd <= 5 ? Math.round(reqVd) : viewDistance;
-    const isFirstPerson = mode === "fp";
+    // mode: "tp" = F5 over-the-shoulder follow cam, "fp" = first-person, "orbit" = free orbit
+    const camMode = mode === "fp" || mode === "orbit" ? mode : "tp";
 
     socket.emit("version", bot.version);
     sockets.push(socket);
 
     const worldView = new WorldView(bot.world, vd, bot.entity.position, socket);
-    // Smooth chunk slicing so browser WebWorker doesn't stall on initial burst
     const origLoadChunks = worldView._loadChunks.bind(worldView);
     worldView._loadChunks = (positions) => origLoadChunks(positions, 2, 35);
     worldView.init(bot.entity.position);
 
+    let selfSpawned = false;
     let lastPosEmit = 0;
     let lastX = 0, lastY = 0, lastZ = 0, lastYaw = 0, lastPitch = 0;
+
     function botPosition(force = false) {
       if (!bot.entity) return;
       const now = Date.now();
       if (!force && now - lastPosEmit < POS_INTERVAL_MS) return;
       const p = bot.entity.position;
       const moved =
-        Math.abs(p.x - lastX) > 0.02 ||
-        Math.abs(p.y - lastY) > 0.02 ||
-        Math.abs(p.z - lastZ) > 0.02 ||
-        Math.abs(bot.entity.yaw - lastYaw) > 0.02 ||
-        Math.abs(bot.entity.pitch - lastPitch) > 0.02;
+        Math.abs(p.x - lastX) > 0.015 ||
+        Math.abs(p.y - lastY) > 0.015 ||
+        Math.abs(p.z - lastZ) > 0.015 ||
+        Math.abs(bot.entity.yaw - lastYaw) > 0.015 ||
+        Math.abs(bot.entity.pitch - lastPitch) > 0.015;
       if (!force && !moved) return;
 
       lastPosEmit = now;
       lastX = p.x; lastY = p.y; lastZ = p.z;
       lastYaw = bot.entity.yaw; lastPitch = bot.entity.pitch;
 
-      const packet = {
-        pos: p,
-        yaw: bot.entity.yaw,
-        addMesh: true,
-      };
-      if (isFirstPerson) packet.pitch = bot.entity.pitch;
-      socket.emit("position", packet);
+      if (camMode === "tp") {
+        // Render Moo_Agent's own 3D body mesh in front of the behind-the-back follow camera
+        if (!selfSpawned) {
+          selfSpawned = true;
+          socket.emit("entity", {
+            id: SELF_ENTITY_ID,
+            name: "player",
+            username: bot.username,
+            pos: p,
+            yaw: bot.entity.yaw,
+            pitch: bot.entity.pitch,
+            width: 0.6,
+            height: 1.8,
+          });
+        } else {
+          socket.emit("entity", {
+            id: SELF_ENTITY_ID,
+            pos: p,
+            yaw: bot.entity.yaw,
+            pitch: bot.entity.pitch,
+          });
+        }
+
+        const camPos = computeBehindCamera(bot, p, bot.entity.yaw);
+        socket.emit("position", {
+          pos: camPos,
+          yaw: bot.entity.yaw,
+          pitch: -0.26,
+        });
+      } else if (camMode === "fp") {
+        socket.emit("position", {
+          pos: p,
+          yaw: bot.entity.yaw,
+          pitch: bot.entity.pitch,
+        });
+      } else {
+        socket.emit("position", {
+          pos: p,
+          yaw: bot.entity.yaw,
+          addMesh: true,
+        });
+      }
+
       worldView.updatePosition(p);
     }
 
-    // Distance-culled & throttled entity sync (prevents 500+ pkt/s flood in dense towns)
     const entityLastEmit = new Map();
     const visibleEntities = new Set();
 
@@ -133,7 +196,6 @@ function startFirstPersonViewer(bot, { port = 3007, viewDistance = 3, prefix = "
       worldView.loadChunk(pos);
     }
 
-    // Initial snapshot
     botPosition(true);
     for (const id in bot.entities) syncEntitySpawn(bot.entities[id]);
 
