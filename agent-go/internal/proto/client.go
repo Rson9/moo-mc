@@ -347,6 +347,10 @@ func (c *Client) RunPlay(ctx context.Context) error {
 				c.curYaw, c.curPitch = nyaw, npitch
 
 				// MC 26.4.1 ServerboundAcceptTeleportationPacket: (id, x, y, z, yRot, xRot)
+				if c.Debug {
+					log.Printf("[TP S2C->C2S] id=%d raw=(%.2f,%.2f,%.2f yaw=%.2f pit=%.2f flags=%d) -> abs=(%.2f,%.2f,%.2f yaw=%.2f pit=%.2f)",
+						tpID, x, y, z, yaw, pitch, f, nx, ny, nz, nyaw, npitch)
+				}
 				_ = c.WritePacket(pk.Marshal(
 					C2SPlayAcceptTeleportation,
 					tpID,

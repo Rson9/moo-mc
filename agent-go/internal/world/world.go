@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"sync"
+	"time"
 
 	pk "github.com/Tnze/go-mc/net/packet"
 	"github.com/google/uuid"
@@ -33,8 +34,10 @@ type World struct {
 	Mu sync.RWMutex
 
 	// Self state
-	EntityID   int32
-	X, Y, Z    float64
+	EntityID       int32
+	PositionReady  bool
+	LastTeleportAt time.Time
+	X, Y, Z        float64
 	VX, VY, VZ float64
 	Yaw, Pitch float32
 	OnGround   bool

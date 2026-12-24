@@ -80,6 +80,8 @@ func runProbe(ctx context.Context, addr, username, authPass string) {
 		},
 		OnPlayerPosition: func(pos proto.PlayerPos) {
 			w.Mu.Lock()
+			w.PositionReady = true
+			w.LastTeleportAt = time.Now()
 			w.X, w.Y, w.Z = pos.X, pos.Y, pos.Z
 			w.Yaw, w.Pitch = pos.Yaw, pos.Pitch
 			w.VY = 0
@@ -118,7 +120,9 @@ func runProbe(ctx context.Context, addr, username, authPass string) {
 	ctrl := motion.NewController(client, w)
 	go ctrl.Run(pCtx)
 	go func() {
-		_ = client.RunPlay(pCtx)
+		if err := client.RunPlay(pCtx); err != nil && pCtx.Err() == nil {
+			log.Printf("[PROBE PLAY END] %v", err)
+		}
 	}()
 
 	time.Sleep(3 * time.Second)

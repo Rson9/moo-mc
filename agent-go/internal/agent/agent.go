@@ -140,6 +140,8 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 		},
 		OnPlayerPosition: func(pos proto.PlayerPos) {
 			w.Mu.Lock()
+			w.PositionReady = true
+			w.LastTeleportAt = time.Now()
 			w.X, w.Y, w.Z = pos.X, pos.Y, pos.Z
 			w.Yaw, w.Pitch = pos.Yaw, pos.Pitch
 			w.VY = 0

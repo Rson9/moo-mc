@@ -127,14 +127,15 @@ func (ctl *Controller) step() {
 	}
 
 	ctl.world.Mu.Lock()
+	ready := ctl.world.PositionReady
+	lastTP := ctl.world.LastTeleportAt
 	x, y, z := ctl.world.X, ctl.world.Y, ctl.world.Z
 	vy := ctl.world.VY
 	yaw, pitch := ctl.world.Yaw, ctl.world.Pitch
 	onGround := ctl.world.OnGround
 	ctl.world.Mu.Unlock()
 
-	// Wait until chunk beneath us is loaded before simulating gravity!
-	if !ctl.world.HasChunkAt(int(math.Floor(x)), int(math.Floor(z))) {
+	if !ready || time.Since(lastTP) < 120*time.Millisecond || !ctl.world.HasChunkAt(int(math.Floor(x)), int(math.Floor(z))) {
 		return
 	}
 
@@ -188,16 +189,6 @@ func (ctl *Controller) step() {
 		}
 	}
 
-	// Gravity
-	if inWater {
-		vy = (vy - 0.02) * 0.8
-	} else if !onClimb {
-		vy = (vy - Gravity) * 0.98
-		if vy < -3.5 {
-			vy = -3.5
-		}
-	}
-
 	// Move X with AABB collision
 	horizColl := false
 	nx := x + vx
@@ -211,12 +202,11 @@ func (ctl *Controller) step() {
 		nz = z
 		horizColl = true
 	}
-	// Move Y with AABB collision
+	// Move Y with AABB collision (integrate BEFORE applying next-tick gravity so jumps reach full 1.25 blocks!)
 	ny := y + vy
 	newOnGround := false
 	if ctl.collides(nx, ny, nz) {
 		if vy < 0 {
-			// Land smoothly on top of the blocking voxel
 			ny = math.Floor(ny) + 1.0
 			if ctl.collides(nx, ny, nz) {
 				ny = y
@@ -226,6 +216,16 @@ func (ctl *Controller) step() {
 			ny = y
 		}
 		vy = 0
+	}
+
+	// Apply gravity/drag for next tick
+	if inWater {
+		vy = (vy - 0.02) * 0.8
+	} else if !onClimb && !newOnGround {
+		vy = (vy - Gravity) * 0.98
+		if vy < -3.5 {
+			vy = -3.5
+		}
 	}
 
 	ctl.world.Mu.Lock()
@@ -255,6 +255,8 @@ func (ctl *Controller) step() {
 		ctl.lastYaw = yaw
 		ctl.lastPit = pitch
 	}
+	// MC 26.4.1 resets receivedPositionThisTick ONLY on client_tick_end (0x0D).
+	_ = ctl.client.WritePacket(pk.Marshal(proto.C2SPlayClientTickEnd))
 }
 
 func (ctl *Controller) collides(x, y, z float64) bool {
