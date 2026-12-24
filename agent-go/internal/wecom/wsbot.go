@@ -29,7 +29,7 @@ type WSBotConfig struct {
 	InboxDir     string
 	PublicMapURL string
 	OnLog        func(level, msg string)
-	OnMessage    func(sender, text string)
+	OnMessage    func(userID, chatID, chatType, text string)
 	GetStatus    func() (summary string, mapLink string, pngBytes []byte)
 }
 
@@ -363,7 +363,11 @@ func (b *WSBot) handleMsgCallback(f wsFrame) {
 	b.log("CHAT", fmt.Sprintf("[企微:%s] %s", sender, content))
 
 	if b.cfg.OnMessage != nil {
-		b.cfg.OnMessage(sender, content)
+		chatType := body.ChatType
+		if chatType == "" {
+			chatType = "single"
+		}
+		b.cfg.OnMessage(sender, chatID, chatType, content)
 	}
 }
 
@@ -487,6 +491,11 @@ func (b *WSBot) UploadMedia(ctx context.Context, mediaType, filename string, dat
 		return "", fmt.Errorf("upload_finish returned empty media_id")
 	}
 	return finBody.MediaID, nil
+}
+
+// SendText implements tools.IMBackend using WeCom markdown messages.
+func (b *WSBot) SendText(chatID, content string) error {
+	return b.SendMarkdown(chatID, content)
 }
 
 func (b *WSBot) SendMarkdown(chatID, content string) error {

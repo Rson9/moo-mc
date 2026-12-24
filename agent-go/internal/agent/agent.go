@@ -55,12 +55,13 @@ type LogEntry struct {
 }
 
 type MooAgent struct {
-	cfg   Config
-	rcon  *rcon.Client
-	marks *tools.MarkStore
-	brain *brain.Brain
-	wecom *wecom.Bridge
-	wsbot *wecom.WSBot
+	cfg      Config
+	rcon     *rcon.Client
+	marks    *tools.MarkStore
+	contacts *tools.ContactStore
+	brain    *brain.Brain
+	wecom    *wecom.Bridge
+	wsbot    *wecom.WSBot
 
 	mu            sync.RWMutex
 	world         *world.World
@@ -80,10 +81,9 @@ type MooAgent struct {
 	turnIsAutonomous bool
 }
 
-func (a *MooAgent) enqueuePlayerChat(sender, body string) {
-	a.Log("CHAT", fmt.Sprintf("<%s> %s", sender, body))
+func (a *MooAgent) enqueueInput(line string) {
 	a.mu.Lock()
-	a.pendingInputs = append(a.pendingInputs, fmt.Sprintf("%s 说：%s", sender, body))
+	a.pendingInputs = append(a.pendingInputs, line)
 	paused := a.paused
 	var preempt context.CancelFunc
 	if !paused && a.turnIsAutonomous && a.turnCancel != nil {
@@ -103,6 +103,28 @@ func (a *MooAgent) enqueuePlayerChat(sender, body string) {
 	}
 }
 
+func (a *MooAgent) enqueuePlayerChat(sender, body string) {
+	a.Log("CHAT", fmt.Sprintf("[游戏公屏] <%s> %s", sender, body))
+	a.enqueueInput(fmt.Sprintf("[游戏公屏] %s：%s", sender, body))
+}
+
+func (a *MooAgent) enqueueIMMessage(userID, chatID, chatType, body string) {
+	a.contacts.RecordInbound(userID, chatID, chatType)
+	scope := "企微私聊"
+	if chatType == "group" {
+		scope = "企微群聊"
+	}
+	name := a.contacts.ResolveName(userID)
+	var header string
+	if name != "" {
+		header = fmt.Sprintf("[%s | %s (user_id=%s, chat_id=%s)]", scope, name, userID, chatID)
+	} else {
+		header = fmt.Sprintf("[%s | 未绑定用户 (user_id=%s, chat_id=%s)]", scope, userID, chatID)
+	}
+	a.Log("CHAT", fmt.Sprintf("%s %s", header, body))
+	a.enqueueInput(fmt.Sprintf("%s：%s", header, body))
+}
+
 func New(cfg Config) *MooAgent {
 	dataDir := cfg.DataDir
 	if dataDir == "" {
@@ -115,6 +137,7 @@ func New(cfg Config) *MooAgent {
 		cfg:           cfg,
 		rcon:          rcon.NewFromEnv(),
 		marks:         tools.NewMarkStore(filepath.Join(dataDir, "marks.json")),
+		contacts:      tools.NewContactStore(filepath.Join(dataDir, "contacts.json")),
 		currentAction: "初始化中",
 		telemetry:     rcon.Telemetry{Production: []rcon.ProductionItem{}},
 		triggerCh:     make(chan struct{}, 4),
@@ -138,8 +161,8 @@ func New(cfg Config) *MooAgent {
 		InboxDir:     filepath.Join(dataDir, "inbox"),
 		PublicMapURL: cfg.PublicMapURL,
 		OnLog:        a.Log,
-		OnMessage: func(sender, text string) {
-			a.enqueuePlayerChat(sender+"(企微)", text)
+		OnMessage: func(userID, chatID, chatType, text string) {
+			a.enqueueIMMessage(userID, chatID, chatType, text)
 		},
 		GetStatus: a.wecomStatusSnapshot,
 	}); err != nil {
@@ -155,8 +178,8 @@ func New(cfg Config) *MooAgent {
 			InboxDir:     filepath.Join(dataDir, "inbox"),
 			PublicMapURL: cfg.PublicMapURL,
 			OnLog:        a.Log,
-			OnMessage: func(sender, text string) {
-				a.enqueuePlayerChat("企微("+sender+")", text)
+			OnMessage: func(userID, chatID, chatType, text string) {
+				a.enqueueIMMessage(userID, chatID, chatType, text)
 			},
 			GetStatus: a.wecomStatusSnapshot,
 		})
@@ -362,38 +385,26 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 	}
 	defer client.Close()
 
+	var imBackend tools.IMBackend
+	if a.wsbot != nil {
+		imBackend = a.wsbot
+	} else if a.wecom != nil {
+		imBackend = a.wecom
+	}
 	ctrl := motion.NewController(client, w)
 	tb := &tools.Toolbox{
-		Client:   client,
-		World:    w,
-		Ctrl:     ctrl,
-		RCON:     a.rcon,
-		Marks:    a.marks,
-		Username: a.cfg.Username,
+		Client:    client,
+		World:     w,
+		Ctrl:      ctrl,
+		RCON:      a.rcon,
+		Marks:     a.marks,
+		Contacts:  a.contacts,
+		IMBackend: imBackend,
+		Username:  a.cfg.Username,
 		OnAction: func(label string) {
 			a.mu.Lock()
 			a.currentAction = label
 			a.mu.Unlock()
-		},
-		OnChat: func(msg string) {
-			if a.wecom != nil {
-				a.wecom.ForwardAgentReply(msg)
-			}
-			if a.wsbot != nil {
-				a.wsbot.ForwardAgentReply(msg)
-			}
-		},
-		OnSendMap: func() (string, error) {
-			_, mapLink, _ := a.wecomStatusSnapshot()
-			if a.wsbot != nil {
-				go a.wsbot.SendSnapshot("")
-				return mapLink, nil
-			}
-			if a.wecom != nil {
-				go a.wecom.SendSnapshot("")
-				return mapLink, nil
-			}
-			return mapLink, fmt.Errorf("wecom not configured")
 		},
 	}
 

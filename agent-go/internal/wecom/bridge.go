@@ -22,7 +22,7 @@ type Config struct {
 	InboxDir     string
 	PublicMapURL string
 	OnLog        func(level, msg string)
-	OnMessage    func(sender, text string)
+	OnMessage    func(userID, chatID, chatType, text string)
 	GetStatus    func() (summary string, mapLink string, pngBytes []byte)
 }
 
@@ -150,7 +150,7 @@ func (b *Bridge) processDecryptedXML(plain []byte) {
 		}
 		b.log("CHAT", fmt.Sprintf("[企微:%s] %s", msg.FromUserName, text))
 		if b.cfg.OnMessage != nil {
-			b.cfg.OnMessage(msg.FromUserName, text)
+			b.cfg.OnMessage(msg.FromUserName, msg.FromUserName, "single", text)
 		}
 
 	case "image", "file":
@@ -176,7 +176,7 @@ func (b *Bridge) processDecryptedXML(plain []byte) {
 		note := fmt.Sprintf("[企微发来%s: %s]", msg.MsgType, savedPath)
 		b.log("CHAT", fmt.Sprintf("[企微:%s] %s", msg.FromUserName, note))
 		if b.cfg.OnMessage != nil {
-			b.cfg.OnMessage(msg.FromUserName, note)
+			b.cfg.OnMessage(msg.FromUserName, msg.FromUserName, "single", note)
 		}
 	}
 }
@@ -228,6 +228,22 @@ func (b *Bridge) ForwardAgentReply(reply string) {
 			b.log("WARN", "企微回发消息失败: "+err.Error())
 		}
 	}()
+}
+
+// SendText implements tools.IMBackend.
+func (b *Bridge) SendText(chatID, content string) error {
+	if !b.Enabled() {
+		return fmt.Errorf("wecom not enabled")
+	}
+	return b.api.SendText(chatID, content)
+}
+
+// SendImage implements tools.IMBackend.
+func (b *Bridge) SendImage(chatID, filename string, pngBytes []byte) error {
+	if !b.Enabled() {
+		return fmt.Errorf("wecom not enabled")
+	}
+	return b.api.SendImage(chatID, filename, pngBytes)
 }
 
 // SendFile sends an arbitrary file (e.g. logs, world report) to the user on WeCom.

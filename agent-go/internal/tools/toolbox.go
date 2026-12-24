@@ -32,15 +32,15 @@ type ToolFunction struct {
 }
 
 type Toolbox struct {
-	Client   *proto.Client
-	World    *world.World
-	Ctrl     *motion.Controller
-	RCON     *rcon.Client
-	Marks    *MarkStore
-	Username string
+	Client    *proto.Client
+	World     *world.World
+	Ctrl      *motion.Controller
+	RCON      *rcon.Client
+	Marks     *MarkStore
+	Contacts  *ContactStore
+	IMBackend IMBackend
+	Username  string
 	OnAction  func(label string)
-	OnChat    func(msg string)
-	OnSendMap func() (string, error)
 }
 
 func Definitions() []ToolDef {
@@ -184,15 +184,35 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "chat",
-				Description: "发送回复消息（同步到游戏公屏和企业微信）。当对方想看你当前所在位置或周围地形图时，可将 send_map 设为 true 附带实时俯视小地图 PNG 图片。",
+				Description: "在 Minecraft 游戏公屏发言（仅游戏内在线玩家可见）。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"description": desc,
 						"message":     map[string]any{"type": "string"},
-						"send_map":    map[string]any{"type": "boolean", "description": "是否同时向企业微信附带当前俯视小地图 PNG 图片"},
 					},
 					"required": []string{"description", "message"},
+				},
+			},
+		},
+		{
+			Type: "function",
+			Function: ToolFunction{
+				Name:        "im",
+				Description: "世界外通信工具（企业微信）：与不在游戏内或通过企微联系你的玩家交流。支持 action=send(发消息/附带俯视小地图)、contacts(查看联系人列表)、bind(将企微 user_id 绑定到玩家名)。",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"description": desc,
+						"action":      map[string]any{"type": "string", "enum": []string{"send", "contacts", "bind"}, "description": "默认 send"},
+						"to":          map[string]any{"type": "string", "description": "目标联系人名或 chat_id，省略则发给最近联系的企微会话"},
+						"message":     map[string]any{"type": "string", "description": "要发送的 Markdown 消息内容"},
+						"attach_map":  map[string]any{"type": "boolean", "description": "是否同时附带当前实时俯视小地图 PNG 图片"},
+						"user_id":     map[string]any{"type": "string", "description": "bind 时指定的企微 user_id（省略则绑定最近发消息的企微用户）"},
+						"name":        map[string]any{"type": "string", "description": "bind 时绑定的玩家名或称呼"},
+						"note":        map[string]any{"type": "string", "description": "bind 时的备注"},
+					},
+					"required": []string{"description"},
 				},
 			},
 		},
@@ -296,38 +316,16 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 	case "cmd":
 		res = tb.RunMayorCmd(args)
 	case "chat":
-		rawMsg := strArg(args, "message")
-		sendMap, _ := args["send_map"].(bool)
-		if rawMsg == "" && !sendMap {
+		msg := truncateRunes(strArg(args, "message"), 100)
+		if msg == "" {
 			res = map[string]any{"ok": false, "reason": "empty"}
+		} else if err := tb.Client.SendChat(msg); err != nil {
+			res = map[string]any{"ok": false, "error": err.Error()}
 		} else {
-			out := map[string]any{"ok": true}
-			if rawMsg != "" {
-				mcMsg := truncateRunes(rawMsg, 100)
-				if err := tb.Client.SendChat(mcMsg); err != nil {
-					res = map[string]any{"ok": false, "error": err.Error()}
-					break
-				}
-				if tb.OnChat != nil {
-					tb.OnChat(rawMsg)
-				}
-				out["said"] = mcMsg
-			}
-			if sendMap {
-				if tb.OnSendMap != nil {
-					if link, err := tb.OnSendMap(); err != nil {
-						out["map_sent"] = false
-						out["map_error"] = err.Error()
-					} else {
-						out["map_sent"] = true
-						out["map_link"] = link
-					}
-				} else {
-					out["map_sent"] = false
-				}
-			}
-			res = out
+			res = map[string]any{"ok": true, "said": msg}
 		}
+	case "im":
+		res = tb.IM(args)
 	default:
 		res = map[string]any{"ok": false, "reason": "unknown_tool:" + name}
 	}
