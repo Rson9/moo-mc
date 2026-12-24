@@ -3,9 +3,11 @@ package world
 import (
 	"bytes"
 	"encoding/binary"
+	"io"
 	"math"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -260,33 +262,93 @@ func (w *World) HandlePacket(p pk.Packet) {
 			w.Mu.Unlock()
 		}
 
-	case proto.S2CPlayMoveEntityPos, proto.S2CPlayMoveEntityPosRot:
+	case proto.S2CPlayLogin:
+		w.handleLogin(p.Data)
+
+	case proto.S2CPlayRespawn:
+		w.handleRespawn(p.Data)
+
+	case proto.S2CPlayPlayerInfoUpdate:
+		w.handlePlayerInfoUpdate(p.Data)
+
+	case proto.S2CPlayPlayerInfoRemove:
+		r := bytes.NewReader(p.Data)
+		var count pk.VarInt
+		if _, err := count.ReadFrom(r); err == nil {
+			w.Mu.Lock()
+			for i := 0; i < int(count); i++ {
+				var u pk.UUID
+				if _, err := u.ReadFrom(r); err != nil {
+					break
+				}
+				delete(w.Players, uuid.UUID(u))
+			}
+			w.Mu.Unlock()
+		}
+
+	case proto.S2CPlayMoveEntityPos:
+		w.handleMoveEntity(p.Data, false)
+
+	case proto.S2CPlayMoveEntityPosRot:
+		w.handleMoveEntity(p.Data, true)
+
+	case proto.S2CPlayMoveEntityRot:
 		var (
-			id         pk.VarInt
-			dx, dy, dz pk.Short
+			id        pk.VarInt
+			yRot, xRot pk.Byte
 		)
-		if err := p.Scan(&id, &dx, &dy, &dz); err == nil {
+		if err := p.Scan(&id, &yRot, &xRot); err == nil {
 			w.Mu.Lock()
 			if e, ok := w.Entities[int32(id)]; ok {
-				e.X += float64(dx) / 4096.0
-				e.Y += float64(dy) / 4096.0
-				e.Z += float64(dz) / 4096.0
+				e.Yaw = float32(yRot) * 360.0 / 256.0
+				e.Pitch = float32(xRot) * 360.0 / 256.0
 			}
 			w.Mu.Unlock()
 		}
 
 	case proto.S2CPlayTeleportEntity:
 		var (
-			id      pk.VarInt
-			x, y, z pk.Double
+			id         pk.VarInt
+			x, y, z    pk.Double
+			dx, dy, dz pk.Double
+			yaw, pitch pk.Float
+			relatives  pk.Int
 		)
-		if err := p.Scan(&id, &x, &y, &z); err == nil {
+		if err := p.Scan(&id, &x, &y, &z, &dx, &dy, &dz, &yaw, &pitch, &relatives); err == nil {
+			rel := int32(relatives)
 			w.Mu.Lock()
 			if e, ok := w.Entities[int32(id)]; ok {
-				e.X, e.Y, e.Z = float64(x), float64(y), float64(z)
+				if rel&0x01 != 0 {
+					e.X += float64(x)
+				} else {
+					e.X = float64(x)
+				}
+				if rel&0x02 != 0 {
+					e.Y += float64(y)
+				} else {
+					e.Y = float64(y)
+				}
+				if rel&0x04 != 0 {
+					e.Z += float64(z)
+				} else {
+					e.Z = float64(z)
+				}
+				if rel&0x08 != 0 {
+					e.Yaw += float32(yaw)
+				} else {
+					e.Yaw = float32(yaw)
+				}
+				if rel&0x10 != 0 {
+					e.Pitch += float32(pitch)
+				} else {
+					e.Pitch = float32(pitch)
+				}
 			}
 			w.Mu.Unlock()
 		}
+
+	case proto.S2CPlayEntityPositionSync:
+		w.handleEntityPositionSync(p.Data)
 
 	case proto.S2CPlayGameEvent:
 		var (
@@ -294,8 +356,7 @@ func (w *World) HandlePacket(p pk.Packet) {
 			val pk.Float
 		)
 		if err := p.Scan(&ev, &val); err == nil && ev == 3 {
-			modes := map[int]string{0: "survival", 1: "creative", 2: "adventure", 3: "spectator"}
-			if gm, ok := modes[int(math.Round(float64(val)))]; ok {
+			if gm, ok := gameModeName(int(math.Round(float64(val)))); ok {
 				w.Mu.Lock()
 				w.GameMode = gm
 				w.Mu.Unlock()
@@ -303,13 +364,7 @@ func (w *World) HandlePacket(p pk.Packet) {
 		}
 
 	case proto.S2CPlaySetTime:
-		var gameTime pk.Long
-		if err := p.Scan(&gameTime); err == nil {
-			w.Mu.Lock()
-			w.GameTime = int64(gameTime)
-			w.DayTime = int64(gameTime) % 24000
-			w.Mu.Unlock()
-		}
+		w.handleSetTime(p.Data)
 
 	case proto.S2CPlaySetHeldSlot:
 		var slot pk.VarInt
@@ -371,6 +426,483 @@ func (w *World) HandlePacket(p pk.Packet) {
 			w.Mu.Unlock()
 		}
 	}
+}
+
+func gameModeName(id int) (string, bool) {
+	switch id {
+	case 0:
+		return "survival", true
+	case 1:
+		return "creative", true
+	case 2:
+		return "adventure", true
+	case 3:
+		return "spectator", true
+	default:
+		return "", false
+	}
+}
+
+// parseCommonPlayerSpawnInfo decodes CommonPlayerSpawnInfo (MC 26.4.1):
+// dimensionType(VarInt holder), dimension(Identifier String), gameType(VarInt EnumStreamCodec), ...
+func parseCommonPlayerSpawnInfo(r *bytes.Reader) (dimension string, gameMode string, ok bool) {
+	var dimType pk.VarInt
+	if _, err := dimType.ReadFrom(r); err != nil {
+		return "", "", false
+	}
+	var dim pk.String
+	if _, err := dim.ReadFrom(r); err != nil {
+		return "", "", false
+	}
+	var gmID pk.VarInt
+	if _, err := gmID.ReadFrom(r); err != nil {
+		return "", "", false
+	}
+	dimension = strings.TrimPrefix(string(dim), "minecraft:")
+	if gm, valid := gameModeName(int(gmID)); valid {
+		gameMode = gm
+	}
+	return dimension, gameMode, true
+}
+
+// handleLogin decodes ClientboundLoginPacket (MC 26.4.1) to update EntityID, Dimension, and GameMode.
+func (w *World) handleLogin(data []byte) {
+	r := bytes.NewReader(data)
+	var playerID pk.Int
+	if _, err := playerID.ReadFrom(r); err != nil {
+		return
+	}
+	var hardcore pk.Boolean
+	if _, err := hardcore.ReadFrom(r); err != nil {
+		return
+	}
+	var levelCount pk.VarInt
+	if _, err := levelCount.ReadFrom(r); err != nil || levelCount < 0 || levelCount > 1024 {
+		return
+	}
+	for i := 0; i < int(levelCount); i++ {
+		var lvl pk.String
+		if _, err := lvl.ReadFrom(r); err != nil {
+			return
+		}
+	}
+	var maxPlayers, chunkRadius, simDist pk.VarInt
+	if _, err := maxPlayers.ReadFrom(r); err != nil {
+		return
+	}
+	if _, err := chunkRadius.ReadFrom(r); err != nil {
+		return
+	}
+	if _, err := simDist.ReadFrom(r); err != nil {
+		return
+	}
+	var reducedDebug, showDeath, limitedCraft pk.Boolean
+	if _, err := reducedDebug.ReadFrom(r); err != nil {
+		return
+	}
+	if _, err := showDeath.ReadFrom(r); err != nil {
+		return
+	}
+	if _, err := limitedCraft.ReadFrom(r); err != nil {
+		return
+	}
+	dim, gm, ok := parseCommonPlayerSpawnInfo(r)
+	w.Mu.Lock()
+	w.EntityID = int32(playerID)
+	if ok {
+		if dim != "" {
+			w.Dimension = dim
+		}
+		if gm != "" {
+			w.GameMode = gm
+		}
+	}
+	w.Mu.Unlock()
+}
+
+// handleRespawn decodes ClientboundRespawnPacket (MC 26.4.1): CommonPlayerSpawnInfo + dataToKeep(Byte).
+func (w *World) handleRespawn(data []byte) {
+	r := bytes.NewReader(data)
+	dim, gm, ok := parseCommonPlayerSpawnInfo(r)
+	if !ok {
+		return
+	}
+	w.Mu.Lock()
+	if dim != "" {
+		w.Dimension = dim
+	}
+	if gm != "" {
+		w.GameMode = gm
+	}
+	w.Mu.Unlock()
+}
+
+// handlePlayerInfoUpdate decodes ClientboundPlayerInfoUpdatePacket (MC 26.4.1).
+// Populates w.Players[uuid] = username and backfills Entity.PlayerName.
+func (w *World) handlePlayerInfoUpdate(data []byte) {
+	r := bytes.NewReader(data)
+	actions, err := r.ReadByte()
+	if err != nil {
+		return
+	}
+	var count pk.VarInt
+	if _, err := count.ReadFrom(r); err != nil || count < 0 || count > 10000 {
+		return
+	}
+	type playerUpdate struct {
+		id   uuid.UUID
+		name string
+	}
+	var updates []playerUpdate
+
+	for i := 0; i < int(count); i++ {
+		var u pk.UUID
+		if _, err := u.ReadFrom(r); err != nil {
+			break
+		}
+		uid := uuid.UUID(u)
+
+		// bit 0: ADD_PLAYER -> name(String), properties(List)
+		if actions&0x01 != 0 {
+			var name pk.String
+			if _, err := name.ReadFrom(r); err != nil {
+				break
+			}
+			if name != "" {
+				updates = append(updates, playerUpdate{id: uid, name: string(name)})
+			}
+			var propCount pk.VarInt
+			if _, err := propCount.ReadFrom(r); err != nil {
+				break
+			}
+			ok := true
+			for j := 0; j < int(propCount); j++ {
+				var pn, pv pk.String
+				var signed pk.Boolean
+				if _, err := pn.ReadFrom(r); err != nil {
+					ok = false
+					break
+				}
+				if _, err := pv.ReadFrom(r); err != nil {
+					ok = false
+					break
+				}
+				if _, err := signed.ReadFrom(r); err != nil {
+					ok = false
+					break
+				}
+				if signed {
+					var sig pk.String
+					if _, err := sig.ReadFrom(r); err != nil {
+						ok = false
+						break
+					}
+				}
+			}
+			if !ok {
+				break
+			}
+		}
+
+		// bit 1: INITIALIZE_CHAT -> nullable RemoteChatSession$Data
+		if actions&0x02 != 0 {
+			var has pk.Boolean
+			if _, err := has.ReadFrom(r); err != nil {
+				break
+			}
+			if has {
+				var sid pk.UUID
+				var exp pk.Long
+				if _, err := sid.ReadFrom(r); err != nil {
+					break
+				}
+				if _, err := exp.ReadFrom(r); err != nil {
+					break
+				}
+				ok := true
+				for k := 0; k < 2; k++ { // publicKey, keySignature
+					var n pk.VarInt
+					if _, err := n.ReadFrom(r); err != nil || n < 0 || int(n) > r.Len() {
+						ok = false
+						break
+					}
+					if _, err := r.Seek(int64(n), io.SeekCurrent); err != nil {
+						ok = false
+						break
+					}
+				}
+				if !ok {
+					break
+				}
+			}
+		}
+
+		// bit 2: UPDATE_GAME_MODE -> GameType(VarInt)
+		if actions&0x04 != 0 {
+			var gm pk.VarInt
+			if _, err := gm.ReadFrom(r); err != nil {
+				break
+			}
+		}
+
+		// bit 3: UPDATE_LISTED -> Bool
+		if actions&0x08 != 0 {
+			var listed pk.Boolean
+			if _, err := listed.ReadFrom(r); err != nil {
+				break
+			}
+		}
+
+		// bit 4: UPDATE_LATENCY -> VarInt
+		if actions&0x10 != 0 {
+			var lat pk.VarInt
+			if _, err := lat.ReadFrom(r); err != nil {
+				break
+			}
+		}
+
+		// bit 5: UPDATE_DISPLAY_NAME -> nullable Component(NBT)
+		if actions&0x20 != 0 {
+			var has pk.Boolean
+			if _, err := has.ReadFrom(r); err != nil {
+				break
+			}
+			if has {
+				if _, err := proto.ReadNBTText(r); err != nil {
+					break
+				}
+			}
+		}
+
+		// bit 6: UPDATE_LIST_ORDER -> VarInt
+		if actions&0x40 != 0 {
+			var order pk.VarInt
+			if _, err := order.ReadFrom(r); err != nil {
+				break
+			}
+		}
+
+		// bit 7: UPDATE_HAT -> Bool
+		if actions&0x80 != 0 {
+			var hat pk.Boolean
+			if _, err := hat.ReadFrom(r); err != nil {
+				break
+			}
+		}
+	}
+
+	if len(updates) == 0 {
+		return
+	}
+	w.Mu.Lock()
+	for _, u := range updates {
+		w.Players[u.id] = u.name
+	}
+	for _, e := range w.Entities {
+		if e.PlayerName == "" {
+			if name, ok := w.Players[e.UUID]; ok {
+				e.PlayerName = name
+			}
+		}
+	}
+	w.Mu.Unlock()
+}
+
+// handleMoveEntity decodes ClientboundMoveEntityPacket$Pos and $PosRot (MC 26.4.1):
+// entityId(VarInt), properties(VarInt: bit0=onGround, >>1=stepCount), VecDelta, [yRot(Byte), xRot(Byte)].
+func (w *World) handleMoveEntity(data []byte, hasRot bool) {
+	r := bytes.NewReader(data)
+	var id, props pk.VarInt
+	if _, err := id.ReadFrom(r); err != nil {
+		return
+	}
+	if _, err := props.ReadFrom(r); err != nil {
+		return
+	}
+	stepCount := int(uint32(props) >> 1)
+
+	var sumDX, sumDY, sumDZ int64
+	if stepCount <= 0 {
+		// VecDelta$Linear: xa(Short), ya(Short), za(Short)
+		var xa, ya, za pk.Short
+		if _, err := xa.ReadFrom(r); err != nil {
+			return
+		}
+		if _, err := ya.ReadFrom(r); err != nil {
+			return
+		}
+		if _, err := za.ReadFrom(r); err != nil {
+			return
+		}
+		sumDX, sumDY, sumDZ = int64(xa), int64(ya), int64(za)
+	} else {
+		// VecDelta$Stepped: startImmediately(Bool), stepCount × (tickOffset VarInt, xa Short, ya Short, za Short)
+		var startImm pk.Boolean
+		if _, err := startImm.ReadFrom(r); err != nil {
+			return
+		}
+		for i := 0; i < stepCount; i++ {
+			var tickOff pk.VarInt
+			var xa, ya, za pk.Short
+			if _, err := tickOff.ReadFrom(r); err != nil {
+				return
+			}
+			if _, err := xa.ReadFrom(r); err != nil {
+				return
+			}
+			if _, err := ya.ReadFrom(r); err != nil {
+				return
+			}
+			if _, err := za.ReadFrom(r); err != nil {
+				return
+			}
+			sumDX += int64(xa)
+			sumDY += int64(ya)
+			sumDZ += int64(za)
+		}
+	}
+
+	var yRot, xRot pk.Byte
+	if hasRot {
+		if _, err := yRot.ReadFrom(r); err != nil {
+			return
+		}
+		if _, err := xRot.ReadFrom(r); err != nil {
+			return
+		}
+	}
+
+	w.Mu.Lock()
+	if e, ok := w.Entities[int32(id)]; ok {
+		e.X += float64(sumDX) / 4096.0
+		e.Y += float64(sumDY) / 4096.0
+		e.Z += float64(sumDZ) / 4096.0
+		if hasRot {
+			e.Yaw = float32(yRot) * 360.0 / 256.0
+			e.Pitch = float32(xRot) * 360.0 / 256.0
+		}
+	}
+	w.Mu.Unlock()
+}
+
+// handleEntityPositionSync decodes ClientboundEntityPositionSyncPacket (MC 26.4.1):
+// id(VarInt), position(PositionPath), yRot(Float), xRot(Float), yHeadRot(Float), onGround(Bool).
+func (w *World) handleEntityPositionSync(data []byte) {
+	r := bytes.NewReader(data)
+	var id, pathType pk.VarInt
+	if _, err := id.ReadFrom(r); err != nil {
+		return
+	}
+	if _, err := pathType.ReadFrom(r); err != nil {
+		return
+	}
+	var ex, ey, ez float64
+	switch pathType {
+	case 0: // PositionPath$Type.LINEAR -> Vec3 (3 doubles)
+		var x, y, z pk.Double
+		if _, err := x.ReadFrom(r); err != nil {
+			return
+		}
+		if _, err := y.ReadFrom(r); err != nil {
+			return
+		}
+		if _, err := z.ReadFrom(r); err != nil {
+			return
+		}
+		ex, ey, ez = float64(x), float64(y), float64(z)
+	case 1: // PositionPath$Type.STEPPED -> List<PositionStep(Vec3, tickOffset VarInt)>, startImmediately(Bool)
+		var stepCount pk.VarInt
+		if _, err := stepCount.ReadFrom(r); err != nil || stepCount <= 0 || stepCount > 1024 {
+			return
+		}
+		for i := 0; i < int(stepCount); i++ {
+			var x, y, z pk.Double
+			var tickOff pk.VarInt
+			if _, err := x.ReadFrom(r); err != nil {
+				return
+			}
+			if _, err := y.ReadFrom(r); err != nil {
+				return
+			}
+			if _, err := z.ReadFrom(r); err != nil {
+				return
+			}
+			if _, err := tickOff.ReadFrom(r); err != nil {
+				return
+			}
+			ex, ey, ez = float64(x), float64(y), float64(z)
+		}
+		var startImm pk.Boolean
+		if _, err := startImm.ReadFrom(r); err != nil {
+			return
+		}
+	default:
+		return
+	}
+
+	var yRot, xRot, yHeadRot pk.Float
+	var onGround pk.Boolean
+	if _, err := yRot.ReadFrom(r); err != nil {
+		return
+	}
+	if _, err := xRot.ReadFrom(r); err != nil {
+		return
+	}
+	_, _ = yHeadRot.ReadFrom(r)
+	_, _ = onGround.ReadFrom(r)
+
+	w.Mu.Lock()
+	if e, ok := w.Entities[int32(id)]; ok {
+		e.X, e.Y, e.Z = ex, ey, ez
+		e.Yaw = float32(yRot)
+		e.Pitch = float32(xRot)
+	}
+	w.Mu.Unlock()
+}
+
+// handleSetTime decodes ClientboundSetTimePacket (MC 26.4.1):
+// gameTime(Long), clockUpdates(Map<WorldClock(VarInt holder), ClockNetworkState(totalTicks VarLong, partialTick Float, rate Float)>).
+func (w *World) handleSetTime(data []byte) {
+	r := bytes.NewReader(data)
+	var gameTime pk.Long
+	if _, err := gameTime.ReadFrom(r); err != nil {
+		return
+	}
+	dayTime := int64(gameTime) % 24000
+	var clockCount pk.VarInt
+	if _, err := clockCount.ReadFrom(r); err == nil && clockCount > 0 && clockCount < 64 {
+		foundClock := false
+		for i := 0; i < int(clockCount); i++ {
+			var clockID pk.VarInt
+			var totalTicks pk.VarLong
+			var partialTick, rate pk.Float
+			if _, err := clockID.ReadFrom(r); err != nil {
+				break
+			}
+			if _, err := totalTicks.ReadFrom(r); err != nil {
+				break
+			}
+			if _, err := partialTick.ReadFrom(r); err != nil {
+				break
+			}
+			if _, err := rate.ReadFrom(r); err != nil {
+				break
+			}
+			// Prefer clock 0 (overworld) or first entry.
+			if !foundClock || clockID == 0 {
+				t := int64(totalTicks) % 24000
+				if t < 0 {
+					t += 24000
+				}
+				dayTime = t
+				foundClock = true
+			}
+		}
+	}
+	w.Mu.Lock()
+	w.GameTime = int64(gameTime)
+	w.DayTime = dayTime
+	w.Mu.Unlock()
 }
 
 var (

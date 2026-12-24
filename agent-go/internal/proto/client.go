@@ -37,16 +37,18 @@ type Handlers struct {
 	OnPlayerPosition func(pos PlayerPos)
 	OnHealth         func(h HealthState)
 	OnSystemChat     func(msg string, overlay bool)
+	OnPlayerChat     func(sender, msg string)
 	OnRawPacket      func(p pk.Packet)
 }
 
 type Client struct {
-	conn     *mcnet.Conn
-	writeMu  sync.Mutex
-	Username string
-	UUID     uuid.UUID
-	Handlers Handlers
-	Debug    bool
+	conn        *mcnet.Conn
+	writeMu     sync.Mutex
+	Username    string
+	UUID        uuid.UUID
+	Handlers    Handlers
+	Debug       bool
+	playerNames map[uuid.UUID]string
 
 	playerLoadedSent bool
 	curX, curY, curZ float64
@@ -79,11 +81,12 @@ func DialAndJoin(ctx context.Context, addr, username string, handlers Handlers, 
 	}
 
 	c := &Client{
-		conn:     conn,
-		Username: username,
-		UUID:     OfflineUUID(username),
-		Handlers: handlers,
-		Debug:    debug,
+		conn:        conn,
+		Username:    username,
+		UUID:        OfflineUUID(username),
+		Handlers:    handlers,
+		Debug:       debug,
+		playerNames: make(map[uuid.UUID]string),
 	}
 
 	if err := c.handshakeAndLogin(host, uint16(portNum)); err != nil {
@@ -391,6 +394,34 @@ func (c *Client) RunPlay(ctx context.Context) error {
 				c.Handlers.OnSystemChat(msg, overlay)
 			}
 
+		case S2CPlayPlayerInfoUpdate:
+			c.trackPlayerNamesFromInfoUpdate(p.Data)
+
+		case S2CPlayPlayerInfoRemove:
+			r := bytes.NewReader(p.Data)
+			var count pk.VarInt
+			if _, err := count.ReadFrom(r); err == nil {
+				for i := 0; i < int(count); i++ {
+					var u pk.UUID
+					if _, err := u.ReadFrom(r); err != nil {
+						break
+					}
+					delete(c.playerNames, uuid.UUID(u))
+				}
+			}
+
+		case S2CPlayPlayerChat:
+			sender, msg, ok := c.decodePlayerChat(p.Data)
+			if ok && c.Handlers.OnPlayerChat != nil {
+				c.Handlers.OnPlayerChat(sender, msg)
+			}
+
+		case S2CPlayDisguisedChat:
+			sender, msg, ok := decodeDisguisedChat(p.Data)
+			if ok && c.Handlers.OnPlayerChat != nil {
+				c.Handlers.OnPlayerChat(sender, msg)
+			}
+
 		case S2CPlayDisconnect:
 			return fmt.Errorf("play disconnect: %s", decodeTextComponent(p.Data))
 		}
@@ -444,6 +475,11 @@ func decodeSystemChat(data []byte) (string, bool) {
 	return strings.TrimSpace(s), bool(overlay)
 }
 
+// ReadNBTText decodes a network-format NBT TextComponent from r and returns its plain text.
+func ReadNBTText(r io.Reader) (string, error) {
+	return readNBTText(r)
+}
+
 func readNBTText(r io.Reader) (string, error) {
 	dec := nbt.NewDecoder(r)
 	dec.NetworkFormat(true)
@@ -454,6 +490,248 @@ func readNBTText(r io.Reader) (string, error) {
 	var b strings.Builder
 	extractNBTText(&b, v)
 	return strings.TrimSpace(b.String()), nil
+}
+
+// trackPlayerNamesFromInfoUpdate extracts ADD_PLAYER (bit 0) UUID -> username entries for chat sender fallback.
+func (c *Client) trackPlayerNamesFromInfoUpdate(data []byte) {
+	r := bytes.NewReader(data)
+	actions, err := r.ReadByte()
+	if err != nil || actions&0x01 == 0 {
+		return
+	}
+	var count pk.VarInt
+	if _, err := count.ReadFrom(r); err != nil || count < 0 || count > 10000 {
+		return
+	}
+	for i := 0; i < int(count); i++ {
+		var u pk.UUID
+		if _, err := u.ReadFrom(r); err != nil {
+			return
+		}
+		// bit 0: ADD_PLAYER -> name(String), properties(List)
+		if actions&0x01 != 0 {
+			var name pk.String
+			if _, err := name.ReadFrom(r); err != nil {
+				return
+			}
+			if name != "" {
+				c.playerNames[uuid.UUID(u)] = string(name)
+			}
+			var propCount pk.VarInt
+			if _, err := propCount.ReadFrom(r); err != nil {
+				return
+			}
+			for j := 0; j < int(propCount); j++ {
+				var pn, pv pk.String
+				var signed pk.Boolean
+				if _, err := pn.ReadFrom(r); err != nil {
+					return
+				}
+				if _, err := pv.ReadFrom(r); err != nil {
+					return
+				}
+				if _, err := signed.ReadFrom(r); err != nil {
+					return
+				}
+				if signed {
+					var sig pk.String
+					if _, err := sig.ReadFrom(r); err != nil {
+						return
+					}
+				}
+			}
+		}
+		// If there are multiple entries, skip remaining action bits so we stay aligned for entry i+1.
+		if i+1 < int(count) {
+			if !skipPlayerInfoOtherActions(r, actions) {
+				return
+			}
+		}
+	}
+}
+
+func skipPlayerInfoOtherActions(r *bytes.Reader, actions byte) bool {
+	if actions&0x02 != 0 { // INITIALIZE_CHAT
+		var has pk.Boolean
+		if _, err := has.ReadFrom(r); err != nil {
+			return false
+		}
+		if has {
+			var sid pk.UUID
+			var exp pk.Long
+			if _, err := sid.ReadFrom(r); err != nil {
+				return false
+			}
+			if _, err := exp.ReadFrom(r); err != nil {
+				return false
+			}
+			for k := 0; k < 2; k++ { // publicKey bytes, keySignature bytes
+				var n pk.VarInt
+				if _, err := n.ReadFrom(r); err != nil || n < 0 || int(n) > r.Len() {
+					return false
+				}
+				if _, err := r.Seek(int64(n), io.SeekCurrent); err != nil {
+					return false
+				}
+			}
+		}
+	}
+	if actions&0x04 != 0 { // UPDATE_GAME_MODE
+		var gm pk.VarInt
+		if _, err := gm.ReadFrom(r); err != nil {
+			return false
+		}
+	}
+	if actions&0x08 != 0 { // UPDATE_LISTED
+		var listed pk.Boolean
+		if _, err := listed.ReadFrom(r); err != nil {
+			return false
+		}
+	}
+	if actions&0x10 != 0 { // UPDATE_LATENCY
+		var lat pk.VarInt
+		if _, err := lat.ReadFrom(r); err != nil {
+			return false
+		}
+	}
+	if actions&0x20 != 0 { // UPDATE_DISPLAY_NAME
+		var has pk.Boolean
+		if _, err := has.ReadFrom(r); err != nil {
+			return false
+		}
+		if has {
+			if _, err := readNBTText(r); err != nil {
+				return false
+			}
+		}
+	}
+	if actions&0x40 != 0 { // UPDATE_LIST_ORDER
+		var order pk.VarInt
+		if _, err := order.ReadFrom(r); err != nil {
+			return false
+		}
+	}
+	if actions&0x80 != 0 { // UPDATE_HAT
+		var hat pk.Boolean
+		if _, err := hat.ReadFrom(r); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// decodePlayerChat decodes ClientboundPlayerChatPacket (MC 26.4.1):
+// globalIndex(VarInt), sender(UUID), index(VarInt), signature(Optional<256B>),
+// body(content String, timestamp Long, salt Long, lastSeen List<Packed>),
+// unsignedContent(Optional<Component>), filterMask, chatType(Bound).
+func (c *Client) decodePlayerChat(data []byte) (sender, msg string, ok bool) {
+	r := bytes.NewReader(data)
+	var globalIdx pk.VarInt
+	if _, err := globalIdx.ReadFrom(r); err != nil {
+		return "", "", false
+	}
+	var senderUUID pk.UUID
+	if _, err := senderUUID.ReadFrom(r); err != nil {
+		return "", "", false
+	}
+	var idx pk.VarInt
+	if _, err := idx.ReadFrom(r); err != nil {
+		return "", "", false
+	}
+	var hasSig pk.Boolean
+	if _, err := hasSig.ReadFrom(r); err != nil {
+		return "", "", false
+	}
+	if hasSig {
+		if r.Len() < 256 {
+			return "", "", false
+		}
+		_, _ = r.Seek(256, io.SeekCurrent)
+	}
+
+	// SignedMessageBody$Packed
+	var content pk.String
+	if _, err := content.ReadFrom(r); err != nil {
+		return "", "", false
+	}
+	msg = string(content)
+	if name, found := c.playerNames[uuid.UUID(senderUUID)]; found && name != "" {
+		sender = name
+	} else {
+		sender = uuid.UUID(senderUUID).String()
+	}
+
+	// Best-effort parse remaining fields to get unsignedContent and ChatType$Bound.name
+	var ts, salt pk.Long
+	if _, err := ts.ReadFrom(r); err != nil {
+		return sender, msg, true
+	}
+	if _, err := salt.ReadFrom(r); err != nil {
+		return sender, msg, true
+	}
+	var lsCount pk.VarInt
+	if _, err := lsCount.ReadFrom(r); err != nil || lsCount < 0 || lsCount > 64 {
+		return sender, msg, true
+	}
+	for i := 0; i < int(lsCount); i++ {
+		var sigID pk.VarInt
+		if _, err := sigID.ReadFrom(r); err != nil {
+			return sender, msg, true
+		}
+		if sigID == 0 {
+			if r.Len() < 256 {
+				return sender, msg, true
+			}
+			_, _ = r.Seek(256, io.SeekCurrent)
+		}
+	}
+
+	var hasUnsigned pk.Boolean
+	if _, err := hasUnsigned.ReadFrom(r); err != nil {
+		return sender, msg, true
+	}
+	if hasUnsigned {
+		if uc, err := readNBTText(r); err == nil && uc != "" {
+			msg = uc
+		}
+	}
+
+	// FilterMask: VarInt type (0=PASS_THROUGH, 1=FULLY_FILTERED, 2=PARTIALLY_FILTERED + BitSet)
+	var fmType pk.VarInt
+	if _, err := fmType.ReadFrom(r); err != nil {
+		return sender, msg, true
+	}
+	if fmType == 2 {
+		var longCnt pk.VarInt
+		if _, err := longCnt.ReadFrom(r); err != nil || longCnt < 0 || int64(longCnt)*8 > int64(r.Len()) {
+			return sender, msg, true
+		}
+		_, _ = r.Seek(int64(longCnt)*8, io.SeekCurrent)
+	}
+
+	// ChatType$Bound: chatType(Holder VarInt), name(Component), targetName(Optional<Component>)
+	var chatTypeHolder pk.VarInt
+	if _, err := chatTypeHolder.ReadFrom(r); err != nil || chatTypeHolder == 0 {
+		return sender, msg, true
+	}
+	if boundName, err := readNBTText(r); err == nil && boundName != "" {
+		sender = boundName
+	}
+	return sender, msg, true
+}
+
+func decodeDisguisedChat(data []byte) (sender, msg string, ok bool) {
+	r := bytes.NewReader(data)
+	m, err := readNBTText(r)
+	if err != nil {
+		return "", "", false
+	}
+	var chatTypeHolder pk.VarInt
+	if _, err := chatTypeHolder.ReadFrom(r); err != nil || chatTypeHolder == 0 {
+		return "", m, true
+	}
+	name, _ := readNBTText(r)
+	return name, m, true
 }
 
 func extractNBTText(b *strings.Builder, v any) {

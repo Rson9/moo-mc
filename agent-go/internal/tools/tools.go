@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +20,28 @@ import (
 )
 
 var HomePos = [3]int{304, 66, -468}
+
+var interestingBlockKeywords = []string{
+	"chest", "barrel", "bed", "crafting_table", "furnace", "blast_furnace",
+	"smoker", "enchanting_table", "anvil", "bell", "composter", "lectern",
+	"lever", "button", "cauldron",
+	"sugar_cane", "melon", "wheat", "carrots", "potatoes", "nether_portal",
+}
+
+var liquidItems = map[string]bool{
+	"bucket":       true,
+	"water_bucket": true,
+	"lava_bucket":  true,
+	"glass_bottle": true,
+	"fishing_rod":  true,
+}
+
+var (
+	reNonIdent  = regexp.MustCompile(`[^a-zA-Z0-9_]`)
+	reFurnSlot  = regexp.MustCompile(`Slot:\s*(\d+)b`)
+	reFurnCount = regexp.MustCompile(`count:\s*(\d+)`)
+	reFurnID    = regexp.MustCompile(`id:\s*"minecraft:([^"]+)"`)
+)
 
 type ToolDef struct {
 	Type     string       `json:"type"`
@@ -41,16 +65,17 @@ type Toolbox struct {
 }
 
 func Definitions() []ToolDef {
+	desc := map[string]any{"type": "string", "description": "用第一人称说一句你正在做什么，20字以内，不写坐标和工具名。"}
 	return []ToolDef{
 		{
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "observe",
-				Description: "感知四周地形、生物、玩家、可交互方块、背包与已存地标",
+				Description: "观察当前世界：4方向地形、周边生物、附近可交互方块、穿戴护甲、背包与书签。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"description": map[string]any{"type": "string", "description": "20字以内第一人称动作描述"},
+						"description": desc,
 						"radius":      map[string]any{"type": "number", "description": "扫描半径，默认16"},
 					},
 					"required": []string{"description"},
@@ -61,11 +86,11 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "go",
-				Description: "移动、寻路、跟随、闲逛、转身或直接传送",
+				Description: "移动、转向或传送。point=A*寻路到x,z；target=走向玩家/生物；wander=自由探索；turn=转身；tp=直接传送。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"description": map[string]any{"type": "string"},
+						"description": desc,
 						"mode":        map[string]any{"type": "string", "enum": []string{"point", "target", "wander", "turn", "tp"}},
 						"x":           map[string]any{"type": "number"},
 						"y":           map[string]any{"type": "number"},
@@ -83,11 +108,11 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "dig",
-				Description: "破坏或采集方块（生存模式区域有效）",
+				Description: "破坏或采集方块（自动切最佳工具）。传具体坐标(x,y,z)或关键词 block + count 批量采集。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"description": map[string]any{"type": "string"},
+						"description": desc,
 						"x":           map[string]any{"type": "number"},
 						"y":           map[string]any{"type": "number"},
 						"z":           map[string]any{"type": "number"},
@@ -102,11 +127,11 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "place",
-				Description: "放置背包中方块或物品（生存模式区域有效）",
+				Description: "放置背包里的方块或物品（插火把、补种、铺路、建造）。不传坐标默认放在当前脚下或身旁。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"description": map[string]any{"type": "string"},
+						"description": desc,
 						"item":        map[string]any{"type": "string"},
 						"x":           map[string]any{"type": "number"},
 						"y":           map[string]any{"type": "number"},
@@ -120,15 +145,19 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "use",
-				Description: "全能交互：吃食物、攻击、睡觉、开关/存取箱子、烧炼、右键方块或生物、切换装备、丢弃物品",
+				Description: "全能交互：eat、attack、sleep、chest(inspect/take/put)、craft、smelt(inspect/put/take)、trade(list/buy)、interact(打水/倒水/挤奶/剪羊毛/喂动物/骨粉/开关/上马/钓鱼)、equip、drop、dismount。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"description": map[string]any{"type": "string"},
-						"action":      map[string]any{"type": "string", "enum": []string{"eat", "attack", "sleep", "chest", "smelt", "interact", "equip", "drop", "dismount"}},
-						"op":          map[string]any{"type": "string", "description": "inspect / take / put"},
-						"item":        map[string]any{"type": "string"},
+						"description": desc,
+						"action":      map[string]any{"type": "string", "enum": []string{"eat", "attack", "sleep", "chest", "craft", "smelt", "trade", "interact", "equip", "drop", "dismount"}},
+						"op":          map[string]any{"type": "string", "description": "inspect / take / put / list / buy"},
+						"chest_op":    map[string]any{"type": "string", "enum": []string{"inspect", "take", "put"}},
 						"target":      map[string]any{"type": "string"},
+						"block":       map[string]any{"type": "string"},
+						"item":        map[string]any{"type": "string"},
+						"slot":        map[string]any{"type": "string", "enum": []string{"hand", "off-hand", "head", "torso", "legs", "feet"}},
+						"trade_index": map[string]any{"type": "number"},
 						"count":       map[string]any{"type": "number"},
 						"x":           map[string]any{"type": "number"},
 						"y":           map[string]any{"type": "number"},
@@ -142,11 +171,11 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "mark",
-				Description: "保存、查看或删除自定义地点书签（最多12个）",
+				Description: fmt.Sprintf("保存、查看或删除自己命名的地点书签（最多%d个）。", MarkLimit),
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"description": map[string]any{"type": "string"},
+						"description": desc,
 						"action":      map[string]any{"type": "string", "enum": []string{"save", "list", "delete"}},
 						"name":        map[string]any{"type": "string"},
 						"note":        map[string]any{"type": "string"},
@@ -159,11 +188,11 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "chat",
-				Description: "在游戏聊天框发言（仅在有玩家在场或回应玩家时使用）",
+				Description: "在游戏公屏发言（仅在有玩家在场或回应玩家时使用）。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"description": map[string]any{"type": "string"},
+						"description": desc,
 						"message":     map[string]any{"type": "string"},
 					},
 					"required": []string{"description", "message"},
@@ -175,19 +204,38 @@ func Definitions() []ToolDef {
 
 func (tb *Toolbox) Heartbeat() map[string]any {
 	tb.World.Mu.RLock()
-	x, y, z := int(math.Round(tb.World.X)), int(math.Round(tb.World.Y)), int(math.Round(tb.World.Z))
+	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+	x, y, z := int(math.Round(px)), int(math.Round(py)), int(math.Round(pz))
 	hp, food := int(math.Round(float64(tb.World.Health))), tb.World.Food
 	gm := tb.World.GameMode
 	dt := tb.World.DayTime
 	held := tb.World.Inv[36+tb.World.HeldSlot].Name
+
+	var players []string
+	var hostiles []string
+	for _, e := range tb.World.Entities {
+		if e.ID == tb.World.EntityID {
+			continue
+		}
+		d := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
+		if e.TypeName == "player" {
+			name := e.PlayerName
+			if name == "" {
+				name = "player"
+			}
+			players = append(players, fmt.Sprintf("%s(%dm)", name, int(math.Round(d))))
+		} else if world.HostileNames[e.TypeName] && d <= 16 && math.Abs(e.Y-py) <= 3.5 && len(hostiles) < 3 {
+			hostiles = append(hostiles, fmt.Sprintf("%s(%dm)", e.TypeName, int(math.Round(d))))
+		}
+	}
 	tb.World.Mu.RUnlock()
 
-	distHome := int(math.Round(math.Hypot(float64(x-HomePos[0]), float64(z-HomePos[2]))))
+	distHome := int(math.Round(math.Hypot(px-float64(HomePos[0]), pz-float64(HomePos[2]))))
 	timeStr := "day"
 	if dt >= 12500 && dt <= 23500 {
 		timeStr = "night"
 	}
-	return map[string]any{
+	out := map[string]any{
 		"pos":          [3]int{x, y, z},
 		"distFromHome": distHome,
 		"gameMode":     gm,
@@ -196,16 +244,28 @@ func (tb *Toolbox) Heartbeat() map[string]any {
 		"held":         held,
 		"time":         timeStr,
 	}
+	if len(players) > 0 {
+		out["players"] = players
+	}
+	if len(hostiles) > 0 {
+		out["hostiles"] = hostiles
+	}
+	return out
 }
 
 func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) string {
 	var args map[string]any
-	_ = json.Unmarshal([]byte(rawArgs), &args)
+	if strings.TrimSpace(rawArgs) != "" {
+		if err := json.Unmarshal([]byte(rawArgs), &args); err != nil {
+			b, _ := json.Marshal(map[string]any{"ok": false, "reason": "bad_args", "hint": "请提供合法 JSON 参数"})
+			return string(b)
+		}
+	}
 	if args == nil {
 		args = map[string]any{}
 	}
 	if desc, _ := args["description"].(string); desc != "" && tb.OnAction != nil {
-		tb.OnAction(desc)
+		tb.OnAction(truncateRunes(desc, 36))
 	}
 
 	var res any
@@ -223,20 +283,306 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 	case "mark":
 		res = tb.Mark(args)
 	case "chat":
-		msg := strArg(args, "message")
+		msg := truncateRunes(strArg(args, "message"), 100)
 		if msg == "" {
-			res = map[string]any{"ok": false, "reason": "empty_message"}
+			res = map[string]any{"ok": false, "reason": "empty"}
 		} else if err := tb.Client.SendChat(msg); err != nil {
 			res = map[string]any{"ok": false, "error": err.Error()}
 		} else {
-			res = map[string]any{"ok": true, "sent": msg}
+			res = map[string]any{"ok": true, "said": msg}
 		}
 	default:
-		res = map[string]any{"ok": false, "reason": "unknown_tool"}
+		res = map[string]any{"ok": false, "reason": "unknown_tool:" + name}
 	}
 
 	b, _ := json.Marshal(res)
 	return string(b)
+}
+
+func (tb *Toolbox) isAdventure() bool {
+	tb.World.Mu.RLock()
+	defer tb.World.Mu.RUnlock()
+	return tb.World.GameMode == "adventure"
+}
+
+// relativeDirection returns the 8-way direction of (dx, dz) relative to botYawDeg (Minecraft yaw in degrees).
+func relativeDirection(botYawDeg float32, dx, dz float64) string {
+	targetYawDeg := -math.Atan2(dx, dz) * 180.0 / math.Pi
+	diff := math.Mod(targetYawDeg-float64(botYawDeg), 360.0)
+	if diff > 180 {
+		diff -= 360
+	}
+	if diff < -180 {
+		diff += 360
+	}
+	switch {
+	case diff >= -22.5 && diff < 22.5:
+		return "front"
+	case diff >= 22.5 && diff < 67.5:
+		return "front_right"
+	case diff >= 67.5 && diff < 112.5:
+		return "right"
+	case diff >= 112.5 && diff < 157.5:
+		return "back_right"
+	case diff >= -67.5 && diff < -22.5:
+		return "front_left"
+	case diff >= -112.5 && diff < -67.5:
+		return "left"
+	case diff >= -157.5 && diff < -112.5:
+		return "back_left"
+	default:
+		return "back"
+	}
+}
+
+type terrainSample struct {
+	Dir     string `json:"dir"`
+	X       int    `json:"x"`
+	Z       int    `json:"z"`
+	Surface string `json:"surface,omitempty"`
+	Rise    int    `json:"rise,omitempty"`
+	By      string `json:"by,omitempty"`
+}
+
+func (tb *Toolbox) sampleTerrain4(px, py, pz float64, yawDeg float32) []terrainSample {
+	baseY := int(math.Floor(py))
+	relDirs := []struct {
+		name      string
+		offsetDeg float64
+	}{
+		{"front", 0},
+		{"right", 90},
+		{"back", 180},
+		{"left", -90},
+	}
+	out := make([]terrainSample, 0, 4)
+	for _, d := range relDirs {
+		rad := (float64(yawDeg) + d.offsetDeg) * math.Pi / 180.0
+		sx := int(math.Floor(px - math.Sin(rad)*4.0))
+		sz := int(math.Floor(pz + math.Cos(rad)*4.0))
+
+		foundY := math.MinInt
+		surface := "air"
+		for y := baseY + 2; y >= baseY-3; y-- {
+			fl := tb.World.GetBlockName(sx, y-1, sz)
+			ft := tb.World.GetBlockName(sx, y, sz)
+			hd := tb.World.GetBlockName(sx, y+1, sz)
+			if fl == "water" {
+				foundY = y
+				surface = "water"
+				break
+			}
+			if world.IsSolid(fl) && world.IsPassable(ft) && world.IsPassable(hd) {
+				foundY = y
+				surface = fl
+				break
+			}
+		}
+		if foundY == math.MinInt {
+			wall := tb.World.GetBlockName(sx, baseY+1, sz)
+			if world.IsAir(wall) {
+				wall = "wall"
+			}
+			out = append(out, terrainSample{Dir: d.name, X: sx, Z: sz, By: wall})
+		} else {
+			rise := foundY - baseY
+			entry := terrainSample{Dir: d.name, X: sx, Z: sz, Surface: surface, Rise: rise}
+			if surface == "water" {
+				entry.By = "water"
+			} else if rise > 0 {
+				entry.By = "step_up"
+			} else if rise <= -2 {
+				entry.By = "drop"
+			}
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+type walkableWay struct {
+	Dir string `json:"dir"`
+	X   int    `json:"x"`
+	Y   int    `json:"y"`
+	Z   int    `json:"z"`
+}
+
+func (tb *Toolbox) findWalkableWays() []walkableWay {
+	tb.World.Mu.RLock()
+	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+	yawDeg := tb.World.Yaw
+	tb.World.Mu.RUnlock()
+
+	baseY := int(math.Floor(py))
+	dirs := []struct {
+		name      string
+		offsetDeg float64
+	}{
+		{"front", 0},
+		{"front_right", 45},
+		{"right", 90},
+		{"back_right", 135},
+		{"back", 180},
+		{"back_left", -135},
+		{"left", -90},
+		{"front_left", -45},
+	}
+	ways := make([]walkableWay, 0, 4)
+	for _, d := range dirs {
+		rad := (float64(yawDeg) + d.offsetDeg) * math.Pi / 180.0
+		for _, dist := range []float64{4.0, 2.5} {
+			sx := int(math.Floor(px - math.Sin(rad)*dist))
+			sz := int(math.Floor(pz + math.Cos(rad)*dist))
+			foundY := math.MinInt
+			for y := baseY + 1; y >= baseY-2; y-- {
+				fl := tb.World.GetBlockName(sx, y-1, sz)
+				ft := tb.World.GetBlockName(sx, y, sz)
+				hd := tb.World.GetBlockName(sx, y+1, sz)
+				if world.IsSolid(fl) && !world.IsLiquid(fl) && world.IsPassable(ft) && !world.IsLiquid(ft) && world.IsPassable(hd) {
+					foundY = y
+					break
+				}
+			}
+			if foundY != math.MinInt {
+				ways = append(ways, walkableWay{Dir: d.name, X: sx, Y: foundY, Z: sz})
+				break
+			}
+		}
+		if len(ways) >= 4 {
+			break
+		}
+	}
+	return ways
+}
+
+type nearbyBlock struct {
+	Name string `json:"name"`
+	Dist int    `json:"dist"`
+	Rise int    `json:"rise"`
+	Pos  [3]int `json:"pos"`
+}
+
+func isInterestingBlock(name string) bool {
+	if world.IsAir(name) {
+		return false
+	}
+	if strings.HasSuffix(name, "_ore") || strings.HasSuffix(name, "_log") {
+		return true
+	}
+	for _, kw := range interestingBlockKeywords {
+		if strings.Contains(name, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func (tb *Toolbox) scanNearbyBlocks(radius, maxOut int) []nearbyBlock {
+	if radius < 4 {
+		radius = 4
+	} else if radius > 16 {
+		radius = 16
+	}
+	px, py, pz := tb.World.Pos()
+	bx, by, bz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
+
+	type cand struct {
+		name string
+		pos  [3]int
+		dist float64
+		rise int
+	}
+	var cands []cand
+	for dx := -radius; dx <= radius; dx++ {
+		for dy := -4; dy <= 6; dy++ {
+			for dz := -radius; dz <= radius; dz++ {
+				x, y, z := bx+dx, by+dy, bz+dz
+				name := tb.World.GetBlockName(x, y, z)
+				if !isInterestingBlock(name) {
+					continue
+				}
+				d := math.Sqrt(float64(dx*dx + dy*dy + dz*dz))
+				if d <= float64(radius) {
+					cands = append(cands, cand{
+						name: name,
+						pos:  [3]int{x, y, z},
+						dist: d,
+						rise: int(math.Round(float64(y) - py)),
+					})
+				}
+			}
+		}
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i].dist < cands[j].dist })
+
+	picked := make([]nearbyBlock, 0, maxOut)
+	for _, c := range cands {
+		tooClose := false
+		for _, p := range picked {
+			if p.Name == c.name && math.Hypot(float64(p.Pos[0]-c.pos[0]), float64(p.Pos[2]-c.pos[2])) < 3.5 {
+				tooClose = true
+				break
+			}
+		}
+		if tooClose {
+			continue
+		}
+		picked = append(picked, nearbyBlock{
+			Name: c.name,
+			Dist: int(math.Round(c.dist)),
+			Rise: c.rise,
+			Pos:  c.pos,
+		})
+		if len(picked) >= maxOut {
+			break
+		}
+	}
+	return picked
+}
+
+func (tb *Toolbox) nearSummary() map[string]any {
+	tb.World.Mu.RLock()
+	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+	type nearEnt struct {
+		Name string `json:"name"`
+		Dist int    `json:"dist"`
+		Pos  [3]int `json:"pos"`
+	}
+	var ents []nearEnt
+	for _, e := range tb.World.Entities {
+		if e.ID == tb.World.EntityID || e.TypeName == "item" || e.TypeName == "experience_orb" {
+			continue
+		}
+		d := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
+		if d > 12 {
+			continue
+		}
+		name := e.TypeName
+		if e.TypeName == "player" && e.PlayerName != "" {
+			name = e.PlayerName
+		}
+		ents = append(ents, nearEnt{
+			Name: name,
+			Dist: int(math.Round(d)),
+			Pos:  [3]int{int(math.Round(e.X)), int(math.Round(e.Y)), int(math.Round(e.Z))},
+		})
+	}
+	tb.World.Mu.RUnlock()
+
+	sort.Slice(ents, func(i, j int) bool { return ents[i].Dist < ents[j].Dist })
+	if len(ents) > 3 {
+		ents = ents[:3]
+	}
+	blocks := tb.scanNearbyBlocks(12, 3)
+
+	out := map[string]any{}
+	if len(ents) > 0 {
+		out["entities"] = ents
+	}
+	if len(blocks) > 0 {
+		out["blocks"] = blocks
+	}
+	return out
 }
 
 func (tb *Toolbox) Observe(radius int) map[string]any {
@@ -245,19 +591,45 @@ func (tb *Toolbox) Observe(radius int) map[string]any {
 	}
 	tb.World.Mu.RLock()
 	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
-	bx, by, bz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
+	yawDeg := tb.World.Yaw
+	rx, ry, rz := int(math.Round(px)), int(math.Round(py)), int(math.Round(pz))
 	hp, food := int(math.Round(float64(tb.World.Health))), tb.World.Food
 	gm := tb.World.GameMode
+	dim := strings.TrimPrefix(tb.World.Dimension, "minecraft:")
+	if dim == "" {
+		dim = "overworld"
+	}
 	dt := tb.World.DayTime
 	held := tb.World.Inv[36+tb.World.HeldSlot].Name
 	chunks := tb.World.ChunksLoaded
 
-	// Entities within radius
+	usedSlots := 0
+	for i := 9; i <= 44; i++ {
+		if tb.World.Inv[i].Count > 0 && tb.World.Inv[i].Name != "" {
+			usedSlots++
+		}
+	}
+	slotName := func(idx int) any {
+		if tb.World.Inv[idx].Count > 0 && tb.World.Inv[idx].Name != "" {
+			return tb.World.Inv[idx].Name
+		}
+		return nil
+	}
+	armor := map[string]any{
+		"head":    slotName(5),
+		"torso":   slotName(6),
+		"legs":    slotName(7),
+		"feet":    slotName(8),
+		"offHand": slotName(45),
+	}
+
 	type entView struct {
 		Name string `json:"name"`
 		Type string `json:"type"`
-		Pos  [3]int `json:"pos"`
 		Dist int    `json:"dist"`
+		Rise int    `json:"rise"`
+		Dir  string `json:"dir"`
+		Pos  [3]int `json:"pos"`
 	}
 	var players, hostiles, others []entView
 	for _, e := range tb.World.Entities {
@@ -271,8 +643,10 @@ func (tb *Toolbox) Observe(radius int) map[string]any {
 		ev := entView{
 			Name: e.TypeName,
 			Type: "mob",
-			Pos:  [3]int{int(math.Round(e.X)), int(math.Round(e.Y)), int(math.Round(e.Z))},
 			Dist: int(math.Round(d)),
+			Rise: int(math.Round(e.Y - py)),
+			Dir:  relativeDirection(yawDeg, e.X-px, e.Z-pz),
+			Pos:  [3]int{int(math.Round(e.X)), int(math.Round(e.Y)), int(math.Round(e.Z))},
 		}
 		if e.TypeName == "player" {
 			if e.PlayerName != "" {
@@ -289,6 +663,7 @@ func (tb *Toolbox) Observe(radius int) map[string]any {
 	}
 	tb.World.Mu.RUnlock()
 
+	sort.Slice(players, func(i, j int) bool { return players[i].Dist < players[j].Dist })
 	sort.Slice(hostiles, func(i, j int) bool { return hostiles[i].Dist < hostiles[j].Dist })
 	if len(hostiles) > 8 {
 		hostiles = hostiles[:8]
@@ -298,390 +673,1022 @@ func (tb *Toolbox) Observe(radius int) map[string]any {
 		others = others[:8]
 	}
 
-	// Notable nearby blocks (beds, chests, furnaces, crafting_table, ores, logs)
-	notable := map[string][3]int{}
-	for dx := -10; dx <= 10; dx++ {
-		for dy := -4; dy <= 5; dy++ {
-			for dz := -10; dz <= 10; dz++ {
-				name := tb.World.GetBlockName(bx+dx, by+dy, bz+dz)
-				if _, seen := notable[name]; seen {
-					continue
-				}
-				if world.IsBed(name) || world.IsContainer(name) || world.IsFurnace(name) ||
-					name == "crafting_table" || strings.HasSuffix(name, "_ore") || strings.HasSuffix(name, "_log") {
-					notable[name] = [3]int{bx + dx, by + dy, bz + dz}
-				}
-			}
-		}
-	}
-
-	// Sample 4 cardinal ways
-	ways := [][3]int{}
-	for _, d := range [][2]int{{4, 0}, {-4, 0}, {0, 4}, {0, -4}} {
-		tx, tz := bx+d[0], bz+d[1]
-		for ty := by + 2; ty >= by-3; ty-- {
-			if world.IsPassable(tb.World.GetBlockName(tx, ty, tz)) &&
-				world.IsPassable(tb.World.GetBlockName(tx, ty+1, tz)) &&
-				world.IsSolid(tb.World.GetBlockName(tx, ty-1, tz)) {
-				ways = append(ways, [3]int{tx, ty, tz})
-				break
-			}
-		}
-	}
+	standingOn := tb.World.GetBlockName(int(math.Floor(px)), int(math.Floor(py-0.5)), int(math.Floor(pz)))
+	ways := tb.findWalkableWays()
+	terrain := tb.sampleTerrain4(px, py, pz, yawDeg)
+	blocks := tb.scanNearbyBlocks(radius, 8)
 
 	timeStr := "day"
 	if dt >= 12500 && dt <= 23500 {
 		timeStr = "night"
 	}
+	var heldVal any
+	if held != "" {
+		heldVal = held
+	}
+
 	return map[string]any{
 		"ok": true,
+		"world": map[string]any{
+			"time":      timeStr,
+			"timeOfDay": dt,
+			"dimension": dim,
+		},
 		"self": map[string]any{
-			"pos":          [3]int{bx, by, bz},
-			"distFromHome": int(math.Round(math.Hypot(float64(bx-HomePos[0]), float64(bz-HomePos[2])))),
+			"pos":          [3]int{rx, ry, rz},
+			"distFromHome": int(math.Round(math.Hypot(px-float64(HomePos[0]), pz-float64(HomePos[2])))),
 			"gameMode":     gm,
 			"hp":           hp,
 			"food":         food,
-			"held":         held,
+			"standingOn":   standingOn,
+			"heldItem":     heldVal,
+			"armor":        armor,
+			"invSlots":     fmt.Sprintf("%d/36", usedSlots),
 			"time":         timeStr,
 			"chunks":       chunks,
 			"ways":         ways,
 		},
+		"terrain":  terrain,
 		"players":  players,
 		"hostiles": hostiles,
 		"mobs":     others,
-		"blocks":   notable,
+		"blocks":   blocks,
 		"inv":      tb.World.InvSummary(),
 		"marks":    tb.Marks.List(),
 	}
 }
 
+func (tb *Toolbox) moveResult(mode string, res motion.GotoResult) map[string]any {
+	if res.OK {
+		out := map[string]any{
+			"ok":      true,
+			"mode":    mode,
+			"arrived": res.Arrived,
+			"moved":   res.Moved,
+			"pos":     res.Pos,
+			"near":    tb.nearSummary(),
+		}
+		if !res.Arrived && res.Moved >= 6 {
+			out["hint"] = fmt.Sprintf("已顺利前进 %.0f 格但路途较远尚未抵达，可继续朝目标前进。", res.Moved)
+		}
+		return out
+	}
+	ways := tb.findWalkableWays()
+	hint := "周围卡住了，可用 go(mode='tp') 传送到空地或书签。"
+	if len(ways) > 0 {
+		hint = "被挡住了。可用 self.ways 里的坐标绕开，或掉水/卡死时用 go(mode='tp') 脱困。"
+	}
+	return map[string]any{
+		"ok":     false,
+		"mode":   mode,
+		"reason": res.Reason,
+		"self": map[string]any{
+			"pos":  res.Pos,
+			"ways": ways,
+		},
+		"hint": hint,
+	}
+}
+
+func (tb *Toolbox) isSafeStand(x, y, z int) bool {
+	if y < -60 || y > 318 {
+		return false
+	}
+	below := tb.World.GetBlockName(x, y-1, z)
+	feet := tb.World.GetBlockName(x, y, z)
+	head := tb.World.GetBlockName(x, y+1, z)
+	if !world.IsSolid(below) || world.IsLiquid(below) || below == "lava" || below == "cactus" || below == "magma_block" || below == "fire" {
+		return false
+	}
+	if !world.IsPassable(feet) || world.IsLiquid(feet) || feet == "fire" || feet == "sweet_berry_bush" {
+		return false
+	}
+	if !world.IsPassable(head) || head == "lava" || head == "fire" {
+		return false
+	}
+	return true
+}
+
+// safeTeleportY guarantees we never teleport the bot into mid-air or inside a solid block
+// whenever the target chunk is loaded.
+func (tb *Toolbox) safeTeleportY(ix, iz int, reqY float64, hasY bool) float64 {
+	if !tb.World.HasChunkAt(ix, iz) {
+		if hasY {
+			return math.Floor(reqY)
+		}
+		return float64(HomePos[1])
+	}
+
+	refY := HomePos[1]
+	if hasY {
+		refY = int(math.Floor(reqY))
+		if tb.isSafeStand(ix, refY, iz) {
+			return float64(refY)
+		}
+	} else {
+		_, py, _ := tb.World.Pos()
+		if py >= -60 && py <= 318 {
+			refY = int(math.Floor(py))
+		}
+	}
+
+	// Search outward from refY within ±24 blocks first
+	for d := 0; d <= 24; d++ {
+		if tb.isSafeStand(ix, refY+d, iz) {
+			return float64(refY + d)
+		}
+		if d > 0 && tb.isSafeStand(ix, refY-d, iz) {
+			return float64(refY - d)
+		}
+	}
+	// Fallback: top-down scan around column
+	hi := min(318, refY+80)
+	lo := max(-60, refY-60)
+	for y := hi; y >= lo; y-- {
+		if tb.isSafeStand(ix, y, iz) {
+			return float64(y)
+		}
+	}
+	if hasY {
+		return math.Floor(reqY)
+	}
+	return float64(HomePos[1])
+}
+
 func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 	mode := strArg(args, "mode")
+	if mode == "" {
+		mode = "point"
+	}
 	px, py, pz := tb.World.Pos()
 
 	switch mode {
 	case "turn":
 		if _, hasX := args["x"]; hasX {
 			tb.Ctrl.LookAt(numArg(args, "x", px), numArg(args, "y", py+1.5), numArg(args, "z", pz))
-		} else {
-			deg := float32(numArg(args, "degrees", 90))
-			tb.World.Mu.Lock()
-			tb.World.Yaw += deg
-			yaw, pitch := tb.World.Yaw, tb.World.Pitch
-			onGround := tb.World.OnGround
-			tb.World.Mu.Unlock()
-			var flags byte
-			if onGround {
-				flags = 1
-			}
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayMovePlayerRot, pk.Float(yaw), pk.Float(pitch), pk.Byte(flags)))
+			return map[string]any{"ok": true, "mode": "turn"}
 		}
-		return map[string]any{"ok": true, "mode": "turn"}
+		deg := float32(numArg(args, "degrees", 90))
+		tb.World.Mu.Lock()
+		tb.World.Yaw += deg
+		yaw, pitch := tb.World.Yaw, tb.World.Pitch
+		onGround := tb.World.OnGround
+		tb.World.Mu.Unlock()
+		var flags byte
+		if onGround {
+			flags = 1
+		}
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayMovePlayerRot, pk.Float(yaw), pk.Float(pitch), pk.Byte(flags)))
+		return map[string]any{"ok": true, "mode": "turn", "degrees": deg}
 
 	case "tp":
-		var tx, ty, tz float64
-		found := false
+		tb.Ctrl.Stop()
+		if tb.RCON == nil || tb.RCON.Password == "" {
+			return map[string]any{"ok": false, "reason": "rcon_unavailable", "hint": "RCON 未配置，无法传送。"}
+		}
+
+		var cmd string
 		if mk := strArg(args, "mark"); mk != "" {
-			if m, ok := tb.Marks.Find(mk); ok {
-				tx, ty, tz = float64(m.Pos[0]), float64(m.Pos[1]), float64(m.Pos[2])
-				found = true
+			m, ok := tb.Marks.Find(mk)
+			if !ok {
+				return map[string]any{"ok": false, "reason": "mark_not_found", "hint": "没有这个书签，先 mark(list) 查看。"}
 			}
-		}
-		if !found && strArg(args, "target") != "" {
-			if e := tb.findEntityByName(strArg(args, "target")); e != nil {
-				tx, ty, tz = e.X, e.Y, e.Z
-				found = true
+			ix, iz := m.Pos[0], m.Pos[2]
+			sy := tb.safeTeleportY(ix, iz, float64(m.Pos[1]), true)
+			cmd = fmt.Sprintf("tp %s %.1f %.1f %.1f", tb.Username, float64(ix)+0.5, sy, float64(iz)+0.5)
+		} else if tgt := strArg(args, "target"); tgt != "" {
+			if e := tb.findEntityByName(tgt, 256); e != nil {
+				ix, iz := int(math.Floor(e.X)), int(math.Floor(e.Z))
+				sy := tb.safeTeleportY(ix, iz, e.Y, true)
+				cmd = fmt.Sprintf("tp %s %.1f %.1f %.1f", tb.Username, float64(ix)+0.5, sy, float64(iz)+0.5)
+			} else {
+				clean := reNonIdent.ReplaceAllString(tgt, "")
+				if clean == "" {
+					return map[string]any{"ok": false, "reason": "target_not_found", "hint": "未找到传送目标。"}
+				}
+				cmd = fmt.Sprintf("tp %s %s", tb.Username, clean)
 			}
-		}
-		if !found {
-			if _, hasX := args["x"]; hasX {
-				tx = numArg(args, "x", float64(HomePos[0]))
-				ty = numArg(args, "y", py)
-				tz = numArg(args, "z", float64(HomePos[2]))
-				found = true
+		} else if _, hasX := args["x"]; hasX {
+			if _, hasZ := args["z"]; !hasZ {
+				return map[string]any{"ok": false, "reason": "invalid_coords", "hint": "请同时提供 x 和 z 坐标。"}
 			}
+			tx := numArg(args, "x", float64(HomePos[0]))
+			tz := numArg(args, "z", float64(HomePos[2]))
+			_, hasY := args["y"]
+			reqY := numArg(args, "y", float64(HomePos[1]))
+			ix, iz := int(math.Floor(tx)), int(math.Floor(tz))
+			sy := tb.safeTeleportY(ix, iz, reqY, hasY)
+			cmd = fmt.Sprintf("tp %s %.1f %.1f %.1f", tb.Username, float64(ix)+0.5, sy, float64(iz)+0.5)
+		} else {
+			ix, iz := HomePos[0], HomePos[2]
+			sy := tb.safeTeleportY(ix, iz, float64(HomePos[1]), true)
+			cmd = fmt.Sprintf("tp %s %.1f %.1f %.1f", tb.Username, float64(ix)+0.5, sy, float64(iz)+0.5)
 		}
-		if !found {
-			tx, ty, tz = float64(HomePos[0]), float64(HomePos[1]), float64(HomePos[2])
-		}
-		resp := tb.RCON.ExecOne(fmt.Sprintf("tp %s %.1f %.1f %.1f", tb.Username, math.Floor(tx)+0.5, ty, math.Floor(tz)+0.5))
+
+		resp := tb.RCON.ExecOne(cmd)
 		time.Sleep(400 * time.Millisecond)
 		nx, ny, nz := tb.World.Pos()
 		return map[string]any{
-			"ok":   true,
-			"mode": "tp",
-			"pos":  [3]int{int(math.Round(nx)), int(math.Round(ny)), int(math.Round(nz))},
-			"rcon": strings.TrimSpace(resp),
+			"ok":     true,
+			"mode":   "tp",
+			"pos":    [3]int{int(math.Round(nx)), int(math.Round(ny)), int(math.Round(nz))},
+			"result": strings.TrimSpace(resp),
+			"rcon":   strings.TrimSpace(resp),
+			"near":   tb.nearSummary(),
 		}
 
 	case "target":
-		e := tb.findEntityByName(strArg(args, "target"))
-		if e == nil {
-			return map[string]any{"ok": false, "reason": "target_not_found"}
+		wanted := strArg(args, "target")
+		var e *world.Entity
+		if wanted == "" {
+			e = tb.findNearestPlayer(36)
+		} else {
+			e = tb.findEntityByName(wanted, 36)
 		}
-		res := tb.Ctrl.Goto(ctx, e.X, e.Y, e.Z, 2.5, 14*time.Second)
-		tb.Ctrl.LookAt(e.X, e.Y+1.2, e.Z)
-		return map[string]any{"ok": res.OK, "arrived": res.Arrived, "moved": res.Moved, "pos": res.Pos, "reason": res.Reason}
+		if e == nil {
+			return map[string]any{"ok": false, "reason": "target_not_found", "hint": "附近 36 格内没找到目标，先 observe 看看。"}
+		}
+		res := tb.Ctrl.Goto(ctx, e.X, e.Y, e.Z, 2.2, 14*time.Second)
+		tb.Ctrl.LookAt(e.X, e.Y+1.4, e.Z)
+		return tb.moveResult("target", res)
 
 	case "wander":
 		rad := numArg(args, "radius", 12)
-		if rad < 5 || rad > 24 {
-			rad = 12
+		if rad < 6 {
+			rad = 6
+		} else if rad > 20 {
+			rad = 20
 		}
-		ang := rand.Float64() * 2 * math.Pi
-		tx := px + math.Cos(ang)*rad
-		tz := pz + math.Sin(ang)*rad
+		ways := tb.findWalkableWays()
+		var tx, tz float64
+		if len(ways) > 0 && rand.Float64() < 0.75 {
+			pick := ways[rand.Intn(len(ways))]
+			dx := float64(pick.X) - px
+			dz := float64(pick.Z) - pz
+			l := math.Max(1.0, math.Hypot(dx, dz))
+			tx = math.Round(px + (dx/l)*rad)
+			tz = math.Round(pz + (dz/l)*rad)
+		} else {
+			tx = math.Round(px + (rand.Float64()*2-1)*rad)
+			tz = math.Round(pz + (rand.Float64()*2-1)*rad)
+		}
 		ty := tb.surfaceY(int(math.Floor(tx)), int(math.Floor(py)), int(math.Floor(tz)))
 		res := tb.Ctrl.Goto(ctx, tx, float64(ty), tz, 2.0, 14*time.Second)
-		return map[string]any{"ok": res.OK, "arrived": res.Arrived, "moved": res.Moved, "pos": res.Pos, "reason": res.Reason}
+		return tb.moveResult("wander", res)
 
 	default: // point
+		_, hasX := args["x"]
+		_, hasZ := args["z"]
+		if !hasX || !hasZ {
+			return map[string]any{"ok": false, "reason": "invalid_coords", "hint": "请提供有效 x、z 坐标"}
+		}
 		tx := numArg(args, "x", px)
 		tz := numArg(args, "z", pz)
-		ty := numArg(args, "y", float64(tb.surfaceY(int(math.Floor(tx)), int(math.Floor(py)), int(math.Floor(tz)))))
+		ty := float64(tb.surfaceY(int(math.Floor(tx)), int(math.Floor(py)), int(math.Floor(tz))))
+		if _, hasY := args["y"]; hasY {
+			reqY := numArg(args, "y", py)
+			if math.Abs(reqY-py) <= 3 {
+				ty = reqY
+			}
+		}
 		res := tb.Ctrl.Goto(ctx, tx, ty, tz, 1.8, 15*time.Second)
-		return map[string]any{"ok": res.OK, "arrived": res.Arrived, "moved": res.Moved, "pos": res.Pos, "reason": res.Reason}
+		return tb.moveResult("point", res)
 	}
 }
 
+func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, string) {
+	blk := tb.World.GetBlockName(bx, by, bz)
+	if world.IsAir(blk) || world.IsLiquid(blk) {
+		return "", "air"
+	}
+	tb.equipBestToolFor(blk)
+	dur := world.DigDurationMs(blk, tb.World.HeldItem().Name)
+	if dur < 0 {
+		return "", "unbreakable"
+	}
+	tb.Ctrl.LookAt(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5)
+	packedPos := pk.Long(world.EncodeBlockPos(bx, by, bz))
+	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(0), packedPos, pk.Byte(1), pk.VarInt(tb.Ctrl.NextSeq())))
+	select {
+	case <-ctx.Done():
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(1), packedPos, pk.Byte(1), pk.VarInt(tb.Ctrl.NextSeq())))
+		return "", "cancelled"
+	case <-time.After(time.Duration(dur+120) * time.Millisecond):
+	}
+	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(2), packedPos, pk.Byte(1), pk.VarInt(tb.Ctrl.NextSeq())))
+	time.Sleep(150 * time.Millisecond)
+	return blk, ""
+}
+
 func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any {
-	tb.World.Mu.RLock()
-	gm := tb.World.GameMode
-	tb.World.Mu.RUnlock()
-	if gm == "adventure" {
-		return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前在 Moo 镇保护区（冒险模式），无法破坏方块，请到城墙外生存模式区域采集。"}
+	if tb.isAdventure() {
+		return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式保护区，无法破坏方块；如需采集请离开保护区。"}
 	}
 
-	count := int(numArg(args, "count", 1))
-	if count < 1 {
-		count = 1
-	} else if count > 6 {
-		count = 6
+	if hasXYZ(args) {
+		bx, by, bz := int(math.Round(numArg(args, "x", 0))), int(math.Round(numArg(args, "y", 0))), int(math.Round(numArg(args, "z", 0)))
+		px, py, pz := tb.World.Pos()
+		if dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py, pz) > 4.2 {
+			tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 3.0, 9*time.Second)
+		}
+		if tb.isAdventure() {
+			return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式保护区，无法破坏方块。"}
+		}
+		dugName, reason := tb.digBlockAt(ctx, bx, by, bz)
+		if reason != "" {
+			return map[string]any{"ok": false, "reason": reason}
+		}
+		return map[string]any{"ok": true, "dug": dugName, "pos": [3]int{bx, by, bz}}
 	}
 
-	var targets [][3]int
-	if _, hasX := args["x"]; hasX {
-		targets = append(targets, [3]int{int(numArg(args, "x", 0)), int(numArg(args, "y", 0)), int(numArg(args, "z", 0))})
-	} else if kw := strings.ToLower(strArg(args, "block")); kw != "" {
-		targets = tb.findBlocksByKeyword(kw, 14, count)
+	kw := strings.ToLower(strArg(args, "block"))
+	if kw == "" {
+		return map[string]any{"ok": false, "reason": "missing_target", "hint": "请提供坐标或 block 关键词"}
 	}
-	if len(targets) == 0 {
-		return map[string]any{"ok": false, "reason": "block_not_found"}
+	maxCount := int(numArg(args, "count", 3))
+	if maxCount < 1 {
+		maxCount = 1
+	} else if maxCount > 6 {
+		maxCount = 6
+	}
+
+	cands := tb.findBlocksByKeyword(kw, 16, 24)
+	if len(cands) == 0 {
+		return map[string]any{"ok": false, "reason": "none_dug", "hint": fmt.Sprintf("附近没找到可采集的 %s。", kw)}
 	}
 
 	dug := 0
-	for _, pos := range targets {
+	summary := map[string]int{}
+	for _, pos := range cands {
+		if dug >= maxCount {
+			break
+		}
 		blk := tb.World.GetBlockName(pos[0], pos[1], pos[2])
 		if world.IsAir(blk) || world.IsLiquid(blk) {
 			continue
 		}
-		px, py, pz := tb.World.Pos()
-		if math.Sqrt(math.Pow(float64(pos[0])+0.5-px, 2)+math.Pow(float64(pos[1])+0.5-py, 2)+math.Pow(float64(pos[2])+0.5-pz, 2)) > 4.2 {
-			tb.Ctrl.Goto(ctx, float64(pos[0])+0.5, float64(pos[1]), float64(pos[2])+0.5, 3.6, 8*time.Second)
-		}
-		tb.equipBestToolFor(blk)
-		dur := world.DigDurationMs(blk, tb.World.HeldItem().Name)
-		if dur < 0 {
+		// Preserve bottom block of sugar_cane so it regrows
+		if blk == "sugar_cane" && tb.World.GetBlockName(pos[0], pos[1]-1, pos[2]) != "sugar_cane" {
 			continue
 		}
-		tb.Ctrl.LookAt(float64(pos[0])+0.5, float64(pos[1])+0.5, float64(pos[2])+0.5)
-		packedPos := pk.Long(world.EncodeBlockPos(pos[0], pos[1], pos[2]))
-		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(0), packedPos, pk.Byte(1), pk.VarInt(tb.Ctrl.NextSeq())))
-		select {
-		case <-ctx.Done():
-			return map[string]any{"ok": dug > 0, "dug": dug}
-		case <-time.After(time.Duration(dur+120) * time.Millisecond):
+		px, py, pz := tb.World.Pos()
+		if dist3(float64(pos[0])+0.5, float64(pos[1])+0.5, float64(pos[2])+0.5, px, py, pz) > 4.2 {
+			res := tb.Ctrl.Goto(ctx, float64(pos[0])+0.5, float64(pos[1]), float64(pos[2])+0.5, 2.8, 7*time.Second)
+			if !res.OK {
+				continue
+			}
 		}
-		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(2), packedPos, pk.Byte(1), pk.VarInt(tb.Ctrl.NextSeq())))
-		dug++
-		time.Sleep(150 * time.Millisecond)
+		if tb.isAdventure() {
+			break
+		}
+		dugName, reason := tb.digBlockAt(ctx, pos[0], pos[1], pos[2])
+		if reason == "cancelled" {
+			break
+		}
+		if reason == "" {
+			dug++
+			summary[dugName]++
+		}
 	}
-	return map[string]any{"ok": dug > 0, "dug": dug}
+	if dug == 0 {
+		return map[string]any{"ok": false, "reason": "none_dug", "hint": fmt.Sprintf("附近没找到可采集的 %s。", kw)}
+	}
+	return map[string]any{"ok": true, "dug": dug, "items": summary}
+}
+
+type placeSupport struct {
+	refX, refY, refZ int
+	face             int32
+	cx, cy, cz       float32
+}
+
+// findPlaceSupport finds an adjacent solid block to place against (preferring below/top-face first).
+func (tb *Toolbox) findPlaceSupport(tx, ty, tz int, onlyBelow bool) (placeSupport, bool) {
+	candidates := []placeSupport{
+		{tx, ty - 1, tz, 1, 0.5, 1.0, 0.5}, // Top of block below
+	}
+	if !onlyBelow {
+		candidates = append(candidates,
+			placeSupport{tx, ty, tz + 1, 2, 0.5, 0.5, 0.0}, // North face of +Z neighbor
+			placeSupport{tx, ty, tz - 1, 3, 0.5, 0.5, 1.0}, // South face of -Z neighbor
+			placeSupport{tx + 1, ty, tz, 4, 0.0, 0.5, 0.5}, // West face of +X neighbor
+			placeSupport{tx - 1, ty, tz, 5, 1.0, 0.5, 0.5}, // East face of -X neighbor
+			placeSupport{tx, ty + 1, tz, 0, 0.5, 0.0, 0.5}, // Bottom of block above
+		)
+	}
+	for _, c := range candidates {
+		blk := tb.World.GetBlockName(c.refX, c.refY, c.refZ)
+		if world.IsSolid(blk) {
+			return c, true
+		}
+	}
+	return placeSupport{}, false
 }
 
 func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]any {
-	tb.World.Mu.RLock()
-	gm := tb.World.GameMode
-	tb.World.Mu.RUnlock()
-	if gm == "adventure" {
-		return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前在 Moo 镇保护区（冒险模式），无法放置方块。"}
+	if tb.isAdventure() {
+		return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式保护区，无法放置方块；如需建造请离开保护区。"}
 	}
 	itemKw := strings.ToLower(strArg(args, "item"))
-	slot := tb.World.FindHotbarSlot(func(n string) bool { return strings.Contains(n, itemKw) })
+	if itemKw == "" {
+		return map[string]any{"ok": false, "reason": "missing_item", "hint": "请指定要放置的物品名称。"}
+	}
+	slot := tb.World.FindHotbarSlot(func(n string) bool { return n == itemKw || strings.Contains(n, itemKw) })
 	if slot < 0 {
-		return map[string]any{"ok": false, "reason": "item_not_in_hotbar", "item": itemKw}
+		if tb.hasItemInInventory(itemKw) {
+			return map[string]any{"ok": false, "reason": "item_not_in_hotbar", "item": itemKw, "hint": fmt.Sprintf("%s 在背包里但不在快捷栏，当前仅支持放置快捷栏物品。", itemKw)}
+		}
+		return map[string]any{"ok": false, "reason": "no_item", "item": itemKw, "hint": fmt.Sprintf("背包里没有 %s，先 observe 看背包。", itemKw)}
 	}
 	tb.selectHotbar(slot)
+	heldName := tb.World.HeldItem().Name
 
-	px, py, pz := tb.World.Pos()
-	tx := int(math.Floor(numArg(args, "x", px+1)))
-	ty := int(math.Floor(numArg(args, "y", py)))
-	tz := int(math.Floor(numArg(args, "z", pz)))
+	tb.World.Mu.RLock()
+	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+	yawDeg := tb.World.Yaw
+	tb.World.Mu.RUnlock()
 
-	// Place against the block below (ty-1), face = top (1)
-	refX, refY, refZ := tx, ty-1, tz
-	if math.Sqrt(math.Pow(float64(refX)+0.5-px, 2)+math.Pow(float64(refY)+0.5-py, 2)+math.Pow(float64(refZ)+0.5-pz, 2)) > 4.2 {
-		tb.Ctrl.Goto(ctx, float64(tx)+0.5, float64(ty), float64(tz)+0.5, 3.2, 8*time.Second)
+	isSeed := strings.Contains(heldName, "seed") || heldName == "carrot" || heldName == "potato"
+	var tx, ty, tz int
+	if isSeed {
+		foundSoil := false
+		if hasXYZ(args) {
+			rx, ry, rz := int(math.Round(numArg(args, "x", 0))), int(math.Round(numArg(args, "y", 0))), int(math.Round(numArg(args, "z", 0)))
+			if world.IsAir(tb.World.GetBlockName(rx, ry, rz)) && tb.World.GetBlockName(rx, ry-1, rz) == "farmland" {
+				tx, ty, tz = rx, ry, rz
+				foundSoil = true
+			}
+		}
+		if !foundSoil {
+			for _, s := range tb.findBlocksByKeyword("farmland", 6, 24) {
+				if world.IsAir(tb.World.GetBlockName(s[0], s[1]+1, s[2])) {
+					tx, ty, tz = s[0], s[1]+1, s[2]
+					foundSoil = true
+					break
+				}
+			}
+		}
+		if !foundSoil {
+			return map[string]any{"ok": false, "reason": "no_empty_farmland", "hint": "附近 6 格内没有空耕地了。"}
+		}
+	} else if hasXYZ(args) {
+		tx = int(math.Round(numArg(args, "x", px)))
+		ty = int(math.Round(numArg(args, "y", py)))
+		tz = int(math.Round(numArg(args, "z", pz)))
+	} else if heldName == "torch" || strings.HasSuffix(heldName, "_torch") {
+		tx, ty, tz = int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
+	} else {
+		rad := float64(yawDeg) * math.Pi / 180.0
+		tx = int(math.Floor(px - math.Sin(rad)*1.5))
+		ty = int(math.Floor(py))
+		tz = int(math.Floor(pz + math.Cos(rad)*1.5))
 	}
-	tb.Ctrl.LookAt(float64(refX)+0.5, float64(refY)+1.0, float64(refZ)+0.5)
+
+	if dist3(float64(tx)+0.5, float64(ty)+0.5, float64(tz)+0.5, px, py, pz) > 4.0 {
+		tb.Ctrl.Goto(ctx, float64(tx)+0.5, float64(ty), float64(tz)+0.5, 2.5, 8*time.Second)
+	}
+	if tb.isAdventure() {
+		return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式保护区，无法放置方块。"}
+	}
+
+	sup, ok := tb.findPlaceSupport(tx, ty, tz, isSeed)
+	if !ok {
+		return map[string]any{"ok": false, "reason": "no_support", "hint": "目标周围没有实体支撑方块，换个靠地或靠墙的坐标再放。"}
+	}
+
+	tb.Ctrl.LookAt(float64(sup.refX)+float64(sup.cx), float64(sup.refY)+float64(sup.cy), float64(sup.refZ)+float64(sup.cz))
 	_ = tb.Client.WritePacket(pk.Marshal(
 		proto.C2SPlayUseItemOn,
 		pk.VarInt(0),
-		pk.Long(world.EncodeBlockPos(refX, refY, refZ)),
-		pk.VarInt(1), // top face
-		pk.Float(0.5), pk.Float(1.0), pk.Float(0.5),
+		pk.Long(world.EncodeBlockPos(sup.refX, sup.refY, sup.refZ)),
+		pk.VarInt(sup.face),
+		pk.Float(sup.cx), pk.Float(sup.cy), pk.Float(sup.cz),
 		pk.Boolean(false), pk.Boolean(false),
 		pk.VarInt(tb.Ctrl.NextSeq()),
 	))
 	time.Sleep(150 * time.Millisecond)
-	return map[string]any{"ok": true, "placed": itemKw, "pos": [3]int{tx, ty, tz}}
+	return map[string]any{"ok": true, "placed": heldName, "pos": [3]int{tx, ty, tz}}
 }
 
 func (tb *Toolbox) Use(ctx context.Context, args map[string]any) map[string]any {
 	act := strArg(args, "action")
 	switch act {
 	case "eat":
-		tb.World.Mu.RLock()
-		food := tb.World.Food
-		tb.World.Mu.RUnlock()
-		if food >= 20 {
-			return map[string]any{"ok": true, "food": food, "note": "已经满饱食度，无需进食。"}
-		}
-		slot := tb.World.FindHotbarSlot(func(n string) bool { return world.FoodNames[n] })
-		if slot < 0 {
-			return map[string]any{"ok": false, "reason": "no_food_in_hotbar"}
-		}
-		tb.Ctrl.Stop()
-		tb.selectHotbar(slot)
-		tb.World.Mu.RLock()
-		yaw, pitch := tb.World.Yaw, tb.World.Pitch
-		tb.World.Mu.RUnlock()
-		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(yaw), pk.Float(pitch)))
-		time.Sleep(1800 * time.Millisecond)
-		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(5), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
-		tb.World.Mu.RLock()
-		newFood := tb.World.Food
-		tb.World.Mu.RUnlock()
-		return map[string]any{"ok": true, "food": newFood}
-
+		return tb.useEat(ctx)
 	case "attack":
-		target := tb.findNearestHostile(16)
-		if target == nil {
-			return map[string]any{"ok": false, "reason": "no_hostile_nearby"}
-		}
-		if sword := tb.World.FindHotbarSlot(func(n string) bool { return strings.Contains(n, "sword") || strings.Contains(n, "axe") }); sword >= 0 {
-			tb.selectHotbar(sword)
-		}
-		tb.Ctrl.Goto(ctx, target.X, target.Y, target.Z, 2.8, 6*time.Second)
-		tb.Ctrl.LookAt(target.X, target.Y+1.0, target.Z)
-		hits := 0
-		for i := 0; i < 4; i++ {
-			tb.World.Mu.RLock()
-			e, exists := tb.World.Entities[target.ID]
-			tb.World.Mu.RUnlock()
-			if !exists {
-				break
-			}
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(e.ID)))
-			hits++
-			time.Sleep(650 * time.Millisecond)
-		}
-		return map[string]any{"ok": true, "target": target.TypeName, "hits": hits}
-
+		return tb.useAttack(ctx, args)
 	case "sleep":
-		beds := tb.findBlocksByKeyword("_bed", 16, 1)
-		if len(beds) == 0 {
-			return map[string]any{"ok": false, "reason": "no_bed_nearby"}
-		}
-		b := beds[0]
-		tb.Ctrl.Goto(ctx, float64(b[0])+0.5, float64(b[1]), float64(b[2])+0.5, 2.5, 10*time.Second)
-		tb.Ctrl.LookAt(float64(b[0])+0.5, float64(b[1])+0.5, float64(b[2])+0.5)
-		_ = tb.Client.WritePacket(pk.Marshal(
-			proto.C2SPlayUseItemOn, pk.VarInt(0),
-			pk.Long(world.EncodeBlockPos(b[0], b[1], b[2])),
-			pk.VarInt(1), pk.Float(0.5), pk.Float(0.5), pk.Float(0.5),
-			pk.Boolean(false), pk.Boolean(false), pk.VarInt(tb.Ctrl.NextSeq()),
-		))
-		time.Sleep(600 * time.Millisecond)
-		return map[string]any{"ok": true, "bed": b}
-
+		return tb.useSleep(ctx, args)
+	case "chest":
+		return tb.useChest(ctx, args)
+	case "craft":
+		return tb.useCraft(args)
+	case "smelt":
+		return tb.useSmelt(ctx, args)
+	case "trade":
+		return tb.useTrade(ctx, args)
+	case "interact":
+		return tb.useInteract(ctx, args)
 	case "equip":
-		kw := strings.ToLower(strArg(args, "item"))
-		slot := tb.World.FindHotbarSlot(func(n string) bool { return strings.Contains(n, kw) })
+		return tb.useEquip(args)
+	case "drop":
+		return tb.useDrop(args)
+	case "dismount":
+		return tb.useDismount()
+	default:
+		return map[string]any{"ok": false, "reason": "unknown_use:" + act, "hint": "支持的 action: eat, attack, sleep, chest, craft, smelt, trade, interact, equip, drop, dismount"}
+	}
+}
+
+func (tb *Toolbox) useEat(ctx context.Context) map[string]any {
+	tb.World.Mu.RLock()
+	food := tb.World.Food
+	tb.World.Mu.RUnlock()
+	if food >= 20 {
+		return map[string]any{"ok": true, "alreadyFull": true, "food": 20, "hint": "饱食度已满，不用再吃了。"}
+	}
+	slot := tb.World.FindHotbarSlot(func(n string) bool { return world.FoodNames[n] })
+	if slot < 0 {
+		return map[string]any{"ok": false, "reason": "no_food", "hint": "快捷栏里没有食物。"}
+	}
+	tb.Ctrl.Stop()
+	tb.selectHotbar(slot)
+	ateName := tb.World.HeldItem().Name
+	tb.World.Mu.RLock()
+	yaw, pitch := tb.World.Yaw, tb.World.Pitch
+	tb.World.Mu.RUnlock()
+
+	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(yaw), pk.Float(pitch)))
+	select {
+	case <-ctx.Done():
+	case <-time.After(1800 * time.Millisecond):
+	}
+	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(5), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+	tb.World.Mu.RLock()
+	newFood := tb.World.Food
+	tb.World.Mu.RUnlock()
+	return map[string]any{"ok": true, "ate": ateName, "food": newFood}
+}
+
+func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[string]any {
+	wanted := strings.ToLower(strArg(args, "target"))
+	target := tb.findNearestHostile(18, wanted)
+	if target == nil {
+		return map[string]any{"ok": false, "reason": "no_target", "hint": "附近同高度没有敌怪。"}
+	}
+	// Prefer diamond/netherite sword, then any sword, then axe (not pickaxe)
+	if sword := tb.World.FindHotbarSlot(func(n string) bool { return strings.Contains(n, "diamond_sword") || strings.Contains(n, "netherite_sword") }); sword >= 0 {
+		tb.selectHotbar(sword)
+	} else if sword := tb.World.FindHotbarSlot(func(n string) bool { return strings.Contains(n, "sword") }); sword >= 0 {
+		tb.selectHotbar(sword)
+	} else if axe := tb.World.FindHotbarSlot(func(n string) bool { return strings.Contains(n, "axe") && !strings.Contains(n, "pickaxe") }); axe >= 0 {
+		tb.selectHotbar(axe)
+	}
+
+	maxSec := numArg(args, "count", 5)
+	if maxSec < 3 {
+		maxSec = 3
+	} else if maxSec > 10 {
+		maxSec = 10
+	}
+	deadline := time.Now().Add(time.Duration(maxSec*1000) * time.Millisecond)
+
+	hits := 0
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			break
+		}
+		tb.World.Mu.RLock()
+		e, exists := tb.World.Entities[target.ID]
+		var ex, ey, ez float64
+		if exists {
+			ex, ey, ez = e.X, e.Y, e.Z
+		}
+		px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+		tb.World.Mu.RUnlock()
+		if !exists {
+			break
+		}
+		d := dist3(ex, ey, ez, px, py, pz)
+		if d > 20 || math.Abs(ey-py) > 5 {
+			break
+		}
+		if d > 3.0 {
+			tb.Ctrl.Goto(ctx, ex, ey, ez, 2.5, 2500*time.Millisecond)
+		}
+		tb.Ctrl.LookAt(ex, ey+1.0, ez)
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(target.ID)))
+		hits++
+		select {
+		case <-ctx.Done():
+			break
+		case <-time.After(600 * time.Millisecond):
+		}
+	}
+
+	tb.World.Mu.RLock()
+	_, stillAlive := tb.World.Entities[target.ID]
+	hp := int(math.Round(float64(tb.World.Health)))
+	tb.World.Mu.RUnlock()
+	return map[string]any{
+		"ok":       true,
+		"target":   target.TypeName,
+		"hits":     hits,
+		"defeated": !stillAlive,
+		"hp":       hp,
+	}
+}
+
+func (tb *Toolbox) useSleep(ctx context.Context, args map[string]any) map[string]any {
+	var bx, by, bz int
+	found := false
+	if hasXYZ(args) {
+		rx, ry, rz := int(math.Round(numArg(args, "x", 0))), int(math.Round(numArg(args, "y", 0))), int(math.Round(numArg(args, "z", 0)))
+		tb.Ctrl.Goto(ctx, float64(rx)+0.5, float64(ry), float64(rz)+0.5, 2.0, 9*time.Second)
+		if world.IsBed(tb.World.GetBlockName(rx, ry, rz)) {
+			bx, by, bz = rx, ry, rz
+			found = true
+		}
+	}
+	if !found {
+		beds := tb.findBlocksByKeyword("_bed", 12, 1)
+		if len(beds) > 0 {
+			bx, by, bz = beds[0][0], beds[0][1], beds[0][2]
+			found = true
+			tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 2.5, 9*time.Second)
+		}
+	}
+	if !found {
+		return map[string]any{"ok": false, "reason": "not_a_bed", "hint": "附近没有可睡的床。"}
+	}
+	tb.Ctrl.LookAt(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5)
+	_ = tb.Client.WritePacket(pk.Marshal(
+		proto.C2SPlayUseItemOn, pk.VarInt(0),
+		pk.Long(world.EncodeBlockPos(bx, by, bz)),
+		pk.VarInt(1), pk.Float(0.5), pk.Float(0.5), pk.Float(0.5),
+		pk.Boolean(false), pk.Boolean(false), pk.VarInt(tb.Ctrl.NextSeq()),
+	))
+	time.Sleep(600 * time.Millisecond)
+	return map[string]any{"ok": true, "bed": [3]int{bx, by, bz}}
+}
+
+func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string]any {
+	op := strArg(args, "op")
+	if op == "" {
+		op = strArg(args, "chest_op")
+	}
+	if op == "" {
+		op = "inspect"
+	}
+
+	var bx, by, bz int
+	found := false
+	if hasXYZ(args) {
+		rx, ry, rz := int(math.Round(numArg(args, "x", 0))), int(math.Round(numArg(args, "y", 0))), int(math.Round(numArg(args, "z", 0)))
+		tb.Ctrl.Goto(ctx, float64(rx)+0.5, float64(ry)+1.0, float64(rz)+0.5, 2.5, 9*time.Second)
+		if world.IsContainer(tb.World.GetBlockName(rx, ry, rz)) {
+			bx, by, bz = rx, ry, rz
+			found = true
+		}
+	}
+	if !found {
+		cands := tb.findBlocksMatching(world.IsContainer, 12, 1)
+		if len(cands) > 0 {
+			bx, by, bz = cands[0][0], cands[0][1], cands[0][2]
+			found = true
+			tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by)+1.0, float64(bz)+0.5, 2.5, 9*time.Second)
+		}
+	}
+	if !found {
+		return map[string]any{"ok": false, "reason": "not_found", "hint": "附近 12 格内没找到箱子或木桶。"}
+	}
+	px, py, pz := tb.World.Pos()
+	if dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py, pz) > 4.5 {
+		return map[string]any{"ok": false, "reason": "too_far", "hint": "走不到箱子旁。"}
+	}
+
+	tb.Ctrl.LookAt(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5)
+	_ = tb.Client.WritePacket(pk.Marshal(
+		proto.C2SPlayUseItemOn, pk.VarInt(0),
+		pk.Long(world.EncodeBlockPos(bx, by, bz)),
+		pk.VarInt(1), pk.Float(0.5), pk.Float(0.5), pk.Float(0.5),
+		pk.Boolean(false), pk.Boolean(false), pk.VarInt(tb.Ctrl.NextSeq()),
+	))
+	time.Sleep(350 * time.Millisecond)
+
+	tb.World.Mu.RLock()
+	winID := tb.World.OpenWindowID
+	tb.World.Mu.RUnlock()
+
+	raw := tb.RCON.ExecOne(fmt.Sprintf("data get block %d %d %d Items", bx, by, bz))
+	total, items := rcon.ParseChestItems(raw)
+	if winID != 0 {
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayContainerClose, pk.VarInt(winID)))
+	}
+
+	if op == "inspect" {
+		return map[string]any{
+			"ok":    true,
+			"op":    op,
+			"pos":   [3]int{bx, by, bz},
+			"total": total,
+			"items": items,
+		}
+	}
+	return map[string]any{
+		"ok":     false,
+		"op":     op,
+		"reason": "chest_transfer_unsupported",
+		"pos":    [3]int{bx, by, bz},
+		"total":  total,
+		"items":  items,
+		"hint":   "已查看箱子内容；当前 Go 客户端暂不支持自动拿取/存入箱子物品。",
+	}
+}
+
+func (tb *Toolbox) useCraft(args map[string]any) map[string]any {
+	item := strArg(args, "item")
+	if item == "" {
+		return map[string]any{"ok": false, "reason": "missing_item", "hint": "请指定要合成的物品名称。"}
+	}
+	return map[string]any{
+		"ok":     false,
+		"reason": "craft_unsupported",
+		"item":   item,
+		"hint":   "当前 Go 客户端暂不支持自动合成，可查看附近箱子或改做其他探索与采集。",
+	}
+}
+
+func parseFurnaceSNBT(raw string) (input, fuel, output any) {
+	depth := 0
+	start := -1
+	inStr := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c == '"' && (i == 0 || raw[i-1] != '\\') {
+			inStr = !inStr
+			continue
+		}
+		if inStr {
+			continue
+		}
+		if c == '{' {
+			if depth == 0 {
+				start = i
+			}
+			depth++
+		} else if c == '}' {
+			depth--
+			if depth == 0 && start >= 0 {
+				obj := raw[start : i+1]
+				start = -1
+				ms := reFurnSlot.FindStringSubmatch(obj)
+				mc := reFurnCount.FindStringSubmatch(obj)
+				mi := reFurnID.FindStringSubmatch(obj)
+				if len(ms) < 2 || len(mc) < 2 || len(mi) < 2 {
+					continue
+				}
+				slot, _ := strconv.Atoi(ms[1])
+				label := fmt.Sprintf("%sx%s", mi[1], mc[1])
+				switch slot {
+				case 0:
+					input = label
+				case 1:
+					fuel = label
+				case 2:
+					output = label
+				}
+			}
+		}
+	}
+	return input, fuel, output
+}
+
+func (tb *Toolbox) useSmelt(ctx context.Context, args map[string]any) map[string]any {
+	op := strArg(args, "op")
+	if op == "" {
+		op = "inspect"
+	}
+	var bx, by, bz int
+	found := false
+	if hasXYZ(args) {
+		rx, ry, rz := int(math.Round(numArg(args, "x", 0))), int(math.Round(numArg(args, "y", 0))), int(math.Round(numArg(args, "z", 0)))
+		if world.IsFurnace(tb.World.GetBlockName(rx, ry, rz)) {
+			bx, by, bz = rx, ry, rz
+			found = true
+		}
+	}
+	if !found {
+		cands := tb.findBlocksMatching(world.IsFurnace, 12, 1)
+		if len(cands) > 0 {
+			bx, by, bz = cands[0][0], cands[0][1], cands[0][2]
+			found = true
+		}
+	}
+	if !found {
+		return map[string]any{"ok": false, "reason": "no_furnace", "hint": "附近 12 格内没找到熔炉。"}
+	}
+	tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 2.5, 9*time.Second)
+	tb.Ctrl.LookAt(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5)
+	_ = tb.Client.WritePacket(pk.Marshal(
+		proto.C2SPlayUseItemOn, pk.VarInt(0),
+		pk.Long(world.EncodeBlockPos(bx, by, bz)),
+		pk.VarInt(1), pk.Float(0.5), pk.Float(0.5), pk.Float(0.5),
+		pk.Boolean(false), pk.Boolean(false), pk.VarInt(tb.Ctrl.NextSeq()),
+	))
+	time.Sleep(350 * time.Millisecond)
+
+	tb.World.Mu.RLock()
+	winID := tb.World.OpenWindowID
+	tb.World.Mu.RUnlock()
+
+	raw := tb.RCON.ExecOne(fmt.Sprintf("data get block %d %d %d Items", bx, by, bz))
+	inSlot, fuelSlot, outSlot := parseFurnaceSNBT(raw)
+	if winID != 0 {
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayContainerClose, pk.VarInt(winID)))
+	}
+
+	if op == "inspect" {
+		return map[string]any{
+			"ok":     true,
+			"op":     op,
+			"pos":    [3]int{bx, by, bz},
+			"input":  inSlot,
+			"fuel":   fuelSlot,
+			"output": outSlot,
+		}
+	}
+	return map[string]any{
+		"ok":     false,
+		"op":     op,
+		"reason": "smelt_transfer_unsupported",
+		"pos":    [3]int{bx, by, bz},
+		"input":  inSlot,
+		"fuel":   fuelSlot,
+		"output": outSlot,
+		"hint":   "已查看熔炉状态；当前 Go 客户端暂不支持自动放入/取出熔炉物品。",
+	}
+}
+
+func (tb *Toolbox) useTrade(ctx context.Context, args map[string]any) map[string]any {
+	v := tb.findEntityByName("villager", 14)
+	if v == nil {
+		return map[string]any{"ok": false, "reason": "no_villager", "hint": "附近 14 格内没有村民。"}
+	}
+	tb.Ctrl.Goto(ctx, v.X, v.Y, v.Z, 2.5, 9*time.Second)
+	tb.Ctrl.LookAt(v.X, v.Y+1.4, v.Z)
+	return map[string]any{
+		"ok":          false,
+		"reason":      "trade_unsupported",
+		"villagerPos": [3]int{int(math.Round(v.X)), int(math.Round(v.Y)), int(math.Round(v.Z))},
+		"hint":        "已走到村民旁，但当前 Go 客户端暂不支持自动交易操作。",
+	}
+}
+
+func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[string]any {
+	var equipped string
+	if kw := strings.ToLower(strArg(args, "item")); kw != "" {
+		slot := tb.World.FindHotbarSlot(func(n string) bool { return n == kw || strings.Contains(n, kw) })
 		if slot < 0 {
-			return map[string]any{"ok": false, "reason": "item_not_in_hotbar"}
+			return map[string]any{"ok": false, "reason": "no_item", "hint": fmt.Sprintf("快捷栏里没有 %s", kw)}
 		}
 		tb.selectHotbar(slot)
-		return map[string]any{"ok": true, "equipped": tb.World.HeldItem().Name}
+		equipped = tb.World.HeldItem().Name
+	}
 
-	case "drop":
-		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(4), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
-		return map[string]any{"ok": true}
+	if tgt := strArg(args, "target"); tgt != "" {
+		e := tb.findEntityByName(tgt, 14)
+		if e == nil {
+			return map[string]any{"ok": false, "reason": "entity_not_found", "hint": fmt.Sprintf("附近 14 格内没找到 %s", tgt)}
+		}
+		tb.Ctrl.Goto(ctx, e.X, e.Y, e.Z, 2.5, 9*time.Second)
+		tb.Ctrl.LookAt(e.X, e.Y+1.0, e.Z)
+		_ = tb.Client.WritePacket(pk.Marshal(
+			proto.C2SPlayInteract,
+			pk.VarInt(e.ID), pk.VarInt(0),
+			pk.Float(0), pk.Float(0.5), pk.Float(0),
+			pk.Boolean(false),
+		))
+		time.Sleep(300 * time.Millisecond)
+		return map[string]any{
+			"ok":      true,
+			"action":  "use_on_entity",
+			"target":  e.TypeName,
+			"item":    equipped,
+			"heldNow": tb.World.HeldItem().Name,
+		}
+	}
 
-	case "dismount":
-		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerInput, pk.UnsignedByte(0x20))) // sneak bit
-		time.Sleep(150 * time.Millisecond)
-		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerInput, pk.UnsignedByte(0x00)))
-		return map[string]any{"ok": true}
+	var bx, by, bz int
+	hasBlock := false
+	if hasXYZ(args) {
+		bx, by, bz = int(math.Round(numArg(args, "x", 0))), int(math.Round(numArg(args, "y", 0))), int(math.Round(numArg(args, "z", 0)))
+		hasBlock = true
+	} else if bkw := strings.ToLower(strArg(args, "block")); bkw != "" {
+		found := tb.findBlocksByKeyword(bkw, 12, 1)
+		if len(found) == 0 {
+			return map[string]any{"ok": false, "reason": "block_not_found", "hint": fmt.Sprintf("附近 12 格内没找到 %s", bkw)}
+		}
+		bx, by, bz = found[0][0], found[0][1], found[0][2]
+		hasBlock = true
+	}
 
-	case "interact", "chest", "smelt":
-		if kw := strings.ToLower(strArg(args, "item")); kw != "" {
-			if slot := tb.World.FindHotbarSlot(func(n string) bool { return strings.Contains(n, kw) }); slot >= 0 {
-				tb.selectHotbar(slot)
-			}
+	if hasBlock {
+		tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 3.0, 9*time.Second)
+		fresh := tb.World.GetBlockName(bx, by, bz)
+		held := equipped
+		if held == "" {
+			held = tb.World.HeldItem().Name
 		}
-		if tgt := strArg(args, "target"); tgt != "" {
-			if e := tb.findEntityByName(tgt); e != nil {
-				tb.Ctrl.Goto(ctx, e.X, e.Y, e.Z, 2.8, 8*time.Second)
-				tb.Ctrl.LookAt(e.X, e.Y+1.0, e.Z)
-				_ = tb.Client.WritePacket(pk.Marshal(
-					proto.C2SPlayInteract,
-					pk.VarInt(e.ID), pk.VarInt(0),
-					pk.Float(0), pk.Float(0.5), pk.Float(0),
-					pk.Boolean(false),
-				))
-				return map[string]any{"ok": true, "interacted_entity": e.TypeName}
-			}
+		if tb.isAdventure() && (held == "bucket" || held == "water_bucket" || held == "lava_bucket") {
+			return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "冒险模式保护区内不能用桶打水或倒水。"}
 		}
-		var bx, by, bz int
-		if _, hasX := args["x"]; hasX {
-			bx, by, bz = int(numArg(args, "x", 0)), int(numArg(args, "y", 0)), int(numArg(args, "z", 0))
-		} else {
-			kw := "chest"
-			if act == "smelt" {
-				kw = "furnace"
-			} else if tgt := strArg(args, "target"); tgt != "" {
-				kw = tgt
-			}
-			found := tb.findBlocksByKeyword(kw, 12, 1)
-			if len(found) == 0 {
-				return map[string]any{"ok": false, "reason": "target_block_not_found"}
-			}
-			bx, by, bz = found[0][0], found[0][1], found[0][2]
-		}
-		tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 3.0, 8*time.Second)
 		tb.Ctrl.LookAt(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5)
+		if fresh == "water" || fresh == "lava" || liquidItems[held] {
+			tb.World.Mu.RLock()
+			yaw, pitch := tb.World.Yaw, tb.World.Pitch
+			tb.World.Mu.RUnlock()
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(yaw), pk.Float(pitch)))
+			time.Sleep(400 * time.Millisecond)
+			return map[string]any{"ok": true, "action": "activate_item_on_block", "block": fresh, "pos": [3]int{bx, by, bz}, "item": equipped, "heldNow": tb.World.HeldItem().Name}
+		}
 		_ = tb.Client.WritePacket(pk.Marshal(
 			proto.C2SPlayUseItemOn, pk.VarInt(0),
 			pk.Long(world.EncodeBlockPos(bx, by, bz)),
 			pk.VarInt(1), pk.Float(0.5), pk.Float(0.5), pk.Float(0.5),
 			pk.Boolean(false), pk.Boolean(false), pk.VarInt(tb.Ctrl.NextSeq()),
 		))
-		time.Sleep(350 * time.Millisecond)
-		if act == "chest" || act == "smelt" {
-			tb.World.Mu.RLock()
-			winID := tb.World.OpenWindowID
-			tb.World.Mu.RUnlock()
-			// Inspect chest contents via RCON data get block for 100% accuracy in 26.4.1
-			raw := tb.RCON.ExecOne(fmt.Sprintf("data get block %d %d %d Items", bx, by, bz))
-			if winID != 0 {
-				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayContainerClose, pk.VarInt(winID)))
-			}
-			return map[string]any{"ok": true, "pos": [3]int{bx, by, bz}, "contents": truncate(raw, 260)}
-		}
-		return map[string]any{"ok": true, "pos": [3]int{bx, by, bz}}
+		time.Sleep(250 * time.Millisecond)
+		return map[string]any{"ok": true, "action": "activate_block", "block": fresh, "pos": [3]int{bx, by, bz}, "item": equipped}
 	}
-	return map[string]any{"ok": false, "reason": "unsupported_action"}
+
+	held := equipped
+	if held == "" {
+		held = tb.World.HeldItem().Name
+	}
+	if held != "" {
+		tb.World.Mu.RLock()
+		yaw, pitch := tb.World.Yaw, tb.World.Pitch
+		tb.World.Mu.RUnlock()
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(yaw), pk.Float(pitch)))
+		time.Sleep(350 * time.Millisecond)
+		return map[string]any{"ok": true, "action": "activate_item", "item": held}
+	}
+	return map[string]any{"ok": false, "reason": "missing_target", "hint": "请提供 target、block/坐标 或 item。"}
+}
+
+func (tb *Toolbox) useEquip(args map[string]any) map[string]any {
+	kw := strings.ToLower(strArg(args, "item"))
+	if kw == "" {
+		return map[string]any{"ok": false, "reason": "missing_item", "hint": "请指定要装备的物品名称。"}
+	}
+	slot := tb.World.FindHotbarSlot(func(n string) bool { return n == kw || strings.Contains(n, kw) })
+	if slot < 0 {
+		if tb.hasItemInInventory(kw) {
+			return map[string]any{"ok": false, "reason": "item_not_in_hotbar", "hint": fmt.Sprintf("%s 在背包里但不在快捷栏。", kw)}
+		}
+		return map[string]any{"ok": false, "reason": "no_item", "hint": fmt.Sprintf("背包里没有 %s", kw)}
+	}
+	tb.selectHotbar(slot)
+	return map[string]any{"ok": true, "equipped": tb.World.HeldItem().Name, "slot": "hand"}
+}
+
+func (tb *Toolbox) useDrop(args map[string]any) map[string]any {
+	if kw := strings.ToLower(strArg(args, "item")); kw != "" {
+		slot := tb.World.FindHotbarSlot(func(n string) bool { return n == kw || strings.Contains(n, kw) })
+		if slot < 0 {
+			return map[string]any{"ok": false, "reason": "no_item", "hint": fmt.Sprintf("快捷栏里没有 %s", kw)}
+		}
+		tb.selectHotbar(slot)
+	}
+	held := tb.World.HeldItem()
+	if held.Count <= 0 || held.Name == "" {
+		return map[string]any{"ok": false, "reason": "empty_hand", "hint": "手里没有可丢弃的物品。"}
+	}
+	cnt := int(numArg(args, "count", 1))
+	if cnt < 1 {
+		cnt = 1
+	}
+	if cnt > int(held.Count) {
+		cnt = int(held.Count)
+	}
+	if cnt >= int(held.Count) {
+		// Status 3 = drop entire stack
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(3), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+	} else {
+		// Status 4 = drop single item
+		for i := 0; i < cnt; i++ {
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(4), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+		}
+	}
+	return map[string]any{"ok": true, "dropped": held.Name, "count": cnt}
+}
+
+func (tb *Toolbox) useDismount() map[string]any {
+	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerInput, pk.UnsignedByte(0x20))) // sneak bit
+	time.Sleep(150 * time.Millisecond)
+	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerInput, pk.UnsignedByte(0x00)))
+	return map[string]any{"ok": true, "dismounted": true}
 }
 
 func (tb *Toolbox) Mark(args map[string]any) map[string]any {
@@ -690,16 +1697,18 @@ func (tb *Toolbox) Mark(args map[string]any) map[string]any {
 	case "list":
 		return map[string]any{"ok": true, "marks": tb.Marks.List()}
 	case "save":
-		name := strArg(args, "name")
+		name := truncateRunes(strArg(args, "name"), 16)
 		if name == "" {
 			return map[string]any{"ok": false, "reason": "missing_name"}
 		}
 		x, y, z := tb.World.Pos()
-		return tb.Marks.Save(name, [3]int{int(math.Round(x)), int(math.Round(y)), int(math.Round(z))}, strArg(args, "note"))
+		note := truncateRunes(strArg(args, "note"), 40)
+		return tb.Marks.Save(name, [3]int{int(math.Round(x)), int(math.Round(y)), int(math.Round(z))}, note)
 	case "delete":
-		return tb.Marks.Remove(strArg(args, "name"))
+		name := truncateRunes(strArg(args, "name"), 16)
+		return tb.Marks.Remove(name)
 	}
-	return map[string]any{"ok": false, "reason": "invalid_action"}
+	return map[string]any{"ok": false, "reason": "unknown_action"}
 }
 
 func (tb *Toolbox) selectHotbar(slot int) {
@@ -712,32 +1721,81 @@ func (tb *Toolbox) selectHotbar(slot int) {
 	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlaySetCarriedItem, pk.Short(slot)))
 }
 
-func (tb *Toolbox) equipBestToolFor(blockName string) {
-	want := "pickaxe"
-	if strings.Contains(blockName, "log") || strings.Contains(blockName, "planks") || strings.Contains(blockName, "wood") {
-		want = "axe"
-	} else if strings.Contains(blockName, "dirt") || strings.Contains(blockName, "grass") || strings.Contains(blockName, "sand") || strings.Contains(blockName, "gravel") {
-		want = "shovel"
+func (tb *Toolbox) hasItemInInventory(kw string) bool {
+	for name, cnt := range tb.World.InvSummary() {
+		if cnt > 0 && (name == kw || strings.Contains(name, kw)) {
+			return true
+		}
 	}
-	if slot := tb.World.FindHotbarSlot(func(n string) bool { return strings.Contains(n, want) }); slot >= 0 {
-		tb.selectHotbar(slot)
+	return false
+}
+
+func (tb *Toolbox) equipBestToolFor(blockName string) {
+	var match func(string) bool
+	switch {
+	case strings.Contains(blockName, "log") || strings.Contains(blockName, "plank") || strings.Contains(blockName, "wood"):
+		match = func(n string) bool { return strings.Contains(n, "axe") && !strings.Contains(n, "pickaxe") }
+	case strings.Contains(blockName, "ore") || strings.Contains(blockName, "stone") || strings.Contains(blockName, "cobble") ||
+		strings.Contains(blockName, "deepslate") || strings.Contains(blockName, "brick"):
+		match = func(n string) bool { return strings.Contains(n, "pickaxe") }
+	case strings.Contains(blockName, "dirt") || strings.Contains(blockName, "sand") || strings.Contains(blockName, "gravel") ||
+		strings.Contains(blockName, "grass") || strings.Contains(blockName, "clay") || strings.Contains(blockName, "snow"):
+		match = func(n string) bool { return strings.Contains(n, "shovel") }
+	case strings.Contains(blockName, "leaves") || strings.Contains(blockName, "hay") || strings.Contains(blockName, "sculk"):
+		match = func(n string) bool { return strings.Contains(n, "hoe") }
+	default:
+		return
+	}
+	// Prefer highest tier tool in hotbar
+	tiers := []string{"netherite_", "diamond_", "iron_", "stone_", "golden_", "wooden_", ""}
+	for _, tier := range tiers {
+		slot := tb.World.FindHotbarSlot(func(n string) bool {
+			return (tier == "" || strings.HasPrefix(n, tier)) && match(n)
+		})
+		if slot >= 0 {
+			tb.selectHotbar(slot)
+			return
+		}
 	}
 }
 
-func (tb *Toolbox) findEntityByName(kw string) *world.Entity {
-	kw = strings.ToLower(kw)
+func (tb *Toolbox) findNearestPlayer(maxDist float64) *world.Entity {
 	px, py, pz := tb.World.Pos()
 	tb.World.Mu.RLock()
 	defer tb.World.Mu.RUnlock()
 	var best *world.Entity
-	bestDist := 999.0
+	bestDist := maxDist
+	for _, e := range tb.World.Entities {
+		if e.ID == tb.World.EntityID || e.TypeName != "player" {
+			continue
+		}
+		d := dist3(e.X, e.Y, e.Z, px, py, pz)
+		if d <= bestDist {
+			bestDist = d
+			cp := *e
+			best = &cp
+		}
+	}
+	return best
+}
+
+func (tb *Toolbox) findEntityByName(kw string, maxDist float64) *world.Entity {
+	kw = strings.ToLower(strings.TrimSpace(kw))
+	if kw == "" {
+		return nil
+	}
+	px, py, pz := tb.World.Pos()
+	tb.World.Mu.RLock()
+	defer tb.World.Mu.RUnlock()
+	var best *world.Entity
+	bestDist := maxDist
 	for _, e := range tb.World.Entities {
 		if e.ID == tb.World.EntityID {
 			continue
 		}
 		if strings.Contains(strings.ToLower(e.PlayerName), kw) || strings.Contains(strings.ToLower(e.TypeName), kw) {
-			d := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
-			if d < bestDist {
+			d := dist3(e.X, e.Y, e.Z, px, py, pz)
+			if d <= bestDist {
 				bestDist = d
 				cp := *e
 				best = &cp
@@ -747,7 +1805,7 @@ func (tb *Toolbox) findEntityByName(kw string) *world.Entity {
 	return best
 }
 
-func (tb *Toolbox) findNearestHostile(maxDist float64) *world.Entity {
+func (tb *Toolbox) findNearestHostile(maxDist float64, wanted string) *world.Entity {
 	px, py, pz := tb.World.Pos()
 	tb.World.Mu.RLock()
 	defer tb.World.Mu.RUnlock()
@@ -760,8 +1818,11 @@ func (tb *Toolbox) findNearestHostile(maxDist float64) *world.Entity {
 		if math.Abs(e.Y-py) > 5 {
 			continue
 		}
-		d := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
-		if d < bestDist {
+		if wanted != "" && !strings.Contains(strings.ToLower(e.TypeName), wanted) {
+			continue
+		}
+		d := dist3(e.X, e.Y, e.Z, px, py, pz)
+		if d <= bestDist {
 			bestDist = d
 			cp := *e
 			best = &cp
@@ -770,7 +1831,7 @@ func (tb *Toolbox) findNearestHostile(maxDist float64) *world.Entity {
 	return best
 }
 
-func (tb *Toolbox) findBlocksByKeyword(kw string, radius, limit int) [][3]int {
+func (tb *Toolbox) findBlocksMatching(match func(string) bool, radius, limit int) [][3]int {
 	px, py, pz := tb.World.Pos()
 	bx, by, bz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
 	type cand struct {
@@ -782,9 +1843,11 @@ func (tb *Toolbox) findBlocksByKeyword(kw string, radius, limit int) [][3]int {
 		for dy := -4; dy <= 5; dy++ {
 			for dz := -radius; dz <= radius; dz++ {
 				name := tb.World.GetBlockName(bx+dx, by+dy, bz+dz)
-				if strings.Contains(name, kw) {
+				if match(name) {
 					d := math.Sqrt(float64(dx*dx + dy*dy + dz*dz))
-					cands = append(cands, cand{pos: [3]int{bx + dx, by + dy, bz + dz}, dist: d})
+					if d <= float64(radius) {
+						cands = append(cands, cand{pos: [3]int{bx + dx, by + dy, bz + dz}, dist: d})
+					}
 				}
 			}
 		}
@@ -795,6 +1858,13 @@ func (tb *Toolbox) findBlocksByKeyword(kw string, radius, limit int) [][3]int {
 		out = append(out, cands[i].pos)
 	}
 	return out
+}
+
+func (tb *Toolbox) findBlocksByKeyword(kw string, radius, limit int) [][3]int {
+	kw = strings.ToLower(kw)
+	return tb.findBlocksMatching(func(name string) bool {
+		return strings.Contains(name, kw)
+	}, radius, limit)
 }
 
 func (tb *Toolbox) surfaceY(x, refY, z int) int {
@@ -808,21 +1878,34 @@ func (tb *Toolbox) surfaceY(x, refY, z int) int {
 	return refY
 }
 
+func dist3(x1, y1, z1, x2, y2, z2 float64) float64 {
+	dx, dy, dz := x1-x2, y1-y2, z1-z2
+	return math.Sqrt(dx*dx + dy*dy + dz*dz)
+}
+
+func hasXYZ(m map[string]any) bool {
+	_, hx := m["x"]
+	_, hy := m["y"]
+	_, hz := m["z"]
+	return hx && hy && hz
+}
+
 func strArg(m map[string]any, k string) string {
 	s, _ := m[k].(string)
 	return strings.TrimSpace(s)
 }
 
 func numArg(m map[string]any, k string, def float64) float64 {
-	if v, ok := m[k].(float64); ok {
+	if v, ok := m[k].(float64); ok && !math.IsNaN(v) && !math.IsInf(v, 0) {
 		return v
 	}
 	return def
 }
 
-func truncate(s string, n int) string {
-	if len(s) <= n {
+func truncateRunes(s string, maxRunes int) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
 		return s
 	}
-	return s[:n] + "..."
+	return string(r[:maxRunes])
 }

@@ -1,30 +1,38 @@
 package rcon
 
 import (
+	"encoding/binary"
 	"fmt"
+	"io"
 	"math"
+	"net"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+)
 
-	mcnet "github.com/Tnze/go-mc/net"
+const (
+	rconDialTimeout  = 2500 * time.Millisecond
+	rconTotalTimeout = 4000 * time.Millisecond
+	rconMaxPacketLen = 1 << 20 // 1 MiB safety cap
 )
 
 type FarmChest struct {
-	ID    string
-	Name  string
-	Layer string
-	Pos   [3]int
+	ID       string
+	Name     string
+	Layer    string
+	Pos      [3]int
+	RconOnly bool
 }
 
+// FarmChests matches agent/src/world.js 1:1.
 var FarmChests = []FarmChest{
-	{ID: "iron", Name: "铁傀儡塔产箱", Layer: "红石层", Pos: [3]int{306, 51, -468}},
-	{ID: "sugar", Name: "甘蔗农场产箱", Layer: "红石层", Pos: [3]int{289, 49, -460}},
-	{ID: "melon", Name: "西瓜南瓜产箱", Layer: "红石层", Pos: [3]int{321, 49, -460}},
-	{ID: "bamboo", Name: "竹子农场产箱", Layer: "红石层", Pos: [3]int{289, 49, -478}},
-	{ID: "cactus", Name: "仙人掌产箱", Layer: "红石层", Pos: [3]int{321, 49, -478}},
+	{ID: "sugarcane", Name: "自动甘蔗机", Layer: "地面西北", Pos: [3]int{285, 65, -480}},
+	{ID: "melon", Name: "自动瓜田", Layer: "地面东北", Pos: [3]int{324, 65, -489}},
+	{ID: "wool", Name: "自动剪羊毛", Layer: "地面东南", Pos: [3]int{328, 65, -453}},
+	{ID: "chicken", Name: "自动烤鸡机", Layer: "红石工业层", Pos: [3]int{322, 27, -456}, RconOnly: true},
 }
 
 type ProductionItem struct {
@@ -82,24 +90,91 @@ func NewFromEnv() *Client {
 	}
 }
 
+func encodePacket(id, ptype int32, body string) []byte {
+	bodyBytes := []byte(body)
+	length := int32(4 + 4 + len(bodyBytes) + 2)
+	buf := make([]byte, 4+length)
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(length))
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(id))
+	binary.LittleEndian.PutUint32(buf[8:12], uint32(ptype))
+	copy(buf[12:12+len(bodyBytes)], bodyBytes)
+	// trailing two null bytes are already zeroed by make
+	return buf
+}
+
+func readPacket(r io.Reader) (id int32, ptype int32, body string, err error) {
+	var lenBuf [4]byte
+	if _, err = io.ReadFull(r, lenBuf[:]); err != nil {
+		return 0, 0, "", err
+	}
+	length := int32(binary.LittleEndian.Uint32(lenBuf[:]))
+	if length < 10 || length > rconMaxPacketLen {
+		return 0, 0, "", fmt.Errorf("invalid rcon packet length: %d", length)
+	}
+	payload := make([]byte, length)
+	if _, err = io.ReadFull(r, payload); err != nil {
+		return 0, 0, "", err
+	}
+	id = int32(binary.LittleEndian.Uint32(payload[0:4]))
+	ptype = int32(binary.LittleEndian.Uint32(payload[4:8]))
+	body = string(payload[8 : length-2])
+	return id, ptype, body, nil
+}
+
+// Exec executes a batch of RCON commands over a single connection with strict
+// dial and total I/O deadlines so it never hangs indefinitely.
 func (c *Client) Exec(cmds map[string]string) map[string]string {
 	out := make(map[string]string)
-	if c == nil || c.Password == "" {
+	if c == nil || c.Password == "" || len(cmds) == 0 {
 		return out
 	}
-	conn, err := mcnet.DialRCON(c.Addr, c.Password)
+
+	conn, err := net.DialTimeout("tcp", c.Addr, rconDialTimeout)
 	if err != nil {
 		return out
 	}
 	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(rconTotalTimeout))
 
-	for k, cmd := range cmds {
-		if err := conn.Cmd(cmd); err != nil {
-			continue
+	// Authenticate (packet type 3)
+	if _, err := conn.Write(encodePacket(1, 3, c.Password)); err != nil {
+		return out
+	}
+	authed := false
+	for !authed {
+		id, ptype, _, err := readPacket(conn)
+		if err != nil {
+			return out
 		}
-		resp, err := conn.Resp()
-		if err == nil {
-			out[k] = resp
+		if ptype == 2 {
+			if id == -1 {
+				return out
+			}
+			authed = true
+		}
+	}
+
+	// Pipeline commands with unique sequence IDs (matching rcon.js)
+	idToKey := make(map[int32]string, len(cmds))
+	var seq int32 = 10
+	for k, cmd := range cmds {
+		idToKey[seq] = k
+		if _, err := conn.Write(encodePacket(seq, 2, cmd)); err != nil {
+			return out
+		}
+		seq++
+	}
+
+	pending := len(idToKey)
+	for pending > 0 {
+		id, _, body, err := readPacket(conn)
+		if err != nil {
+			return out
+		}
+		if key, ok := idToKey[id]; ok {
+			out[key] = body
+			delete(idToKey, id)
+			pending--
 		}
 	}
 	return out
@@ -117,6 +192,18 @@ var (
 	reCount = regexp.MustCompile(`Count:\s*(\d+)`)
 	reItem  = regexp.MustCompile(`count:\s*(\d+)[^}]*id:\s*"minecraft:([^"]+)"`)
 )
+
+// ParseChestItems parses SNBT `data get block ... Items` output into total count and item map.
+func ParseChestItems(raw string) (int, map[string]int) {
+	items := make(map[string]int)
+	total := 0
+	for _, m := range reItem.FindAllStringSubmatch(raw, -1) {
+		cnt, _ := strconv.Atoi(m[1])
+		items[m[2]] += cnt
+		total += cnt
+	}
+	return total, items
+}
 
 func (c *Client) PollTelemetry() Telemetry {
 	cmds := map[string]string{
@@ -161,13 +248,7 @@ func (c *Client) PollTelemetry() Telemetry {
 	}
 
 	for _, fc := range FarmChests {
-		items := make(map[string]int)
-		total := 0
-		for _, m := range reItem.FindAllStringSubmatch(res["chest_"+fc.ID], -1) {
-			cnt, _ := strconv.Atoi(m[1])
-			items[m[2]] += cnt
-			total += cnt
-		}
+		total, items := ParseChestItems(res["chest_"+fc.ID])
 		t.Production = append(t.Production, ProductionItem{
 			ID:    fc.ID,
 			Name:  fc.Name,

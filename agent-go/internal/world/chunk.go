@@ -11,12 +11,12 @@ import (
 )
 
 const (
-	OverworldMinY       = -64
-	OverworldHeight     = 384
-	OverworldSections   = OverworldHeight / 16 // 24
-	BlocksPerSection    = 4096
-	BiomesPerSection    = 64
-	DirectBlockBits     = 15 // ceil(log2(37840)) = 16 -> actually 16 bits for 37840 states!
+	OverworldMinY     = -64
+	OverworldHeight   = 384
+	OverworldSections = OverworldHeight / 16 // 24
+	BlocksPerSection  = 4096
+	// MC 26.4.1 LevelChunkSection uses PalettedContainerFactory.createForBiomes() -> Strategy$3 (bitsPerAxis=4 -> 4096 entries).
+	BiomesPerSection = 4096
 )
 
 type ChunkKey struct {
@@ -168,13 +168,22 @@ func readBlockPalettedContainer(r *bytes.Reader) (*Section, error) {
 		return &Section{SingleState: int32(single)}, nil
 	}
 
+	// Strategy$1 (BlockStates):
+	//   0     -> ZERO_BITS (SingleValuePalette)
+	//   1..4  -> FOUR_BITS_LINEAR (indirect, bitsInMemory = 4)
+	//   5..8  -> FIVE..EIGHT_BITS_HASHMAP (indirect, bitsInMemory = bpe)
+	//   > 8   -> Configuration$Global (direct, no palette list, bitsInMemory = bpe as written by storage.getBits())
 	var palette []int32
+	bits := int(bpe)
 	if bpe <= 8 {
+		if bits < 4 {
+			bits = 4
+		}
 		var pLen pk.VarInt
 		if _, err := pLen.ReadFrom(r); err != nil {
 			return nil, err
 		}
-		if pLen < 0 || pLen > 4096 {
+		if pLen < 0 || pLen > BlocksPerSection {
 			return nil, fmt.Errorf("invalid block palette len %d", pLen)
 		}
 		palette = make([]int32, pLen)
@@ -185,14 +194,15 @@ func readBlockPalettedContainer(r *bytes.Reader) (*Section, error) {
 			}
 			palette[i] = int32(v)
 		}
+	} else {
+		// Global/direct palette: server writes storage.getBits() (= globalPaletteBitsInMemory, 16 for 26.4.1 vanilla).
+		// Guard against invalid/zero values by falling back to vanilla global bit width.
+		if bits > 32 {
+			bits = bitWidth(proto.MaxBlockStateID + 1)
+		}
 	}
 
-	// MC 1.21.5+: No VarInt data array length prefix; number of uint64 longs is deterministic.
-	// If direct (bpe > 8), bits per entry is ceil(log2(stateCount)) = 16 for 37840 states.
-	bits := int(bpe)
-	if bits > 8 {
-		bits = bitWidth(proto.MaxBlockStateID + 1)
-	}
+	// MC 1.21.5+ / 26.4.1: writeFixedSizeLongArray writes raw uint64 longs with NO VarInt length prefix.
 	entriesPerLong := 64 / bits
 	numLongs := (BlocksPerSection + entriesPerLong - 1) / entriesPerLong
 	mask := uint64((1 << bits) - 1)
@@ -229,10 +239,17 @@ func skipBiomePalettedContainer(r *bytes.Reader) error {
 		_, err := single.ReadFrom(r)
 		return err
 	}
-	if bpe <= 3 {
+	// Strategy$3 (Biomes in LevelChunkSection, bitsPerAxis=4 -> 4096 entries):
+	//   0     -> ZERO_BITS (SingleValuePalette)
+	//   1..8  -> 1..4 Linear, 5..8 HashMap (indirect palette, bits = bpe)
+	//   > 8   -> Configuration$Global (direct, no palette list, bits = bpe as written by storage.getBits())
+	if bpe <= 8 {
 		var pLen pk.VarInt
 		if _, err := pLen.ReadFrom(r); err != nil {
 			return err
+		}
+		if pLen < 0 || pLen > BiomesPerSection {
+			return fmt.Errorf("invalid biome palette len %d", pLen)
 		}
 		for i := 0; i < int(pLen); i++ {
 			var v pk.VarInt
@@ -242,12 +259,16 @@ func skipBiomePalettedContainer(r *bytes.Reader) error {
 		}
 	}
 	bits := int(bpe)
-	if bits > 3 {
-		bits = 6 // ~64 vanilla biomes
+	if bits < 1 || bits > 32 {
+		return fmt.Errorf("invalid biome bits per entry %d", bpe)
 	}
 	entriesPerLong := 64 / bits
 	numLongs := (BiomesPerSection + entriesPerLong - 1) / entriesPerLong
-	_, err = r.Seek(int64(numLongs)*8, io.SeekCurrent)
+	skipBytes := int64(numLongs) * 8
+	if skipBytes > int64(r.Len()) {
+		return fmt.Errorf("biome data truncated: need %d bytes, have %d (bpe=%d)", skipBytes, r.Len(), bpe)
+	}
+	_, err = r.Seek(skipBytes, io.SeekCurrent)
 	return err
 }
 

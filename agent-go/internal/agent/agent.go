@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -97,7 +98,7 @@ func (a *MooAgent) Log(level, msg string) {
 }
 
 func (a *MooAgent) Run(ctx context.Context) {
-	go a.startAPIServer()
+	go a.startAPIServer(ctx)
 	go a.pollTelemetryLoop(ctx)
 
 	for {
@@ -112,11 +113,11 @@ func (a *MooAgent) Run(ctx context.Context) {
 		a.online = false
 		a.currentAction = "断线重连中..."
 		a.mu.Unlock()
-		a.Log("SYS", "连接断开，10秒后重连...")
+		a.Log("SYS", "连接断开，12秒后重连...")
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(10 * time.Second):
+		case <-time.After(12 * time.Second):
 		}
 	}
 }
@@ -160,35 +161,60 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			}
 			lower := strings.ToLower(msg)
 			if a.cfg.AuthPass != "" && client != nil {
+				var authCmd string
+				var authLog string
 				authMu.Lock()
 				if time.Since(lastAuthAt) >= 4*time.Second {
 					if strings.Contains(lower, "/register") || strings.Contains(lower, "registerrequired") {
 						lastAuthAt = time.Now()
-						a.Log("AUTH", "EasyAuth 请求注册 -> /register")
-						_ = client.SendCommand("register " + a.cfg.AuthPass + " " + a.cfg.AuthPass)
+						authLog = "EasyAuth 请求注册 -> /register"
+						authCmd = "register " + a.cfg.AuthPass + " " + a.cfg.AuthPass
 					} else if strings.Contains(lower, "/login") || strings.Contains(lower, "enterpassword") || strings.Contains(lower, "loginrequired") {
 						lastAuthAt = time.Now()
-						a.Log("AUTH", "EasyAuth 请求登录 -> /login")
-						_ = client.SendCommand("login " + a.cfg.AuthPass)
+						authLog = "EasyAuth 请求登录 -> /login"
+						authCmd = "login " + a.cfg.AuthPass
 					}
 				}
 				authMu.Unlock()
+				if authCmd != "" {
+					a.Log("AUTH", authLog)
+					_ = client.SendCommand(authCmd)
+				}
 			}
 			// Forward player chat "<Player> message" to pendingInputs
 			if strings.HasPrefix(msg, "<") {
 				if idx := strings.Index(msg, "> "); idx > 1 {
-					sender := msg[1:idx]
-					body := msg[idx+2:]
-					if sender != a.cfg.Username {
+					sender := strings.TrimSpace(msg[1:idx])
+					body := strings.TrimSpace(msg[idx+2:])
+					if sender != "" && sender != a.cfg.Username && body != "" {
 						a.Log("CHAT", msg)
 						a.mu.Lock()
 						a.pendingInputs = append(a.pendingInputs, fmt.Sprintf("%s 说：%s", sender, body))
+						paused := a.paused
 						a.mu.Unlock()
-						select {
-						case a.triggerCh <- struct{}{}:
-						default:
+						if !paused {
+							select {
+							case a.triggerCh <- struct{}{}:
+							default:
+							}
 						}
 					}
+				}
+			}
+		},
+		OnPlayerChat: func(sender, msg string) {
+			if sender == "" || sender == a.cfg.Username || msg == "" {
+				return
+			}
+			a.Log("CHAT", fmt.Sprintf("<%s> %s", sender, msg))
+			a.mu.Lock()
+			a.pendingInputs = append(a.pendingInputs, fmt.Sprintf("%s 说：%s", sender, msg))
+			paused := a.paused
+			a.mu.Unlock()
+			if !paused {
+				select {
+				case a.triggerCh <- struct{}{}:
+				default:
 				}
 			}
 		},
@@ -230,9 +256,14 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 	a.mu.Unlock()
 
 	sessionCtx, cancel := context.WithCancel(parentCtx)
-	defer cancel()
+	var wg sync.WaitGroup
 
-	go ctrl.Run(sessionCtx)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ctrl.Run(sessionCtx)
+	}()
+
 	go func() {
 		for {
 			if raw := a.rcon.ExecOne("data get entity " + a.cfg.Username + " Inventory"); raw != "" {
@@ -245,11 +276,26 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			}
 		}
 	}()
-	go a.thinkLoop(sessionCtx, tb)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		a.thinkLoop(sessionCtx, tb)
+	}()
 
 	if err := client.RunPlay(sessionCtx); err != nil && parentCtx.Err() == nil {
 		a.Log("WARN", "Play 会话结束: "+err.Error())
 	}
+
+	cancel()
+	_ = client.Close()
+	a.mu.Lock()
+	a.online = false
+	a.client = nil
+	a.ctrl = nil
+	a.toolbox = nil
+	a.mu.Unlock()
+	wg.Wait()
 }
 
 func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
@@ -329,10 +375,17 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 
 		reply, err := a.brain.RunTurn(ctx, userInput, tb, 5)
 		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+				return
+			}
 			a.Log("ERR", "Loop 执行异常: "+err.Error())
 			low := strings.ToLower(err.Error())
-			if !strings.Contains(low, "context canceled") &&
-				(strings.Contains(low, "http 400") || strings.Contains(low, "context_length") || strings.Contains(low, "maximum context") || strings.Contains(low, "too many tokens")) {
+			if !errors.Is(err, context.DeadlineExceeded) &&
+				(strings.Contains(low, "http 400") ||
+					strings.Contains(low, "context_length") ||
+					strings.Contains(low, "maximum context") ||
+					strings.Contains(low, "too many tokens") ||
+					(strings.Contains(low, "llm http") && (strings.Contains(low, "context") || strings.Contains(low, "length") || strings.Contains(low, "token")))) {
 				a.brain.ClearHistory()
 				a.Log("WARN", "检测到上下文格式或长度错误，已清空历史重试")
 			}
@@ -392,14 +445,19 @@ func (a *MooAgent) snapshot() map[string]any {
 	paused := a.paused
 	action := a.currentAction
 	interval := a.cfg.ThinkIntervalSec
-	recent := append([]string(nil), a.recentSummary...)
+	recent := make([]string, len(a.recentSummary))
+	copy(recent, a.recentSummary)
 	logs := a.logs
 	if len(logs) > 80 {
 		logs = logs[len(logs)-80:]
 	}
-	logsCopy := append([]LogEntry(nil), logs...)
+	logsCopy := make([]LogEntry, len(logs))
+	copy(logsCopy, logs)
 	telem := a.telemetry
 	a.mu.RUnlock()
+	if telem.Production == nil {
+		telem.Production = []rcon.ProductionItem{}
+	}
 
 	var pos any
 	var gameMode any
@@ -414,41 +472,52 @@ func (a *MooAgent) snapshot() map[string]any {
 	if w != nil {
 		w.Mu.RLock()
 		px, py, pz := w.X, w.Y, w.Z
-		pos = [3]int{int(math.Round(px)), int(math.Round(py)), int(math.Round(pz))}
-		gameMode = w.GameMode
-		yaw = int(math.Round(float64(w.Yaw)))
-		pitch = int(math.Round(float64(w.Pitch)))
-		dim = w.Dimension
+		posReady := w.PositionReady
+		if posReady {
+			pos = [3]int{int(math.Round(px)), int(math.Round(py)), int(math.Round(pz))}
+			yaw = int(math.Round(float64(w.Yaw)))
+			pitch = int(math.Round(float64(w.Pitch)))
+		}
+		if w.GameMode != "" {
+			gameMode = w.GameMode
+		}
+		if w.Dimension != "" {
+			dim = w.Dimension
+		}
 		hp = int(math.Round(float64(w.Health)))
 		food = int(w.Food)
 		if w.DayTime >= 12500 && w.DayTime <= 23500 {
 			timeStr = "night"
 		}
-		for _, e := range w.Entities {
-			if e.ID == w.EntityID {
-				continue
-			}
-			d := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
-			if e.TypeName == "player" {
-				name := e.PlayerName
-				if name == "" {
-					name = "player"
+		if posReady {
+			for _, e := range w.Entities {
+				if e.ID == w.EntityID {
+					continue
 				}
-				players = append(players, map[string]any{
-					"name": name, "type": "player",
-					"pos": [3]int{int(math.Round(e.X)), int(math.Round(e.Y)), int(math.Round(e.Z))},
-					"dist": int(math.Round(d)),
-				})
-			} else if world.HostileNames[e.TypeName] && d <= 24 && len(hostiles) < 12 {
-				hostiles = append(hostiles, map[string]any{
-					"name": e.TypeName, "type": "hostile",
-					"pos": [3]int{int(math.Round(e.X)), int(math.Round(e.Y)), int(math.Round(e.Z))},
-					"dist": int(math.Round(d)),
-				})
+				d := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
+				if e.TypeName == "player" {
+					name := e.PlayerName
+					if name == "" {
+						name = "player"
+					}
+					players = append(players, map[string]any{
+						"name": name, "type": "player",
+						"pos":  [3]int{int(math.Round(e.X)), int(math.Round(e.Y)), int(math.Round(e.Z))},
+						"dist": int(math.Round(d)),
+					})
+				} else if world.HostileNames[e.TypeName] && d <= 24 && len(hostiles) < 12 {
+					hostiles = append(hostiles, map[string]any{
+						"name": e.TypeName, "type": "hostile",
+						"pos":  [3]int{int(math.Round(e.X)), int(math.Round(e.Y)), int(math.Round(e.Z))},
+						"dist": int(math.Round(d)),
+					})
+				}
 			}
 		}
 		w.Mu.RUnlock()
-		inv = w.InvSummary()
+		if summary := w.InvSummary(); summary != nil {
+			inv = summary
+		}
 	}
 
 	return map[string]any{
@@ -478,7 +547,7 @@ func (a *MooAgent) snapshot() map[string]any {
 	}
 }
 
-func (a *MooAgent) startAPIServer() {
+func (a *MooAgent) startAPIServer(ctx context.Context) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/overview", func(w http.ResponseWriter, r *http.Request) {
 		setCORS(w)
@@ -536,10 +605,26 @@ func (a *MooAgent) startAPIServer() {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		setCORS(w)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": "not_found"})
+	})
 
 	addr := fmt.Sprintf("0.0.0.0:%d", a.cfg.APIPort)
+	srv := &http.Server{Addr: addr, Handler: mux}
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
 	a.Log("SYS", fmt.Sprintf("Moo_Agent (Go) 遥测与控制 API 已监听 %s", addr))
-	if err := http.ListenAndServe(addr, mux); err != nil {
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		a.Log("ERR", "API 服务异常: "+err.Error())
 	}
 }

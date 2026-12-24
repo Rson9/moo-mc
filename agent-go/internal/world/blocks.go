@@ -103,6 +103,48 @@ func IsFenceOrWall(name string) bool {
 	return strings.HasSuffix(name, "_fence") || strings.HasSuffix(name, "_wall")
 }
 
+func IsSlab(name string) bool {
+	return strings.HasSuffix(name, "_slab")
+}
+
+func IsStair(name string) bool {
+	return strings.HasSuffix(name, "_stairs")
+}
+
+// BlockHeight returns the collision height of a block in [0, 1.5] for AABB collision.
+// Passable blocks (air, liquids, flora, torches, carpets, etc.) return 0.
+func BlockHeight(name string) float64 {
+	if IsPassable(name) {
+		return 0
+	}
+	if IsFenceOrWall(name) || IsFenceGate(name) {
+		return 1.5
+	}
+	if IsSlab(name) {
+		return 0.5
+	}
+	if IsBed(name) {
+		return 0.5625
+	}
+	switch name {
+	case "repeater", "comparator", "lily_pad":
+		return 0.125
+	case "flower_pot", "conduit":
+		return 0.375
+	case "daylight_detector", "stonecutter", "cake", "campfire", "soul_campfire":
+		return 0.5
+	case "enchanting_table", "sculk_sensor", "calibrated_sculk_sensor":
+		return 0.75
+	case "end_portal_frame":
+		return 0.8125
+	case "chest", "trapped_chest", "ender_chest", "soul_sand", "mud":
+		return 0.875
+	case "farmland", "dirt_path":
+		return 0.9375
+	}
+	return 1.0
+}
+
 // DigDurationMs returns an approximate survival dig duration in milliseconds.
 func DigDurationMs(blockName, heldItem string) int {
 	if IsAir(blockName) || IsLiquid(blockName) {

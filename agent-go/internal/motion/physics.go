@@ -3,6 +3,7 @@ package motion
 import (
 	"context"
 	"math"
+	"strings"
 	"sync"
 	"time"
 
@@ -11,32 +12,175 @@ import (
 	"github.com/minorcell/moo-mc/agent-go/internal/world"
 )
 
+// Exact vanilla Minecraft / prismarine-physics constants.
 const (
-	PlayerHalfWidth = 0.29
-	PlayerHeight    = 1.80
-	WalkSpeed       = 0.215 // ~4.3 blocks/sec
-	WaterSpeed      = 0.11
-	Gravity         = 0.08
-	JumpVel         = 0.42
+	PlayerHalfWidth     = 0.3  // player width = 0.6
+	PlayerHeight        = 1.8  // player height = 1.8
+	StepHeight          = 0.6  // max auto-step height (half-slabs, beds, etc.)
+	WalkSpeed           = 0.215 // ~4.3 blocks/sec reference speed
+	WaterSpeed          = 0.11
+	Gravity             = 0.08 // blocks/tick^2
+	AirDrag             = 0.98 // 1 - 0.02 vertical air drag
+	JumpVel             = 0.42 // vanilla jump impulse
+	PlayerSpeed         = 0.1  // base ground movement attribute
+	SprintSpeed         = 0.3  // +30% sprint multiplier
+	SneakSpeed          = 0.3
+	NegligibleVelocity  = 0.003
+	DefaultSlipperiness = 0.6
+	AirborneInertia     = 0.91
+	AirborneAccel       = 0.02
+	WaterInertia        = 0.8
+	LavaInertia         = 0.5
+	LiquidAccel         = 0.02
+	WaterGravity        = Gravity / 16.0 // MC 1.13+ proportionalLiquidGravity (0.005)
+	LavaGravity         = Gravity / 4.0  // MC 1.13+ proportionalLiquidGravity (0.02)
+	OutOfLiquidImpulse  = 0.3
+	LadderMaxSpeed      = 0.15
+	LadderClimbSpeed    = 0.2
+	SoulSandSpeed       = 0.4
+	HoneyBlockSpeed     = 0.4
+	HoneyBlockJumpSpeed = 0.4
+	AutoJumpCooldown    = 10
 )
 
 type Vec3 struct {
 	X, Y, Z float64
 }
 
+// AABB is a 1:1 translation of prismarine-physics/lib/aabb.js.
+type AABB struct {
+	MinX, MinY, MinZ float64
+	MaxX, MaxY, MaxZ float64
+}
+
+func (b AABB) Clone() AABB {
+	return b
+}
+
+func (b *AABB) Extend(dx, dy, dz float64) *AABB {
+	if dx < 0 {
+		b.MinX += dx
+	} else {
+		b.MaxX += dx
+	}
+	if dy < 0 {
+		b.MinY += dy
+	} else {
+		b.MaxY += dy
+	}
+	if dz < 0 {
+		b.MinZ += dz
+	} else {
+		b.MaxZ += dz
+	}
+	return b
+}
+
+func (b *AABB) Contract(x, y, z float64) *AABB {
+	b.MinX += x
+	b.MinY += y
+	b.MinZ += z
+	b.MaxX -= x
+	b.MaxY -= y
+	b.MaxZ -= z
+	return b
+}
+
+func (b *AABB) Expand(x, y, z float64) *AABB {
+	b.MinX -= x
+	b.MinY -= y
+	b.MinZ -= z
+	b.MaxX += x
+	b.MaxY += y
+	b.MaxZ += z
+	return b
+}
+
+func (b *AABB) Offset(x, y, z float64) *AABB {
+	b.MinX += x
+	b.MinY += y
+	b.MinZ += z
+	b.MaxX += x
+	b.MaxY += y
+	b.MaxZ += z
+	return b
+}
+
+// ComputeOffsetX computes the maximum X offset `other` can move without intersecting `b`.
+func (b AABB) ComputeOffsetX(other AABB, offsetX float64) float64 {
+	if other.MaxY > b.MinY && other.MinY < b.MaxY && other.MaxZ > b.MinZ && other.MinZ < b.MaxZ {
+		if offsetX > 0.0 && other.MaxX <= b.MinX {
+			offsetX = math.Min(b.MinX-other.MaxX, offsetX)
+		} else if offsetX < 0.0 && other.MinX >= b.MaxX {
+			offsetX = math.Max(b.MaxX-other.MinX, offsetX)
+		}
+	}
+	return offsetX
+}
+
+// ComputeOffsetY computes the maximum Y offset `other` can move without intersecting `b`.
+func (b AABB) ComputeOffsetY(other AABB, offsetY float64) float64 {
+	if other.MaxX > b.MinX && other.MinX < b.MaxX && other.MaxZ > b.MinZ && other.MinZ < b.MaxZ {
+		if offsetY > 0.0 && other.MaxY <= b.MinY {
+			offsetY = math.Min(b.MinY-other.MaxY, offsetY)
+		} else if offsetY < 0.0 && other.MinY >= b.MaxY {
+			offsetY = math.Max(b.MaxY-other.MinY, offsetY)
+		}
+	}
+	return offsetY
+}
+
+// ComputeOffsetZ computes the maximum Z offset `other` can move without intersecting `b`.
+func (b AABB) ComputeOffsetZ(other AABB, offsetZ float64) float64 {
+	if other.MaxX > b.MinX && other.MinX < b.MaxX && other.MaxY > b.MinY && other.MinY < b.MaxY {
+		if offsetZ > 0.0 && other.MaxZ <= b.MinZ {
+			offsetZ = math.Min(b.MinZ-other.MaxZ, offsetZ)
+		} else if offsetZ < 0.0 && other.MinZ >= b.MaxZ {
+			offsetZ = math.Max(b.MaxZ-other.MinZ, offsetZ)
+		}
+	}
+	return offsetZ
+}
+
+func (b AABB) Intersects(other AABB) bool {
+	return b.MinX < other.MaxX && b.MaxX > other.MinX &&
+		b.MinY < other.MaxY && b.MaxY > other.MinY &&
+		b.MinZ < other.MaxZ && b.MaxZ > other.MinZ
+}
+
+type blockCollider struct {
+	bb          AABB
+	bx, by, bz  int
+	fullHeight  bool
+	topOccluded bool
+}
+
+type controlInput struct {
+	forward float64
+	strafe  float64
+	jump    bool
+	sprint  bool
+	sneak   bool
+}
+
 type Controller struct {
 	client *proto.Client
 	world  *world.World
 
-	mu       sync.Mutex
-	target   *Vec3
-	seq      int32
-	tickNum  int64
-	paused   bool
-	frozen   bool
-	lastSent Vec3
-	lastYaw  float32
-	lastPit  float32
+	mu         sync.Mutex
+	target     *Vec3
+	seq        int32
+	tickNum    int64
+	paused     bool
+	frozen     bool
+	lastSent   Vec3
+	lastYaw    float32
+	lastPit    float32
+	lastSeenTP time.Time
+
+	// Internal physics state (1:1 with prismarine-physics entity state)
+	isInWeb   bool
+	jumpTicks int
 }
 
 func NewController(c *proto.Client, w *world.World) *Controller {
@@ -69,6 +213,27 @@ func (ctl *Controller) SetFrozen(f bool) {
 	ctl.mu.Unlock()
 }
 
+// OnServerPosition synchronizes controller physics state after a server teleport/position packet.
+func (ctl *Controller) OnServerPosition(x, y, z float64, yaw, pitch float32) {
+	now := time.Now()
+	ctl.world.Mu.Lock()
+	ctl.world.PositionReady = true
+	ctl.world.LastTeleportAt = now
+	ctl.world.X, ctl.world.Y, ctl.world.Z = x, y, z
+	ctl.world.VX, ctl.world.VY, ctl.world.VZ = 0, 0, 0
+	ctl.world.Yaw, ctl.world.Pitch = yaw, pitch
+	ctl.world.Mu.Unlock()
+
+	ctl.mu.Lock()
+	ctl.lastSeenTP = now
+	ctl.lastSent = Vec3{X: x, Y: y, Z: z}
+	ctl.lastYaw = yaw
+	ctl.lastPit = pitch
+	ctl.isInWeb = false
+	ctl.jumpTicks = 0
+	ctl.mu.Unlock()
+}
+
 func (ctl *Controller) LookAt(tx, ty, tz float64) (float32, float32) {
 	x, y, z := ctl.world.Pos()
 	dx := tx - x
@@ -93,10 +258,12 @@ func (ctl *Controller) LookAt(tx, ty, tz float64) (float32, float32) {
 	if onGround {
 		flags = 1
 	}
-	_ = ctl.client.WritePacket(pk.Marshal(
-		proto.C2SPlayMovePlayerRot,
-		pk.Float(yaw), pk.Float(pitch), pk.Byte(flags),
-	))
+	if ctl.client != nil {
+		_ = ctl.client.WritePacket(pk.Marshal(
+			proto.C2SPlayMovePlayerRot,
+			pk.Float(yaw), pk.Float(pitch), pk.Byte(flags),
+		))
+	}
 	return yaw, pitch
 }
 
@@ -114,12 +281,463 @@ func (ctl *Controller) Run(ctx context.Context) {
 	}
 }
 
+// Step advances the physics simulation by one 50ms Minecraft tick.
+func (ctl *Controller) Step() {
+	ctl.step()
+}
+
+func getPlayerBB(pos Vec3) AABB {
+	return AABB{
+		MinX: pos.X - PlayerHalfWidth,
+		MinY: pos.Y,
+		MinZ: pos.Z - PlayerHalfWidth,
+		MaxX: pos.X + PlayerHalfWidth,
+		MaxY: pos.Y + PlayerHeight,
+		MaxZ: pos.Z + PlayerHalfWidth,
+	}
+}
+
+func setPositionToBB(bb AABB, pos *Vec3) {
+	pos.X = bb.MinX + PlayerHalfWidth
+	pos.Y = bb.MinY
+	pos.Z = bb.MinZ + PlayerHalfWidth
+}
+
+// blockCollisionHeight returns the collision height in (0, 1.5] of a solid block, or 0 if non-solid.
+func blockCollisionHeight(name string) float64 {
+	if !world.IsSolid(name) || world.IsDoor(name) || world.IsFenceGate(name) {
+		return 0
+	}
+	if world.IsFenceOrWall(name) {
+		return 1.5
+	}
+	if strings.HasSuffix(name, "_slab") {
+		return 0.5
+	}
+	if strings.HasSuffix(name, "_bed") {
+		return 0.5625
+	}
+	if strings.HasSuffix(name, "_trapdoor") {
+		return 0.1875
+	}
+	switch name {
+	case "soul_sand":
+		return 0.875
+	case "farmland", "dirt_path":
+		return 0.9375
+	case "campfire", "soul_campfire":
+		return 0.4375
+	case "daylight_detector":
+		return 0.375
+	case "stonecutter":
+		return 0.5625
+	case "enchanting_table":
+		return 0.75
+	case "lily_pad":
+		return 0.09375
+	case "repeater", "comparator":
+		return 0.125
+	}
+	return 1.0
+}
+
+func blockSlipperiness(name string) float64 {
+	switch name {
+	case "slime_block":
+		return 0.8
+	case "ice", "packed_ice", "frosted_ice":
+		return 0.98
+	case "blue_ice":
+		return 0.989
+	default:
+		return DefaultSlipperiness
+	}
+}
+
+func isWaterLike(name string) bool {
+	return name == "water" || name == "bubble_column" ||
+		name == "seagrass" || name == "tall_seagrass" ||
+		name == "kelp" || name == "kelp_plant"
+}
+
+func (ctl *Controller) getSurroundingColliders(queryBB AABB) []blockCollider {
+	minX := int(math.Floor(queryBB.MinX))
+	maxX := int(math.Floor(queryBB.MaxX))
+	minY := int(math.Floor(queryBB.MinY)) - 1
+	maxY := int(math.Floor(queryBB.MaxY))
+	minZ := int(math.Floor(queryBB.MinZ))
+	maxZ := int(math.Floor(queryBB.MaxZ))
+
+	out := make([]blockCollider, 0, 16)
+	for by := minY; by <= maxY; by++ {
+		for bz := minZ; bz <= maxZ; bz++ {
+			for bx := minX; bx <= maxX; bx++ {
+				name := ctl.world.GetBlockName(bx, by, bz)
+				h := blockCollisionHeight(name)
+				if h <= 0 {
+					continue
+				}
+				full := h >= 1.0
+				occluded := false
+				if full {
+					aboveName := ctl.world.GetBlockName(bx, by+1, bz)
+					if blockCollisionHeight(aboveName) >= 1.0 {
+						occluded = true
+					}
+				}
+				out = append(out, blockCollider{
+					bb: AABB{
+						MinX: float64(bx),
+						MinY: float64(by),
+						MinZ: float64(bz),
+						MaxX: float64(bx) + 1.0,
+						MaxY: float64(by) + h,
+						MaxZ: float64(bz) + 1.0,
+					},
+					bx:          bx,
+					by:          by,
+					bz:          bz,
+					fullHeight:  full,
+					topOccluded: occluded,
+				})
+			}
+		}
+	}
+	return out
+}
+
+func computeOffsetYColliders(colliders []blockCollider, other AABB, offsetY float64) float64 {
+	for _, c := range colliders {
+		// Never land on an internal top face completely occluded by a solid full block directly above it
+		// (prevents mid-air floating when spawned slightly embedded in a vertical wall seam).
+		if offsetY < 0 && c.topOccluded && other.MinY >= c.bb.MaxY {
+			continue
+		}
+		offsetY = c.bb.ComputeOffsetY(other, offsetY)
+	}
+	return offsetY
+}
+
+// pushOutOfBlocks mimics vanilla Entity.moveTowardsClosestSpace when spawned inside a block seam
+// (e.g. /tp to integer boundary x=260.0 adjacent to a solid wall at x=259).
+func (ctl *Controller) pushOutOfBlocks(pos *Vec3) {
+	pBB := getPlayerBB(*pos)
+	// Shrink slightly in Y so standing on a floor never triggers horizontal push.
+	checkBB := pBB.Clone()
+	checkBB.Contract(0, 0.01, 0)
+	colliders := ctl.getSurroundingColliders(checkBB)
+
+	bestAxis := -1 // 0:-X, 1:+X, 2:-Z, 3:+Z
+	bestPush := 0.36
+
+	for _, c := range colliders {
+		if !checkBB.Intersects(c.bb) {
+			continue
+		}
+		// Compute minimal horizontal push to exit this block into an open neighbor.
+		candidates := [4]struct {
+			axis int
+			dist float64
+			nx   int
+			nz   int
+		}{
+			{0, pBB.MaxX - c.bb.MinX, c.bx - 1, c.bz},
+			{1, c.bb.MaxX - pBB.MinX, c.bx + 1, c.bz},
+			{2, pBB.MaxZ - c.bb.MinZ, c.bx, c.bz - 1},
+			{3, c.bb.MaxZ - pBB.MinZ, c.bx, c.bz + 1},
+		}
+		for _, cand := range candidates {
+			if cand.dist <= 0 || cand.dist >= bestPush {
+				continue
+			}
+			// Check that the target neighbor column is clear at block's Y.
+			if blockCollisionHeight(ctl.world.GetBlockName(cand.nx, c.by, cand.nz)) == 0 {
+				bestPush = cand.dist
+				bestAxis = cand.axis
+			}
+		}
+	}
+
+	if bestAxis >= 0 {
+		const eps = 0.001
+		switch bestAxis {
+		case 0:
+			pos.X -= bestPush + eps
+		case 1:
+			pos.X += bestPush + eps
+		case 2:
+			pos.Z -= bestPush + eps
+		case 3:
+			pos.Z += bestPush + eps
+		}
+	}
+}
+
+func (ctl *Controller) isInWaterBB(bb AABB) bool {
+	minX := int(math.Floor(bb.MinX))
+	maxX := int(math.Floor(bb.MaxX))
+	minY := int(math.Floor(bb.MinY))
+	maxY := int(math.Floor(bb.MaxY))
+	minZ := int(math.Floor(bb.MinZ))
+	maxZ := int(math.Floor(bb.MaxZ))
+	for by := minY; by <= maxY; by++ {
+		for bz := minZ; bz <= maxZ; bz++ {
+			for bx := minX; bx <= maxX; bx++ {
+				if isWaterLike(ctl.world.GetBlockName(bx, by, bz)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (ctl *Controller) isInLavaBB(bb AABB) bool {
+	minX := int(math.Floor(bb.MinX))
+	maxX := int(math.Floor(bb.MaxX))
+	minY := int(math.Floor(bb.MinY))
+	maxY := int(math.Floor(bb.MaxY))
+	minZ := int(math.Floor(bb.MinZ))
+	maxZ := int(math.Floor(bb.MaxZ))
+	for by := minY; by <= maxY; by++ {
+		for bz := minZ; bz <= maxZ; bz++ {
+			for bx := minX; bx <= maxX; bx++ {
+				if ctl.world.GetBlockName(bx, by, bz) == "lava" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (ctl *Controller) doesNotCollide(pos Vec3) bool {
+	pBB := getPlayerBB(pos)
+	for _, c := range ctl.getSurroundingColliders(pBB) {
+		if pBB.Intersects(c.bb) {
+			return false
+		}
+	}
+	return !ctl.isInWaterBB(pBB)
+}
+
+func (ctl *Controller) isOnLadder(pos Vec3) bool {
+	return world.IsClimbable(ctl.world.GetBlockName(
+		int(math.Floor(pos.X)),
+		int(math.Floor(pos.Y)),
+		int(math.Floor(pos.Z)),
+	))
+}
+
+func applyHeading(vel *Vec3, yawDeg float32, strafe, forward, multiplier float64) {
+	speed := math.Hypot(strafe, forward)
+	if speed < 0.01 {
+		return
+	}
+	if speed < 1.0 {
+		speed = 1.0
+	}
+	scale := multiplier / speed
+	strafe *= scale
+	forward *= scale
+
+	// MC protocol yawDeg: 0=+Z (South), -90=+X (East), 90=-X (West), 180=-Z (North).
+	yawRad := float64(yawDeg) * math.Pi / 180.0
+	sinYaw := math.Sin(yawRad)
+	cosYaw := math.Cos(yawRad)
+
+	vel.X += strafe*cosYaw - forward*sinYaw
+	vel.Z += forward*cosYaw + strafe*sinYaw
+}
+
+func clamp(lo, v, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+// moveEntity is a 1:1 translation of prismarine-physics moveEntity with Y -> X -> Z swept AABB
+// collision resolution and stepHeight = 0.6 auto-stepping.
+func (ctl *Controller) moveEntity(pos, vel *Vec3, dx, dy, dz float64, onGround *bool, sneak bool) (horizColl, vertColl bool) {
+	if ctl.isInWeb {
+		dx *= 0.25
+		dy *= 0.05
+		dz *= 0.25
+		vel.X, vel.Y, vel.Z = 0, 0, 0
+		ctl.isInWeb = false
+	}
+
+	oldVelX := dx
+	oldVelY := dy
+	oldVelZ := dz
+
+	playerBB := getPlayerBB(*pos)
+	queryBB := playerBB.Clone()
+	queryBB.Extend(dx, dy, dz)
+	colliders := ctl.getSurroundingColliders(queryBB)
+	oldBB := playerBB.Clone()
+
+	// 1. Resolve Y first (exact vanilla Entity.collide order)
+	dy = computeOffsetYColliders(colliders, playerBB, dy)
+	playerBB.Offset(0, dy, 0)
+
+	// 2. Resolve X second
+	for _, c := range colliders {
+		dx = c.bb.ComputeOffsetX(playerBB, dx)
+	}
+	playerBB.Offset(dx, 0, 0)
+
+	// 3. Resolve Z third
+	for _, c := range colliders {
+		dz = c.bb.ComputeOffsetZ(playerBB, dz)
+	}
+	playerBB.Offset(0, 0, dz)
+
+	// 4. Step on block if height <= StepHeight (0.6)
+	if StepHeight > 0 &&
+		(*onGround || (dy != oldVelY && oldVelY < 0)) &&
+		(dx != oldVelX || dz != oldVelZ) {
+		oldVelXCol := dx
+		oldVelYCol := dy
+		oldVelZCol := dz
+		oldBBCol := playerBB.Clone()
+
+		stepDY := StepHeight
+		stepQuery := oldBB.Clone()
+		stepQuery.Extend(oldVelX, stepDY, oldVelZ)
+		stepColliders := ctl.getSurroundingColliders(stepQuery)
+
+		bb1 := oldBB.Clone()
+		bb2 := oldBB.Clone()
+		bbXZ := bb1.Clone()
+		bbXZ.Extend(dx, 0, dz)
+
+		dy1 := stepDY
+		dy2 := stepDY
+		for _, c := range stepColliders {
+			dy1 = c.bb.ComputeOffsetY(bbXZ, dy1)
+			dy2 = c.bb.ComputeOffsetY(bb2, dy2)
+		}
+		bb1.Offset(0, dy1, 0)
+		bb2.Offset(0, dy2, 0)
+
+		dx1 := oldVelX
+		dx2 := oldVelX
+		for _, c := range stepColliders {
+			dx1 = c.bb.ComputeOffsetX(bb1, dx1)
+			dx2 = c.bb.ComputeOffsetX(bb2, dx2)
+		}
+		bb1.Offset(dx1, 0, 0)
+		bb2.Offset(dx2, 0, 0)
+
+		dz1 := oldVelZ
+		dz2 := oldVelZ
+		for _, c := range stepColliders {
+			dz1 = c.bb.ComputeOffsetZ(bb1, dz1)
+			dz2 = c.bb.ComputeOffsetZ(bb2, dz2)
+		}
+		bb1.Offset(0, 0, dz1)
+		bb2.Offset(0, 0, dz2)
+
+		norm1 := dx1*dx1 + dz1*dz1
+		norm2 := dx2*dx2 + dz2*dz2
+
+		if norm1 > norm2 {
+			dx = dx1
+			dy = -dy1
+			dz = dz1
+			playerBB = bb1
+		} else {
+			dx = dx2
+			dy = -dy2
+			dz = dz2
+			playerBB = bb2
+		}
+
+		dy = computeOffsetYColliders(stepColliders, playerBB, dy)
+		playerBB.Offset(0, dy, 0)
+
+		if oldVelXCol*oldVelXCol+oldVelZCol*oldVelZCol >= dx*dx+dz*dz {
+			dx = oldVelXCol
+			dy = oldVelYCol
+			dz = oldVelZCol
+			playerBB = oldBBCol
+		}
+	}
+
+	// Update position and collision flags
+	setPositionToBB(playerBB, pos)
+	horizColl = dx != oldVelX || dz != oldVelZ
+	vertColl = dy != oldVelY
+	*onGround = vertColl && oldVelY < 0
+
+	blockAtFeet := ctl.world.GetBlockName(
+		int(math.Floor(pos.X)),
+		int(math.Floor(pos.Y-0.2)),
+		int(math.Floor(pos.Z)),
+	)
+
+	if dx != oldVelX {
+		vel.X = 0
+	}
+	if dz != oldVelZ {
+		vel.Z = 0
+	}
+	if dy != oldVelY {
+		if blockAtFeet == "slime_block" && !sneak {
+			vel.Y = -vel.Y
+		} else {
+			vel.Y = 0
+		}
+	}
+
+	// Apply block collisions (cobweb, soul_sand, honey_block)
+	innerBB := playerBB.Clone()
+	innerBB.Contract(0.001, 0.001, 0.001)
+	minX := int(math.Floor(innerBB.MinX))
+	maxX := int(math.Floor(innerBB.MaxX))
+	minY := int(math.Floor(innerBB.MinY))
+	maxY := int(math.Floor(innerBB.MaxY))
+	minZ := int(math.Floor(innerBB.MinZ))
+	maxZ := int(math.Floor(innerBB.MaxZ))
+	for by := minY; by <= maxY; by++ {
+		for bz := minZ; bz <= maxZ; bz++ {
+			for bx := minX; bx <= maxX; bx++ {
+				if ctl.world.GetBlockName(bx, by, bz) == "cobweb" {
+					ctl.isInWeb = true
+				}
+			}
+		}
+	}
+
+	// MC 1.15+ velocityBlocksOnTop
+	blockBelow := ctl.world.GetBlockName(
+		int(math.Floor(pos.X)),
+		int(math.Floor(math.Floor(pos.Y)-0.5)),
+		int(math.Floor(pos.Z)),
+	)
+	if blockBelow == "soul_sand" {
+		vel.X *= SoulSandSpeed
+		vel.Z *= SoulSandSpeed
+	} else if blockBelow == "honey_block" {
+		vel.X *= HoneyBlockSpeed
+		vel.Z *= HoneyBlockSpeed
+	}
+
+	return horizColl, vertColl
+}
+
 func (ctl *Controller) step() {
 	ctl.mu.Lock()
 	tgt := ctl.target
 	frozen := ctl.frozen
 	ctl.tickNum++
 	tick := ctl.tickNum
+	lastSeenTP := ctl.lastSeenTP
 	ctl.mu.Unlock()
 
 	if frozen {
@@ -129,125 +747,231 @@ func (ctl *Controller) step() {
 	ctl.world.Mu.Lock()
 	ready := ctl.world.PositionReady
 	lastTP := ctl.world.LastTeleportAt
-	x, y, z := ctl.world.X, ctl.world.Y, ctl.world.Z
-	vy := ctl.world.VY
+	pos := Vec3{X: ctl.world.X, Y: ctl.world.Y, Z: ctl.world.Z}
+	vel := Vec3{X: ctl.world.VX, Y: ctl.world.VY, Z: ctl.world.VZ}
 	yaw, pitch := ctl.world.Yaw, ctl.world.Pitch
 	onGround := ctl.world.OnGround
 	ctl.world.Mu.Unlock()
 
-	if !ready || time.Since(lastTP) < 120*time.Millisecond || !ctl.world.HasChunkAt(int(math.Floor(x)), int(math.Floor(z))) {
+	// Respect PositionReady, 120ms teleport cooldown, and loaded chunk check.
+	if !ready || (!lastTP.IsZero() && time.Since(lastTP) < 120*time.Millisecond) ||
+		!ctl.world.HasChunkAt(int(math.Floor(pos.X)), int(math.Floor(pos.Z))) {
 		return
 	}
 
-	feetBlock := ctl.world.GetBlockName(int(math.Floor(x)), int(math.Floor(y)), int(math.Floor(z)))
-	inWater := world.IsLiquid(feetBlock)
-	onClimb := world.IsClimbable(feetBlock)
+	// Detect server teleport updates written directly to World.
+	if !lastTP.Equal(lastSeenTP) {
+		vel.X, vel.Z = 0, 0
+		ctl.isInWeb = false
+		ctl.jumpTicks = 0
+		ctl.mu.Lock()
+		ctl.lastSeenTP = lastTP
+		ctl.lastSent = pos
+		ctl.lastYaw = yaw
+		ctl.lastPit = pitch
+		ctl.mu.Unlock()
+	}
 
-	var vx, vz float64
+	// Anti-stuck: if spawned inside a block seam (e.g. x=260.0 next to wall at x=259), push out cleanly.
+	ctl.pushOutOfBlocks(&pos)
+
+	// Liquid detection (exact prismarine-physics AABB contractions)
+	waterBB := getPlayerBB(pos)
+	waterBB.Contract(0.001, 0.401, 0.001)
+	lavaBB := getPlayerBB(pos)
+	lavaBB.Contract(0.1, 0.4, 0.1)
+	inWater := ctl.isInWaterBB(waterBB)
+	inLava := ctl.isInLavaBB(lavaBB)
+	onClimb := ctl.isOnLadder(pos)
+
+	// Negligible velocity cutoff
+	if math.Abs(vel.X) < NegligibleVelocity {
+		vel.X = 0
+	}
+	if math.Abs(vel.Y) < NegligibleVelocity {
+		vel.Y = 0
+	}
+	if math.Abs(vel.Z) < NegligibleVelocity {
+		vel.Z = 0
+	}
+
+	// Derive control inputs from target waypoint
+	var ctrl controlInput
 	if tgt != nil {
-		dx := tgt.X - x
-		dz := tgt.Z - z
+		dx := tgt.X - pos.X
+		dz := tgt.Z - pos.Z
 		dist := math.Hypot(dx, dz)
 		if dist > 0.05 {
-			spd := WalkSpeed
-			if inWater {
-				spd = WaterSpeed
-			}
-			if dist < spd {
-				spd = dist
-			}
-			vx = (dx / dist) * spd
-			vz = (dz / dist) * spd
 			yaw = float32(-math.Atan2(dx, dz) * 180.0 / math.Pi)
 			pitch = 0
+			fwd := 0.98
+			if dist < 0.2 {
+				fwd *= dist / 0.2
+			}
+			ctrl.forward = fwd
 		}
 
-		// Jump or swim up if target is higher or blocked horizontally at feet
-		if inWater {
-			if tgt.Y > y+0.1 || world.IsLiquid(ctl.world.GetBlockName(int(math.Floor(x)), int(math.Floor(y+0.8)), int(math.Floor(z)))) {
-				vy = 0.14
+		if inWater || inLava {
+			if tgt.Y > pos.Y+0.1 || isWaterLike(ctl.world.GetBlockName(int(math.Floor(pos.X)), int(math.Floor(pos.Y+0.8)), int(math.Floor(pos.Z)))) {
+				ctrl.jump = true
 			}
 		} else if onClimb {
-			if tgt.Y > y+0.1 {
-				vy = 0.2
-			} else if tgt.Y < y-0.1 {
-				vy = -0.15
-			} else {
-				vy = 0
+			if tgt.Y > pos.Y+0.1 {
+				ctrl.jump = true
+			} else if tgt.Y >= pos.Y-0.1 {
+				ctrl.sneak = true
 			}
 		} else if onGround {
-			needJump := tgt.Y > y+0.4
-			if !needJump && (vx != 0 || vz != 0) {
-				if ctl.collides(x+vx*1.6, y, z+vz*1.6) && !ctl.collides(x+vx*1.6, y+1.05, z+vz*1.6) {
+			needJump := tgt.Y > pos.Y+0.4
+			if !needJump && dist > 0.05 {
+				// Probe slightly ahead to see if a full-height (> StepHeight) obstacle blocks feet while head+1 is clear
+				ux, uz := dx/dist, dz/dist
+				probeX := pos.X + ux*0.45
+				probeZ := pos.Z + uz*0.45
+				bx := int(math.Floor(probeX))
+				bz := int(math.Floor(probeZ))
+				by := int(math.Floor(pos.Y + 0.05))
+				h := blockCollisionHeight(ctl.world.GetBlockName(bx, by, bz))
+				if h > StepHeight && h <= 1.0 &&
+					blockCollisionHeight(ctl.world.GetBlockName(bx, by+1, bz)) == 0 &&
+					blockCollisionHeight(ctl.world.GetBlockName(bx, by+2, bz)) == 0 {
 					needJump = true
 				}
 			}
 			if needJump {
-				vy = JumpVel
-				onGround = false
+				ctrl.jump = true
 			}
 		}
 	}
 
-	// Move X with AABB collision
-	horizColl := false
-	nx := x + vx
-	if ctl.collides(nx, y, z) {
-		nx = x
-		horizColl = true
-	}
-	// Move Z with AABB collision
-	nz := z + vz
-	if ctl.collides(nx, y, nz) {
-		nz = z
-		horizColl = true
-	}
-	// Move Y with AABB collision (only test the vertical leading slice so side-wall overlap never causes mid-air "landing")
-	ny := y + vy
-	newOnGround := false
-	if vy < 0 {
-		footY := int(math.Floor(ny + 0.001))
-		if ctl.collidesSliceY(nx, footY, nz) {
-			ny = float64(footY) + 1.0
-			newOnGround = true
-			vy = 0
+	// Handle jump / swim-up input (1:1 prismarine-physics simulatePlayer)
+	if ctrl.jump {
+		if ctl.jumpTicks > 0 {
+			ctl.jumpTicks--
 		}
-	} else if vy > 0 {
-		headY := int(math.Floor(ny + PlayerHeight - 0.001))
-		if ctl.collidesSliceY(nx, headY, nz) {
-			ny = float64(headY) - PlayerHeight
-			vy = 0
+		if inWater || inLava {
+			vel.Y += 0.04
+		} else if onGround && ctl.jumpTicks == 0 {
+			blockBelow := ctl.world.GetBlockName(
+				int(math.Floor(pos.X)),
+				int(math.Floor(math.Floor(pos.Y)-0.5)),
+				int(math.Floor(pos.Z)),
+			)
+			jumpMul := 1.0
+			if blockBelow == "honey_block" {
+				jumpMul = HoneyBlockJumpSpeed
+			}
+			vel.Y = float64(float32(JumpVel)) * jumpMul
+			if ctrl.sprint {
+				yawRad := float64(yaw) * math.Pi / 180.0
+				vel.X -= math.Sin(yawRad) * 0.2
+				vel.Z += math.Cos(yawRad) * 0.2
+			}
+			ctl.jumpTicks = AutoJumpCooldown
 		}
 	} else {
-		// vy == 0: check if there is solid ground right under feet
-		footY := int(math.Floor(ny - 0.05))
-		if ctl.collidesSliceY(nx, footY, nz) {
-			newOnGround = true
-		}
+		ctl.jumpTicks = 0
 	}
 
-	// Apply gravity/drag for next tick
-	if inWater {
-		vy = (vy - 0.02) * 0.8
-	} else if !onClimb && !newOnGround {
-		vy = (vy - Gravity) * 0.98
-		if vy < -3.5 {
-			vy = -3.5
+	strafe := ctrl.strafe
+	forward := ctrl.forward
+	if ctrl.sneak {
+		strafe *= SneakSpeed
+		forward *= SneakSpeed
+	}
+
+	// moveEntityWithHeading (1:1 prismarine-physics)
+	var horizColl bool
+	if inWater || inLava {
+		lastY := pos.Y
+		inertia := LavaInertia
+		liqGrav := LavaGravity
+		if inWater {
+			inertia = WaterInertia
+			liqGrav = WaterGravity
 		}
+		applyHeading(&vel, yaw, strafe, forward, LiquidAccel)
+		horizColl, _ = ctl.moveEntity(&pos, &vel, vel.X, vel.Y, vel.Z, &onGround, ctrl.sneak)
+		vel.Y *= inertia
+		vel.Y -= liqGrav
+		vel.X *= inertia
+		vel.Z *= inertia
+
+		if horizColl && ctl.doesNotCollide(Vec3{
+			X: pos.X + vel.X,
+			Y: pos.Y + vel.Y + 0.6 - pos.Y + lastY,
+			Z: pos.Z + vel.Z,
+		}) {
+			vel.Y = OutOfLiquidImpulse
+		}
+	} else {
+		var accel, inertia float64
+		if onGround {
+			blockUnder := ctl.world.GetBlockName(
+				int(math.Floor(pos.X)),
+				int(math.Floor(pos.Y-1.0)),
+				int(math.Floor(pos.Z)),
+			)
+			attrSpeed := PlayerSpeed
+			if ctrl.sprint {
+				attrSpeed *= 1.0 + SprintSpeed
+			}
+			inertia = blockSlipperiness(blockUnder) * 0.91
+			accel = attrSpeed * (0.1627714 / (inertia * inertia * inertia))
+			if accel < 0 {
+				accel = 0
+			}
+		} else {
+			accel = AirborneAccel
+			inertia = AirborneInertia
+			if ctrl.sprint {
+				accel += AirborneAccel * 0.3
+			}
+		}
+
+		applyHeading(&vel, yaw, strafe, forward, accel)
+
+		if onClimb {
+			vel.X = clamp(-LadderMaxSpeed, vel.X, LadderMaxSpeed)
+			vel.Z = clamp(-LadderMaxSpeed, vel.Z, LadderMaxSpeed)
+			minVY := -LadderMaxSpeed
+			if ctrl.sneak {
+				minVY = 0
+			}
+			if vel.Y < minVY {
+				vel.Y = minVY
+			}
+		}
+
+		horizColl, _ = ctl.moveEntity(&pos, &vel, vel.X, vel.Y, vel.Z, &onGround, ctrl.sneak)
+
+		if ctl.isOnLadder(pos) && (horizColl || ctrl.jump) {
+			vel.Y = LadderClimbSpeed
+		}
+
+		// Vanilla gravity & drag
+		vel.Y -= Gravity
+		vel.Y *= float64(float32(AirDrag))
+		vel.X *= inertia
+		vel.Z *= inertia
 	}
 
 	ctl.world.Mu.Lock()
-	ctl.world.X, ctl.world.Y, ctl.world.Z = nx, ny, nz
-	ctl.world.VY = vy
+	ctl.world.X, ctl.world.Y, ctl.world.Z = pos.X, pos.Y, pos.Z
+	ctl.world.VX, ctl.world.VY, ctl.world.VZ = vel.X, vel.Y, vel.Z
 	ctl.world.Yaw, ctl.world.Pitch = yaw, pitch
-	ctl.world.OnGround = newOnGround
+	ctl.world.OnGround = onGround
 	ctl.world.Mu.Unlock()
 
-	moved := math.Abs(nx-ctl.lastSent.X) > 1e-4 || math.Abs(ny-ctl.lastSent.Y) > 1e-4 || math.Abs(nz-ctl.lastSent.Z) > 1e-4
+	if ctl.client == nil {
+		return
+	}
+
+	moved := math.Abs(pos.X-ctl.lastSent.X) > 1e-4 || math.Abs(pos.Y-ctl.lastSent.Y) > 1e-4 || math.Abs(pos.Z-ctl.lastSent.Z) > 1e-4
 	rotated := math.Abs(float64(yaw-ctl.lastYaw)) > 0.5 || math.Abs(float64(pitch-ctl.lastPit)) > 0.5
 	if moved || rotated || tick%20 == 0 {
 		var flags byte
-		if newOnGround {
+		if onGround {
 			flags |= 1
 		}
 		if horizColl {
@@ -255,51 +979,14 @@ func (ctl *Controller) step() {
 		}
 		_ = ctl.client.WritePacket(pk.Marshal(
 			proto.C2SPlayMovePlayerPosRot,
-			pk.Double(nx), pk.Double(ny), pk.Double(nz),
+			pk.Double(pos.X), pk.Double(pos.Y), pk.Double(pos.Z),
 			pk.Float(yaw), pk.Float(pitch),
 			pk.Byte(flags),
 		))
-		ctl.lastSent = Vec3{X: nx, Y: ny, Z: nz}
+		ctl.lastSent = pos
 		ctl.lastYaw = yaw
 		ctl.lastPit = pitch
 	}
 	// MC 26.4.1 resets receivedPositionThisTick ONLY on client_tick_end (0x0D).
 	_ = ctl.client.WritePacket(pk.Marshal(proto.C2SPlayClientTickEnd))
-}
-
-func (ctl *Controller) collides(x, y, z float64) bool {
-	minX := int(math.Floor(x - PlayerHalfWidth))
-	maxX := int(math.Floor(x + PlayerHalfWidth))
-	minY := int(math.Floor(y + 0.001))
-	maxY := int(math.Floor(y + PlayerHeight - 0.001))
-	minZ := int(math.Floor(z - PlayerHalfWidth))
-	maxZ := int(math.Floor(z + PlayerHalfWidth))
-
-	for bx := minX; bx <= maxX; bx++ {
-		for by := minY; by <= maxY; by++ {
-			for bz := minZ; bz <= maxZ; bz++ {
-				name := ctl.world.GetBlockName(bx, by, bz)
-				if world.IsSolid(name) && !world.IsDoor(name) && !world.IsFenceGate(name) {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-func (ctl *Controller) collidesSliceY(x float64, by int, z float64) bool {
-	minX := int(math.Floor(x - PlayerHalfWidth))
-	maxX := int(math.Floor(x + PlayerHalfWidth))
-	minZ := int(math.Floor(z - PlayerHalfWidth))
-	maxZ := int(math.Floor(z + PlayerHalfWidth))
-	for bx := minX; bx <= maxX; bx++ {
-		for bz := minZ; bz <= maxZ; bz++ {
-			name := ctl.world.GetBlockName(bx, by, bz)
-			if world.IsSolid(name) && !world.IsDoor(name) && !world.IsFenceGate(name) {
-				return true
-			}
-		}
-	}
-	return false
 }
