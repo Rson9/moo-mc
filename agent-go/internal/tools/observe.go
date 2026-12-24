@@ -448,7 +448,14 @@ func (tb *Toolbox) Observe(radius int) map[string]any {
 		"marks":    tb.Marks.List(),
 	}
 	if len(loot) > 0 {
-		out["loot"] = loot
+		if usedSlots >= 36 {
+			out["lootHint"] = "背包已满(36/36)，无法捡起新种类掉落物，请先去箱子存货或丢弃杂物。"
+		} else {
+			out["loot"] = loot
+		}
+	}
+	if usedSlots >= 36 {
+		out["self"].(map[string]any)["invFull"] = true
 	}
 	if lastOverlay != "" {
 		out["serverNotice"] = lastOverlay
