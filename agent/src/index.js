@@ -20,7 +20,8 @@ const CFG = {
   model: process.env.OPENAI_MODEL || "deepseek-v4.1-flash",
   apiKey: process.env.OPENAI_API_KEY || "",
   sessionId: process.env.OPENCODE_SESSION || "moo-agent-session-1",
-  thinkIntervalSec: Number(process.env.THINK_INTERVAL_SEC ?? 0),
+  // -1 = adaptive (0.5-2.5s when watched/players online, 10-20s when idle in background)
+  thinkIntervalSec: Number(process.env.THINK_INTERVAL_SEC ?? -1),
   maxContextTokens: Number(process.env.MAX_CONTEXT_TOKENS || 250000),
   apiPort: Number(process.env.API_PORT || 18081),
   viewerPort: Number(process.env.VIEWER_PORT || 3007),
@@ -100,6 +101,9 @@ let pendingInputs = [];
 let recentSummary = [];
 let loopHistory = [];
 const markStore = new MarkStore();
+let lastDashboardSeenAt = 0;
+let currentModeLabel = "后台巡航";
+let wakeIfIdleFn = null;
 let triggerNowFn = null;
 let serverTelemetry = {
   updatedAt: null, tps: null, mspt: null, p95Mspt: null,
@@ -210,12 +214,48 @@ function startBot() {
 
   let busy = false;
   let thinkTimer = null;
+  let waitingLongIdle = false;
   let initialized = false;
+
+  function isActiveAudience() {
+    const hasPlayers = bot?.players
+      ? Object.values(bot.players).some((p) => p.username !== bot.username && p.entity)
+      : false;
+    const hasViewer = Date.now() - lastDashboardSeenAt < 30000;
+    return hasPlayers || hasViewer;
+  }
+
+  function nextDelayMs() {
+    if (CFG.thinkIntervalSec >= 0) {
+      currentModeLabel = CFG.thinkIntervalSec === 0 ? "固定全速" : `固定 ${CFG.thinkIntervalSec}s`;
+      waitingLongIdle = false;
+      return Math.max(250, CFG.thinkIntervalSec * 1000);
+    }
+    if (isActiveAudience()) {
+      currentModeLabel = "活跃跟拍 (0.5-2.5s)";
+      waitingLongIdle = false;
+      return Math.round(500 + Math.random() * 2000);
+    }
+    currentModeLabel = "后台巡航 (10-20s)";
+    waitingLongIdle = true;
+    return Math.round(10000 + Math.random() * 10000);
+  }
 
   function scheduleNext(delayMs) {
     if (thinkTimer) clearTimeout(thinkTimer);
-    thinkTimer = setTimeout(() => runLoopTurn().catch((e) => pushLog("ERR", e.message)), delayMs);
+    thinkTimer = setTimeout(() => {
+      waitingLongIdle = false;
+      runLoopTurn().catch((e) => pushLog("ERR", e.message));
+    }, delayMs);
   }
+
+  wakeIfIdleFn = () => {
+    if (waitingLongIdle && !busy && !paused && CFG.thinkIntervalSec < 0) {
+      waitingLongIdle = false;
+      currentModeLabel = "活跃跟拍 (0.5-2.5s)";
+      scheduleNext(300);
+    }
+  };
 
   async function runLoopTurn(forcedPrompt = null) {
     if (busy || !bot.entity) return;
@@ -295,10 +335,11 @@ function startBot() {
     } finally {
       if (busy) {
         busy = false;
+        const delay = nextDelayMs();
         if (!paused && CFG.thinkIntervalSec > 0) {
           currentAction = `待机冷却 (${CFG.thinkIntervalSec}s)`;
         }
-        scheduleNext(Math.max(250, CFG.thinkIntervalSec * 1000));
+        scheduleNext(delay);
       }
     }
   }
@@ -394,6 +435,8 @@ const server = http.createServer((req, res) => {
   if (req.method === "OPTIONS") { res.writeHead(204); return res.end(); }
 
   if (req.method === "GET" && (req.url === "/api/overview" || req.url === "/api/state")) {
+    lastDashboardSeenAt = Date.now();
+    if (wakeIfIdleFn) wakeIfIdleFn();
     return res.end(JSON.stringify(getSnapshot()));
   }
   if (req.method === "POST") {
@@ -407,9 +450,16 @@ const server = http.createServer((req, res) => {
             paused = data.paused;
             pushLog("CTRL", paused ? "面板暂停自主行动" : "面板恢复自主行动");
           }
-          if (Number(data.thinkIntervalSec) >= 0 && Number(data.thinkIntervalSec) <= 600) {
+          if (Number(data.thinkIntervalSec) >= -1 && Number(data.thinkIntervalSec) <= 600) {
             CFG.thinkIntervalSec = Number(data.thinkIntervalSec);
-            pushLog("CTRL", CFG.thinkIntervalSec === 0 ? "已关闭待机冷却（连续运行）" : `决策间隔调整为 ${CFG.thinkIntervalSec}s`);
+            pushLog(
+              "CTRL",
+              CFG.thinkIntervalSec < 0
+                ? "切换为自适应变频（有人看 0.5-2.5s / 后台 10-20s）"
+                : CFG.thinkIntervalSec === 0
+                ? "已关闭待机冷却（固定全速）"
+                : `决策间隔调整为 ${CFG.thinkIntervalSec}s`
+            );
           }
           if (Number(data.maxContextTokens) >= 16000 && Number(data.maxContextTokens) <= 500000) {
             CFG.maxContextTokens = Number(data.maxContextTokens);

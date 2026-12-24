@@ -176,10 +176,11 @@ export default function App() {
 
             <select
               className="mc-input text-[11px] px-2 py-1.5 bg-black/70"
-              value={agent?.thinkIntervalSec ?? 0}
+              value={agent?.thinkIntervalSec ?? -1}
               onChange={(e) => handleControl({ thinkIntervalSec: Number(e.target.value) })}
-              title="思考间隔"
+              title="思考节奏"
             >
+              <option value={-1}>自适应</option>
               <option value={0}>无冷却</option>
               <option value={2}>2s</option>
               <option value={5}>5s</option>
