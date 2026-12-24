@@ -376,7 +376,11 @@ func (b *Brain) RunTurn(ctx context.Context, userInput string, tb *tools.Toolbox
 		msgs = append(msgs, baseHistory...)
 		msgs = append(msgs, turnMsgs...)
 
-		res, err := b.chat(ctx, msgs, toolDefs, 260, 30*time.Second)
+		res, err := b.chat(ctx, msgs, toolDefs, 260, 18*time.Second)
+		if err != nil && ctx.Err() == nil && strings.Contains(strings.ToLower(err.Error()), "deadline exceeded") {
+			b.log("WARN", "LLM 响应超时(18s)，立即重试一次...")
+			res, err = b.chat(ctx, msgs, toolDefs, 260, 18*time.Second)
+		}
 		if err != nil {
 			return "", err
 		}

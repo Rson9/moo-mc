@@ -58,8 +58,32 @@ type MooAgent struct {
 	logs          []LogEntry
 	pendingInputs []string
 	recentSummary []string
-	telemetry     rcon.Telemetry
-	triggerCh     chan struct{}
+	telemetry        rcon.Telemetry
+	triggerCh        chan struct{}
+	turnCancel       context.CancelFunc
+	turnIsAutonomous bool
+}
+
+func (a *MooAgent) enqueuePlayerChat(sender, body string) {
+	a.Log("CHAT", fmt.Sprintf("<%s> %s", sender, body))
+	a.mu.Lock()
+	a.pendingInputs = append(a.pendingInputs, fmt.Sprintf("%s 说：%s", sender, body))
+	paused := a.paused
+	var preempt context.CancelFunc
+	if !paused && a.turnIsAutonomous && a.turnCancel != nil {
+		preempt = a.turnCancel
+	}
+	a.mu.Unlock()
+
+	if preempt != nil {
+		preempt()
+	}
+	if !paused {
+		select {
+		case a.triggerCh <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func New(cfg Config) *MooAgent {
@@ -187,17 +211,7 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 					sender := strings.TrimSpace(msg[1:idx])
 					body := strings.TrimSpace(msg[idx+2:])
 					if sender != "" && sender != a.cfg.Username && body != "" {
-						a.Log("CHAT", msg)
-						a.mu.Lock()
-						a.pendingInputs = append(a.pendingInputs, fmt.Sprintf("%s 说：%s", sender, body))
-						paused := a.paused
-						a.mu.Unlock()
-						if !paused {
-							select {
-							case a.triggerCh <- struct{}{}:
-							default:
-							}
-						}
+						a.enqueuePlayerChat(sender, body)
 					}
 				}
 			}
@@ -206,17 +220,7 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			if sender == "" || sender == a.cfg.Username || msg == "" {
 				return
 			}
-			a.Log("CHAT", fmt.Sprintf("<%s> %s", sender, msg))
-			a.mu.Lock()
-			a.pendingInputs = append(a.pendingInputs, fmt.Sprintf("%s 说：%s", sender, msg))
-			paused := a.paused
-			a.mu.Unlock()
-			if !paused {
-				select {
-				case a.triggerCh <- struct{}{}:
-				default:
-				}
-			}
+			a.enqueuePlayerChat(sender, msg)
 		},
 		OnRawPacket: func(p pk.Packet) {
 			w.HandlePacket(p)
@@ -366,16 +370,37 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 		a.mu.Unlock()
 
 		pulseJSON, _ := json.Marshal(pulse)
+		isAutonomous := len(queued) == 0
 		var userInput string
-		if len(queued) > 0 {
+		if !isAutonomous {
 			userInput = fmt.Sprintf("状态：%s\n收到消息：\n%s", string(pulseJSON), strings.Join(queued, "\n"))
 		} else {
 			userInput = fmt.Sprintf("状态：%s%s\n自由决定你现在想做什么。", string(pulseJSON), homeNudge)
 		}
 
-		reply, err := a.brain.RunTurn(ctx, userInput, tb, 5)
+		turnCtx, turnCancel := context.WithCancel(ctx)
+		a.mu.Lock()
+		a.turnCancel = turnCancel
+		a.turnIsAutonomous = isAutonomous
+		a.mu.Unlock()
+
+		reply, err := a.brain.RunTurn(turnCtx, userInput, tb, 5)
+
+		turnCancel()
+		a.mu.Lock()
+		a.turnCancel = nil
+		a.turnIsAutonomous = false
+		a.mu.Unlock()
+
 		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			if ctx.Err() != nil {
+				return
+			}
+			// Preempted by incoming player chat while in autonomous patrol: jump straight to player turn!
+			if isAutonomous && errors.Is(err, context.Canceled) {
+				continue
+			}
+			if errors.Is(err, context.Canceled) {
 				return
 			}
 			a.Log("ERR", "Loop 执行异常: "+err.Error())

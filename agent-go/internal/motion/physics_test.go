@@ -1,6 +1,7 @@
 package motion
 
 import (
+	"context"
 	"math"
 	"testing"
 	"time"
@@ -244,5 +245,170 @@ func TestFindPathSafeDiagonals(t *testing.T) {
 	}
 	if !foundDiag {
 		t.Fatalf("expected safe diagonal move to (2,64,2) when both corners are clear")
+	}
+}
+
+func TestDoorAndFenceGateTraversal(t *testing.T) {
+	w, ctl := newTestWorldAndCtrl(t, 1.5, 64.0, 3.5)
+	w.OnGround = true
+	// Floor across x=0..10, z=0..6 at y=63 (walkable y=64)
+	fillTestBox(t, w, 0, 63, 0, 10, 63, 6, "stone")
+
+	// Wall 1 at x=4, z=0..6, y=64..66 with wooden door at (4, 64..65, 3)
+	fillTestBox(t, w, 4, 64, 0, 4, 66, 6, "stone")
+	setTestBlock(t, w, 4, 64, 3, "oak_door")
+	setTestBlock(t, w, 4, 65, 3, "oak_door")
+
+	// Wall 2 at x=7, z=0..6, y=64..66 with wooden fence gate at (7, 64, 3) and air at (7, 65, 3)
+	fillTestBox(t, w, 7, 64, 0, 7, 66, 6, "stone")
+	setTestBlock(t, w, 7, 64, 3, "oak_fence_gate")
+	setTestBlock(t, w, 7, 65, 3, "air")
+
+	// 1. Verify Movements marks door & fence gate with useOne: true
+	m := newDefaultMovements(w)
+	foundDoorUse := false
+	for _, mv := range m.GetNeighbors(BlockPos{X: 3, Y: 64, Z: 3}) {
+		if mv.pos == (BlockPos{X: 4, Y: 64, Z: 3}) {
+			for _, act := range mv.toPlace {
+				if act.useOne && act.pos == (BlockPos{X: 4, Y: 64, Z: 3}) {
+					foundDoorUse = true
+				}
+			}
+		}
+	}
+	if !foundDoorUse {
+		t.Fatalf("expected Movements.GetNeighbors to emit useOne action for oak_door at (4,64,3)")
+	}
+
+	foundGateUse := false
+	for _, mv := range m.GetNeighbors(BlockPos{X: 6, Y: 64, Z: 3}) {
+		if mv.pos == (BlockPos{X: 7, Y: 64, Z: 3}) {
+			for _, act := range mv.toPlace {
+				if act.useOne && act.pos == (BlockPos{X: 7, Y: 64, Z: 3}) {
+					foundGateUse = true
+				}
+			}
+		}
+	}
+	if !foundGateUse {
+		t.Fatalf("expected Movements.GetNeighbors to emit useOne action for oak_fence_gate at (7,64,3)")
+	}
+
+	// 2. Verify FindPath routes through both the door and fence gate
+	path := FindPath(w, BlockPos{X: 1, Y: 64, Z: 3}, BlockPos{X: 9, Y: 64, Z: 3}, 0.5, 2000)
+	if len(path) == 0 {
+		t.Fatalf("expected path through oak_door and oak_fence_gate, got empty path")
+	}
+	if path[len(path)-1] != (BlockPos{X: 9, Y: 64, Z: 3}) {
+		t.Fatalf("expected path to end at (9,64,3), got %v", path[len(path)-1])
+	}
+
+	// 3. Verify Goto physically traverses through the door & gate and arrives
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go ctl.Run(ctx)
+
+	res := ctl.Goto(ctx, 9.5, 64.0, 3.5, 1.0, 10*time.Second)
+	if !res.OK || !res.Arrived {
+		t.Fatalf("expected Goto to traverse door & fence gate and arrive, got %+v", res)
+	}
+
+	// 4. Verify iron_door and oak_fence block traversal
+	setTestBlock(t, w, 4, 64, 3, "iron_door")
+	setTestBlock(t, w, 4, 65, 3, "iron_door")
+	// Seal sides so only x=4, z=3 could connect x<4 to x>4
+	fillTestBox(t, w, 4, 64, 0, 4, 66, 2, "stone")
+	fillTestBox(t, w, 4, 64, 4, 4, 66, 6, "stone")
+	if p := FindPath(w, BlockPos{X: 3, Y: 64, Z: 3}, BlockPos{X: 5, Y: 64, Z: 3}, 0.5, 1000); len(p) != 0 {
+		t.Fatalf("expected iron_door to block pathfinding, got path %v", p)
+	}
+
+	setTestBlock(t, w, 4, 64, 3, "oak_fence")
+	setTestBlock(t, w, 4, 65, 3, "air")
+	if p := FindPath(w, BlockPos{X: 3, Y: 64, Z: 3}, BlockPos{X: 5, Y: 64, Z: 3}, 0.5, 1000); len(p) != 0 {
+		t.Fatalf("expected oak_fence to block pathfinding (not jumpable/walkable), got path %v", p)
+	}
+}
+
+func TestGotoStuckEarlyAbort(t *testing.T) {
+	w, ctl := newTestWorldAndCtrl(t, 2.5, 64.0, 2.5)
+	w.OnGround = true
+	fillTestBox(t, w, 0, 63, 0, 10, 63, 6, "stone")
+
+	// Freeze controller so the bot cannot make any physical progress (simulating being stuck)
+	ctl.SetFrozen(true)
+
+	start := time.Now()
+	res := ctl.Goto(context.Background(), 8.5, 64.0, 2.5, 1.0, 15*time.Second)
+	elapsed := time.Since(start)
+
+	if res.OK || res.Arrived {
+		t.Fatalf("expected stuck Goto to fail, got %+v", res)
+	}
+	if res.Reason != "stuck" {
+		t.Fatalf("expected reason=\"stuck\", got %q (result=%+v)", res.Reason, res)
+	}
+	if elapsed < 3400*time.Millisecond || elapsed > 6500*time.Millisecond {
+		t.Fatalf("expected early stuck abort around 4.5s (well before 15s timeout), took %v", elapsed)
+	}
+}
+
+func TestFindPathOneBlockJumpTwoBlockDropAndClimb(t *testing.T) {
+	w := world.New()
+	// Flat corridor at x=1..8, z=2, floor y=63 (walkable y=64), surrounded by walls at z=1 and z=3
+	fillTestBox(t, w, 0, 63, 0, 10, 63, 4, "stone")
+	fillTestBox(t, w, 0, 64, 1, 10, 67, 1, "stone")
+	fillTestBox(t, w, 0, 64, 3, 10, 67, 3, "stone")
+
+	// 1-block step up at x=4..5, y=64 (walkable y=65)
+	setTestBlock(t, w, 4, 64, 2, "stone")
+	setTestBlock(t, w, 5, 64, 2, "stone")
+
+	// 2-block drop at x=6 (from y=65 down to y=63: floor at y=62)
+	setTestBlock(t, w, 6, 64, 2, "air")
+	setTestBlock(t, w, 6, 63, 2, "air")
+	setTestBlock(t, w, 6, 62, 2, "stone")
+
+	// Path from (2,64,2) -> jump up to (4,65,2) -> (5,65,2) -> 2-block drop to (6,63,2)
+	path := FindPath(w, BlockPos{X: 2, Y: 64, Z: 2}, BlockPos{X: 6, Y: 63, Z: 2}, 0.5, 2000)
+	if len(path) == 0 {
+		t.Fatalf("expected valid path with 1-block jump and 2-block drop, got empty path")
+	}
+	if path[len(path)-1] != (BlockPos{X: 6, Y: 63, Z: 2}) {
+		t.Fatalf("expected path to end at (6,63,2), got %v", path[len(path)-1])
+	}
+
+	// Deepen pit at x=6 to a 3-block drop (from y=65 to y=62: floor at y=61) -> must be rejected (maxDropDown=2)
+	setTestBlock(t, w, 6, 62, 2, "air")
+	setTestBlock(t, w, 6, 61, 2, "stone")
+	if p := FindPath(w, BlockPos{X: 5, Y: 65, Z: 2}, BlockPos{X: 6, Y: 62, Z: 2}, 0.5, 1000); len(p) != 0 {
+		t.Fatalf("expected 3-block drop to be rejected (maxDropDown=2), got path %v", p)
+	}
+
+	// Verify 2-block-high wall cannot be jumped over
+	setTestBlock(t, w, 4, 65, 2, "stone")
+	if p := FindPath(w, BlockPos{X: 2, Y: 64, Z: 2}, BlockPos{X: 5, Y: 65, Z: 2}, 0.5, 1000); len(p) != 0 {
+		t.Fatalf("expected 2-block wall to block jump, got path %v", p)
+	}
+
+	// Verify ladder climb-up and water swim-up
+	w2 := world.New()
+	fillTestBox(t, w2, 0, 63, 0, 4, 63, 4, "stone")
+	setTestBlock(t, w2, 2, 64, 2, "ladder")
+	setTestBlock(t, w2, 2, 65, 2, "ladder")
+	setTestBlock(t, w2, 2, 66, 2, "ladder")
+	ladderPath := FindPath(w2, BlockPos{X: 2, Y: 64, Z: 2}, BlockPos{X: 2, Y: 66, Z: 2}, 0.5, 500)
+	if len(ladderPath) == 0 || ladderPath[len(ladderPath)-1] != (BlockPos{X: 2, Y: 66, Z: 2}) {
+		t.Fatalf("expected ladder climb path to (2,66,2), got %v", ladderPath)
+	}
+
+	w3 := world.New()
+	fillTestBox(t, w3, 0, 60, 0, 4, 60, 4, "stone")
+	setTestBlock(t, w3, 2, 61, 2, "water")
+	setTestBlock(t, w3, 2, 62, 2, "water")
+	setTestBlock(t, w3, 2, 63, 2, "water")
+	waterPath := FindPath(w3, BlockPos{X: 2, Y: 61, Z: 2}, BlockPos{X: 2, Y: 63, Z: 2}, 0.5, 500)
+	if len(waterPath) == 0 || waterPath[len(waterPath)-1] != (BlockPos{X: 2, Y: 63, Z: 2}) {
+		t.Fatalf("expected water swim-up path to (2,63,2), got %v", waterPath)
 	}
 }

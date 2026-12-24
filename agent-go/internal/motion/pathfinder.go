@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"context"
 	"math"
+	"strings"
 	"time"
 
 	pk "github.com/Tnze/go-mc/net/packet"
@@ -12,15 +13,586 @@ import (
 )
 
 const (
-	maxDropDown = 2
+	defaultThinkTimeout     = 500 * time.Millisecond
+	defaultMaxDropDown      = 2
+	doorInteractRange       = 3.5
+	doorReopenCooldown      = 4 * time.Second
+	waypointHorizThreshold  = 0.35
+	waypointVertThreshold   = 1.0
+	stuckReplanThreshold    = 3500 * time.Millisecond
+	stuckAbortThreshold     = 4500 * time.Millisecond
+	progressMoveThreshold   = 0.35
 )
 
+// BlockPos represents an integer block coordinate in the world.
 type BlockPos struct {
 	X, Y, Z int
 }
 
-type astarNode struct {
+// ============================================================================
+// Goals (1:1 translation of mineflayer-pathfinder/lib/goals.js)
+// ============================================================================
+
+// Goal defines a pathfinding target with heuristic and termination check.
+type Goal interface {
+	Heuristic(node BlockPos) float64
+	IsEnd(node BlockPos) bool
+}
+
+// GoalNear matches mineflayer-pathfinder GoalNear: reach within range of (X, Y, Z).
+type GoalNear struct {
+	X, Y, Z int
+	RangeSq float64
+}
+
+func newGoalNear(x, y, z, rangeDist float64) GoalNear {
+	if rangeDist < 0 {
+		rangeDist = 0
+	}
+	return GoalNear{
+		X:       int(math.Floor(x)),
+		Y:       int(math.Floor(y)),
+		Z:       int(math.Floor(z)),
+		RangeSq: rangeDist * rangeDist,
+	}
+}
+
+func distanceXZ(dx, dz float64) float64 {
+	dx = math.Abs(dx)
+	dz = math.Abs(dz)
+	return math.Abs(dx-dz) + math.Min(dx, dz)*math.Sqrt2
+}
+
+func (g GoalNear) Heuristic(node BlockPos) float64 {
+	dx := float64(g.X - node.X)
+	dy := float64(g.Y - node.Y)
+	dz := float64(g.Z - node.Z)
+	return distanceXZ(dx, dz) + math.Abs(dy)
+}
+
+func (g GoalNear) IsEnd(node BlockPos) bool {
+	dx := float64(g.X - node.X)
+	dy := float64(g.Y - node.Y)
+	dz := float64(g.Z - node.Z)
+	return (dx*dx + dy*dy + dz*dz) <= g.RangeSq
+}
+
+// heuristic computes 3D octile + vertical distance (matching mineflayer-pathfinder GoalNear).
+func heuristic(a, b BlockPos) float64 {
+	return distanceXZ(float64(b.X-a.X), float64(b.Z-a.Z)) + math.Abs(float64(b.Y-a.Y))
+}
+
+// ============================================================================
+// Move & Movements (1:1 translation of mineflayer-pathfinder/lib/move.js & movements.js)
+// ============================================================================
+
+type placeAction struct {
 	pos    BlockPos
+	useOne bool // true => interact/open (doors, fence gates) rather than placing a block
+}
+
+// Move matches mineflayer-pathfinder lib/move.js.
+type Move struct {
+	pos     BlockPos
+	cost    float64
+	toPlace []placeAction
+}
+
+type blockInfo struct {
+	pos       BlockPos
+	name      string
+	safe      bool
+	physical  bool
+	liquid    bool
+	climbable bool
+	openable  bool
+	height    float64
+}
+
+// Movements matches mineflayer-pathfinder lib/movements.js configured with:
+// canDig: false, allow1by1towers: false, allowSprinting: false,
+// allowParkour: false, canOpenDoors: true, maxDropDown: 2.
+type Movements struct {
+	w                              *world.World
+	CanDig                         bool
+	Allow1By1Towers                bool
+	AllowSprinting                 bool
+	AllowParkour                   bool
+	CanOpenDoors                   bool
+	MaxDropDown                    int
+	InfiniteLiquidDropdownDistance bool
+	LiquidCost                     float64
+	MinY                           int
+}
+
+func newDefaultMovements(w *world.World) *Movements {
+	return &Movements{
+		w:                              w,
+		CanDig:                         false,
+		Allow1By1Towers:                false,
+		AllowSprinting:                 false,
+		AllowParkour:                   false,
+		CanOpenDoors:                   true,
+		MaxDropDown:                    defaultMaxDropDown,
+		InfiniteLiquidDropdownDistance: true,
+		LiquidCost:                     1.0,
+		MinY:                           world.OverworldMinY,
+	}
+}
+
+var (
+	cardinalDirections = [4][2]int{
+		{-1, 0}, // West
+		{1, 0},  // East
+		{0, -1}, // North
+		{0, 1},  // South
+	}
+	diagonalDirections = [4][2]int{
+		{-1, -1},
+		{-1, 1},
+		{1, -1},
+		{1, 1},
+	}
+)
+
+func isBlockToAvoid(name string) bool {
+	switch name {
+	case "lava", "fire", "soul_fire", "cactus", "magma_block",
+		"sweet_berry_bush", "wither_rose", "campfire", "soul_campfire",
+		"powder_snow", "cobweb":
+		return true
+	}
+	return false
+}
+
+func isCarpetLike(name string) bool {
+	return name == "moss_carpet" || name == "pale_moss_carpet" || name == "snow" ||
+		strings.HasSuffix(name, "_carpet")
+}
+
+func isAnyDoor(name string) bool {
+	return strings.HasSuffix(name, "_door")
+}
+
+func isOpenableBlock(name string) bool {
+	return world.IsDoor(name) || world.IsFenceGate(name)
+}
+
+func isSafeWater(name string) bool {
+	return isWaterLike(name)
+}
+
+// getBlock mirrors Movements.getBlock in lib/movements.js.
+func (m *Movements) getBlock(pos BlockPos, dx, dy, dz int) blockInfo {
+	bx, by, bz := pos.X+dx, pos.Y+dy, pos.Z+dz
+	bp := BlockPos{X: bx, Y: by, Z: bz}
+	if !m.w.HasChunkAt(bx, bz) {
+		return blockInfo{
+			pos:    bp,
+			height: float64(by),
+		}
+	}
+	name := m.w.GetBlockName(bx, by, bz)
+	avoid := isBlockToAvoid(name)
+	climbable := world.IsClimbable(name)
+	liquid := isWaterLike(name) || name == "lava"
+	fence := world.IsFenceOrWall(name)
+	openable := isOpenableBlock(name)
+	carpet := isCarpetLike(name)
+	anyDoor := isAnyDoor(name)
+	fenceGate := world.IsFenceGate(name)
+
+	passable := world.IsPassable(name)
+	safe := (passable || climbable || carpet) && !avoid
+	physical := !passable && !avoid && !fence && !anyDoor && !fenceGate
+
+	h := float64(by)
+	if colH := blockCollisionHeight(name); colH > 0 {
+		h = float64(by) + colH
+	} else if carpet {
+		h = float64(by) + 0.0625
+	}
+
+	return blockInfo{
+		pos:       bp,
+		name:      name,
+		safe:      safe,
+		physical:  physical,
+		liquid:    liquid,
+		climbable: climbable,
+		openable:  openable,
+		height:    h,
+	}
+}
+
+// safeOrBreak mirrors Movements.safeOrBreak (with canDig: false).
+func (m *Movements) safeOrBreak(b blockInfo) float64 {
+	if b.safe {
+		return 0
+	}
+	return 100
+}
+
+// passOrOpen checks if block b is safe to walk through or can be opened (wooden door / fence gate).
+func (m *Movements) passOrOpen(b blockInfo, toPlace *[]placeAction) float64 {
+	if b.safe {
+		return 0
+	}
+	if m.CanOpenDoors && b.openable {
+		// Avoid duplicate useOne actions on the same XZ column (e.g. door lower + upper half).
+		for _, act := range *toPlace {
+			if act.useOne && act.pos.X == b.pos.X && act.pos.Z == b.pos.Z {
+				return 0
+			}
+		}
+		*toPlace = append(*toPlace, placeAction{pos: b.pos, useOne: true})
+		return 0.5
+	}
+	return 100
+}
+
+// effectiveStandingHeight returns the standing surface Y for node, accounting for water buoyancy.
+func (m *Movements) effectiveStandingHeight(node BlockPos, block0 blockInfo) float64 {
+	if m.getBlock(node, 0, 0, 0).liquid && !block0.physical {
+		return float64(node.Y)
+	}
+	return block0.height
+}
+
+// getMoveForward mirrors Movements.getMoveForward in lib/movements.js.
+func (m *Movements) getMoveForward(node BlockPos, dir [2]int, neighbors *[]Move) {
+	blockB := m.getBlock(node, dir[0], 1, dir[1])
+	blockC := m.getBlock(node, dir[0], 0, dir[1])
+	blockD := m.getBlock(node, dir[0], -1, dir[1])
+
+	cost := 1.0 // move cost
+	var toPlace []placeAction
+
+	if !blockD.physical && !blockC.liquid && !blockC.climbable {
+		return // no scaffolding blocks (remainingBlocks == 0)
+	}
+
+	// Open doors/fence gates at feet first so upper door half reuses the same door column.
+	cost += m.passOrOpen(blockC, &toPlace)
+	if cost > 100 {
+		return
+	}
+	cost += m.passOrOpen(blockB, &toPlace)
+	if cost > 100 {
+		return
+	}
+
+	if m.getBlock(node, 0, 0, 0).liquid {
+		cost += m.LiquidCost
+	}
+
+	*neighbors = append(*neighbors, Move{
+		pos:     blockC.pos,
+		cost:    cost,
+		toPlace: toPlace,
+	})
+}
+
+// getMoveJumpUp mirrors Movements.getMoveJumpUp in lib/movements.js.
+func (m *Movements) getMoveJumpUp(node BlockPos, dir [2]int, neighbors *[]Move) {
+	blockA := m.getBlock(node, 0, 2, 0)
+	blockH := m.getBlock(node, dir[0], 2, dir[1])
+	blockB := m.getBlock(node, dir[0], 1, dir[1])
+	blockC := m.getBlock(node, dir[0], 0, dir[1])
+
+	cost := 2.0 // move cost (move+jump)
+	var toPlace []placeAction
+
+	if !blockC.physical {
+		return // remainingBlocks == 0
+	}
+
+	block0 := m.getBlock(node, 0, -1, 0)
+	baseH := m.effectiveStandingHeight(node, block0)
+	if blockC.height-baseH > 1.2 {
+		return // Too high to jump (excludes fences/walls at 1.5 and full-block jumps from half-slabs)
+	}
+
+	cost += m.safeOrBreak(blockA)
+	if cost > 100 {
+		return
+	}
+	cost += m.passOrOpen(blockB, &toPlace)
+	if cost > 100 {
+		return
+	}
+	cost += m.passOrOpen(blockH, &toPlace)
+	if cost > 100 {
+		return
+	}
+
+	if m.getBlock(node, 0, 0, 0).liquid {
+		cost += m.LiquidCost
+	}
+
+	*neighbors = append(*neighbors, Move{
+		pos:     blockB.pos,
+		cost:    cost,
+		toPlace: toPlace,
+	})
+}
+
+// getMoveDiagonal mirrors Movements.getMoveDiagonal in lib/movements.js,
+// requiring both adjacent corner columns to be clear so the 0.6-wide player AABB never clips.
+func (m *Movements) getMoveDiagonal(node BlockPos, dir [2]int, neighbors *[]Move) {
+	cost := math.Sqrt2
+
+	blockC := m.getBlock(node, dir[0], 0, dir[1])
+	y := 0
+	if blockC.physical {
+		y = 1
+	}
+
+	block0 := m.getBlock(node, 0, -1, 0)
+	baseH := m.effectiveStandingHeight(node, block0)
+
+	// Corner 1: (0, y, dir.z)
+	cost1 := 0.0
+	blockB1 := m.getBlock(node, 0, y+1, dir[1])
+	blockC1 := m.getBlock(node, 0, y, dir[1])
+	blockD1 := m.getBlock(node, 0, y-1, dir[1])
+	cost1 += m.safeOrBreak(blockB1)
+	cost1 += m.safeOrBreak(blockC1)
+	if blockD1.height-baseH > 1.2 {
+		cost1 += m.safeOrBreak(blockD1)
+	}
+
+	// Corner 2: (dir.x, y, 0)
+	cost2 := 0.0
+	blockB2 := m.getBlock(node, dir[0], y+1, 0)
+	blockC2 := m.getBlock(node, dir[0], y, 0)
+	blockD2 := m.getBlock(node, dir[0], y-1, 0)
+	cost2 += m.safeOrBreak(blockB2)
+	cost2 += m.safeOrBreak(blockC2)
+	if blockD2.height-baseH > 1.2 {
+		cost2 += m.safeOrBreak(blockD2)
+	}
+
+	// Both corners must be clear to prevent AABB corner clipping.
+	if cost1 >= 100 || cost2 >= 100 {
+		return
+	}
+	cost += cost1 + cost2
+	if cost > 100 {
+		return
+	}
+
+	cost += m.safeOrBreak(m.getBlock(node, dir[0], y, dir[1]))
+	if cost > 100 {
+		return
+	}
+	cost += m.safeOrBreak(m.getBlock(node, dir[0], y+1, dir[1]))
+	if cost > 100 {
+		return
+	}
+
+	if m.getBlock(node, 0, 0, 0).liquid {
+		cost += m.LiquidCost
+	}
+
+	blockD := m.getBlock(node, dir[0], -1, dir[1])
+	if y == 1 { // Jump up by 1 diagonally
+		if blockC.height-baseH > 1.2 {
+			return // Too high to jump
+		}
+		cost += m.safeOrBreak(m.getBlock(node, 0, 2, 0))
+		if cost > 100 {
+			return
+		}
+		cost += 1.0
+		*neighbors = append(*neighbors, Move{
+			pos:  BlockPos{X: blockC.pos.X, Y: blockC.pos.Y + 1, Z: blockC.pos.Z},
+			cost: cost,
+		})
+	} else if blockD.physical || blockC.liquid {
+		*neighbors = append(*neighbors, Move{
+			pos:  blockC.pos,
+			cost: cost,
+		})
+	} else if m.getBlock(node, dir[0], -2, dir[1]).physical || blockD.liquid {
+		if !blockD.safe {
+			return // don't self-immolate
+		}
+		*neighbors = append(*neighbors, Move{
+			pos:  BlockPos{X: blockC.pos.X, Y: blockC.pos.Y - 1, Z: blockC.pos.Z},
+			cost: cost,
+		})
+	}
+}
+
+// getLandingBlock mirrors Movements.getLandingBlock in lib/movements.js.
+// Returns the landing air/water block if within maxDropDown (or infinite water drop).
+func (m *Movements) getLandingBlock(node BlockPos, dir [2]int) (blockInfo, bool) {
+	blockLand := m.getBlock(node, dir[0], -2, dir[1])
+	for blockLand.pos.Y > m.MinY {
+		if !m.w.HasChunkAt(blockLand.pos.X, blockLand.pos.Z) {
+			return blockInfo{}, false
+		}
+		if blockLand.liquid && blockLand.safe {
+			return blockLand, true
+		}
+		if blockLand.physical {
+			landAirY := blockLand.pos.Y + 1
+			if node.Y-landAirY <= m.MaxDropDown {
+				return m.getBlock(blockLand.pos, 0, 1, 0), true
+			}
+			return blockInfo{}, false
+		}
+		if !blockLand.safe {
+			return blockInfo{}, false
+		}
+		blockLand = m.getBlock(blockLand.pos, 0, -1, 0)
+	}
+	return blockInfo{}, false
+}
+
+// getMoveDropDown mirrors Movements.getMoveDropDown in lib/movements.js.
+func (m *Movements) getMoveDropDown(node BlockPos, dir [2]int, neighbors *[]Move) {
+	blockB := m.getBlock(node, dir[0], 1, dir[1])
+	blockC := m.getBlock(node, dir[0], 0, dir[1])
+	blockD := m.getBlock(node, dir[0], -1, dir[1])
+
+	cost := 1.0 // move cost
+	var toPlace []placeAction
+
+	blockLand, ok := m.getLandingBlock(node, dir)
+	if !ok {
+		return
+	}
+	if !m.InfiniteLiquidDropdownDistance && (node.Y-blockLand.pos.Y) > m.MaxDropDown {
+		return // Don't drop down into deep water
+	}
+
+	cost += m.passOrOpen(blockC, &toPlace)
+	if cost > 100 {
+		return
+	}
+	cost += m.passOrOpen(blockB, &toPlace)
+	if cost > 100 {
+		return
+	}
+	cost += m.safeOrBreak(blockD)
+	if cost > 100 {
+		return
+	}
+
+	if blockC.liquid {
+		return // dont go underwater
+	}
+
+	*neighbors = append(*neighbors, Move{
+		pos:     blockLand.pos,
+		cost:    cost,
+		toPlace: toPlace,
+	})
+}
+
+// getMoveDown mirrors Movements.getMoveDown in lib/movements.js, plus step-by-step ladder descent.
+func (m *Movements) getMoveDown(node BlockPos, neighbors *[]Move) {
+	block0 := m.getBlock(node, 0, -1, 0)
+	cost := 1.0
+	cost += m.safeOrBreak(block0)
+	if cost > 100 {
+		return
+	}
+
+	cur := m.getBlock(node, 0, 0, 0)
+
+	// Ladder / climbable descent (1 block at a time so tall ladders work even when > maxDropDown).
+	if cur.climbable || block0.climbable {
+		*neighbors = append(*neighbors, Move{
+			pos:  block0.pos,
+			cost: 1.0,
+		})
+		return
+	}
+
+	if cur.liquid {
+		return // dont go underwater
+	}
+
+	blockLand, ok := m.getLandingBlock(node, [2]int{0, 0})
+	if !ok {
+		return
+	}
+
+	*neighbors = append(*neighbors, Move{
+		pos:  blockLand.pos,
+		cost: 1.0,
+	})
+}
+
+// getMoveUp mirrors Movements.getMoveUp in lib/movements.js (climbable ladders + water swim-up).
+func (m *Movements) getMoveUp(node BlockPos, neighbors *[]Move) {
+	block1 := m.getBlock(node, 0, 0, 0)
+	block2 := m.getBlock(node, 0, 2, 0)
+
+	cost := 1.0
+	cost += m.safeOrBreak(block2)
+	if cost > 100 {
+		return
+	}
+
+	// Water swim-up: allow rising 1 block when submerged in safe water.
+	if block1.liquid && block1.safe {
+		blockAbove := m.getBlock(node, 0, 1, 0)
+		if !blockAbove.safe {
+			return
+		}
+		*neighbors = append(*neighbors, Move{
+			pos:  BlockPos{X: node.X, Y: node.Y + 1, Z: node.Z},
+			cost: cost + m.LiquidCost,
+		})
+		return
+	}
+
+	if !block1.climbable {
+		// allow1by1towers is false
+		return
+	}
+
+	*neighbors = append(*neighbors, Move{
+		pos:  BlockPos{X: node.X, Y: node.Y + 1, Z: node.Z},
+		cost: cost,
+	})
+}
+
+// GetNeighbors mirrors Movements.getNeighbors in lib/movements.js.
+func (m *Movements) GetNeighbors(node BlockPos) []Move {
+	neighbors := make([]Move, 0, 16)
+
+	for _, dir := range cardinalDirections {
+		m.getMoveForward(node, dir, &neighbors)
+		m.getMoveJumpUp(node, dir, &neighbors)
+		m.getMoveDropDown(node, dir, &neighbors)
+	}
+
+	for _, dir := range diagonalDirections {
+		m.getMoveDiagonal(node, dir, &neighbors)
+	}
+
+	m.getMoveDown(node, &neighbors)
+	m.getMoveUp(node, &neighbors)
+
+	return neighbors
+}
+
+// getNeighbors is a package-internal helper preserving compatibility with existing unit tests.
+func getNeighbors(w *world.World, cur BlockPos) []Move {
+	return newDefaultMovements(w).GetNeighbors(cur)
+}
+
+// ============================================================================
+// A* Search (1:1 translation of mineflayer-pathfinder/lib/astar.js)
+// ============================================================================
+
+type astarNode struct {
+	data   Move
 	g, h   float64
 	f      float64
 	parent *astarNode
@@ -50,255 +622,139 @@ func (pq *priorityQueue) Pop() any {
 	return item
 }
 
-// heuristic computes 3D octile + vertical distance (matching mineflayer-pathfinder GoalNear).
-func heuristic(a, b BlockPos) float64 {
-	dx := math.Abs(float64(a.X - b.X))
-	dz := math.Abs(float64(a.Z - b.Z))
-	dy := math.Abs(float64(a.Y - b.Y))
-	return math.Abs(dx-dz) + math.Min(dx, dz)*math.Sqrt2 + dy
+type astarResult struct {
+	status         string // "success", "timeout", "noPath"
+	cost           float64
+	elapsed        time.Duration
+	visitedNodes   int
+	generatedNodes int
+	path           []Move
 }
 
-func isHazardousBlock(name string) bool {
-	switch name {
-	case "lava", "fire", "soul_fire", "cactus", "magma_block",
-		"sweet_berry_bush", "wither_rose", "campfire", "soul_campfire",
-		"powder_snow", "cobweb":
-		return true
+type astarSearch struct {
+	startTime time.Time
+	movements *Movements
+	goal      Goal
+	timeout   time.Duration
+	maxNodes  int
+
+	closedDataSet map[BlockPos]struct{}
+	openHeap      priorityQueue
+	openDataMap   map[BlockPos]*astarNode
+	bestNode      *astarNode
+}
+
+func newAStar(start Move, movements *Movements, goal Goal, timeout time.Duration, maxNodes int) *astarSearch {
+	if timeout <= 0 {
+		timeout = defaultThinkTimeout
 	}
-	return false
-}
-
-func isSafeWater(name string) bool {
-	return isWaterLike(name)
-}
-
-// isClearSpace returns true if the player can safely occupy (x, y, z) (passable, climbable, water, or openable door/gate).
-func isClearSpace(w *world.World, x, y, z int) bool {
-	name := w.GetBlockName(x, y, z)
-	if isHazardousBlock(name) {
-		return false
+	if maxNodes <= 0 {
+		maxNodes = 4000
 	}
-	return world.IsPassable(name) || world.IsDoor(name) || world.IsFenceGate(name)
-}
-
-// isHeadClear returns true if the player's head block can occupy (x, y, z).
-func isHeadClear(w *world.World, x, y, z int) bool {
-	name := w.GetBlockName(x, y, z)
-	if isHazardousBlock(name) {
-		return false
+	startH := goal.Heuristic(start.pos)
+	startNode := &astarNode{
+		data: start,
+		g:    0,
+		h:    startH,
+		f:    startH,
 	}
-	return world.IsPassable(name) || world.IsDoor(name)
-}
-
-// isPhysicalFloor returns true if (x, y, z) is a safe solid surface to stand on (excluding fences/walls and hazards).
-func isPhysicalFloor(w *world.World, x, y, z int) bool {
-	name := w.GetBlockName(x, y, z)
-	if isHazardousBlock(name) || world.IsFenceOrWall(name) || world.IsDoor(name) || world.IsFenceGate(name) {
-		return false
+	a := &astarSearch{
+		startTime:     time.Now(),
+		movements:     movements,
+		goal:          goal,
+		timeout:       timeout,
+		maxNodes:      maxNodes,
+		closedDataSet: make(map[BlockPos]struct{}, 512),
+		openHeap:      make(priorityQueue, 0, 256),
+		openDataMap:   make(map[BlockPos]*astarNode, 256),
+		bestNode:      startNode,
 	}
-	return world.IsSolid(name)
+	heap.Push(&a.openHeap, startNode)
+	a.openDataMap[start.pos] = startNode
+	return a
 }
 
-func blockFloorTop(w *world.World, x, y, z int) float64 {
-	h := blockCollisionHeight(w.GetBlockName(x, y, z))
-	return float64(y) + h
+func reconstructMoves(node *astarNode) []Move {
+	var rev []Move
+	for cur := node; cur != nil && cur.parent != nil; cur = cur.parent {
+		rev = append(rev, cur.data)
+	}
+	if len(rev) == 0 {
+		return nil
+	}
+	out := make([]Move, len(rev))
+	for i := range rev {
+		out[i] = rev[len(rev)-1-i]
+	}
+	return out
 }
 
-type moveCandidate struct {
-	pos  BlockPos
-	cost float64
+func (a *astarSearch) makeResult(status string, node *astarNode) astarResult {
+	return astarResult{
+		status:         status,
+		cost:           node.g,
+		elapsed:        time.Since(a.startTime),
+		visitedNodes:   len(a.closedDataSet),
+		generatedNodes: len(a.closedDataSet) + a.openHeap.Len(),
+		path:           reconstructMoves(node),
+	}
 }
 
-var (
-	cardinalDirs = [4][2]int{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}
-	diagonalDirs = [4][2]int{{1, 1}, {1, -1}, {-1, 1}, {-1, -1}}
-)
+func (a *astarSearch) compute() astarResult {
+	iters := 0
+	for a.openHeap.Len() > 0 {
+		if iters&63 == 0 && time.Since(a.startTime) > a.timeout {
+			return a.makeResult("timeout", a.bestNode)
+		}
+		if len(a.closedDataSet) >= a.maxNodes {
+			return a.makeResult("timeout", a.bestNode)
+		}
+		iters++
 
-// getNeighbors is a 1:1 translation of mineflayer-pathfinder Movements.getNeighbors (without digging/placing).
-func getNeighbors(w *world.World, cur BlockPos) []moveCandidate {
-	neighbors := make([]moveCandidate, 0, 16)
-	curFeet := w.GetBlockName(cur.X, cur.Y, cur.Z)
-	curInWater := isSafeWater(curFeet)
-	curClimb := world.IsClimbable(curFeet)
-	curFloorTop := blockFloorTop(w, cur.X, cur.Y-1, cur.Z)
-
-	// 1. Cardinal moves: forward, jump up, drop down
-	for _, dir := range cardinalDirs {
-		dx, dz := dir[0], dir[1]
-		nx, nz := cur.X+dx, cur.Z+dz
-
-		// 1a. Move Forward (dy = 0)
-		if isClearSpace(w, nx, cur.Y, nz) && isHeadClear(w, nx, cur.Y+1, nz) {
-			feetName := w.GetBlockName(nx, cur.Y, nz)
-			belowName := w.GetBlockName(nx, cur.Y-1, nz)
-			if isPhysicalFloor(w, nx, cur.Y-1, nz) || isSafeWater(feetName) || isSafeWater(belowName) || world.IsClimbable(feetName) {
-				cost := 1.0
-				if curInWater || isSafeWater(feetName) {
-					cost += 1.5
-				}
-				if world.IsClimbable(feetName) {
-					cost += 0.8
-				}
-				if world.IsDoor(feetName) || world.IsFenceGate(feetName) {
-					cost += 0.6
-				}
-				neighbors = append(neighbors, moveCandidate{
-					pos:  BlockPos{X: nx, Y: cur.Y, Z: nz},
-					cost: cost,
-				})
-			}
+		node := heap.Pop(&a.openHeap).(*astarNode)
+		if a.goal.IsEnd(node.data.pos) {
+			return a.makeResult("success", node)
 		}
 
-		// 1b. Jump Up (dy = +1)
-		if isPhysicalFloor(w, nx, cur.Y, nz) &&
-			isHeadClear(w, cur.X, cur.Y+2, cur.Z) &&
-			isClearSpace(w, nx, cur.Y+1, nz) &&
-			isHeadClear(w, nx, cur.Y+2, nz) {
-			targetTop := blockFloorTop(w, nx, cur.Y, nz)
-			// Check jump height feasibility (<= 1.25 blocks; excludes fences at 1.5)
-			if targetTop-curFloorTop <= 1.25 {
-				cost := 2.0
-				feetName := w.GetBlockName(nx, cur.Y+1, nz)
-				if curInWater || isSafeWater(feetName) {
-					cost += 1.5
-				}
-				if world.IsDoor(feetName) || world.IsFenceGate(feetName) {
-					cost += 0.6
-				}
-				neighbors = append(neighbors, moveCandidate{
-					pos:  BlockPos{X: nx, Y: cur.Y + 1, Z: nz},
-					cost: cost,
-				})
-			}
-		}
+		delete(a.openDataMap, node.data.pos)
+		a.closedDataSet[node.data.pos] = struct{}{}
 
-		// 1c. Drop Down (dy = -1 .. -maxDropDown)
-		if isHeadClear(w, nx, cur.Y+1, nz) && isClearSpace(w, nx, cur.Y, nz) && !isSafeWater(w.GetBlockName(nx, cur.Y, nz)) {
-			for drop := 1; drop <= maxDropDown; drop++ {
-				landY := cur.Y - drop
-				if !isClearSpace(w, nx, landY, nz) {
-					break
+		neighbors := a.movements.GetNeighbors(node.data.pos)
+		for _, neighborData := range neighbors {
+			if _, closed := a.closedDataSet[neighborData.pos]; closed {
+				continue
+			}
+			gFromThisNode := node.g + neighborData.cost
+			h := a.goal.Heuristic(neighborData.pos)
+
+			neighborNode, exists := a.openDataMap[neighborData.pos]
+			if !exists {
+				neighborNode = &astarNode{
+					data:   neighborData,
+					g:      gFromThisNode,
+					h:      h,
+					f:      gFromThisNode + h,
+					parent: node,
 				}
-				landFeet := w.GetBlockName(nx, landY, nz)
-				if isSafeWater(landFeet) {
-					neighbors = append(neighbors, moveCandidate{
-						pos:  BlockPos{X: nx, Y: landY, Z: nz},
-						cost: 1.0 + 0.4*float64(drop) + 1.5,
-					})
-					break
+				a.openDataMap[neighborData.pos] = neighborNode
+				if neighborNode.h < a.bestNode.h {
+					a.bestNode = neighborNode
 				}
-				if isPhysicalFloor(w, nx, landY-1, nz) {
-					cost := 1.0 + 0.4*float64(drop)
-					if world.IsDoor(landFeet) || world.IsFenceGate(landFeet) {
-						cost += 0.6
-					}
-					neighbors = append(neighbors, moveCandidate{
-						pos:  BlockPos{X: nx, Y: landY, Z: nz},
-						cost: cost,
-					})
-					break
+				heap.Push(&a.openHeap, neighborNode)
+			} else if gFromThisNode < neighborNode.g {
+				neighborNode.data = neighborData
+				neighborNode.g = gFromThisNode
+				neighborNode.h = h
+				neighborNode.f = gFromThisNode + h
+				neighborNode.parent = node
+				if neighborNode.h < a.bestNode.h {
+					a.bestNode = neighborNode
 				}
+				heap.Fix(&a.openHeap, neighborNode.index)
 			}
 		}
 	}
-
-	// 2. Safe Diagonal moves (both adjacent corner blocks must be passable so 0.6-wide AABB never clips)
-	for _, dir := range diagonalDirs {
-		dx, dz := dir[0], dir[1]
-		nx, nz := cur.X+dx, cur.Z+dz
-
-		c1x, c1z := cur.X+dx, cur.Z
-		c2x, c2z := cur.X, cur.Z+dz
-
-		// Check diagonal jump-up (dy = +1) if target block at cur.Y is solid floor
-		if isPhysicalFloor(w, nx, cur.Y, nz) {
-			targetTop := blockFloorTop(w, nx, cur.Y, nz)
-			if targetTop-curFloorTop <= 1.25 &&
-				isHeadClear(w, cur.X, cur.Y+2, cur.Z) &&
-				isClearSpace(w, c1x, cur.Y+1, c1z) && isHeadClear(w, c1x, cur.Y+2, c1z) &&
-				isClearSpace(w, c2x, cur.Y+1, c2z) && isHeadClear(w, c2x, cur.Y+2, c2z) &&
-				isClearSpace(w, nx, cur.Y+1, nz) && isHeadClear(w, nx, cur.Y+2, nz) {
-				cost := math.Sqrt2 + 1.0
-				if curInWater {
-					cost += 1.5
-				}
-				neighbors = append(neighbors, moveCandidate{
-					pos:  BlockPos{X: nx, Y: cur.Y + 1, Z: nz},
-					cost: cost,
-				})
-			}
-			continue
-		}
-
-		// Both corners must be clear at cur.Y and cur.Y+1 for flat or drop-down diagonals
-		if !isClearSpace(w, c1x, cur.Y, c1z) || !isHeadClear(w, c1x, cur.Y+1, c1z) ||
-			!isClearSpace(w, c2x, cur.Y, c2z) || !isHeadClear(w, c2x, cur.Y+1, c2z) {
-			continue
-		}
-		if !isClearSpace(w, nx, cur.Y, nz) || !isHeadClear(w, nx, cur.Y+1, nz) {
-			continue
-		}
-
-		feetName := w.GetBlockName(nx, cur.Y, nz)
-		// Diagonal flat (dy = 0)
-		if isPhysicalFloor(w, nx, cur.Y-1, nz) || isSafeWater(feetName) {
-			cost := math.Sqrt2
-			if curInWater || isSafeWater(feetName) {
-				cost += 1.5
-			}
-			if world.IsDoor(feetName) || world.IsFenceGate(feetName) {
-				cost += 0.6
-			}
-			neighbors = append(neighbors, moveCandidate{
-				pos:  BlockPos{X: nx, Y: cur.Y, Z: nz},
-				cost: cost,
-			})
-		} else if isClearSpace(w, nx, cur.Y-1, nz) {
-			// Diagonal drop-down by 1
-			dropFeet := w.GetBlockName(nx, cur.Y-1, nz)
-			if isPhysicalFloor(w, nx, cur.Y-2, nz) || isSafeWater(dropFeet) {
-				cost := math.Sqrt2 + 0.4
-				if curInWater || isSafeWater(dropFeet) {
-					cost += 1.5
-				}
-				neighbors = append(neighbors, moveCandidate{
-					pos:  BlockPos{X: nx, Y: cur.Y - 1, Z: nz},
-					cost: cost,
-				})
-			}
-		}
-	}
-
-	// 3. Vertical climb / swim up (dy = +1)
-	if (curClimb || curInWater) && isHeadClear(w, cur.X, cur.Y+2, cur.Z) {
-		upFeet := w.GetBlockName(cur.X, cur.Y+1, cur.Z)
-		if world.IsClimbable(upFeet) || isSafeWater(upFeet) || isClearSpace(w, cur.X, cur.Y+1, cur.Z) {
-			cost := 1.4
-			if curInWater {
-				cost = 1.8
-			}
-			neighbors = append(neighbors, moveCandidate{
-				pos:  BlockPos{X: cur.X, Y: cur.Y + 1, Z: cur.Z},
-				cost: cost,
-			})
-		}
-	}
-
-	// 4. Vertical climb / swim down (dy = -1)
-	belowName := w.GetBlockName(cur.X, cur.Y-1, cur.Z)
-	if (curClimb || curInWater || world.IsClimbable(belowName) || isSafeWater(belowName)) &&
-		isClearSpace(w, cur.X, cur.Y-1, cur.Z) {
-		cost := 1.4
-		if isSafeWater(belowName) {
-			cost = 1.8
-		}
-		neighbors = append(neighbors, moveCandidate{
-			pos:  BlockPos{X: cur.X, Y: cur.Y - 1, Z: cur.Z},
-			cost: cost,
-		})
-	}
-
-	return neighbors
+	return a.makeResult("noPath", a.bestNode)
 }
 
 // FindPath computes a 3D A* path from start to within rangeDist of goal.
@@ -306,87 +762,207 @@ func FindPath(w *world.World, start, goal BlockPos, rangeDist float64, maxNodes 
 	if maxNodes <= 0 {
 		maxNodes = 4000
 	}
-	if rangeDist < 1.0 {
-		rangeDist = 1.0
+	if rangeDist < 0 {
+		rangeDist = 0
 	}
-
-	pq := &priorityQueue{}
-	heap.Init(pq)
-	startH := heuristic(start, goal)
-	startNode := &astarNode{pos: start, g: 0, h: startH, f: startH}
-	heap.Push(pq, startNode)
-
-	openMap := map[BlockPos]*astarNode{start: startNode}
-	closed := make(map[BlockPos]bool, 512)
-
-	bestNode := startNode
-
-	expanded := 0
-	for pq.Len() > 0 && expanded < maxNodes {
-		cur := heap.Pop(pq).(*astarNode)
-		delete(openMap, cur.pos)
-		if closed[cur.pos] {
-			continue
-		}
-		closed[cur.pos] = true
-		expanded++
-
-		if cur.h < bestNode.h {
-			bestNode = cur
-		}
-		if cur.h <= rangeDist {
-			return reconstructPath(cur)
-		}
-
-		for _, nb := range getNeighbors(w, cur.pos) {
-			if closed[nb.pos] {
-				continue
-			}
-			tentativeG := cur.g + nb.cost
-			h := heuristic(nb.pos, goal)
-
-			existing, ok := openMap[nb.pos]
-			if !ok {
-				n := &astarNode{
-					pos:    nb.pos,
-					g:      tentativeG,
-					h:      h,
-					f:      tentativeG + h*1.05,
-					parent: cur,
-				}
-				openMap[nb.pos] = n
-				heap.Push(pq, n)
-			} else if tentativeG < existing.g {
-				existing.g = tentativeG
-				existing.f = tentativeG + h*1.05
-				existing.parent = cur
-				heap.Fix(pq, existing.index)
-			}
+	m := newDefaultMovements(w)
+	g := GoalNear{
+		X:       goal.X,
+		Y:       goal.Y,
+		Z:       goal.Z,
+		RangeSq: rangeDist * rangeDist,
+	}
+	startH := g.Heuristic(start)
+	res := newAStar(Move{pos: start}, m, g, defaultThinkTimeout, maxNodes).compute()
+	if res.status != "success" {
+		// Return partial progress path only if we got meaningfully closer
+		if len(res.path) == 0 || g.Heuristic(res.path[len(res.path)-1].pos) >= startH-1.5 {
+			return nil
 		}
 	}
-
-	// Return partial progress path if we got meaningfully closer
-	if bestNode != startNode && bestNode.h < startH-1.5 {
-		return reconstructPath(bestNode)
-	}
-	return nil
-}
-
-func reconstructPath(node *astarNode) []BlockPos {
-	var rev []BlockPos
-	for cur := node; cur != nil && cur.parent != nil; cur = cur.parent {
-		rev = append(rev, cur.pos)
-	}
-	if len(rev) == 0 {
+	if len(res.path) == 0 {
 		return nil
 	}
-	out := make([]BlockPos, len(rev))
-	for i := range rev {
-		out[i] = rev[len(rev)-1-i]
+	out := make([]BlockPos, len(res.path))
+	for i, mv := range res.path {
+		out[i] = mv.pos
 	}
 	return out
 }
 
+// ============================================================================
+// Path Post-Processing & Follow State Machine (1:1 translation of index.js)
+// ============================================================================
+
+type pathWaypoint struct {
+	pos     Vec3
+	block   BlockPos
+	toPlace []placeAction
+}
+
+// getPositionOnTopOf mirrors index.js getPositionOnTopOf(block).
+func getPositionOnTopOf(w *world.World, x, y, z int) (Vec3, bool) {
+	if !w.HasChunkAt(x, z) {
+		return Vec3{}, false
+	}
+	name := w.GetBlockName(x, y, z)
+	h := blockCollisionHeight(name)
+	if h <= 0 {
+		return Vec3{}, false
+	}
+	return Vec3{
+		X: float64(x) + 0.5,
+		Y: float64(y) + h,
+		Z: float64(z) + 0.5,
+	}, true
+}
+
+// postProcessPath mirrors index.js postProcessPath(path).
+func postProcessPath(w *world.World, moves []Move) []pathWaypoint {
+	out := make([]pathWaypoint, len(moves))
+	for i, mv := range moves {
+		bp := mv.pos
+		name := w.GetBlockName(bp.X, bp.Y, bp.Z)
+		var wp Vec3
+		if isSafeWater(name) || (world.IsClimbable(name) && i+1 < len(moves) && moves[i+1].pos.Y < bp.Y) {
+			wp = Vec3{
+				X: float64(bp.X) + 0.5,
+				Y: float64(bp.Y),
+				Z: float64(bp.Z) + 0.5,
+			}
+		} else if top, ok := getPositionOnTopOf(w, bp.X, bp.Y, bp.Z); ok {
+			wp = top
+		} else if top, ok := getPositionOnTopOf(w, bp.X, bp.Y-1, bp.Z); ok {
+			wp = top
+		} else {
+			wp = Vec3{
+				X: float64(bp.X) + 0.5,
+				Y: float64(bp.Y),
+				Z: float64(bp.Z) + 0.5,
+			}
+		}
+		out[i] = pathWaypoint{
+			pos:     wp,
+			block:   bp,
+			toPlace: mv.toPlace,
+		}
+	}
+	return out
+}
+
+func distSq3(a, b Vec3) float64 {
+	dx := a.X - b.X
+	dy := a.Y - b.Y
+	dz := a.Z - b.Z
+	return dx*dx + dy*dy + dz*dz
+}
+
+// waypointReached mirrors index.js & lib/physics.js getReached:
+// Math.abs(dx) <= 0.35 && Math.abs(dz) <= 0.35 && Math.abs(dy) < 1
+func waypointReached(pos, target Vec3) bool {
+	return math.Abs(target.X-pos.X) <= waypointHorizThreshold &&
+		math.Abs(target.Z-pos.Z) <= waypointHorizThreshold &&
+		math.Abs(target.Y-pos.Y) < waypointVertThreshold
+}
+
+// pathFromPlayer mirrors index.js pathFromPlayer(path).
+func pathFromPlayer(pos Vec3, path []pathWaypoint) []pathWaypoint {
+	if len(path) == 0 {
+		return path
+	}
+	minI := 0
+	minDist := math.MaxFloat64
+	for i, wp := range path {
+		if len(wp.toPlace) > 0 {
+			break
+		}
+		d := distSq3(pos, wp.pos)
+		if d < minDist {
+			minDist = d
+			minI = i
+		}
+	}
+	n1 := path[minI]
+	reached := waypointReached(pos, n1.pos)
+	if minI+1 < len(path) && len(n1.toPlace) == 0 {
+		n2 := path[minI+1]
+		d2 := distSq3(pos, n2.pos)
+		d12 := distSq3(n1.pos, n2.pos)
+		if d12 > d2 || reached {
+			minI++
+		}
+	}
+	return path[minI:]
+}
+
+// fullStop mirrors index.js fullStop(): clears target and zeros horizontal velocity.
+func (ctl *Controller) fullStop() {
+	ctl.Stop()
+	ctl.world.Mu.Lock()
+	ctl.world.VX = 0
+	ctl.world.VZ = 0
+	ctl.world.Mu.Unlock()
+}
+
+// openDoorAt opens a closed wooden door or fence gate at bp when within 3.5 blocks.
+// Returns true if an open action was performed (caller should wait 1 tick before walking through).
+func (ctl *Controller) openDoorAt(bp BlockPos, curPos Vec3, openedDoors map[BlockPos]time.Time) bool {
+	blk := ctl.world.GetBlockName(bp.X, bp.Y, bp.Z)
+	if !isOpenableBlock(blk) {
+		return false
+	}
+	if last, ok := openedDoors[bp]; ok && time.Since(last) <= doorReopenCooldown {
+		return false
+	}
+	doorCenter := Vec3{
+		X: float64(bp.X) + 0.5,
+		Y: float64(bp.Y) + 0.5,
+		Z: float64(bp.Z) + 0.5,
+	}
+	eyePos := Vec3{X: curPos.X, Y: curPos.Y + 1.0, Z: curPos.Z}
+	if math.Sqrt(distSq3(eyePos, doorCenter)) > doorInteractRange {
+		return false
+	}
+
+	openedDoors[bp] = time.Now()
+	ctl.fullStop()
+	ctl.LookAt(doorCenter.X, doorCenter.Y, doorCenter.Z)
+	if ctl.client != nil {
+		_ = ctl.client.WritePacket(pk.Marshal(
+			proto.C2SPlayUseItemOn,
+			pk.VarInt(0), // main hand
+			pk.Long(world.EncodeBlockPos(bp.X, bp.Y, bp.Z)),
+			pk.VarInt(1), // top face
+			pk.Float(0.5), pk.Float(0.5), pk.Float(0.5),
+			pk.Boolean(false), // inside
+			pk.Boolean(false), // worldBorderHit
+			pk.VarInt(ctl.NextSeq()),
+		))
+	}
+	return true
+}
+
+func (ctl *Controller) checkWaypointDoors(wp pathWaypoint, curPos Vec3, openedDoors map[BlockPos]time.Time) bool {
+	for _, act := range wp.toPlace {
+		if act.useOne {
+			if ctl.openDoorAt(act.pos, curPos, openedDoors) {
+				return true
+			}
+		}
+	}
+	if ctl.openDoorAt(wp.block, curPos, openedDoors) {
+		return true
+	}
+	upper := BlockPos{X: wp.block.X, Y: wp.block.Y + 1, Z: wp.block.Z}
+	if world.IsDoor(ctl.world.GetBlockName(upper.X, upper.Y, upper.Z)) {
+		if ctl.openDoorAt(upper, curPos, openedDoors) {
+			return true
+		}
+	}
+	return false
+}
+
+// GotoResult reports the outcome of a Goto navigation request.
 type GotoResult struct {
 	OK      bool    `json:"ok"`
 	Arrived bool    `json:"arrived"`
@@ -395,112 +971,150 @@ type GotoResult struct {
 	Reason  string  `json:"reason,omitempty"`
 }
 
-func (ctl *Controller) maybeOpenDoorAt(wp BlockPos, openedDoors map[BlockPos]time.Time) {
-	if ctl.client == nil {
-		return
+func (ctl *Controller) startBlockForPos(cx, cy, cz float64) BlockPos {
+	px, py, pz := int(math.Floor(cx)), int(math.Floor(cy)), int(math.Floor(cz))
+	dy := cy - float64(py)
+	ctl.world.Mu.RLock()
+	onGround := ctl.world.OnGround
+	ctl.world.Mu.RUnlock()
+	// Mirror index.js getPathFromTo: offset by +1 if standing on a non-full solid block (e.g. half-slab).
+	if dy > 0.001 && onGround && blockCollisionHeight(ctl.world.GetBlockName(px, py, pz)) > 0 {
+		py++
 	}
-	blk := ctl.world.GetBlockName(wp.X, wp.Y, wp.Z)
-	if !world.IsDoor(blk) && !world.IsFenceGate(blk) {
-		return
-	}
-	if time.Since(openedDoors[wp]) <= 4*time.Second {
-		return
-	}
-	openedDoors[wp] = time.Now()
-	_ = ctl.client.WritePacket(pk.Marshal(
-		proto.C2SPlayUseItemOn,
-		pk.VarInt(0), // main hand
-		pk.Long(world.EncodeBlockPos(wp.X, wp.Y, wp.Z)),
-		pk.VarInt(1), // top face
-		pk.Float(0.5), pk.Float(0.5), pk.Float(0.5),
-		pk.Boolean(false), // inside
-		pk.Boolean(false), // worldBorderHit
-		pk.VarInt(ctl.NextSeq()),
-	))
+	return BlockPos{X: px, Y: py, Z: pz}
 }
 
-// Goto walks the bot toward (gx, gy, gz) within rangeDist until arrival or timeout.
+// Goto walks the bot toward (gx, gy, gz) within rangeDist until arrival, stuck early-abort, or timeout.
+// Implements the mineflayer-pathfinder index.js monitorMovement state machine.
 func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist float64, timeout time.Duration) GotoResult {
-	if rangeDist < 1.2 {
+	if rangeDist <= 0 {
 		rangeDist = 1.2
 	}
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
-	sx, sy, sz := ctl.world.Pos()
-	deadline := time.Now().Add(timeout)
-	defer ctl.Stop()
 
-	goal := BlockPos{X: int(math.Floor(gx)), Y: int(math.Floor(gy)), Z: int(math.Floor(gz))}
-	var path []BlockPos
-	wpIdx := 0
-	lastPlanAt := time.Time{}
-	lastMoveCheckAt := time.Now()
-	lastCheckPos := Vec3{X: sx, Y: sy, Z: sz}
+	sx, sy, sz := ctl.world.Pos()
+	startPos := Vec3{X: sx, Y: sy, Z: sz}
+	goalPos := Vec3{X: gx, Y: gy, Z: gz}
+	goal := newGoalNear(gx, gy, gz, rangeDist)
+	movements := newDefaultMovements(ctl.world)
+
+	deadline := time.Now().Add(timeout)
+	defer ctl.fullStop()
+
+	var path []pathWaypoint
+	lastNodeTime := time.Now()
+	lastProgressTime := time.Now()
+	lastProgressPos := startPos
+	stuckReplans := 0
 	openedDoors := make(map[BlockPos]time.Time)
 
 	for {
+		now := time.Now()
 		cx, cy, cz := ctl.world.Pos()
-		distToGoal := math.Sqrt((cx-gx)*(cx-gx) + (cy-gy)*(cy-gy) + (cz-gz)*(cz-gz))
-		moved := math.Sqrt((cx-sx)*(cx-sx) + (cy-sy)*(cy-sy) + (cz-sz)*(cz-sz))
+		curPos := Vec3{X: cx, Y: cy, Z: cz}
+		floored := BlockPos{X: int(math.Floor(cx)), Y: int(math.Floor(cy)), Z: int(math.Floor(cz))}
+		flooredUp := BlockPos{X: floored.X, Y: floored.Y + 1, Z: floored.Z}
+
+		distToGoal := math.Sqrt(distSq3(curPos, goalPos))
+		moved := math.Sqrt(distSq3(curPos, startPos))
+		movedRounded := math.Round(moved*10) / 10
 		posInt := [3]int{int(math.Round(cx)), int(math.Round(cy)), int(math.Round(cz))}
 
-		if distToGoal <= rangeDist {
-			return GotoResult{OK: true, Arrived: true, Moved: math.Round(moved*10) / 10, Pos: posInt}
+		// Goal reached check (matches index.js + continuous distance check)
+		if distToGoal <= rangeDist || goal.IsEnd(floored) || goal.IsEnd(flooredUp) {
+			return GotoResult{OK: true, Arrived: true, Moved: movedRounded, Pos: posInt}
 		}
 		if ctx.Err() != nil {
-			return GotoResult{OK: false, Arrived: false, Moved: math.Round(moved*10) / 10, Pos: posInt, Reason: "cancelled"}
+			return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "cancelled"}
 		}
-		if time.Now().After(deadline) {
+		if now.After(deadline) {
 			if moved >= 6.0 {
-				return GotoResult{OK: true, Arrived: false, Moved: math.Round(moved*10) / 10, Pos: posInt, Reason: "progress_timeout"}
+				return GotoResult{OK: true, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "progress_timeout"}
 			}
-			return GotoResult{OK: false, Arrived: false, Moved: math.Round(moved*10) / 10, Pos: posInt, Reason: "timeout"}
+			return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "timeout"}
 		}
 
-		// Plan or replan path
-		if len(path) == 0 || wpIdx >= len(path) || time.Since(lastPlanAt) > 3*time.Second {
-			start := BlockPos{X: int(math.Floor(cx)), Y: int(math.Floor(cy)), Z: int(math.Floor(cz))}
-			path = FindPath(ctl.world, start, goal, rangeDist, 4500)
-			wpIdx = 0
-			lastPlanAt = time.Now()
-			if len(path) == 0 {
-				if moved >= 6.0 {
-					return GotoResult{OK: true, Arrived: false, Moved: math.Round(moved*10) / 10, Pos: posInt, Reason: "partial_no_path"}
+		// Track meaningful movement progress
+		if math.Sqrt(distSq3(curPos, lastProgressPos)) >= progressMoveThreshold {
+			lastProgressPos = curPos
+			lastProgressTime = now
+			stuckReplans = 0
+		}
+
+		// Stuck detection:
+		// - No progress for 4.5s total -> abort early with reason "stuck"
+		// - No progress for 3.5s -> replan once (giving the replanned path until 4.5s total to recover)
+		// - If still stuck on a node for >3.5s after replanning -> abort with reason "stuck"
+		stuckDur := now.Sub(lastProgressTime)
+		nodeDur := now.Sub(lastNodeTime)
+		if stuckDur >= stuckAbortThreshold {
+			return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "stuck"}
+		}
+		if len(path) > 0 && stuckReplans == 0 && (nodeDur > stuckReplanThreshold || stuckDur >= stuckReplanThreshold) {
+			stuckReplans++
+			path = nil
+			lastNodeTime = now
+			ctl.fullStop()
+		} else if len(path) > 0 && stuckReplans >= 1 && nodeDur > stuckReplanThreshold {
+			return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "stuck"}
+		}
+
+		// Plan or replan path when empty
+		if len(path) == 0 {
+			startBlock := ctl.startBlockForPos(cx, cy, cz)
+			startH := goal.Heuristic(startBlock)
+			res := newAStar(Move{pos: startBlock}, movements, goal, defaultThinkTimeout, 4500).compute()
+			usable := res.status == "success" || (len(res.path) > 0 && goal.Heuristic(res.path[len(res.path)-1].pos) < startH-1.5)
+			if !usable || len(res.path) == 0 {
+				if stuckReplans > 0 {
+					return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "stuck"}
 				}
-				return GotoResult{OK: false, Arrived: false, Moved: math.Round(moved*10) / 10, Pos: posInt, Reason: "no_path"}
+				if moved >= 6.0 {
+					return GotoResult{OK: true, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "partial_no_path"}
+				}
+				return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "no_path"}
+			}
+			path = pathFromPlayer(curPos, postProcessPath(ctl.world, res.path))
+			lastNodeTime = time.Now()
+			if len(path) == 0 {
+				// Already at the end of the computed path; re-check goal on next iteration
+				continue
 			}
 		}
 
-		wp := path[wpIdx]
-		ctl.maybeOpenDoorAt(wp, openedDoors)
-		if wpIdx+1 < len(path) {
-			ctl.maybeOpenDoorAt(path[wpIdx+1], openedDoors)
-		}
-
-		tx, ty, tz := float64(wp.X)+0.5, float64(wp.Y), float64(wp.Z)+0.5
-		ctl.SetTarget(&Vec3{X: tx, Y: ty, Z: tz})
-
-		// Advance waypoint when reached
-		horizDist := math.Hypot(cx-tx, cz-tz)
-		vertDist := math.Abs(cy - ty)
-		if horizDist < 0.45 && vertDist < 0.9 {
-			wpIdx++
-		}
-
-		// Stuck detection & replanning
-		if time.Since(lastMoveCheckAt) > 2000*time.Millisecond {
-			stepMoved := math.Sqrt(
-				(cx-lastCheckPos.X)*(cx-lastCheckPos.X) +
-					(cy-lastCheckPos.Y)*(cy-lastCheckPos.Y) +
-					(cz-lastCheckPos.Z)*(cz-lastCheckPos.Z),
-			)
-			if stepMoved < 0.35 {
-				path = nil
+		// Check waypoint arrival (0.35 horizontal, 1.0 vertical)
+		nextPoint := path[0]
+		if waypointReached(curPos, nextPoint.pos) {
+			lastNodeTime = now
+			path = path[1:]
+			if len(path) == 0 {
+				ctl.fullStop()
+				if distToGoal <= rangeDist || goal.IsEnd(floored) || goal.IsEnd(flooredUp) {
+					return GotoResult{OK: true, Arrived: true, Moved: movedRounded, Pos: posInt}
+				}
+				continue
 			}
-			lastCheckPos = Vec3{X: cx, Y: cy, Z: cz}
-			lastMoveCheckAt = time.Now()
+			nextPoint = path[0]
 		}
+
+		// Open closed wooden doors / fence gates within 3.5 blocks and wait 1 tick before walking through
+		doorOpened := ctl.checkWaypointDoors(nextPoint, curPos, openedDoors)
+		if !doorOpened && len(path) > 1 {
+			doorOpened = ctl.checkWaypointDoors(path[1], curPos, openedDoors)
+		}
+		if doorOpened {
+			select {
+			case <-ctx.Done():
+			case <-time.After(50 * time.Millisecond):
+			}
+			continue
+		}
+
+		// Steer toward next waypoint (physics tick loop handles look + forward + jump/swim/climb)
+		target := nextPoint.pos
+		ctl.SetTarget(&target)
 
 		select {
 		case <-ctx.Done():
