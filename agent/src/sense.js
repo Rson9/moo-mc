@@ -141,13 +141,13 @@ function buildRichObservation(bot, marks = []) {
 
   const entities = Object.values(bot.entities)
     .filter((e) => e && e.id !== bot.entity.id && e.position.distanceTo(pos) <= 22)
-    .filter((e) => e.type === "player" || e.type === "mob" || e.type === "animal" || e.type === "hostile" || e.name === "item")
+    .filter((e) => e.type === "player" || e.type === "mob" || e.type === "animal" || e.type === "hostile")
     .map((e) => {
       const dx = e.position.x - pos.x;
       const dz = e.position.z - pos.z;
       const isPlayer = e.type === "player";
       const label = isPlayer ? (e.username || "player") : (e.name || "mob");
-      const kind = isPlayer ? "player" : HOSTILE_NAMES.has(e.name) ? "hostile" : e.name === "item" ? "drop" : "mob";
+      const kind = isPlayer ? "player" : HOSTILE_NAMES.has(e.name) ? "hostile" : "mob";
       return {
         name: label,
         kind,
@@ -226,4 +226,24 @@ function findWalkableWays(bot) {
   return ways;
 }
 
-module.exports = { buildRichObservation, buildHeartbeat, findWalkableWays };
+function buildNearSummary(bot) {
+  const pos = bot.entity.position;
+  const entities = Object.values(bot.entities)
+    .filter((e) => e && e.id !== bot.entity.id && e.position.distanceTo(pos) <= 12)
+    .filter((e) => e.type === "player" || e.type === "mob" || e.type === "animal" || e.type === "hostile")
+    .map((e) => ({
+      name: e.type === "player" ? (e.username || "player") : (e.name || "mob"),
+      dist: Math.round(e.position.distanceTo(pos)),
+      pos: [Math.round(e.position.x), Math.round(e.position.y), Math.round(e.position.z)],
+    }))
+    .sort((a, b) => a.dist - b.dist)
+    .slice(0, 3);
+
+  const blocks = scanNearbyBlocks(bot).slice(0, 3);
+  return {
+    ...(entities.length ? { entities } : {}),
+    ...(blocks.length ? { blocks } : {}),
+  };
+}
+
+module.exports = { buildRichObservation, buildHeartbeat, findWalkableWays, buildNearSummary };

@@ -2,7 +2,7 @@ const { Vec3 } = require("vec3");
 const { goals } = require("mineflayer-pathfinder");
 const { HOSTILE_NAMES } = require("./world");
 const { MARK_LIMIT } = require("./prompt");
-const { buildRichObservation, findWalkableWays } = require("./sense");
+const { buildRichObservation, findWalkableWays, buildNearSummary } = require("./sense");
 
 const FOOD_NAMES = new Set([
   "cooked_beef", "cooked_porkchop", "cooked_chicken", "cooked_mutton",
@@ -41,7 +41,7 @@ const TOOL_SCHEMAS = [
           z: { type: "number", description: "mode=point 或 turn 时的目标 z" },
           y: { type: "number", description: "可选高度 y；一般平地走省略即可" },
           target: { type: "string", description: "mode=target 时的玩家名或生物名（如 minorcell/villager/iron_golem）" },
-          radius: { type: "number", description: "mode=wander 时的探索半径(4-14)，默认8" },
+          radius: { type: "number", description: "mode=wander 时的探索半径(6-20)，默认12" },
           degrees: { type: "number", description: "mode=turn 时的相对转身角度（正顺时针，负逆时针）" },
         },
         required: ["description", "mode"],
@@ -253,29 +253,38 @@ async function executeTool(name, rawArgs, ctx) {
       }
       if (!res.ok) return goBlockedResponse(bot, res.reason);
       const p = bot.entity.position;
-      return JSON.stringify({ ok: true, mode: "target", pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)] });
+      return JSON.stringify({
+        ok: true,
+        mode: "target",
+        pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)],
+        near: buildNearSummary(bot),
+      });
     }
 
     if (mode === "wander") {
       const ways = findWalkableWays(bot);
+      const r = Math.max(6, Math.min(20, Number(args.radius || 12)));
       let tx, tz;
-      if (ways.length > 0 && Math.random() < 0.7) {
+      if (ways.length > 0 && Math.random() < 0.75) {
         const pick = ways[Math.floor(Math.random() * ways.length)];
-        const r = Math.max(4, Math.min(12, Number(args.radius || 8)));
         const dx = pick.x - bot.entity.position.x;
         const dz = pick.z - bot.entity.position.z;
         const len = Math.max(1, Math.hypot(dx, dz));
         tx = Math.round(bot.entity.position.x + (dx / len) * r);
         tz = Math.round(bot.entity.position.z + (dz / len) * r);
       } else {
-        const r = Math.max(4, Math.min(12, Number(args.radius || 8)));
         tx = Math.round(bot.entity.position.x + (Math.random() * 2 - 1) * r);
         tz = Math.round(bot.entity.position.z + (Math.random() * 2 - 1) * r);
       }
-      const res = await gotoGoal(bot, new goals.GoalXZ(tx, tz), 10000);
+      const res = await gotoGoal(bot, new goals.GoalXZ(tx, tz), 14000);
       if (!res.ok) return goBlockedResponse(bot, res.reason);
       const p = bot.entity.position;
-      return JSON.stringify({ ok: true, mode: "wander", pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)] });
+      return JSON.stringify({
+        ok: true,
+        mode: "wander",
+        pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)],
+        near: buildNearSummary(bot),
+      });
     }
 
     // mode === "point"
@@ -288,10 +297,15 @@ async function executeTool(name, rawArgs, ctx) {
       Number.isFinite(ty) && Math.abs(ty - bot.entity.position.y) <= 3
         ? new goals.GoalNear(tx, ty, tz, 2)
         : new goals.GoalXZ(tx, tz);
-    const res = await gotoGoal(bot, goal, 14000);
+    const res = await gotoGoal(bot, goal, 16000);
     if (!res.ok) return goBlockedResponse(bot, res.reason);
     const p = bot.entity.position;
-    return JSON.stringify({ ok: true, mode: "point", pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)] });
+    return JSON.stringify({
+      ok: true,
+      mode: "point",
+      pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)],
+      near: buildNearSummary(bot),
+    });
   }
 
   if (name === "attack") {
