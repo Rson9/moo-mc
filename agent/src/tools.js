@@ -450,16 +450,25 @@ async function executeTool(name, rawArgs, ctx) {
     }
 
     if (act === "sleep") {
-      const x = Math.round(Number(args.x)), y = Math.round(Number(args.y)), z = Math.round(Number(args.z));
-      await gotoGoal(bot, new goals.GoalNear(x, y, z, 2), 10000);
-      const block = bot.blockAt(new Vec3(x, y, z));
-      if (!block || !block.name.includes("bed")) return JSON.stringify({ ok: false, reason: "not_a_bed" });
+      let block = null;
+      if (Number.isFinite(Number(args.x)) && Number.isFinite(Number(args.y)) && Number.isFinite(Number(args.z))) {
+        const x = Math.round(Number(args.x)), y = Math.round(Number(args.y)), z = Math.round(Number(args.z));
+        await gotoGoal(bot, new goals.GoalNear(x, y, z, 2), 9000);
+        const b = bot.blockAt(new Vec3(x, y, z));
+        if (b && b.name.includes("bed")) block = b;
+      }
+      if (!block) {
+        block = bot.findBlock({ matching: (b) => b.name.includes("bed"), maxDistance: 6 });
+      }
+      if (!block) {
+        return JSON.stringify({ ok: false, reason: "not_a_bed", hint: "附近没有可睡的床，别再尝试睡觉了，去外面冒险或清怪吧。" });
+      }
       try {
         await bot.sleep(block);
         await new Promise((r) => setTimeout(r, 3000));
         return JSON.stringify({ ok: true, sleeping: Boolean(bot.isSleeping) });
       } catch (e) {
-        return JSON.stringify({ ok: false, reason: e.message });
+        return JSON.stringify({ ok: false, reason: e.message, hint: "这张床可能被村民占了或附近有怪睡不了，别再反复试床了，去外面清怪或干点别的吧。" });
       }
     }
 
