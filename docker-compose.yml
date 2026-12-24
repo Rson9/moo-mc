@@ -59,7 +59,7 @@ services:
       API_PORT: "18081"
     volumes:
       - "${MC_DATA_DIR:-./data}/server.properties:/mc-data/server.properties:ro"
-    mem_limit: 128m
+    mem_limit: 192m
 
   moo-dashboard:
     build: ./dashboard

@@ -213,8 +213,8 @@ func (c *Client) configure() error {
 	if err := c.WritePacket(pk.Marshal(
 		C2SConfigurationClientInformation,
 		pk.String("zh_cn"),
-		pk.Byte(8),          // view distance
-		pk.VarInt(0),        // chat mode: enabled
+		pk.Byte(6),           // view distance (6 chunks = 96 blocks radius, halves chunk RAM)
+		pk.VarInt(0),         // chat mode: enabled
 		pk.Boolean(true),    // chat colors
 		pk.UnsignedByte(127), // displayed skin parts
 		pk.VarInt(1),        // main hand: right

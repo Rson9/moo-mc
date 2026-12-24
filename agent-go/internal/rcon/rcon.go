@@ -154,28 +154,20 @@ func (c *Client) Exec(cmds map[string]string) map[string]string {
 		}
 	}
 
-	// Pipeline commands with unique sequence IDs (matching rcon.js)
-	idToKey := make(map[int32]string, len(cmds))
+	// Execute commands sequentially on the same connection so single-threaded MC RCON never drops/merges responses.
 	var seq int32 = 10
 	for k, cmd := range cmds {
-		idToKey[seq] = k
 		if _, err := conn.Write(encodePacket(seq, 2, cmd)); err != nil {
 			return out
 		}
-		seq++
-	}
-
-	pending := len(idToKey)
-	for pending > 0 {
 		id, _, body, err := readPacket(conn)
 		if err != nil {
 			return out
 		}
-		if key, ok := idToKey[id]; ok {
-			out[key] = body
-			delete(idToKey, id)
-			pending--
+		if id == seq {
+			out[k] = body
 		}
+		seq++
 	}
 	return out
 }

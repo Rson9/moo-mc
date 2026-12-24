@@ -24,8 +24,8 @@ type ChunkKey struct {
 }
 
 type Section struct {
-	SingleState int32   // used when Blocks == nil
-	Blocks      []int32 // 4096 entries indexed by (y<<8)|(z<<4)|x
+	SingleState uint16   // used when Blocks == nil
+	Blocks      []uint16 // 4096 entries indexed by (y<<8)|(z<<4)|x (26.4.1 max state ID = 37839 <= 65535)
 }
 
 func (s *Section) Get(lx, ly, lz int) int32 {
@@ -33,24 +33,25 @@ func (s *Section) Get(lx, ly, lz int) int32 {
 		return 0
 	}
 	if s.Blocks == nil {
-		return s.SingleState
+		return int32(s.SingleState)
 	}
-	return s.Blocks[(ly<<8)|(lz<<4)|lx]
+	return int32(s.Blocks[(ly<<8)|(lz<<4)|lx])
 }
 
 func (s *Section) Set(lx, ly, lz int, state int32) {
+	st := uint16(state)
 	if s.Blocks == nil {
-		if s.SingleState == state {
+		if s.SingleState == st {
 			return
 		}
-		s.Blocks = make([]int32, BlocksPerSection)
+		s.Blocks = make([]uint16, BlocksPerSection)
 		if s.SingleState != 0 {
 			for i := range s.Blocks {
 				s.Blocks[i] = s.SingleState
 			}
 		}
 	}
-	s.Blocks[(ly<<8)|(lz<<4)|lx] = state
+	s.Blocks[(ly<<8)|(lz<<4)|lx] = st
 }
 
 type Chunk struct {
@@ -165,7 +166,7 @@ func readBlockPalettedContainer(r *bytes.Reader) (*Section, error) {
 		if _, err := single.ReadFrom(r); err != nil {
 			return nil, err
 		}
-		return &Section{SingleState: int32(single)}, nil
+		return &Section{SingleState: uint16(single)}, nil
 	}
 
 	// Strategy$1 (BlockStates):
@@ -173,7 +174,7 @@ func readBlockPalettedContainer(r *bytes.Reader) (*Section, error) {
 	//   1..4  -> FOUR_BITS_LINEAR (indirect, bitsInMemory = 4)
 	//   5..8  -> FIVE..EIGHT_BITS_HASHMAP (indirect, bitsInMemory = bpe)
 	//   > 8   -> Configuration$Global (direct, no palette list, bitsInMemory = bpe as written by storage.getBits())
-	var palette []int32
+	var palette []uint16
 	bits := int(bpe)
 	if bpe <= 8 {
 		if bits < 4 {
@@ -186,13 +187,13 @@ func readBlockPalettedContainer(r *bytes.Reader) (*Section, error) {
 		if pLen < 0 || pLen > BlocksPerSection {
 			return nil, fmt.Errorf("invalid block palette len %d", pLen)
 		}
-		palette = make([]int32, pLen)
+		palette = make([]uint16, pLen)
 		for i := range palette {
 			var v pk.VarInt
 			if _, err := v.ReadFrom(r); err != nil {
 				return nil, err
 			}
-			palette[i] = int32(v)
+			palette[i] = uint16(v)
 		}
 	} else {
 		// Global/direct palette: server writes storage.getBits() (= globalPaletteBitsInMemory, 16 for 26.4.1 vanilla).
@@ -207,7 +208,7 @@ func readBlockPalettedContainer(r *bytes.Reader) (*Section, error) {
 	numLongs := (BlocksPerSection + entriesPerLong - 1) / entriesPerLong
 	mask := uint64((1 << bits) - 1)
 
-	blocks := make([]int32, BlocksPerSection)
+	blocks := make([]uint16, BlocksPerSection)
 	idx := 0
 	for l := 0; l < numLongs; l++ {
 		var word uint64
@@ -215,7 +216,7 @@ func readBlockPalettedContainer(r *bytes.Reader) (*Section, error) {
 			return nil, err
 		}
 		for e := 0; e < entriesPerLong && idx < BlocksPerSection; e++ {
-			val := int32((word >> (e * bits)) & mask)
+			val := uint16((word >> (e * bits)) & mask)
 			if palette != nil {
 				if int(val) < len(palette) {
 					blocks[idx] = palette[val]
