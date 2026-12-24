@@ -236,7 +236,7 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 		return map[string]any{
 			"ok":   true,
 			"mode": "tp",
-			"pos":  [3]int{int(math.Round(nx)), int(math.Round(ny)), int(math.Round(nz))},
+			"pos":  [3]int{int(math.Floor(nx)), int(math.Floor(ny)), int(math.Floor(nz))},
 			"rcon": trimmed,
 			"near": tb.nearSummary(),
 		}
@@ -303,15 +303,15 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 		if !hasX || !hasZ {
 			return map[string]any{"ok": false, "reason": "invalid_coords", "hint": "请提供有效 x、z 坐标"}
 		}
-		tx := numArg(args, "x", px)
-		tz := numArg(args, "z", pz)
+		tx := math.Floor(numArg(args, "x", px)) + 0.5
+		tz := math.Floor(numArg(args, "z", pz)) + 0.5
 		var ty float64
 		if _, hasY := args["y"]; hasY {
-			ty = numArg(args, "y", py)
+			ty = math.Floor(numArg(args, "y", py))
 		} else {
 			ty = float64(tb.surfaceY(int(math.Floor(tx)), int(math.Floor(py)), int(math.Floor(tz))))
 		}
-		res := tb.Ctrl.Goto(ctx, tx, ty, tz, 0.9, 15*time.Second)
+		res := tb.Ctrl.Goto(ctx, tx, ty, tz, 0.85, 15*time.Second)
 		return tb.moveResult("point", res)
 	}
 }

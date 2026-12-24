@@ -1011,15 +1011,14 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 		cx, cy, cz := ctl.world.Pos()
 		curPos := Vec3{X: cx, Y: cy, Z: cz}
 		floored := BlockPos{X: int(math.Floor(cx)), Y: int(math.Floor(cy)), Z: int(math.Floor(cz))}
-		flooredUp := BlockPos{X: floored.X, Y: floored.Y + 1, Z: floored.Z}
 
 		distToGoal := math.Sqrt(distSq3(curPos, goalPos))
 		moved := math.Sqrt(distSq3(curPos, startPos))
 		movedRounded := math.Round(moved*10) / 10
-		posInt := [3]int{int(math.Round(cx)), int(math.Round(cy)), int(math.Round(cz))}
+		posInt := [3]int{int(math.Floor(cx)), int(math.Floor(cy)), int(math.Floor(cz))}
 
-		// Goal reached check (matches index.js + continuous distance check)
-		if distToGoal <= rangeDist || goal.IsEnd(floored) || goal.IsEnd(flooredUp) {
+		// Goal reached check: continuous distance to target center OR exact block arrival
+		if distToGoal <= rangeDist || goal.IsEnd(floored) {
 			return GotoResult{OK: true, Arrived: true, Moved: movedRounded, Pos: posInt}
 		}
 		if ctx.Err() != nil {
@@ -1087,7 +1086,7 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 			path = path[1:]
 			if len(path) == 0 {
 				ctl.fullStop()
-				if distToGoal <= rangeDist || goal.IsEnd(floored) || goal.IsEnd(flooredUp) {
+				if distToGoal <= rangeDist || goal.IsEnd(floored) {
 					return GotoResult{OK: true, Arrived: true, Moved: movedRounded, Pos: posInt}
 				}
 				continue

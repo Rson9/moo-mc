@@ -202,7 +202,7 @@ func Definitions() []ToolDef {
 func (tb *Toolbox) Heartbeat() map[string]any {
 	tb.World.Mu.RLock()
 	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
-	x, y, z := int(math.Round(px)), int(math.Round(py)), int(math.Round(pz))
+	x, y, z := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
 	hp, food := int(math.Round(float64(tb.World.Health))), tb.World.Food
 	gm := tb.World.GameMode
 	dim := strings.TrimPrefix(tb.World.Dimension, "minecraft:")
