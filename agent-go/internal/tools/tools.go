@@ -24,7 +24,7 @@ var HomePos = [3]int{304, 66, -468}
 var interestingBlockKeywords = []string{
 	"chest", "barrel", "bed", "crafting_table", "furnace", "blast_furnace",
 	"smoker", "enchanting_table", "anvil", "bell", "composter", "lectern",
-	"lever", "button", "cauldron",
+	"lever", "button", "cauldron", "sign",
 	"sugar_cane", "melon", "wheat", "carrots", "potatoes", "nether_portal",
 }
 
@@ -188,15 +188,16 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "cmd",
-				Description: "镇长全能命令工具：可执行几乎所有 Minecraft 命令（查询、环境、建造、实体、玩家协助等；仅服管开关服/白名单/OP 不可用）。",
+				Description: "镇长全能命令工具：支持单条 command 或批量 commands（一次最多 20 条，单次 RCON 批量执行，避免逐条慢调）。可执行几乎所有 Minecraft 命令（仅服管开关服/白名单/OP 不可用）。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"description": desc,
-						"command":     map[string]any{"type": "string", "description": "要执行的 Minecraft 命令"},
+						"command":     map[string]any{"type": "string", "description": "单条 Minecraft 命令"},
+						"commands":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "批量 Minecraft 命令列表（一次最多 20 条）"},
 						"reason":      map[string]any{"type": "string", "description": "简短说明用途"},
 					},
-					"required": []string{"description", "command"},
+					"required": []string{"description"},
 				},
 			},
 		},

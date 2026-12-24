@@ -87,8 +87,7 @@ type Brain struct {
 	callCountToday    int
 	actionCounts      map[string]int
 	callHistory       []HistoryEntry
-	lastToolSig       string
-	repeatCount       int
+	recentToolSigs    []string
 }
 
 func New(cfg Config) *Brain {
@@ -113,8 +112,7 @@ func (b *Brain) ClearHistory() {
 	b.mu.Lock()
 	b.history = nil
 	b.lastPromptTokens = 0
-	b.lastToolSig = ""
-	b.repeatCount = 0
+	b.recentToolSigs = nil
 	b.mu.Unlock()
 }
 
@@ -430,13 +428,17 @@ func (b *Brain) RunTurn(ctx context.Context, userInput string, tb *tools.Toolbox
 
 			sig := normalizedToolSig(fn, raw)
 			b.mu.Lock()
-			if sig == b.lastToolSig {
-				b.repeatCount++
-			} else {
-				b.lastToolSig = sig
-				b.repeatCount = 1
+			b.recentToolSigs = append(b.recentToolSigs, sig)
+			if len(b.recentToolSigs) > 8 {
+				b.recentToolSigs = b.recentToolSigs[len(b.recentToolSigs)-8:]
 			}
-			dup := b.repeatCount >= 3
+			hits := 0
+			for _, s := range b.recentToolSigs {
+				if s == sig {
+					hits++
+				}
+			}
+			dup := hits >= 3
 			b.mu.Unlock()
 
 			var out string
