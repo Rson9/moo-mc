@@ -1088,6 +1088,9 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 			res := newAStar(Move{pos: startBlock}, movements, goal, defaultThinkTimeout, 4500).compute()
 			usable := res.status == "success" || (len(res.path) > 0 && goal.Heuristic(res.path[len(res.path)-1].pos) < startH-1.5)
 			if !usable || len(res.path) == 0 {
+				if moved >= 1.0 && distToGoal <= 1.5 {
+					return GotoResult{OK: true, Arrived: true, Moved: movedRounded, Pos: posInt}
+				}
 				if stuckReplans > 0 {
 					return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "stuck"}
 				}
