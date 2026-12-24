@@ -594,34 +594,36 @@ func (b *Brain) RunTurn(ctx context.Context, userInput string, tb *tools.Toolbox
 			posBucket := [3]int{int(math.Round(px)), int(math.Round(py)), int(math.Round(pz))}
 			sig := normalizedToolSig(fn, raw)
 
-			// Only block genuine stagnation: >= 3 calls with same sig AND same position in recent window.
+			// Detect both in-place stagnation (A-A-A) and ping-pong loops (A-B-A-B-A-B):
+			// block if the exact same sig appeared >= 2 times recently and returned to a previously visited pos (within 2 blocks).
 			b.mu.Lock()
-			stagnantHits := 0
+			sameSigHits := 0
+			revisitedPos := false
 			for _, prev := range b.recentOutcomes {
-				if prev.Sig == sig && prev.Pos == posBucket {
-					stagnantHits++
+				if prev.Sig == sig {
+					sameSigHits++
+					if math.Abs(float64(prev.Pos[0]-posBucket[0])) <= 2 && math.Abs(float64(prev.Pos[2]-posBucket[2])) <= 2 {
+						revisitedPos = true
+					}
 				}
 			}
-			dup := stagnantHits >= 3
+			dup := sameSigHits >= 2 && revisitedPos
 			b.mu.Unlock()
 
 			var out string
 			if dup {
-				out = `{"ok":false,"reason":"duplicate_call","hint":"你在原地连续多次执行相同操作且位置与结果均未变化，请换一种方式或去做别的事。"}`
+				out = `{"ok":false,"reason":"duplicate_call","hint":"你刚刚已经在同一片区域反复重复这个操作（原地打转或来回折返），请换一个完全不同的目标或先整理背包/做别的事。"}`
 			} else {
 				out = tb.Execute(ctx, fn, raw)
 				outHash := hashOutput(out)
 				npx, npy, npz := tb.World.Pos()
 				newPos := [3]int{int(math.Round(npx)), int(math.Round(npy)), int(math.Round(npz))}
-				// Only record in stagnation window if we didn't meaningfully move (e.g. > 2 blocks).
-				if math.Hypot(float64(newPos[0]-posBucket[0]), float64(newPos[2]-posBucket[2])) <= 2 {
-					b.mu.Lock()
-					b.recentOutcomes = append(b.recentOutcomes, toolOutcome{Sig: sig, Pos: newPos, OutHash: outHash})
-					if len(b.recentOutcomes) > 8 {
-						b.recentOutcomes = b.recentOutcomes[len(b.recentOutcomes)-8:]
-					}
-					b.mu.Unlock()
+				b.mu.Lock()
+				b.recentOutcomes = append(b.recentOutcomes, toolOutcome{Sig: sig, Pos: newPos, OutHash: outHash})
+				if len(b.recentOutcomes) > 10 {
+					b.recentOutcomes = b.recentOutcomes[len(b.recentOutcomes)-10:]
 				}
+				b.mu.Unlock()
 			}
 			shortOut := truncateRunes(out, 140)
 			if meta.Description != "" {

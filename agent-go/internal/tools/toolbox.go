@@ -208,6 +208,12 @@ func (tb *Toolbox) Heartbeat() map[string]any {
 	}
 	dt := tb.World.DayTime
 	held := tb.World.Inv[36+tb.World.HeldSlot].Name
+	usedSlots := 0
+	for i := 9; i <= 44; i++ {
+		if tb.World.Inv[i].Count > 0 && tb.World.Inv[i].Name != "" {
+			usedSlots++
+		}
+	}
 
 	var players []string
 	var hostiles []string
@@ -242,6 +248,9 @@ func (tb *Toolbox) Heartbeat() map[string]any {
 		"food":         food,
 		"held":         held,
 		"time":         timeStr,
+	}
+	if usedSlots >= 36 {
+		out["invFull"] = true
 	}
 	if len(players) > 0 {
 		out["players"] = players
