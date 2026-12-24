@@ -686,7 +686,7 @@ async function executeTool(name, rawArgs, ctx) {
           furnace.close();
           return JSON.stringify({ ok: true, op, took: `${out.name}x${out.count}` });
         }
-        // put
+        // put (route fuel items like coal/planks directly to fuel slot; ores/food to input slot)
         const itemKw = String(args.item || "").toLowerCase();
         const inputItem = bot.inventory.items().find((i) => i.name === itemKw || i.name.includes(itemKw));
         if (!inputItem) {
@@ -694,6 +694,12 @@ async function executeTool(name, rawArgs, ctx) {
           return JSON.stringify({ ok: false, reason: "no_item", hint: `背包里没有 ${itemKw}` });
         }
         const cnt = Math.min(inputItem.count, Math.max(1, Number(args.count || 8)));
+        if (FUEL_NAMES.includes(inputItem.name)) {
+          await furnace.putFuel(inputItem.type, null, cnt);
+          const s = state();
+          furnace.close();
+          return JSON.stringify({ ok: true, op: "put_fuel", fuelAdded: `${inputItem.name}x${cnt}`, ...s });
+        }
         await furnace.putInput(inputItem.type, null, cnt);
         let fuelAdded = null;
         if (!furnace.fuelItem()) {
