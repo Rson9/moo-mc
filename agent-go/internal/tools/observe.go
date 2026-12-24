@@ -5,6 +5,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/minorcell/moo-mc/agent-go/internal/world"
 )
@@ -342,7 +343,7 @@ func (tb *Toolbox) Observe(radius int) map[string]any {
 		Dir  string `json:"dir"`
 		Pos  [3]int `json:"pos"`
 	}
-	var players, hostiles, others []entView
+	var players, hostiles, others, loot []entView
 	for _, e := range tb.World.Entities {
 		if e.ID == tb.World.EntityID {
 			continue
@@ -368,9 +369,23 @@ func (tb *Toolbox) Observe(radius int) map[string]any {
 		} else if world.HostileNames[e.TypeName] {
 			ev.Type = "hostile"
 			hostiles = append(hostiles, ev)
-		} else if e.TypeName != "item" && e.TypeName != "experience_orb" {
+		} else if e.TypeName == "item" {
+			ev.Type = "item"
+			loot = append(loot, ev)
+		} else if e.TypeName != "experience_orb" {
 			others = append(others, ev)
 		}
+	}
+	onlinePlayers := make([]string, 0, len(tb.World.Players))
+	for _, pname := range tb.World.Players {
+		if pname != "" {
+			onlinePlayers = append(onlinePlayers, pname)
+		}
+	}
+	sort.Strings(onlinePlayers)
+	lastOverlay := ""
+	if tb.World.LastOverlayMsg != "" && time.Since(tb.World.LastOverlayAt) < 10*time.Second {
+		lastOverlay = tb.World.LastOverlayMsg
 	}
 	tb.World.Mu.RUnlock()
 
@@ -382,6 +397,10 @@ func (tb *Toolbox) Observe(radius int) map[string]any {
 	sort.Slice(others, func(i, j int) bool { return others[i].Dist < others[j].Dist })
 	if len(others) > 8 {
 		others = others[:8]
+	}
+	sort.Slice(loot, func(i, j int) bool { return loot[i].Dist < loot[j].Dist })
+	if len(loot) > 6 {
+		loot = loot[:6]
 	}
 
 	standingOn := tb.World.GetBlockName(int(math.Floor(px)), int(math.Floor(py-0.5)), int(math.Floor(pz)))
@@ -398,12 +417,13 @@ func (tb *Toolbox) Observe(radius int) map[string]any {
 		heldVal = held
 	}
 
-	return map[string]any{
+	out := map[string]any{
 		"ok": true,
 		"world": map[string]any{
-			"time":      timeStr,
-			"timeOfDay": dt,
-			"dimension": dim,
+			"time":          timeStr,
+			"timeOfDay":     dt,
+			"dimension":     dim,
+			"onlinePlayers": onlinePlayers,
 		},
 		"self": map[string]any{
 			"pos":          [3]int{rx, ry, rz},
@@ -427,4 +447,11 @@ func (tb *Toolbox) Observe(radius int) map[string]any {
 		"inv":      tb.World.InvSummary(),
 		"marks":    tb.Marks.List(),
 	}
+	if len(loot) > 0 {
+		out["loot"] = loot
+	}
+	if lastOverlay != "" {
+		out["serverNotice"] = lastOverlay
+	}
+	return out
 }

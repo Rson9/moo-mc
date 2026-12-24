@@ -18,7 +18,8 @@ type packetEntry struct {
 type packetsReport map[string]map[string]map[string]packetEntry
 
 type blockState struct {
-	ID int `json:"id"`
+	ID         int               `json:"id"`
+	Properties map[string]string `json:"properties"`
 }
 
 type blockEntry struct {
@@ -157,9 +158,36 @@ func genRegistries(reportsDir, outDir string) error {
 		}
 	}
 	stateToBlock := make([]uint16, maxStateID+1)
+	stateFlags := make([]uint16, maxStateID+1)
 	for idx, name := range blockNames {
 		for _, s := range blocks[name].States {
 			stateToBlock[s.ID] = uint16(idx)
+			var fl uint16
+			if s.Properties["type"] == "top" {
+				fl |= 1 << 0
+			} else if s.Properties["type"] == "double" {
+				fl |= 1 << 1
+			}
+			if s.Properties["open"] == "true" {
+				fl |= 1 << 2
+			}
+			if s.Properties["half"] == "top" || s.Properties["half"] == "upper" {
+				fl |= 1 << 3
+			}
+			if s.Properties["waterlogged"] == "true" {
+				fl |= 1 << 4
+			}
+			if s.Properties["occupied"] == "true" {
+				fl |= 1 << 5
+			}
+			if lstr := s.Properties["layers"]; lstr != "" {
+				var l int
+				fmt.Sscanf(lstr, "%d", &l)
+				if l >= 1 && l <= 8 {
+					fl |= uint16(l&0x0F) << 6
+				}
+			}
+			stateFlags[s.ID] = fl
 		}
 	}
 
@@ -204,19 +232,56 @@ func genRegistries(reportsDir, outDir string) error {
 		}
 	}
 
+	type flagRLE struct {
+		flags uint16
+		count uint16
+	}
+	var flagRuns []flagRLE
+	for _, fl := range stateFlags {
+		if len(flagRuns) > 0 && flagRuns[len(flagRuns)-1].flags == fl && flagRuns[len(flagRuns)-1].count < 65535 {
+			flagRuns[len(flagRuns)-1].count++
+		} else {
+			flagRuns = append(flagRuns, flagRLE{flags: fl, count: 1})
+		}
+	}
+
 	fmt.Fprintf(&buf, "const MaxBlockStateID = %d\n\n", maxStateID)
+	buf.WriteString(`const (
+	BlockFlagSlabTop     uint16 = 1 << 0
+	BlockFlagSlabDouble  uint16 = 1 << 1
+	BlockFlagOpen        uint16 = 1 << 2
+	BlockFlagHalfTop     uint16 = 1 << 3
+	BlockFlagWaterlogged uint16 = 1 << 4
+	BlockFlagOccupied    uint16 = 1 << 5
+	BlockFlagSnowShift          = 6
+	BlockFlagSnowMask    uint16 = 0x0F << 6
+)
+
+`)
 	buf.WriteString("var blockStateRLE = [][2]uint16{\n")
 	for _, r := range runs {
 		fmt.Fprintf(&buf, "\t{%d, %d},\n", r.blockIdx, r.count)
 	}
 	buf.WriteString("}\n\n")
 
-	buf.WriteString("var BlockStateToBlock []uint16\n\n")
+	buf.WriteString("var blockStateFlagsRLE = [][2]uint16{\n")
+	for _, r := range flagRuns {
+		fmt.Fprintf(&buf, "\t{%d, %d},\n", r.flags, r.count)
+	}
+	buf.WriteString("}\n\n")
+
+	buf.WriteString("var BlockStateToBlock []uint16\nvar BlockStateFlags []uint16\n\n")
 	buf.WriteString(`func init() {
 	BlockStateToBlock = make([]uint16, 0, MaxBlockStateID+1)
 	for _, r := range blockStateRLE {
 		for i := uint16(0); i < r[1]; i++ {
 			BlockStateToBlock = append(BlockStateToBlock, r[0])
+		}
+	}
+	BlockStateFlags = make([]uint16, 0, MaxBlockStateID+1)
+	for _, r := range blockStateFlagsRLE {
+		for i := uint16(0); i < r[1]; i++ {
+			BlockStateFlags = append(BlockStateFlags, r[0])
 		}
 	}
 }
@@ -226,6 +291,13 @@ func BlockNameByState(stateID int32) string {
 		return "air"
 	}
 	return BlockNames[BlockStateToBlock[stateID]]
+}
+
+func BlockFlagsByState(stateID int32) uint16 {
+	if stateID < 0 || int(stateID) >= len(BlockStateFlags) {
+		return 0
+	}
+	return BlockStateFlags[stateID]
 }
 `)
 

@@ -97,11 +97,30 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 		tz = int(math.Floor(pz + math.Cos(rad)*1.5))
 	}
 
-	if dist3(float64(tx)+0.5, float64(ty)+0.5, float64(tz)+0.5, px, py, pz) > 4.0 {
+	if dist3(float64(tx)+0.5, float64(ty)+0.5, float64(tz)+0.5, px, py+1.62, pz) > 4.4 {
 		tb.Ctrl.Goto(ctx, float64(tx)+0.5, float64(ty), float64(tz)+0.5, 2.5, 8*time.Second)
 	}
 	if tb.isAdventure() {
 		return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式保护区，无法放置方块。"}
+	}
+
+	px, py, pz = tb.World.Pos()
+	if dist3(float64(tx)+0.5, float64(ty)+0.5, float64(tz)+0.5, px, py+1.62, pz) > 4.6 {
+		return map[string]any{"ok": false, "reason": "out_of_reach", "pos": [3]int{tx, ty, tz}, "hint": "目标坐标超过 4.5 格够不到，请先走近再放置。"}
+	}
+
+	prevBlk := tb.World.GetBlockName(tx, ty, tz)
+	if !world.IsPassable(prevBlk) {
+		return map[string]any{"ok": false, "reason": "occupied", "pos": [3]int{tx, ty, tz}, "hint": fmt.Sprintf("目标位置已有 %s，无法覆盖放置。", prevBlk)}
+	}
+	// Reject placing a solid block inside the player's own AABB (server silently ignores it).
+	isNonSolidItem := isSeed || strings.Contains(heldName, "torch") || strings.Contains(heldName, "carpet") ||
+		strings.Contains(heldName, "sapling") || strings.Contains(heldName, "rail") || strings.Contains(heldName, "sign")
+	if !isNonSolidItem &&
+		float64(tx) < px+0.3 && float64(tx+1) > px-0.3 &&
+		float64(ty) < py+1.8 && float64(ty+1) > py &&
+		float64(tz) < pz+0.3 && float64(tz+1) > pz-0.3 {
+		return map[string]any{"ok": false, "reason": "self_overlap", "pos": [3]int{tx, ty, tz}, "hint": "目标坐标与你自己的身体重叠，请退后一格再放置。"}
 	}
 
 	sup, ok := tb.findPlaceSupport(tx, ty, tz, isSeed)
@@ -109,7 +128,19 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 		return map[string]any{"ok": false, "reason": "no_support", "hint": "目标周围没有实体支撑方块，换个靠地或靠墙的坐标再放。"}
 	}
 
+	supName := tb.World.GetBlockName(sup.refX, sup.refY, sup.refZ)
+	needSneak := world.IsContainer(supName) || world.IsFurnace(supName) || world.IsDoor(supName) ||
+		world.IsBed(supName) || supName == "crafting_table" || supName == "anvil" || supName == "enchanting_table" || supName == "lectern"
+	if needSneak {
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerInput, pk.UnsignedByte(0x20)))
+		time.Sleep(60 * time.Millisecond)
+		defer func() {
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerInput, pk.UnsignedByte(0x00)))
+		}()
+	}
+
 	tb.Ctrl.LookAt(float64(sup.refX)+float64(sup.cx), float64(sup.refY)+float64(sup.cy), float64(sup.refZ)+float64(sup.cz))
+	time.Sleep(60 * time.Millisecond)
 	_ = tb.Client.WritePacket(pk.Marshal(
 		proto.C2SPlayUseItemOn,
 		pk.VarInt(0),
@@ -119,6 +150,11 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 		pk.Boolean(false), pk.Boolean(false),
 		pk.VarInt(tb.Ctrl.NextSeq()),
 	))
-	time.Sleep(150 * time.Millisecond)
-	return map[string]any{"ok": true, "placed": heldName, "pos": [3]int{tx, ty, tz}}
+	for i := 0; i < 6; i++ {
+		time.Sleep(50 * time.Millisecond)
+		if cur := tb.World.GetBlockName(tx, ty, tz); cur != prevBlk {
+			return map[string]any{"ok": true, "placed": cur, "pos": [3]int{tx, ty, tz}}
+		}
+	}
+	return map[string]any{"ok": false, "reason": "not_placed", "pos": [3]int{tx, ty, tz}, "hint": "服务端未确认方块放置成功（可能被挡住、距离不够或物品不可放置）。"}
 }

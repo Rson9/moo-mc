@@ -202,6 +202,10 @@ func (tb *Toolbox) Heartbeat() map[string]any {
 	x, y, z := int(math.Round(px)), int(math.Round(py)), int(math.Round(pz))
 	hp, food := int(math.Round(float64(tb.World.Health))), tb.World.Food
 	gm := tb.World.GameMode
+	dim := strings.TrimPrefix(tb.World.Dimension, "minecraft:")
+	if dim == "" {
+		dim = "overworld"
+	}
 	dt := tb.World.DayTime
 	held := tb.World.Inv[36+tb.World.HeldSlot].Name
 
@@ -231,6 +235,7 @@ func (tb *Toolbox) Heartbeat() map[string]any {
 	}
 	out := map[string]any{
 		"pos":          [3]int{x, y, z},
+		"dimension":    dim,
 		"distFromHome": distHome,
 		"gameMode":     gm,
 		"hp":           hp,
@@ -336,10 +341,13 @@ func (tb *Toolbox) syncInventoryNow() {
 	if tb.RCON == nil || tb.RCON.Password == "" || tb.World == nil {
 		return
 	}
-	res := tb.RCON.ExecBatch([]string{
+	res, err := tb.RCON.ExecBatch([]string{
 		"data get entity " + tb.Username + " Inventory",
 		"data get entity " + tb.Username + " equipment",
 	})
+	if err != nil {
+		return
+	}
 	if len(res) >= 1 && res[0] != "" {
 		tb.World.SyncInventoryFromSNBT(res[0])
 	}
@@ -423,10 +431,12 @@ func (tb *Toolbox) movePlayerSlot(srcIdx, dstIdx int) bool {
 	tb.World.Mu.RUnlock()
 
 	if dstEmpty {
-		tb.RCON.ExecBatch([]string{
+		if _, err := tb.RCON.ExecBatch([]string{
 			fmt.Sprintf("item replace entity %s %s from entity %s %s", tb.Username, dstName, tb.Username, srcName),
 			fmt.Sprintf("item replace entity %s %s with air", tb.Username, srcName),
-		})
+		}); err != nil {
+			return false
+		}
 		tb.syncInventoryNow()
 		return true
 	}
@@ -437,12 +447,14 @@ func (tb *Toolbox) movePlayerSlot(srcIdx, dstIdx int) bool {
 		return false
 	}
 	tmpName := playerInvSlotName(tmpIdx)
-	tb.RCON.ExecBatch([]string{
+	if _, err := tb.RCON.ExecBatch([]string{
 		fmt.Sprintf("item replace entity %s %s from entity %s %s", tb.Username, tmpName, tb.Username, dstName),
 		fmt.Sprintf("item replace entity %s %s from entity %s %s", tb.Username, dstName, tb.Username, srcName),
 		fmt.Sprintf("item replace entity %s %s from entity %s %s", tb.Username, srcName, tb.Username, tmpName),
 		fmt.Sprintf("item replace entity %s %s with air", tb.Username, tmpName),
-	})
+	}); err != nil {
+		return false
+	}
 	tb.syncInventoryNow()
 	return true
 }
@@ -588,12 +600,19 @@ func (tb *Toolbox) findBlocksByKeyword(kw string, radius, limit int) [][3]int {
 	}, radius, limit)
 }
 
+// surfaceY searches outward from refY (0, +1, -1, +2, -2...) so indoor/cave targets
+// stay on the closest floor rather than snapping up onto the roof.
 func (tb *Toolbox) surfaceY(x, refY, z int) int {
-	for y := refY + 8; y >= refY-8; y-- {
-		if world.IsPassable(tb.World.GetBlockName(x, y, z)) &&
-			world.IsPassable(tb.World.GetBlockName(x, y+1, z)) &&
-			world.IsSolid(tb.World.GetBlockName(x, y-1, z)) {
-			return y
+	for d := 0; d <= 8; d++ {
+		if world.IsPassable(tb.World.GetBlockName(x, refY+d, z)) &&
+			world.IsPassable(tb.World.GetBlockName(x, refY+d+1, z)) &&
+			world.IsSolid(tb.World.GetBlockName(x, refY+d-1, z)) {
+			return refY + d
+		}
+		if d > 0 && world.IsPassable(tb.World.GetBlockName(x, refY-d, z)) &&
+			world.IsPassable(tb.World.GetBlockName(x, refY-d+1, z)) &&
+			world.IsSolid(tb.World.GetBlockName(x, refY-d-1, z)) {
+			return refY - d
 		}
 	}
 	return refY

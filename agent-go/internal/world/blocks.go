@@ -70,13 +70,16 @@ func IsPassable(name string) bool {
 	switch name {
 	case "short_grass", "tall_grass", "fern", "large_fern", "dead_bush", "seagrass", "tall_seagrass",
 		"kelp", "kelp_plant", "torch", "wall_torch", "soul_torch", "soul_wall_torch", "redstone_torch",
-		"redstone_wall_torch", "redstone_wire", "lever", "tripwire", "tripwire_hook", "snow",
+		"redstone_wall_torch", "copper_torch", "copper_wall_torch", "redstone_wire", "lever", "tripwire", "tripwire_hook", "snow",
 		"sugar_cane", "wheat", "carrots", "potatoes", "beetroots", "sweet_berry_bush",
 		"dandelion", "poppy", "blue_orchid", "allium", "azure_bluet", "oxeye_daisy", "cornflower",
 		"lily_of_the_valley", "sunflower", "lilac", "rose_bush", "peony", "pink_petals",
 		"red_mushroom", "brown_mushroom", "crimson_fungus", "warped_fungus", "cobweb",
 		"rail", "powered_rail", "detector_rail", "activator_rail", "fire", "soul_fire",
-		"moss_carpet", "pale_moss_carpet", "leaf_litter", "wildflowers", "firefly_bush":
+		"moss_carpet", "pale_moss_carpet", "leaf_litter", "wildflowers", "firefly_bush",
+		"light", "structure_void", "bush", "cactus_flower", "string", "glow_lichen",
+		"hanging_roots", "sculk_vein", "small_dripleaf", "pale_hanging_moss", "spore_blossom",
+		"pitcher_plant", "torchflower", "wither_rose", "short_dry_grass", "tall_dry_grass":
 		return true
 	}
 	if strings.HasSuffix(name, "_carpet") ||
@@ -154,34 +157,49 @@ func DigDurationMs(blockName, heldItem string) int {
 	case "bedrock", "barrier", "command_block", "end_portal_frame":
 		return -1
 	case "obsidian", "crying_obsidian", "ancient_debris":
-		if strings.Contains(heldItem, "diamond_pickaxe") || strings.Contains(heldItem, "netherite_pickaxe") {
-			return 3500
+		if strings.Contains(heldItem, "netherite_pickaxe") {
+			return 8350
 		}
-		return 10000
+		if strings.Contains(heldItem, "diamond_pickaxe") {
+			return 9400
+		}
+		return 25000
 	}
 	// Fast-break blocks
 	if IsPassable(blockName) || strings.Contains(blockName, "leaves") || blockName == "slime_block" || blockName == "tnt" {
 		return 150
 	}
-	hasDiamond := strings.HasPrefix(heldItem, "diamond_") || strings.HasPrefix(heldItem, "netherite_")
+	hasNetherite := strings.HasPrefix(heldItem, "netherite_")
+	hasDiamond := hasNetherite || strings.HasPrefix(heldItem, "diamond_")
+	hasIron := hasDiamond || strings.HasPrefix(heldItem, "iron_")
+	hasStone := hasIron || strings.HasPrefix(heldItem, "stone_")
 	if strings.Contains(blockName, "dirt") || strings.Contains(blockName, "grass_block") ||
 		strings.Contains(blockName, "sand") || strings.Contains(blockName, "gravel") || blockName == "clay" {
 		if hasDiamond && strings.Contains(heldItem, "shovel") {
 			return 200
 		}
-		return 650
+		if hasStone && strings.Contains(heldItem, "shovel") {
+			return 350
+		}
+		return 750
 	}
 	if strings.Contains(blockName, "log") || strings.Contains(blockName, "planks") || strings.Contains(blockName, "wood") {
 		if hasDiamond && strings.Contains(heldItem, "axe") {
-			return 350
+			return 400
 		}
-		return 1200
+		if hasStone && strings.Contains(heldItem, "axe") {
+			return 750
+		}
+		return 3000
 	}
 	if strings.Contains(blockName, "deepslate") {
 		if hasDiamond && strings.Contains(heldItem, "pickaxe") {
-			return 700
+			return 850
 		}
-		return 2500
+		if hasIron && strings.Contains(heldItem, "pickaxe") {
+			return 1150
+		}
+		return 15000
 	}
 	if strings.Contains(blockName, "ore") || strings.Contains(blockName, "stone") ||
 		strings.Contains(blockName, "cobblestone") || strings.Contains(blockName, "brick") ||
@@ -189,7 +207,13 @@ func DigDurationMs(blockName, heldItem string) int {
 		if hasDiamond && strings.Contains(heldItem, "pickaxe") {
 			return 450
 		}
-		return 1600
+		if hasIron && strings.Contains(heldItem, "pickaxe") {
+			return 650
+		}
+		if hasStone && strings.Contains(heldItem, "pickaxe") {
+			return 950
+		}
+		return 7500
 	}
 	return 800
 }

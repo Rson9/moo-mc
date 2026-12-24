@@ -16,7 +16,7 @@ const (
 	defaultThinkTimeout     = 500 * time.Millisecond
 	defaultMaxDropDown      = 2
 	doorInteractRange       = 3.5
-	doorReopenCooldown      = 4 * time.Second
+	doorReopenCooldown      = 1500 * time.Millisecond
 	waypointHorizThreshold  = 0.35
 	waypointVertThreshold   = 1.0
 	stuckReplanThreshold    = 3500 * time.Millisecond
@@ -905,13 +905,18 @@ func (ctl *Controller) fullStop() {
 }
 
 // openDoorAt opens a closed wooden door or fence gate at bp when within 3.5 blocks.
-// Returns true if an open action was performed (caller should wait 1 tick before walking through).
-func (ctl *Controller) openDoorAt(bp BlockPos, curPos Vec3, openedDoors map[BlockPos]time.Time) bool {
-	blk := ctl.world.GetBlockName(bp.X, bp.Y, bp.Z)
+// Keyed by 2D column [2]int{X, Z} and checks BlockFlagOpen so we never double-tap/close an already-open door.
+func (ctl *Controller) openDoorAt(bp BlockPos, curPos Vec3, openedDoors map[[2]int]time.Time) bool {
+	st := ctl.world.GetBlockState(bp.X, bp.Y, bp.Z)
+	blk := proto.BlockNameByState(st)
 	if !isOpenableBlock(blk) {
 		return false
 	}
-	if last, ok := openedDoors[bp]; ok && time.Since(last) <= doorReopenCooldown {
+	if proto.BlockFlagsByState(st)&proto.BlockFlagOpen != 0 {
+		return false
+	}
+	col := [2]int{bp.X, bp.Z}
+	if last, ok := openedDoors[col]; ok && time.Since(last) <= doorReopenCooldown {
 		return false
 	}
 	doorCenter := Vec3{
@@ -924,7 +929,7 @@ func (ctl *Controller) openDoorAt(bp BlockPos, curPos Vec3, openedDoors map[Bloc
 		return false
 	}
 
-	openedDoors[bp] = time.Now()
+	openedDoors[col] = time.Now()
 	ctl.fullStop()
 	ctl.LookAt(doorCenter.X, doorCenter.Y, doorCenter.Z)
 	if ctl.client != nil {
@@ -942,7 +947,7 @@ func (ctl *Controller) openDoorAt(bp BlockPos, curPos Vec3, openedDoors map[Bloc
 	return true
 }
 
-func (ctl *Controller) checkWaypointDoors(wp pathWaypoint, curPos Vec3, openedDoors map[BlockPos]time.Time) bool {
+func (ctl *Controller) checkWaypointDoors(wp pathWaypoint, curPos Vec3, openedDoors map[[2]int]time.Time) bool {
 	for _, act := range wp.toPlace {
 		if act.useOne {
 			if ctl.openDoorAt(act.pos, curPos, openedDoors) {
@@ -950,16 +955,7 @@ func (ctl *Controller) checkWaypointDoors(wp pathWaypoint, curPos Vec3, openedDo
 			}
 		}
 	}
-	if ctl.openDoorAt(wp.block, curPos, openedDoors) {
-		return true
-	}
-	upper := BlockPos{X: wp.block.X, Y: wp.block.Y + 1, Z: wp.block.Z}
-	if world.IsDoor(ctl.world.GetBlockName(upper.X, upper.Y, upper.Z)) {
-		if ctl.openDoorAt(upper, curPos, openedDoors) {
-			return true
-		}
-	}
-	return false
+	return ctl.openDoorAt(wp.block, curPos, openedDoors)
 }
 
 // GotoResult reports the outcome of a Goto navigation request.
@@ -1008,7 +1004,7 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 	lastProgressTime := time.Now()
 	lastProgressPos := startPos
 	stuckReplans := 0
-	openedDoors := make(map[BlockPos]time.Time)
+	openedDoors := make(map[[2]int]time.Time)
 
 	for {
 		now := time.Now()

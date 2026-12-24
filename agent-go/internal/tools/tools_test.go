@@ -81,3 +81,35 @@ func TestPlayerInvSlotName(t *testing.T) {
 		}
 	}
 }
+
+func TestReturnRunGuardBypassBlocked(t *testing.T) {
+	if ok, _ := ValidateMayorCommand("return run stop"); ok {
+		t.Fatal("expected 'return run stop' to be blocked")
+	}
+	if ok, _ := ValidateMayorCommand("execute as @a run return run op someone"); ok {
+		t.Fatal("expected nested 'execute ... return run op' to be blocked")
+	}
+}
+
+func TestNestedShulkerSNBTAndTradeComponents(t *testing.T) {
+	raw := `[{Slot: 3b, components: {"minecraft:container": [{item: {count: 64, id: "minecraft:diamond"}, slot: 0}]}, count: 1, id: "minecraft:shulker_box"}]`
+	slots := parseContainerSlots(raw)
+	if len(slots) != 1 || slots[0].Name != "shulker_box" || slots[0].Count != 1 || !slots[0].HasComps {
+		t.Fatalf("expected outer shulker_box, got %+v", slots)
+	}
+
+	spec := snbtComponentsToGiveSpec(`{"minecraft:stored_enchantments": {levels: {"minecraft:mending": 1}}}`)
+	want := `[minecraft:stored_enchantments={levels: {"minecraft:mending": 1}}]`
+	if spec != want {
+		t.Fatalf("snbtComponentsToGiveSpec = %q, want %q", spec, want)
+	}
+}
+
+func TestArmorSlotCompatibility(t *testing.T) {
+	if !isValidForArmorSlot("elytra", "torso") || !isValidForArmorSlot("netherite_helmet", "head") {
+		t.Fatal("expected valid armor items to pass")
+	}
+	if isValidForArmorSlot("dirt", "head") || isValidForArmorSlot("diamond_sword", "torso") {
+		t.Fatal("expected non-armor items to be rejected for armor slots")
+	}
+}

@@ -35,7 +35,9 @@ type HealthState struct {
 type Handlers struct {
 	OnLogin          func(entityID int32)
 	OnPlayerPosition func(pos PlayerPos)
+	GetLivePos       func() (x, y, z float64, yaw, pitch float32)
 	OnHealth         func(h HealthState)
+	OnCombatKill     func()
 	OnSystemChat     func(msg string, overlay bool)
 	OnPlayerChat     func(sender, msg string)
 	OnRawPacket      func(p pk.Packet)
@@ -329,22 +331,27 @@ func (c *Client) RunPlay(ctx context.Context) error {
 			)
 			if err := p.Scan(&tpID, &x, &y, &z, &dx, &dy, &dz, &yaw, &pitch, &flags); err == nil {
 				f := int32(flags)
+				baseX, baseY, baseZ := c.curX, c.curY, c.curZ
+				baseYaw, basePitch := c.curYaw, c.curPitch
+				if c.Handlers.GetLivePos != nil {
+					baseX, baseY, baseZ, baseYaw, basePitch = c.Handlers.GetLivePos()
+				}
 				nx, ny, nz := float64(x), float64(y), float64(z)
 				nyaw, npitch := float32(yaw), float32(pitch)
 				if f&0x01 != 0 {
-					nx += c.curX
+					nx += baseX
 				}
 				if f&0x02 != 0 {
-					ny += c.curY
+					ny += baseY
 				}
 				if f&0x04 != 0 {
-					nz += c.curZ
+					nz += baseZ
 				}
 				if f&0x08 != 0 {
-					nyaw += c.curYaw
+					nyaw += baseYaw
 				}
 				if f&0x10 != 0 {
-					npitch += c.curPitch
+					npitch += basePitch
 				}
 				c.curX, c.curY, c.curZ = nx, ny, nz
 				c.curYaw, c.curPitch = nyaw, npitch
@@ -386,6 +393,11 @@ func (c *Client) RunPlay(ctx context.Context) error {
 					Food:       int32(food),
 					Saturation: float32(sat),
 				})
+			}
+
+		case S2CPlayPlayerCombatKill:
+			if c.Handlers.OnCombatKill != nil {
+				c.Handlers.OnCombatKill()
 			}
 
 		case S2CPlaySystemChat:

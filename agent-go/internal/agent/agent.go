@@ -78,6 +78,7 @@ func (a *MooAgent) enqueuePlayerChat(sender, body string) {
 	if preempt != nil {
 		preempt()
 	}
+	a.brain.ClearRecentToolSigs()
 	if !paused {
 		select {
 		case a.triggerCh <- struct{}{}:
@@ -164,23 +165,66 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			a.Log("SYS", fmt.Sprintf("%s 已直连进入 Moo Town! entityID=%d", a.cfg.Username, entityID))
 		},
 		OnPlayerPosition: func(pos proto.PlayerPos) {
-			w.Mu.Lock()
-			w.PositionReady = true
-			w.LastTeleportAt = time.Now()
-			w.X, w.Y, w.Z = pos.X, pos.Y, pos.Z
-			w.Yaw, w.Pitch = pos.Yaw, pos.Pitch
-			w.VY = 0
-			w.Mu.Unlock()
+			a.mu.RLock()
+			ctl := a.ctrl
+			a.mu.RUnlock()
+			if ctl != nil {
+				ctl.OnServerPosition(pos.X, pos.Y, pos.Z, pos.Yaw, pos.Pitch)
+			} else {
+				w.Mu.Lock()
+				w.PositionReady = true
+				w.LastTeleportAt = time.Now()
+				w.X, w.Y, w.Z = pos.X, pos.Y, pos.Z
+				w.VX, w.VY, w.VZ = 0, 0, 0
+				w.Yaw, w.Pitch = pos.Yaw, pos.Pitch
+				w.OnGround = false
+				w.Mu.Unlock()
+			}
+		},
+		GetLivePos: func() (float64, float64, float64, float32, float32) {
+			w.Mu.RLock()
+			defer w.Mu.RUnlock()
+			return w.X, w.Y, w.Z, w.Yaw, w.Pitch
 		},
 		OnHealth: func(h proto.HealthState) {
 			w.Mu.Lock()
+			prevHP := w.Health
 			w.Health = h.Health
 			w.Food = h.Food
 			w.Saturation = h.Saturation
 			w.Mu.Unlock()
+			if h.Health <= 0 && prevHP > 0 && client != nil {
+				a.Log("WARN", "生命值归零，250ms 后自动重生...")
+				a.mu.RLock()
+				ctl := a.ctrl
+				a.mu.RUnlock()
+				if ctl != nil {
+					ctl.Stop()
+				}
+				go func(c *proto.Client) {
+					time.Sleep(250 * time.Millisecond)
+					_ = c.SendRespawn()
+				}(client)
+			}
+		},
+		OnCombatKill: func() {
+			if client != nil {
+				a.Log("WARN", "收到死亡通知，自动重生...")
+				go func(c *proto.Client) {
+					time.Sleep(250 * time.Millisecond)
+					_ = c.SendRespawn()
+				}(client)
+			}
 		},
 		OnSystemChat: func(msg string, overlay bool) {
-			if msg == "" || overlay {
+			if msg == "" {
+				return
+			}
+			if overlay {
+				w.Mu.Lock()
+				w.LastOverlayMsg = msg
+				w.LastOverlayAt = time.Now()
+				w.Mu.Unlock()
 				return
 			}
 			lower := strings.ToLower(msg)
@@ -272,15 +316,16 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 	go func() {
 		defer wg.Done()
 		for {
-			res := a.rcon.Exec(map[string]string{
+			if res, err := a.rcon.Exec(map[string]string{
 				"inv": "data get entity " + a.cfg.Username + " Inventory",
 				"eq":  "data get entity " + a.cfg.Username + " equipment",
-			})
-			if raw := res["inv"]; raw != "" {
-				w.SyncInventoryFromSNBT(raw)
-			}
-			if raw := res["eq"]; raw != "" {
-				w.SyncEquipmentFromSNBT(raw)
+			}); err == nil {
+				if raw := res["inv"]; raw != "" {
+					w.SyncInventoryFromSNBT(raw)
+				}
+				if raw := res["eq"]; raw != "" {
+					w.SyncEquipmentFromSNBT(raw)
+				}
 			}
 			select {
 			case <-sessionCtx.Done():
@@ -312,13 +357,23 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 }
 
 func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
-	// Wait 3s after join for EasyAuth + initial chunks
-	select {
-	case <-ctx.Done():
-		return
-	case <-time.After(3 * time.Second):
+	// Wait up to 8s after join for EasyAuth + PositionReady + initial chunks
+	readyDeadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(readyDeadline) {
+		tb.World.Mu.RLock()
+		ready := tb.World.PositionReady && tb.World.ChunksLoaded > 0
+		tb.World.Mu.RUnlock()
+		if ready {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(300 * time.Millisecond):
+		}
 	}
 
+	playerRetries := 0
 	for {
 		if ctx.Err() != nil {
 			return
@@ -356,18 +411,27 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 		pulse := tb.Heartbeat()
 		distHome, _ := pulse["distFromHome"].(int)
 		timeStr, _ := pulse["time"].(string)
-		if distHome > 55 {
+		dimStr, _ := pulse["dimension"].(string)
+		tb.World.Mu.RLock()
+		posReady := tb.World.PositionReady
+		tb.World.Mu.RUnlock()
+
+		if posReady && dimStr == "overworld" && distHome > 55 {
 			a.awayTurns++
 		} else {
 			a.awayTurns = 0
 		}
 		homeNudge := ""
-		if a.awayTurns >= 16 {
-			homeNudge = "\n提示：你已经在野外离家 Moo 镇较久了，请尽快回 Moo 镇（304, 66, -468）存货、休息或巡视家园。"
-		} else if distHome > 55 && timeStr == "night" {
-			homeNudge = "\n提示：天黑了且你还在城外，记得回 Moo 镇（304, 66, -468）睡床过夜。"
+		if posReady && dimStr == "overworld" {
+			if a.awayTurns >= 16 {
+				homeNudge = "\n提示：你已经在野外离家 Moo 镇较久了，请尽快回 Moo 镇（304, 66, -468）存货、休息或巡视家园。"
+			} else if distHome > 55 && timeStr == "night" {
+				homeNudge = "\n提示：天黑了且你还在城外，记得回 Moo 镇（304, 66, -468）睡床过夜。"
+			}
 		}
 
+		// Atomically pop pendingInputs AND install turnCancel under the same lock (zero preemption race window).
+		turnCtx, turnCancel := context.WithCancel(ctx)
 		a.mu.Lock()
 		queued := a.pendingInputs
 		if len(queued) > 5 {
@@ -376,10 +440,12 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 		} else {
 			a.pendingInputs = nil
 		}
+		isAutonomous := len(queued) == 0
+		a.turnCancel = turnCancel
+		a.turnIsAutonomous = isAutonomous
 		a.mu.Unlock()
 
 		pulseJSON, _ := json.Marshal(pulse)
-		isAutonomous := len(queued) == 0
 		var userInput string
 		if !isAutonomous {
 			userInput = fmt.Sprintf("状态：%s\n收到消息：\n%s", string(pulseJSON), strings.Join(queued, "\n"))
@@ -387,13 +453,7 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 			userInput = fmt.Sprintf("状态：%s%s\n自由决定你现在想做什么。", string(pulseJSON), homeNudge)
 		}
 
-		turnCtx, turnCancel := context.WithCancel(ctx)
-		a.mu.Lock()
-		a.turnCancel = turnCancel
-		a.turnIsAutonomous = isAutonomous
-		a.mu.Unlock()
-
-		reply, err := a.brain.RunTurn(turnCtx, userInput, tb, 12)
+		reply, err := a.brain.RunTurn(turnCtx, userInput, tb, 12, isAutonomous)
 
 		turnCancel()
 		a.mu.Lock()
@@ -409,9 +469,6 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 			if isAutonomous && errors.Is(err, context.Canceled) {
 				continue
 			}
-			if errors.Is(err, context.Canceled) {
-				return
-			}
 			a.Log("ERR", "Loop 执行异常: "+err.Error())
 			low := strings.ToLower(err.Error())
 			if !errors.Is(err, context.DeadlineExceeded) &&
@@ -423,13 +480,23 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 				a.brain.ClearHistory()
 				a.Log("WARN", "检测到上下文格式或长度错误，已清空历史重试")
 			}
+			// Re-enqueue player messages on transient error so user chat is never silently dropped.
+			if !isAutonomous && playerRetries < 2 {
+				playerRetries++
+				a.mu.Lock()
+				a.pendingInputs = append(queued, a.pendingInputs...)
+				a.mu.Unlock()
+			} else {
+				playerRetries = 0
+			}
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(4 * time.Second):
+			case <-time.After(3 * time.Second):
 			}
 			continue
 		}
+		playerRetries = 0
 		if reply != "" {
 			a.mu.Lock()
 			a.recentSummary = append(a.recentSummary, reply)
@@ -440,7 +507,10 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 			a.Log("SYS", reply)
 		}
 
-		if interval > 0 {
+		a.mu.RLock()
+		hasPending := len(a.pendingInputs) > 0
+		a.mu.RUnlock()
+		if interval > 0 && !hasPending {
 			select {
 			case <-ctx.Done():
 				return
@@ -618,14 +688,21 @@ func (a *MooAgent) startAPIServer(ctx context.Context) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
+		var cancelTurn context.CancelFunc
 		a.mu.Lock()
 		if body.Paused != nil {
 			a.paused = *body.Paused
+			if a.paused && a.turnCancel != nil {
+				cancelTurn = a.turnCancel
+			}
 		}
 		if body.ThinkIntervalSec != nil && *body.ThinkIntervalSec >= 0 && *body.ThinkIntervalSec <= 600 {
 			a.cfg.ThinkIntervalSec = *body.ThinkIntervalSec
 		}
 		a.mu.Unlock()
+		if cancelTurn != nil {
+			cancelTurn()
+		}
 		if body.MaxContextTokens != nil && *body.MaxContextTokens >= 16000 && *body.MaxContextTokens <= 500000 {
 			a.brain.SetMaxContextTokens(*body.MaxContextTokens)
 		}

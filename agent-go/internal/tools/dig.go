@@ -26,26 +26,48 @@ const (
 func (tb *Toolbox) equipBestToolFor(blockName string) {
 	var match func(string) bool
 	switch {
-	case strings.Contains(blockName, "log") || strings.Contains(blockName, "plank") || strings.Contains(blockName, "wood"):
+	case strings.Contains(blockName, "log") || strings.Contains(blockName, "plank") || strings.Contains(blockName, "wood") ||
+		strings.Contains(blockName, "fence") || strings.Contains(blockName, "door") || strings.Contains(blockName, "chest") ||
+		blockName == "barrel" || blockName == "crafting_table" || blockName == "bookshelf" || blockName == "melon" || blockName == "pumpkin":
 		match = func(n string) bool { return strings.Contains(n, "axe") && !strings.Contains(n, "pickaxe") }
 	case strings.Contains(blockName, "ore") || strings.Contains(blockName, "stone") || strings.Contains(blockName, "cobble") ||
-		strings.Contains(blockName, "deepslate") || strings.Contains(blockName, "brick"):
+		strings.Contains(blockName, "deepslate") || strings.Contains(blockName, "brick") || strings.Contains(blockName, "obsidian") ||
+		strings.Contains(blockName, "netherrack") || strings.Contains(blockName, "basalt") || strings.Contains(blockName, "terracotta") ||
+		strings.Contains(blockName, "concrete") || strings.Contains(blockName, "furnace") || strings.Contains(blockName, "ice") ||
+		strings.Contains(blockName, "iron_block") || strings.Contains(blockName, "copper"):
 		match = func(n string) bool { return strings.Contains(n, "pickaxe") }
 	case strings.Contains(blockName, "dirt") || strings.Contains(blockName, "sand") || strings.Contains(blockName, "gravel") ||
-		strings.Contains(blockName, "grass") || strings.Contains(blockName, "clay") || strings.Contains(blockName, "snow"):
+		strings.Contains(blockName, "grass") || strings.Contains(blockName, "clay") || strings.Contains(blockName, "snow") ||
+		blockName == "farmland" || blockName == "mud" || blockName == "mycelium":
 		match = func(n string) bool { return strings.Contains(n, "shovel") }
+	case strings.Contains(blockName, "wool") || blockName == "cobweb" || blockName == "vine":
+		match = func(n string) bool { return n == "shears" }
 	case strings.Contains(blockName, "leaves") || strings.Contains(blockName, "hay") || strings.Contains(blockName, "sculk"):
 		match = func(n string) bool { return strings.Contains(n, "hoe") }
 	default:
 		return
 	}
 	tiers := []string{"netherite_", "diamond_", "iron_", "stone_", "golden_", "wooden_", ""}
+	// Fast check hotbar first without RCON
 	for _, tier := range tiers {
-		slot := tb.ensureInHotbar(func(n string) bool {
+		slot := tb.World.FindHotbarSlot(func(n string) bool {
 			return (tier == "" || strings.HasPrefix(n, tier)) && match(n)
 		})
 		if slot >= 0 {
 			tb.selectHotbar(slot)
+			return
+		}
+	}
+	// Sync inventory ONCE if not in hotbar, then move best match from main inventory.
+	tb.syncInventoryNow()
+	for _, tier := range tiers {
+		pred := func(n string) bool {
+			return (tier == "" || strings.HasPrefix(n, tier)) && match(n)
+		}
+		if invIdx := tb.findAnyPlayerSlot(pred); invIdx >= 0 {
+			if slot := tb.ensureInHotbar(pred); slot >= 0 {
+				tb.selectHotbar(slot)
+			}
 			return
 		}
 	}
@@ -61,9 +83,15 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 		return "", "out_of_reach"
 	}
 	tb.equipBestToolFor(blk)
-	dur := world.DigDurationMs(blk, tb.World.HeldItem().Name)
-	if dur < 0 {
-		return "", "unbreakable"
+	tb.World.Mu.RLock()
+	isCreative := tb.World.GameMode == "creative"
+	tb.World.Mu.RUnlock()
+	dur := 0
+	if !isCreative {
+		dur = world.DigDurationMs(blk, tb.World.HeldItem().Name)
+		if dur < 0 {
+			return "", "unbreakable"
+		}
 	}
 	tb.Ctrl.LookAt(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5)
 	packedPos := pk.Long(world.EncodeBlockPos(bx, by, bz))
@@ -141,7 +169,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 			continue
 		}
 		px, py, pz := tb.World.Pos()
-		if dist3(float64(pos[0])+0.5, float64(pos[1])+0.5, float64(pos[2])+0.5, px, py, pz) > 4.2 {
+		if dist3(float64(pos[0])+0.5, float64(pos[1])+0.5, float64(pos[2])+0.5, px, py+1.62, pz) > 4.4 {
 			res := tb.Ctrl.Goto(ctx, float64(pos[0])+0.5, float64(pos[1]), float64(pos[2])+0.5, 2.8, 7*time.Second)
 			if !res.OK {
 				continue

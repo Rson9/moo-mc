@@ -44,18 +44,27 @@ func ValidateMayorCommand(raw string) (bool, string) {
 	}
 
 	fields := strings.Fields(cmd)
-	for len(fields) > 0 && strings.EqualFold(stripNamespace(fields[0]), "execute") {
-		runIdx := -1
-		for i := 1; i < len(fields); i++ {
-			if strings.EqualFold(fields[i], "run") {
-				runIdx = i
-				break
+	for i := 0; i < 8 && len(fields) > 0; i++ {
+		head := strings.ToLower(stripNamespace(fields[0]))
+		if head == "execute" {
+			runIdx := -1
+			for j := 1; j < len(fields); j++ {
+				if strings.EqualFold(fields[j], "run") {
+					runIdx = j
+					break
+				}
 			}
+			if runIdx == -1 {
+				return true, ""
+			}
+			fields = fields[runIdx+1:]
+			continue
 		}
-		if runIdx == -1 {
-			return true, ""
+		if head == "return" && len(fields) >= 3 && strings.EqualFold(fields[1], "run") {
+			fields = fields[2:]
+			continue
 		}
-		fields = fields[runIdx+1:]
+		break
 	}
 	if len(fields) == 0 {
 		return false, "empty_subcommand"
@@ -117,25 +126,39 @@ func (tb *Toolbox) RunMayorCmd(args map[string]any) map[string]any {
 
 	// Single command fast path
 	if len(cmds) == 1 {
-		resp := strings.TrimSpace(tb.RCON.ExecOne(cmds[0]))
-		tb.maybeUnstuckCmd(cmds[0])
+		resp, err := tb.RCON.ExecOne(cmds[0])
+		if err != nil {
+			return map[string]any{"ok": false, "reason": "rcon_error", "command": cmds[0], "error": err.Error()}
+		}
+		if tb.afterMayorCmdCheck(cmds[0]) {
+			tb.syncInventoryNow()
+		}
 		return map[string]any{
 			"ok":      true,
 			"command": cmds[0],
-			"output":  truncateRunes(resp, 1200),
+			"output":  truncateRunes(strings.TrimSpace(resp), 1200),
 		}
 	}
 
 	// Batch execution over one RCON connection in exact order
-	resList := tb.RCON.ExecBatch(cmds)
+	resList, err := tb.RCON.ExecBatch(cmds)
+	if err != nil {
+		return map[string]any{"ok": false, "reason": "rcon_error", "error": err.Error()}
+	}
 	results := make([]map[string]any, 0, len(cmds))
+	needInvSync := false
 	for i, c := range cmds {
 		out := strings.TrimSpace(resList[i])
-		tb.maybeUnstuckCmd(c)
+		if tb.afterMayorCmdCheck(c) {
+			needInvSync = true
+		}
 		results = append(results, map[string]any{
 			"command": c,
 			"output":  truncateRunes(out, 240),
 		})
+	}
+	if needInvSync {
+		tb.syncInventoryNow()
 	}
 	return map[string]any{
 		"ok":      true,
@@ -144,10 +167,16 @@ func (tb *Toolbox) RunMayorCmd(args map[string]any) map[string]any {
 	}
 }
 
-func (tb *Toolbox) maybeUnstuckCmd(rawCmd string) {
+func (tb *Toolbox) afterMayorCmdCheck(rawCmd string) bool {
 	lowerCmd := strings.ToLower(rawCmd)
+	lowerUser := strings.ToLower(tb.Username)
 	if (strings.HasPrefix(lowerCmd, "tp ") || strings.HasPrefix(lowerCmd, "teleport ")) &&
-		strings.Contains(lowerCmd, strings.ToLower(tb.Username)) {
+		strings.Contains(lowerCmd, lowerUser) {
 		tb.ensureUnstuckAfterTP()
 	}
+	if (strings.HasPrefix(lowerCmd, "give ") || strings.HasPrefix(lowerCmd, "clear ") || strings.HasPrefix(lowerCmd, "item ")) &&
+		strings.Contains(lowerCmd, lowerUser) {
+		return true
+	}
+	return false
 }

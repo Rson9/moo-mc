@@ -110,7 +110,8 @@ func (tb *Toolbox) safeTeleportY(ix, iz int, reqY float64, hasY bool) float64 {
 }
 
 // ensureUnstuckAfterTP waits briefly for the destination chunk to stream in after a teleport,
-// and if the bot landed inside solid blocks or mid-air, automatically nudges it to the nearest safe standable block.
+// and ONLY if the bot is actually suffocating inside solid blocks, nudges it to the nearest safe spot.
+// Intentional mid-air teleports (e.g. Elytra gliding at y=250) are never pulled down.
 func (tb *Toolbox) ensureUnstuckAfterTP() {
 	if tb.RCON == nil || tb.RCON.Password == "" {
 		return
@@ -127,7 +128,10 @@ func (tb *Toolbox) ensureUnstuckAfterTP() {
 	if !tb.World.HasChunkAt(ix, iz) {
 		return
 	}
-	if tb.isSafeStand(ix, iy, iz) {
+	feet := tb.World.GetBlockName(ix, iy, iz)
+	head := tb.World.GetBlockName(ix, iy+1, iz)
+	// Only rescue if feet or head is actually embedded in a solid block (not open air!).
+	if world.IsPassable(feet) && world.IsPassable(head) {
 		return
 	}
 	for r := 0; r <= 3; r++ {
@@ -142,7 +146,7 @@ func (tb *Toolbox) ensureUnstuckAfterTP() {
 				}
 				sy := int(tb.safeTeleportY(cx, cz, float64(iy), true))
 				if tb.isSafeStand(cx, sy, cz) {
-					tb.RCON.ExecOne(fmt.Sprintf("tp %s %.1f %d %.1f", tb.Username, float64(cx)+0.5, sy, float64(cz)+0.5))
+					_, _ = tb.RCON.ExecOne(fmt.Sprintf("tp %s %.1f %d %.1f", tb.Username, float64(cx)+0.5, sy, float64(cz)+0.5))
 					time.Sleep(250 * time.Millisecond)
 					return
 				}
@@ -219,14 +223,21 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 			sy := tb.safeTeleportY(ix, iz, float64(HomePos[1]), true)
 			cmd = fmt.Sprintf("tp %s %.1f %.1f %.1f", tb.Username, float64(ix)+0.5, sy, float64(iz)+0.5)
 		}
-		resp := tb.RCON.ExecOne(cmd)
+		resp, err := tb.RCON.ExecOne(cmd)
+		if err != nil {
+			return map[string]any{"ok": false, "mode": "tp", "reason": "rcon_error", "error": err.Error()}
+		}
+		trimmed := strings.TrimSpace(resp)
+		if strings.Contains(strings.ToLower(trimmed), "no entity was found") {
+			return map[string]any{"ok": false, "mode": "tp", "reason": "target_not_found", "rcon": trimmed, "hint": "未找到该传送目标。"}
+		}
 		tb.ensureUnstuckAfterTP()
 		nx, ny, nz := tb.World.Pos()
 		return map[string]any{
 			"ok":   true,
 			"mode": "tp",
 			"pos":  [3]int{int(math.Round(nx)), int(math.Round(ny)), int(math.Round(nz))},
-			"rcon": strings.TrimSpace(resp),
+			"rcon": trimmed,
 			"near": tb.nearSummary(),
 		}
 
@@ -241,7 +252,24 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 		if e == nil {
 			return map[string]any{"ok": false, "reason": "target_not_found", "hint": "附近 36 格内没找到目标，先 observe 看看。"}
 		}
-		res := tb.Ctrl.Goto(ctx, e.X, e.Y, e.Z, 2.2, 14*time.Second)
+		// Re-track moving targets in 4s legs so we don't walk to a 14s-old position.
+		var res motion.GotoResult
+		for leg := 0; leg < 3; leg++ {
+			res = tb.Ctrl.Goto(ctx, e.X, e.Y, e.Z, 2.2, 4500*time.Millisecond)
+			if res.Arrived || ctx.Err() != nil {
+				break
+			}
+			tb.World.Mu.RLock()
+			cur, ok := tb.World.Entities[e.ID]
+			if ok {
+				cp := *cur
+				e = &cp
+			}
+			tb.World.Mu.RUnlock()
+			if !ok {
+				break
+			}
+		}
 		tb.Ctrl.LookAt(e.X, e.Y+1.4, e.Z)
 		return tb.moveResult("target", res)
 
@@ -277,12 +305,11 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 		}
 		tx := numArg(args, "x", px)
 		tz := numArg(args, "z", pz)
-		ty := float64(tb.surfaceY(int(math.Floor(tx)), int(math.Floor(py)), int(math.Floor(tz))))
+		var ty float64
 		if _, hasY := args["y"]; hasY {
-			reqY := numArg(args, "y", py)
-			if math.Abs(reqY-py) <= 3 {
-				ty = reqY
-			}
+			ty = numArg(args, "y", py)
+		} else {
+			ty = float64(tb.surfaceY(int(math.Floor(tx)), int(math.Floor(py)), int(math.Floor(tz))))
 		}
 		res := tb.Ctrl.Goto(ctx, tx, ty, tz, 1.8, 15*time.Second)
 		return tb.moveResult("point", res)

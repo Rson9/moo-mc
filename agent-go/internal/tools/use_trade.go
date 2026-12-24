@@ -8,25 +8,29 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/minorcell/moo-mc/agent-go/internal/world"
 )
 
 type villagerTrade struct {
-	Index    int    `json:"index"`
-	BuyItem  string `json:"buy"`
-	BuyCount int    `json:"buyCount"`
-	BuyBItem string `json:"buyB,omitempty"`
-	BuyBCnt  int    `json:"buyBCount,omitempty"`
-	SellItem string `json:"sell"`
-	SellCnt  int    `json:"sellCount"`
-	Uses     int    `json:"uses"`
-	MaxUses  int    `json:"maxUses"`
+	Index        int    `json:"index"`
+	BuyItem      string `json:"buy"`
+	BuyCount     int    `json:"buyCount"`
+	BuyBItem     string `json:"buyB,omitempty"`
+	BuyBCnt      int    `json:"buyBCount,omitempty"`
+	SellItem     string `json:"sell"`
+	SellCnt      int    `json:"sellCount"`
+	SellCompsRaw string `json:"sellComponents,omitempty"`
+	Uses         int    `json:"uses"`
+	MaxUses      int    `json:"maxUses"`
 }
 
 var (
-	reTradeUses    = regexp.MustCompile(`\buses:\s*(\d+)`)
-	reTradeMaxUses = regexp.MustCompile(`\bmaxUses:\s*(\d+)`)
-	reSubObjID     = regexp.MustCompile(`id:\s*"minecraft:([^"]+)"`)
-	reSubObjCount  = regexp.MustCompile(`count:\s*(\d+)`)
+	reTradeUses         = regexp.MustCompile(`\buses:\s*(\d+)`)
+	reTradeMaxUses      = regexp.MustCompile(`\bmaxUses:\s*(\d+)`)
+	reTradeSpecialPrice = regexp.MustCompile(`\bspecialPrice:\s*(-?\d+)`)
+	reSubObjID          = regexp.MustCompile(`id:\s*"minecraft:([^"]+)"`)
+	reSubObjCount       = regexp.MustCompile(`count:\s*(\d+)`)
 )
 
 func extractNamedSubCompound(obj, key string) string {
@@ -63,27 +67,29 @@ func extractNamedSubCompound(obj, key string) string {
 	return ""
 }
 
-func parseItemPair(sub string) (string, int) {
+func parseItemPair(sub string) (string, int, string) {
 	if sub == "" {
-		return "", 0
+		return "", 0, ""
 	}
-	mi := reSubObjID.FindStringSubmatch(sub)
+	top := stripNestedFields(sub)
+	mi := reSubObjID.FindStringSubmatch(top)
 	if len(mi) < 2 {
-		return "", 0
+		return "", 0, ""
 	}
 	cnt := 1
-	if mc := reSubObjCount.FindStringSubmatch(sub); len(mc) >= 2 {
+	if mc := reSubObjCount.FindStringSubmatch(top); len(mc) >= 2 {
 		if n, err := strconv.Atoi(mc[1]); err == nil && n > 0 {
 			cnt = n
 		}
 	}
-	return mi[1], cnt
+	comps := extractNamedSubCompound(sub, "components")
+	return mi[1], cnt, comps
 }
 
-// parseVillagerTrades parses SNBT `data get entity ... Offers.Recipes` into structured trades.
+// parseVillagerTrades parses SNBT `data get entity ... Offers.Recipes` into structured trades,
+// preserving specialPrice discounts and sell item components (e.g. enchantments).
 func parseVillagerTrades(raw string) []villagerTrade {
 	var out []villagerTrade
-	// Locate the opening '[' of Recipes list if present.
 	if lb := strings.IndexByte(raw, '['); lb >= 0 {
 		raw = raw[lb+1:]
 	}
@@ -110,35 +116,132 @@ func parseVillagerTrades(raw string) []villagerTrade {
 			if depth == 0 && start >= 0 {
 				obj := raw[start : i+1]
 				start = -1
-				buyItem, buyCnt := parseItemPair(extractNamedSubCompound(obj, "buy"))
-				buyBItem, buyBCnt := parseItemPair(extractNamedSubCompound(obj, "buyB"))
-				sellItem, sellCnt := parseItemPair(extractNamedSubCompound(obj, "sell"))
+				buyItem, buyCnt, _ := parseItemPair(extractNamedSubCompound(obj, "buy"))
+				buyBItem, buyBCnt, _ := parseItemPair(extractNamedSubCompound(obj, "buyB"))
+				sellItem, sellCnt, sellComps := parseItemPair(extractNamedSubCompound(obj, "sell"))
 				if buyItem == "" || sellItem == "" {
 					continue
 				}
+				top := stripNestedFields(obj)
+				if msp := reTradeSpecialPrice.FindStringSubmatch(top); len(msp) >= 2 {
+					if sp, err := strconv.Atoi(msp[1]); err == nil {
+						buyCnt += sp
+						if buyCnt < 1 {
+							buyCnt = 1
+						} else if buyCnt > 64 {
+							buyCnt = 64
+						}
+					}
+				}
 				uses, maxUses := 0, 12
-				if mu := reTradeUses.FindStringSubmatch(obj); len(mu) >= 2 {
+				if mu := reTradeUses.FindStringSubmatch(top); len(mu) >= 2 {
 					uses, _ = strconv.Atoi(mu[1])
 				}
-				if mm := reTradeMaxUses.FindStringSubmatch(obj); len(mm) >= 2 {
+				if mm := reTradeMaxUses.FindStringSubmatch(top); len(mm) >= 2 {
 					maxUses, _ = strconv.Atoi(mm[1])
 				}
 				out = append(out, villagerTrade{
-					Index:    idx,
-					BuyItem:  buyItem,
-					BuyCount: buyCnt,
-					BuyBItem: buyBItem,
-					BuyBCnt:  buyBCnt,
-					SellItem: sellItem,
-					SellCnt:  sellCnt,
-					Uses:     uses,
-					MaxUses:  maxUses,
+					Index:        idx,
+					BuyItem:      buyItem,
+					BuyCount:     buyCnt,
+					BuyBItem:     buyBItem,
+					BuyBCnt:      buyBCnt,
+					SellItem:     sellItem,
+					SellCnt:      sellCnt,
+					SellCompsRaw: sellComps,
+					Uses:         uses,
+					MaxUses:      maxUses,
 				})
 				idx++
 			}
 		}
 	}
 	return out
+}
+
+// snbtComponentsToGiveSpec converts a top-level SNBT `{ "minecraft:a": val1, "minecraft:b": val2 }`
+// compound into Minecraft 1.20.5+/26.4.1 `/give` bracket syntax `[minecraft:a=val1,minecraft:b=val2]`.
+func snbtComponentsToGiveSpec(comps string) string {
+	comps = strings.TrimSpace(comps)
+	if len(comps) < 2 || comps[0] != '{' || comps[len(comps)-1] != '}' {
+		return ""
+	}
+	inner := comps[1 : len(comps)-1]
+	var parts []string
+	depth := 0
+	inStr := false
+	segStart := 0
+	for i := 0; i <= len(inner); i++ {
+		if i < len(inner) {
+			c := inner[i]
+			if c == '"' && (i == 0 || inner[i-1] != '\\') {
+				inStr = !inStr
+				continue
+			}
+			if inStr {
+				continue
+			}
+			if c == '{' || c == '[' {
+				depth++
+				continue
+			}
+			if c == '}' || c == ']' {
+				depth--
+				continue
+			}
+			if c != ',' || depth != 0 {
+				continue
+			}
+		}
+		seg := strings.TrimSpace(inner[segStart:i])
+		segStart = i + 1
+		if seg == "" {
+			continue
+		}
+		// Split first ':' outside quotes
+		colonIdx := -1
+		q := false
+		for j := 0; j < len(seg); j++ {
+			if seg[j] == '"' && (j == 0 || seg[j-1] != '\\') {
+				q = !q
+			} else if !q && seg[j] == ':' {
+				colonIdx = j
+				break
+			}
+		}
+		if colonIdx < 0 {
+			continue
+		}
+		k := strings.Trim(strings.TrimSpace(seg[:colonIdx]), `"`)
+		v := strings.TrimSpace(seg[colonIdx+1:])
+		if k != "" && v != "" {
+			parts = append(parts, k+"="+v)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "[" + strings.Join(parts, ",") + "]"
+}
+
+func (tb *Toolbox) findNearestTrader(maxDist float64) *world.Entity {
+	px, py, pz := tb.World.Pos()
+	tb.World.Mu.RLock()
+	defer tb.World.Mu.RUnlock()
+	var best *world.Entity
+	bestDist := maxDist
+	for _, e := range tb.World.Entities {
+		if e.TypeName != "villager" && e.TypeName != "wandering_trader" {
+			continue
+		}
+		d := dist3(e.X, e.Y, e.Z, px, py, pz)
+		if d <= bestDist {
+			bestDist = d
+			cp := *e
+			best = &cp
+		}
+	}
+	return best
 }
 
 func (tb *Toolbox) useTrade(ctx context.Context, args map[string]any) map[string]any {
@@ -150,15 +253,30 @@ func (tb *Toolbox) useTrade(ctx context.Context, args map[string]any) map[string
 		return map[string]any{"ok": false, "reason": "rcon_unavailable", "hint": "RCON 未配置，无法查询或执行村民交易。"}
 	}
 
-	v := tb.findEntityByName("villager", 14)
+	v := tb.findNearestTrader(14)
 	if v == nil {
-		return map[string]any{"ok": false, "reason": "no_villager", "hint": "附近 14 格内没有村民。"}
+		return map[string]any{"ok": false, "reason": "no_villager", "hint": "附近 14 格内没有村民或流浪商人。"}
 	}
 	tb.Ctrl.Goto(ctx, v.X, v.Y, v.Z, 2.5, 9*time.Second)
+
+	// Re-read live trader coordinates after Goto!
+	tb.World.Mu.RLock()
+	if cur, ok := tb.World.Entities[v.ID]; ok {
+		cp := *cur
+		v = &cp
+	}
+	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+	tb.World.Mu.RUnlock()
+	if dist3(v.X, v.Y+0.8, v.Z, px, py+1.62, pz) > 5.0 {
+		return map[string]any{"ok": false, "reason": "too_far", "hint": "走不到村民身旁。"}
+	}
 	tb.Ctrl.LookAt(v.X, v.Y+1.4, v.Z)
 
-	sel := fmt.Sprintf("@e[type=minecraft:villager,x=%.1f,y=%.1f,z=%.1f,sort=nearest,limit=1,distance=..6]", v.X, v.Y, v.Z)
-	raw := tb.RCON.ExecOne("data get entity " + sel + " Offers.Recipes")
+	sel := fmt.Sprintf("@e[type=minecraft:%s,x=%.1f,y=%.1f,z=%.1f,sort=nearest,limit=1,distance=..6]", v.TypeName, v.X, v.Y, v.Z)
+	raw, err := tb.RCON.ExecOne("data get entity " + sel + " Offers.Recipes")
+	if err != nil {
+		return map[string]any{"ok": false, "op": op, "reason": "rcon_error", "error": err.Error()}
+	}
 	trades := parseVillagerTrades(raw)
 	if len(trades) == 0 {
 		return map[string]any{
@@ -210,15 +328,27 @@ func (tb *Toolbox) useTrade(ctx context.Context, args map[string]any) map[string
 		return map[string]any{"ok": false, "reason": "missing_payment", "hint": fmt.Sprintf("缺少 %s（需要 %d，当前 %d）。", tr.BuyBItem, needB, inv[tr.BuyBItem])}
 	}
 
-	var batch []string
-	batch = append(batch, fmt.Sprintf("clear %s minecraft:%s %d", tb.Username, tr.BuyItem, needA))
+	// Execute clear first and verify payment was actually deducted before granting item.
+	clearCmds := []string{fmt.Sprintf("clear %s minecraft:%s %d", tb.Username, tr.BuyItem, needA)}
 	if tr.BuyBItem != "" && needB > 0 {
-		batch = append(batch, fmt.Sprintf("clear %s minecraft:%s %d", tb.Username, tr.BuyBItem, needB))
+		clearCmds = append(clearCmds, fmt.Sprintf("clear %s minecraft:%s %d", tb.Username, tr.BuyBItem, needB))
 	}
+	clearRes, err := tb.RCON.ExecBatch(clearCmds)
+	if err != nil {
+		return map[string]any{"ok": false, "op": "buy", "reason": "rcon_error", "error": err.Error()}
+	}
+	if !verifyClearedCount(clearRes[0], needA) || (len(clearCmds) > 1 && !verifyClearedCount(clearRes[1], needB)) {
+		tb.syncInventoryNow()
+		return map[string]any{"ok": false, "op": "buy", "reason": "payment_clear_mismatch", "hint": "扣除交易货币失败（背包可能已变化）。"}
+	}
+
 	gotCnt := tr.SellCnt * times
-	batch = append(batch, fmt.Sprintf("give %s minecraft:%s %d", tb.Username, tr.SellItem, gotCnt))
-	batch = append(batch, fmt.Sprintf("data modify entity %s Offers.Recipes[%d].uses set value %d", sel, tIdx, tr.Uses+times))
-	tb.RCON.ExecBatch(batch)
+	compSpec := snbtComponentsToGiveSpec(tr.SellCompsRaw)
+	giveCmd := fmt.Sprintf("give %s minecraft:%s%s %d", tb.Username, tr.SellItem, compSpec, gotCnt)
+	updateUsesCmd := fmt.Sprintf("data modify entity %s Offers.Recipes[%d].uses set value %d", sel, tIdx, tr.Uses+times)
+	if _, err := tb.RCON.ExecBatch([]string{giveCmd, updateUsesCmd}); err != nil {
+		return map[string]any{"ok": false, "op": "buy", "reason": "rcon_error", "error": err.Error()}
+	}
 	tb.syncInventoryNow()
 
 	return map[string]any{

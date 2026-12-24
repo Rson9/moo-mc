@@ -173,10 +173,11 @@ type Controller struct {
 	tickNum    int64
 	paused     bool
 	frozen     bool
-	lastSent   Vec3
-	lastYaw    float32
-	lastPit    float32
-	lastSeenTP time.Time
+	lastSent     Vec3
+	lastYaw      float32
+	lastPit      float32
+	lastOnGround bool
+	lastSeenTP   time.Time
 
 	// Internal physics state (1:1 with prismarine-physics entity state)
 	isInWeb   bool
@@ -222,6 +223,7 @@ func (ctl *Controller) OnServerPosition(x, y, z float64, yaw, pitch float32) {
 	ctl.world.X, ctl.world.Y, ctl.world.Z = x, y, z
 	ctl.world.VX, ctl.world.VY, ctl.world.VZ = 0, 0, 0
 	ctl.world.Yaw, ctl.world.Pitch = yaw, pitch
+	ctl.world.OnGround = false
 	ctl.world.Mu.Unlock()
 
 	ctl.mu.Lock()
@@ -229,6 +231,7 @@ func (ctl *Controller) OnServerPosition(x, y, z float64, yaw, pitch float32) {
 	ctl.lastSent = Vec3{X: x, Y: y, Z: z}
 	ctl.lastYaw = yaw
 	ctl.lastPit = pitch
+	ctl.lastOnGround = false
 	ctl.isInWeb = false
 	ctl.jumpTicks = 0
 	ctl.mu.Unlock()
@@ -251,19 +254,10 @@ func (ctl *Controller) LookAt(tx, ty, tz float64) (float32, float32) {
 	ctl.world.Mu.Lock()
 	ctl.world.Yaw = yaw
 	ctl.world.Pitch = pitch
-	onGround := ctl.world.OnGround
 	ctl.world.Mu.Unlock()
 
-	var flags byte
-	if onGround {
-		flags = 1
-	}
-	if ctl.client != nil {
-		_ = ctl.client.WritePacket(pk.Marshal(
-			proto.C2SPlayMovePlayerRot,
-			pk.Float(yaw), pk.Float(pitch), pk.Byte(flags),
-		))
-	}
+	// step() emits MovePlayerPosRot + ClientTickEnd on the next 50ms tick, preserving
+	// MC 26.4.1's single-position-packet-per-tick invariant.
 	return yaw, pitch
 }
 
@@ -303,42 +297,99 @@ func setPositionToBB(bb AABB, pos *Vec3) {
 	pos.Z = bb.MinZ + PlayerHalfWidth
 }
 
-// blockCollisionHeight returns the collision height in (0, 1.5] of a solid block, or 0 if non-solid.
-func blockCollisionHeight(name string) float64 {
-	if !world.IsSolid(name) || world.IsDoor(name) || world.IsFenceGate(name) {
-		return 0
+// blockCollisionBounds returns the vertical collision bounds [minY, maxY] in block-local coordinates
+// using MC 26.4.1 block state flags (top/bottom/double slabs, open/closed doors & trapdoors, stairs, snow layers).
+func blockCollisionBounds(name string, flags uint16) (minY, maxY float64, solid bool) {
+	if strings.HasSuffix(name, "_carpet") || name == "moss_carpet" || name == "pale_moss_carpet" {
+		return 0, 0.0625, true
+	}
+	if name == "snow" {
+		layers := int((flags & proto.BlockFlagSnowMask) >> proto.BlockFlagSnowShift)
+		if layers <= 1 {
+			return 0, 0, false
+		}
+		return 0, float64(layers-1) * 0.125, true
+	}
+	if world.IsDoor(name) {
+		if flags&proto.BlockFlagOpen != 0 {
+			return 0, 0, false
+		}
+		return 0, 1.0, true
+	}
+	if world.IsFenceGate(name) {
+		if flags&proto.BlockFlagOpen != 0 {
+			return 0, 0, false
+		}
+		return 0, 1.5, true
+	}
+	if !world.IsSolid(name) {
+		return 0, 0, false
 	}
 	if world.IsFenceOrWall(name) {
-		return 1.5
+		return 0, 1.5, true
 	}
 	if strings.HasSuffix(name, "_slab") {
-		return 0.5
+		if flags&proto.BlockFlagSlabDouble != 0 {
+			return 0, 1.0, true
+		}
+		if flags&proto.BlockFlagSlabTop != 0 {
+			return 0.5, 1.0, true
+		}
+		return 0, 0.5, true
 	}
-	if strings.HasSuffix(name, "_bed") {
-		return 0.5625
+	if strings.HasSuffix(name, "_stairs") {
+		if flags&proto.BlockFlagHalfTop != 0 {
+			return 0.5, 1.0, true
+		}
+		return 0, 0.5, true
 	}
 	if strings.HasSuffix(name, "_trapdoor") {
-		return 0.1875
+		if flags&proto.BlockFlagOpen != 0 {
+			return 0, 0, false
+		}
+		if flags&proto.BlockFlagHalfTop != 0 {
+			return 0.8125, 1.0, true
+		}
+		return 0, 0.1875, true
+	}
+	if strings.HasSuffix(name, "_bed") {
+		return 0, 0.5625, true
+	}
+	if strings.HasPrefix(name, "potted_") || name == "flower_pot" || name == "conduit" {
+		return 0, 0.375, true
 	}
 	switch name {
-	case "soul_sand":
-		return 0.875
+	case "soul_sand", "chest", "trapped_chest", "ender_chest", "lectern", "mud":
+		return 0, 0.875, true
+	case "end_portal_frame":
+		return 0, 0.8125, true
 	case "farmland", "dirt_path":
-		return 0.9375
+		return 0, 0.9375, true
 	case "campfire", "soul_campfire":
-		return 0.4375
+		return 0, 0.4375, true
 	case "daylight_detector":
-		return 0.375
+		return 0, 0.375, true
 	case "stonecutter":
-		return 0.5625
-	case "enchanting_table":
-		return 0.75
+		return 0, 0.5625, true
+	case "cake":
+		return 0, 0.5, true
+	case "enchanting_table", "sculk_sensor", "calibrated_sculk_sensor":
+		return 0, 0.75, true
 	case "lily_pad":
-		return 0.09375
+		return 0, 0.09375, true
 	case "repeater", "comparator":
-		return 0.125
+		return 0, 0.125, true
 	}
-	return 1.0
+	return 0, 1.0, true
+}
+
+// blockCollisionHeight returns the top collision height of a block (state-less helper for pathfinder/tests).
+func blockCollisionHeight(name string) float64 {
+	_, maxY, solid := blockCollisionBounds(name, 0)
+	if !solid {
+		return 0
+	}
+	return maxY
 }
 
 func blockSlipperiness(name string) float64 {
@@ -372,26 +423,29 @@ func (ctl *Controller) getSurroundingColliders(queryBB AABB) []blockCollider {
 	for by := minY; by <= maxY; by++ {
 		for bz := minZ; bz <= maxZ; bz++ {
 			for bx := minX; bx <= maxX; bx++ {
-				name := ctl.world.GetBlockName(bx, by, bz)
-				h := blockCollisionHeight(name)
-				if h <= 0 {
+				st := ctl.world.GetBlockState(bx, by, bz)
+				name := proto.BlockNameByState(st)
+				flags := proto.BlockFlagsByState(st)
+				bMinY, bMaxY, solid := blockCollisionBounds(name, flags)
+				if !solid || bMaxY <= bMinY {
 					continue
 				}
-				full := h >= 1.0
+				full := bMinY == 0 && bMaxY >= 1.0
 				occluded := false
 				if full {
-					aboveName := ctl.world.GetBlockName(bx, by+1, bz)
-					if blockCollisionHeight(aboveName) >= 1.0 {
+					stAbove := ctl.world.GetBlockState(bx, by+1, bz)
+					aMinY, aMaxY, aSolid := blockCollisionBounds(proto.BlockNameByState(stAbove), proto.BlockFlagsByState(stAbove))
+					if aSolid && aMinY == 0 && aMaxY >= 1.0 {
 						occluded = true
 					}
 				}
 				out = append(out, blockCollider{
 					bb: AABB{
 						MinX: float64(bx),
-						MinY: float64(by),
+						MinY: float64(by) + bMinY,
 						MinZ: float64(bz),
 						MaxX: float64(bx) + 1.0,
-						MaxY: float64(by) + h,
+						MaxY: float64(by) + bMaxY,
 						MaxZ: float64(bz) + 1.0,
 					},
 					bx:          bx,
@@ -483,7 +537,8 @@ func (ctl *Controller) isInWaterBB(bb AABB) bool {
 	for by := minY; by <= maxY; by++ {
 		for bz := minZ; bz <= maxZ; bz++ {
 			for bx := minX; bx <= maxX; bx++ {
-				if isWaterLike(ctl.world.GetBlockName(bx, by, bz)) {
+				st := ctl.world.GetBlockState(bx, by, bz)
+				if isWaterLike(proto.BlockNameByState(st)) || proto.BlockFlagsByState(st)&proto.BlockFlagWaterlogged != 0 {
 					return true
 				}
 			}
@@ -753,9 +808,15 @@ func (ctl *Controller) step() {
 	onGround := ctl.world.OnGround
 	ctl.world.Mu.Unlock()
 
-	// Respect PositionReady, 120ms teleport cooldown, and loaded chunk check.
-	if !ready || (!lastTP.IsZero() && time.Since(lastTP) < 120*time.Millisecond) ||
-		!ctl.world.HasChunkAt(int(math.Floor(pos.X)), int(math.Floor(pos.Z))) {
+	// Respect PositionReady, 120ms teleport cooldown, and loaded chunks for all 4 AABB corners.
+	if !ready || (!lastTP.IsZero() && time.Since(lastTP) < 120*time.Millisecond) {
+		return
+	}
+	pBBCheck := getPlayerBB(pos)
+	if !ctl.world.HasChunkAt(int(math.Floor(pBBCheck.MinX)), int(math.Floor(pBBCheck.MinZ))) ||
+		!ctl.world.HasChunkAt(int(math.Floor(pBBCheck.MaxX)), int(math.Floor(pBBCheck.MinZ))) ||
+		!ctl.world.HasChunkAt(int(math.Floor(pBBCheck.MinX)), int(math.Floor(pBBCheck.MaxZ))) ||
+		!ctl.world.HasChunkAt(int(math.Floor(pBBCheck.MaxX)), int(math.Floor(pBBCheck.MaxZ))) {
 		return
 	}
 
@@ -822,7 +883,7 @@ func (ctl *Controller) step() {
 				ctrl.sneak = true
 			}
 		} else if onGround {
-			needJump := tgt.Y > pos.Y+0.4
+			needJump := tgt.Y > pos.Y+StepHeight
 			if !needJump && dist > 0.05 {
 				// Probe slightly ahead to see if a full-height (> StepHeight) obstacle blocks feet while head+1 is clear
 				ux, uz := dx/dist, dz/dist
@@ -831,16 +892,26 @@ func (ctl *Controller) step() {
 				bx := int(math.Floor(probeX))
 				bz := int(math.Floor(probeZ))
 				by := int(math.Floor(pos.Y + 0.05))
-				h := blockCollisionHeight(ctl.world.GetBlockName(bx, by, bz))
-				if h > StepHeight && h <= 1.0 &&
-					blockCollisionHeight(ctl.world.GetBlockName(bx, by+1, bz)) == 0 &&
-					blockCollisionHeight(ctl.world.GetBlockName(bx, by+2, bz)) == 0 {
+				st0 := ctl.world.GetBlockState(bx, by, bz)
+				_, h0, s0 := blockCollisionBounds(proto.BlockNameByState(st0), proto.BlockFlagsByState(st0))
+				st1 := ctl.world.GetBlockState(bx, by+1, bz)
+				_, _, s1 := blockCollisionBounds(proto.BlockNameByState(st1), proto.BlockFlagsByState(st1))
+				st2 := ctl.world.GetBlockState(bx, by+2, bz)
+				_, _, s2 := blockCollisionBounds(proto.BlockNameByState(st2), proto.BlockFlagsByState(st2))
+				if s0 && h0 > StepHeight && h0 <= 1.0 && !s1 && !s2 {
 					needJump = true
 				}
 			}
 			if needJump {
 				ctrl.jump = true
 			}
+		}
+	} else {
+		// Idle safety: tread water so we never drown, and hold position on ladders so we never slide down.
+		if inWater || inLava {
+			ctrl.jump = true
+		} else if onClimb {
+			ctrl.sneak = true
 		}
 	}
 
@@ -934,18 +1005,22 @@ func (ctl *Controller) step() {
 		if onClimb {
 			vel.X = clamp(-LadderMaxSpeed, vel.X, LadderMaxSpeed)
 			vel.Z = clamp(-LadderMaxSpeed, vel.Z, LadderMaxSpeed)
-			minVY := -LadderMaxSpeed
-			if ctrl.sneak {
-				minVY = 0
-			}
-			if vel.Y < minVY {
-				vel.Y = minVY
+			if ctrl.jump {
+				vel.Y = LadderClimbSpeed
+			} else {
+				minVY := -LadderMaxSpeed
+				if ctrl.sneak {
+					minVY = 0
+				}
+				if vel.Y < minVY {
+					vel.Y = minVY
+				}
 			}
 		}
 
 		horizColl, _ = ctl.moveEntity(&pos, &vel, vel.X, vel.Y, vel.Z, &onGround, ctrl.sneak)
 
-		if ctl.isOnLadder(pos) && (horizColl || ctrl.jump) {
+		if ctl.isOnLadder(pos) && horizColl {
 			vel.Y = LadderClimbSpeed
 		}
 
@@ -974,14 +1049,15 @@ func (ctl *Controller) step() {
 
 	moved := math.Abs(pos.X-ctl.lastSent.X) > 1e-4 || math.Abs(pos.Y-ctl.lastSent.Y) > 1e-4 || math.Abs(pos.Z-ctl.lastSent.Z) > 1e-4
 	rotated := math.Abs(float64(yaw-ctl.lastYaw)) > 0.5 || math.Abs(float64(pitch-ctl.lastPit)) > 0.5
+	groundChanged := onGround != ctl.lastOnGround
+	var flags byte
+	if onGround {
+		flags |= 1
+	}
+	if horizColl {
+		flags |= 2
+	}
 	if moved || rotated || tick%20 == 0 {
-		var flags byte
-		if onGround {
-			flags |= 1
-		}
-		if horizColl {
-			flags |= 2
-		}
 		_ = ctl.client.WritePacket(pk.Marshal(
 			proto.C2SPlayMovePlayerPosRot,
 			pk.Double(pos.X), pk.Double(pos.Y), pk.Double(pos.Z),
@@ -991,6 +1067,13 @@ func (ctl *Controller) step() {
 		ctl.lastSent = pos
 		ctl.lastYaw = yaw
 		ctl.lastPit = pitch
+		ctl.lastOnGround = onGround
+	} else if groundChanged {
+		_ = ctl.client.WritePacket(pk.Marshal(
+			proto.C2SPlayMovePlayerStatusOnly,
+			pk.Byte(flags),
+		))
+		ctl.lastOnGround = onGround
 	}
 	// MC 26.4.1 resets receivedPositionThisTick ONLY on client_tick_end (0x0D).
 	_ = ctl.client.WritePacket(pk.Marshal(proto.C2SPlayClientTickEnd))

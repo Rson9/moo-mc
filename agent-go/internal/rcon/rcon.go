@@ -2,6 +2,7 @@ package rcon
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -10,12 +11,15 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
 	rconDialTimeout  = 2500 * time.Millisecond
-	rconTotalTimeout = 4000 * time.Millisecond
+	rconBaseTimeout  = 4000 * time.Millisecond
+	rconPerCmdBudget = 400 * time.Millisecond
+	rconMaxTimeout   = 15000 * time.Millisecond
 	rconMaxPacketLen = 1 << 20 // 1 MiB safety cap
 )
 
@@ -58,6 +62,9 @@ type Telemetry struct {
 type Client struct {
 	Addr     string
 	Password string
+
+	mu       sync.Mutex
+	lastGood *Telemetry
 }
 
 func NewFromEnv() *Client {
@@ -98,7 +105,6 @@ func encodePacket(id, ptype int32, body string) []byte {
 	binary.LittleEndian.PutUint32(buf[4:8], uint32(id))
 	binary.LittleEndian.PutUint32(buf[8:12], uint32(ptype))
 	copy(buf[12:12+len(bodyBytes)], bodyBytes)
-	// trailing two null bytes are already zeroed by make
 	return buf
 }
 
@@ -121,128 +127,205 @@ func readPacket(r io.Reader) (id int32, ptype int32, body string, err error) {
 	return id, ptype, body, nil
 }
 
-// Exec executes a batch of RCON commands over a single connection with strict
-// dial and total I/O deadlines so it never hangs indefinitely.
-func (c *Client) Exec(cmds map[string]string) map[string]string {
-	out := make(map[string]string)
-	if c == nil || c.Password == "" || len(cmds) == 0 {
-		return out
+// execRawCommand sends one command + a sentinel packet so >4096-byte multi-packet
+// RCON responses (full inventories, chests, villager recipes) are reassembled completely
+// without ever desynchronizing subsequent commands in a batch.
+func execRawCommand(conn net.Conn, seq int32, cmd string) (string, error) {
+	sentinel := seq + 1
+	if _, err := conn.Write(encodePacket(seq, 2, cmd)); err != nil {
+		return "", err
 	}
+	if _, err := conn.Write(encodePacket(sentinel, 0, "")); err != nil {
+		return "", err
+	}
+	var sb strings.Builder
+	for {
+		id, _, body, err := readPacket(conn)
+		if err != nil {
+			return sb.String(), err
+		}
+		if id == sentinel {
+			return sb.String(), nil
+		}
+		if id == seq {
+			sb.WriteString(body)
+		}
+	}
+}
 
+func (c *Client) dialAndAuth(cmdCount int) (net.Conn, error) {
+	if c == nil || c.Password == "" {
+		return nil, errors.New("rcon not configured")
+	}
 	conn, err := net.DialTimeout("tcp", c.Addr, rconDialTimeout)
 	if err != nil {
-		return out
+		return nil, err
 	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(rconTotalTimeout))
+	timeout := rconBaseTimeout + time.Duration(cmdCount)*rconPerCmdBudget
+	if timeout > rconMaxTimeout {
+		timeout = rconMaxTimeout
+	}
+	_ = conn.SetDeadline(time.Now().Add(timeout))
 
-	// Authenticate (packet type 3)
 	if _, err := conn.Write(encodePacket(1, 3, c.Password)); err != nil {
-		return out
+		_ = conn.Close()
+		return nil, err
 	}
-	authed := false
-	for !authed {
+	for {
 		id, ptype, _, err := readPacket(conn)
 		if err != nil {
-			return out
+			_ = conn.Close()
+			return nil, err
 		}
 		if ptype == 2 {
 			if id == -1 {
-				return out
+				_ = conn.Close()
+				return nil, errors.New("rcon authentication failed")
 			}
-			authed = true
+			return conn, nil
 		}
 	}
-
-	// Execute commands sequentially on the same connection so single-threaded MC RCON never drops/merges responses.
-	var seq int32 = 10
-	for k, cmd := range cmds {
-		if _, err := conn.Write(encodePacket(seq, 2, cmd)); err != nil {
-			return out
-		}
-		id, _, body, err := readPacket(conn)
-		if err != nil {
-			return out
-		}
-		if id == seq {
-			out[k] = body
-		}
-		seq++
-	}
-	return out
-}
-
-func (c *Client) ExecOne(cmd string) string {
-	res := c.Exec(map[string]string{"one": cmd})
-	return res["one"]
 }
 
 // ExecBatch executes an ordered slice of RCON commands sequentially on a single connection.
-func (c *Client) ExecBatch(cmds []string) []string {
+// Returns the per-command outputs (for all commands that completed) and any error encountered.
+func (c *Client) ExecBatch(cmds []string) ([]string, error) {
 	out := make([]string, len(cmds))
-	if c == nil || c.Password == "" || len(cmds) == 0 {
-		return out
+	if len(cmds) == 0 {
+		return out, nil
 	}
-
-	conn, err := net.DialTimeout("tcp", c.Addr, rconDialTimeout)
+	conn, err := c.dialAndAuth(len(cmds))
 	if err != nil {
-		return out
+		return out, err
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(rconTotalTimeout))
-
-	if _, err := conn.Write(encodePacket(1, 3, c.Password)); err != nil {
-		return out
-	}
-	authed := false
-	for !authed {
-		id, ptype, _, err := readPacket(conn)
-		if err != nil {
-			return out
-		}
-		if ptype == 2 {
-			if id == -1 {
-				return out
-			}
-			authed = true
-		}
-	}
 
 	var seq int32 = 10
 	for i, cmd := range cmds {
-		if _, err := conn.Write(encodePacket(seq, 2, cmd)); err != nil {
-			return out
-		}
-		id, _, body, err := readPacket(conn)
+		body, err := execRawCommand(conn, seq, cmd)
 		if err != nil {
-			return out
+			return out, fmt.Errorf("rcon cmd[%d] %q: %w", i, cmd, err)
 		}
-		if id == seq {
-			out[i] = body
-		}
-		seq++
+		out[i] = body
+		seq += 2
 	}
-	return out
+	return out, nil
+}
+
+// Exec executes a named map of RCON commands on a single connection.
+func (c *Client) Exec(cmds map[string]string) (map[string]string, error) {
+	out := make(map[string]string, len(cmds))
+	if len(cmds) == 0 {
+		return out, nil
+	}
+	keys := make([]string, 0, len(cmds))
+	list := make([]string, 0, len(cmds))
+	for k, cmd := range cmds {
+		keys = append(keys, k)
+		list = append(list, cmd)
+	}
+	res, err := c.ExecBatch(list)
+	for i, k := range keys {
+		out[k] = res[i]
+	}
+	return out, err
+}
+
+func (c *Client) ExecOne(cmd string) (string, error) {
+	res, err := c.ExecBatch([]string{cmd})
+	if err != nil {
+		return "", err
+	}
+	return res[0], nil
 }
 
 var (
-	reAvg   = regexp.MustCompile(`Average time per tick:\s*([\d.]+)ms`)
-	reP95   = regexp.MustCompile(`P95:\s*([\d.]+)ms`)
-	reDay   = regexp.MustCompile(`at\s+(\d+)\s+tick`)
-	reCount = regexp.MustCompile(`Count:\s*(\d+)`)
-	reItem  = regexp.MustCompile(`count:\s*(\d+)[^}]*id:\s*"minecraft:([^"]+)"`)
+	reAvg        = regexp.MustCompile(`Average time per tick:\s*([\d.]+)ms`)
+	reP95        = regexp.MustCompile(`P95:\s*([\d.]+)ms`)
+	reDay        = regexp.MustCompile(`at\s+(\d+)\s+tick`)
+	reCount      = regexp.MustCompile(`Count:\s*(\d+)`)
+	reTopCount   = regexp.MustCompile(`count:\s*(\d+)`)
+	reTopID      = regexp.MustCompile(`id:\s*"minecraft:([^"]+)"`)
 )
 
-// ParseChestItems parses SNBT `data get block ... Items` output into total count and item map.
+// ParseChestItems parses SNBT `data get block ... Items` output into total count and item map,
+// safely ignoring nested `components:{...}` compounds and arbitrary key ordering.
 func ParseChestItems(raw string) (int, map[string]int) {
 	items := make(map[string]int)
 	total := 0
-	for _, m := range reItem.FindAllStringSubmatch(raw, -1) {
-		cnt, _ := strconv.Atoi(m[1])
-		items[m[2]] += cnt
-		total += cnt
+	depth := 0
+	start := -1
+	inStr := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c == '"' && (i == 0 || raw[i-1] != '\\') {
+			inStr = !inStr
+			continue
+		}
+		if inStr {
+			continue
+		}
+		if c == '{' {
+			if depth == 0 {
+				start = i
+			}
+			depth++
+		} else if c == '}' {
+			depth--
+			if depth == 0 && start >= 0 {
+				obj := raw[start : i+1]
+				start = -1
+				top := stripNested(obj)
+				mc := reTopCount.FindStringSubmatch(top)
+				mi := reTopID.FindStringSubmatch(top)
+				if len(mc) >= 2 && len(mi) >= 2 {
+					cnt, _ := strconv.Atoi(mc[1])
+					items[mi[1]] += cnt
+					total += cnt
+				}
+			}
+		}
 	}
 	return total, items
+}
+
+func stripNested(obj string) string {
+	var b strings.Builder
+	b.Grow(len(obj))
+	depth := 0
+	inStr := false
+	for i := 0; i < len(obj); i++ {
+		c := obj[i]
+		if c == '"' && (i == 0 || obj[i-1] != '\\') {
+			inStr = !inStr
+			if depth <= 1 {
+				b.WriteByte(c)
+			}
+			continue
+		}
+		if inStr {
+			if depth <= 1 {
+				b.WriteByte(c)
+			}
+			continue
+		}
+		if c == '{' || c == '[' {
+			depth++
+			if depth <= 1 {
+				b.WriteByte(c)
+			}
+		} else if c == '}' || c == ']' {
+			if depth <= 1 {
+				b.WriteByte(c)
+			}
+			if depth > 0 {
+				depth--
+			}
+		} else if depth <= 1 {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 func (c *Client) PollTelemetry() Telemetry {
@@ -255,7 +338,15 @@ func (c *Client) PollTelemetry() Telemetry {
 	for _, fc := range FarmChests {
 		cmds["chest_"+fc.ID] = fmt.Sprintf("data get block %d %d %d Items", fc.Pos[0], fc.Pos[1], fc.Pos[2])
 	}
-	res := c.Exec(cmds)
+	res, err := c.Exec(cmds)
+	if err != nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.lastGood != nil {
+			return *c.lastGood
+		}
+		return Telemetry{Production: []ProductionItem{}}
+	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	t := Telemetry{
@@ -298,5 +389,9 @@ func (c *Client) PollTelemetry() Telemetry {
 			Items: items,
 		})
 	}
+	c.mu.Lock()
+	cp := t
+	c.lastGood = &cp
+	c.mu.Unlock()
 	return t
 }

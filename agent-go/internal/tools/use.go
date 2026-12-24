@@ -52,9 +52,9 @@ func (tb *Toolbox) Use(ctx context.Context, args map[string]any) map[string]any 
 
 func (tb *Toolbox) useEat(ctx context.Context) map[string]any {
 	tb.World.Mu.RLock()
-	food := tb.World.Food
+	oldFood := tb.World.Food
 	tb.World.Mu.RUnlock()
-	if food >= 20 {
+	if oldFood >= 20 {
 		return map[string]any{"ok": true, "alreadyFull": true, "food": 20, "hint": "饱食度已满，不用再吃了。"}
 	}
 	slot := tb.ensureInHotbar(func(n string) bool { return world.FoodNames[n] })
@@ -68,23 +68,48 @@ func (tb *Toolbox) useEat(ctx context.Context) map[string]any {
 	yaw, pitch := tb.World.Yaw, tb.World.Pitch
 	tb.World.Mu.RUnlock()
 
+	maxWait := 1900 * time.Millisecond
+	if ateName == "honey_bottle" {
+		maxWait = 2300 * time.Millisecond
+	} else if ateName == "dried_kelp" {
+		maxWait = 1050 * time.Millisecond
+	}
+
 	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(yaw), pk.Float(pitch)))
-	select {
-	case <-ctx.Done():
-	case <-time.After(1800 * time.Millisecond):
+	deadline := time.Now().Add(maxWait)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			break
+		}
+		tb.World.Mu.RLock()
+		curFood := tb.World.Food
+		tb.World.Mu.RUnlock()
+		if curFood > oldFood {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
 	tb.World.Mu.RLock()
 	newFood := tb.World.Food
 	tb.World.Mu.RUnlock()
+	if newFood <= oldFood {
+		return map[string]any{"ok": false, "reason": "eat_failed", "item": ateName, "food": newFood, "hint": "进食未生效（可能被打断或当前不可食用）。"}
+	}
 	return map[string]any{"ok": true, "ate": ateName, "food": newFood}
 }
 
 func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[string]any {
 	wanted := strings.ToLower(strArg(args, "target"))
 	target := tb.findNearestHostile(18, wanted)
+	if target == nil && wanted != "" {
+		// Allow explicitly attacking named passive/neutral mobs (e.g. cow, pig, sheep, piglin).
+		if e := tb.findEntityByName(wanted, 18); e != nil && e.TypeName != "player" && e.TypeName != "item" && e.TypeName != "experience_orb" {
+			target = e
+		}
+	}
 	if target == nil {
-		return map[string]any{"ok": false, "reason": "no_target", "hint": "附近同高度没有敌怪。"}
+		return map[string]any{"ok": false, "reason": "no_target", "hint": "附近同高度没有可攻击目标。"}
 	}
 	if sword := tb.ensureInHotbar(func(n string) bool { return strings.Contains(n, "netherite_sword") || strings.Contains(n, "diamond_sword") }); sword >= 0 {
 		tb.selectHotbar(sword)
@@ -92,6 +117,11 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		tb.selectHotbar(sword)
 	} else if axe := tb.ensureInHotbar(func(n string) bool { return strings.Contains(n, "axe") && !strings.Contains(n, "pickaxe") }); axe >= 0 {
 		tb.selectHotbar(axe)
+	}
+
+	swingDelay := 650 * time.Millisecond
+	if held := tb.World.HeldItem().Name; strings.Contains(held, "axe") && !strings.Contains(held, "pickaxe") {
+		swingDelay = 1050 * time.Millisecond
 	}
 
 	maxSec := numArg(args, "count", 5)
@@ -123,7 +153,22 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 			break
 		}
 		if d > 3.0 {
-			tb.Ctrl.Goto(ctx, ex, ey, ez, 2.5, 2500*time.Millisecond)
+			tb.Ctrl.Goto(ctx, ex, ey, ez, 2.4, 2500*time.Millisecond)
+			// Re-read live entity & self position after Goto before swinging!
+			tb.World.Mu.RLock()
+			e, exists = tb.World.Entities[target.ID]
+			if exists {
+				ex, ey, ez = e.X, e.Y, e.Z
+			}
+			px, py, pz = tb.World.X, tb.World.Y, tb.World.Z
+			tb.World.Mu.RUnlock()
+			if !exists {
+				break
+			}
+			d = dist3(ex, ey, ez, px, py, pz)
+		}
+		if d > 3.6 {
+			continue
 		}
 		tb.Ctrl.LookAt(ex, ey+1.0, ez)
 		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(target.ID)))
@@ -131,7 +176,7 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		select {
 		case <-ctx.Done():
 			break
-		case <-time.After(600 * time.Millisecond):
+		case <-time.After(swingDelay):
 		}
 	}
 
@@ -140,7 +185,7 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 	hp := int(math.Round(float64(tb.World.Health)))
 	tb.World.Mu.RUnlock()
 	return map[string]any{
-		"ok":       true,
+		"ok":       hits > 0 || !stillAlive,
 		"target":   target.TypeName,
 		"hits":     hits,
 		"defeated": !stillAlive,
@@ -149,35 +194,100 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 }
 
 func (tb *Toolbox) useSleep(ctx context.Context, args map[string]any) map[string]any {
+	tb.World.Mu.RLock()
+	dim := strings.TrimPrefix(tb.World.Dimension, "minecraft:")
+	tb.World.Mu.RUnlock()
+	if dim != "" && dim != "overworld" {
+		return map[string]any{"ok": false, "reason": "wrong_dimension", "hint": "下界或末地不能睡床（会爆炸）！"}
+	}
+
 	var bx, by, bz int
 	found := false
+	occupiedFound := false
+
+	isUnoccupiedBed := func(x, y, z int) bool {
+		st := tb.World.GetBlockState(x, y, z)
+		if !world.IsBed(proto.BlockNameByState(st)) {
+			return false
+		}
+		if proto.BlockFlagsByState(st)&proto.BlockFlagOccupied != 0 {
+			occupiedFound = true
+			return false
+		}
+		return true
+	}
+
 	if hasXYZ(args) {
 		rx, ry, rz := int(math.Round(numArg(args, "x", 0))), int(math.Round(numArg(args, "y", 0))), int(math.Round(numArg(args, "z", 0)))
-		tb.Ctrl.Goto(ctx, float64(rx)+0.5, float64(ry), float64(rz)+0.5, 2.0, 9*time.Second)
-		if world.IsBed(tb.World.GetBlockName(rx, ry, rz)) {
+		if isUnoccupiedBed(rx, ry, rz) {
 			bx, by, bz = rx, ry, rz
 			found = true
 		}
 	}
 	if !found {
-		beds := tb.findBlocksByKeyword("_bed", 12, 1)
-		if len(beds) > 0 {
-			bx, by, bz = beds[0][0], beds[0][1], beds[0][2]
-			found = true
-			tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 2.5, 9*time.Second)
+		beds := tb.findBlocksByKeyword("_bed", 14, 12)
+		for _, b := range beds {
+			if isUnoccupiedBed(b[0], b[1], b[2]) {
+				bx, by, bz = b[0], b[1], b[2]
+				found = true
+				break
+			}
 		}
 	}
 	if !found {
-		return map[string]any{"ok": false, "reason": "not_a_bed", "hint": "附近没有可睡的床。"}
+		if occupiedFound {
+			return map[string]any{"ok": false, "reason": "bed_occupied", "hint": "附近的床都被占用了，找另一张空床或等别人起床。"}
+		}
+		return map[string]any{"ok": false, "reason": "not_a_bed", "hint": "附近 14 格内没有空床。"}
 	}
-	tb.Ctrl.LookAt(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5)
+
+	tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 2.2, 9*time.Second)
+	tb.Ctrl.Stop()
+
+	px, py, pz := tb.World.Pos()
+	if dist3(float64(bx)+0.5, float64(by)+0.3, float64(bz)+0.5, px, py+1.62, pz) > 3.6 {
+		return map[string]any{"ok": false, "reason": "too_far", "bed": [3]int{bx, by, bz}, "hint": "走不到床边（距离超过 3 格够不到）。"}
+	}
+
+	clickAt := time.Now()
+	tb.Ctrl.LookAt(float64(bx)+0.5, float64(by)+0.3, float64(bz)+0.5)
+	time.Sleep(60 * time.Millisecond)
+
+	// Send UseItemOn targeting top face of the bed (height 0.5625)
 	_ = tb.Client.WritePacket(pk.Marshal(
 		proto.C2SPlayUseItemOn, pk.VarInt(0),
 		pk.Long(world.EncodeBlockPos(bx, by, bz)),
-		pk.VarInt(1), pk.Float(0.5), pk.Float(0.5), pk.Float(0.5),
+		pk.VarInt(1), pk.Float(0.5), pk.Float(0.5625), pk.Float(0.5),
 		pk.Boolean(false), pk.Boolean(false), pk.VarInt(tb.Ctrl.NextSeq()),
 	))
-	time.Sleep(600 * time.Millisecond)
+	time.Sleep(450 * time.Millisecond)
+
+	// Verify whether the server actually put Moo_Agent into bed (or sent an overlay rejection message).
+	tb.World.Mu.RLock()
+	overlayMsg := ""
+	if tb.World.LastOverlayAt.After(clickAt) {
+		overlayMsg = tb.World.LastOverlayMsg
+	}
+	tb.World.Mu.RUnlock()
+
+	if tb.RCON != nil && tb.RCON.Password != "" {
+		if raw, err := tb.RCON.ExecOne("data get entity " + tb.Username + " sleeping_pos"); err == nil {
+			if strings.Contains(raw, "[I;") {
+				return map[string]any{"ok": true, "sleeping": true, "bed": [3]int{bx, by, bz}}
+			}
+			// Not sleeping: return exact server reason!
+			hint := "未能躺上床。"
+			if overlayMsg != "" {
+				hint = "服务端拒绝睡觉：" + overlayMsg
+			} else {
+				hint = "未能躺上床（可能是白天、附近有怪物、或该床已被占用）。"
+			}
+			return map[string]any{"ok": false, "reason": "sleep_rejected", "bed": [3]int{bx, by, bz}, "serverMsg": overlayMsg, "hint": hint}
+		}
+	}
+	if overlayMsg != "" {
+		return map[string]any{"ok": false, "reason": "sleep_rejected", "bed": [3]int{bx, by, bz}, "serverMsg": overlayMsg, "hint": "服务端提示：" + overlayMsg}
+	}
 	return map[string]any{"ok": true, "bed": [3]int{bx, by, bz}}
 }
 
@@ -198,11 +308,24 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 			return map[string]any{"ok": false, "reason": "entity_not_found", "hint": fmt.Sprintf("附近 14 格内没找到 %s", tgt)}
 		}
 		tb.Ctrl.Goto(ctx, e.X, e.Y, e.Z, 2.5, 9*time.Second)
+		tb.World.Mu.RLock()
+		if cur, ok := tb.World.Entities[e.ID]; ok {
+			cp := *cur
+			e = &cp
+		}
+		px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+		tb.World.Mu.RUnlock()
+		if dist3(e.X, e.Y+0.8, e.Z, px, py+1.62, pz) > 4.6 {
+			return map[string]any{"ok": false, "reason": "too_far", "target": e.TypeName, "hint": "走不到目标实体身旁。"}
+		}
 		tb.Ctrl.LookAt(e.X, e.Y+1.0, e.Z)
+		time.Sleep(60 * time.Millisecond)
+		// MC 26.4.1 ServerboundInteractPacket: (entityId VarInt, hand VarInt, location LpVec3, usingSecondaryAction Bool)
 		_ = tb.Client.WritePacket(pk.Marshal(
 			proto.C2SPlayInteract,
-			pk.VarInt(e.ID), pk.VarInt(0),
-			pk.Float(0), pk.Float(0.5), pk.Float(0),
+			pk.VarInt(e.ID),
+			pk.VarInt(0),
+			proto.LpVec3{X: 0, Y: 0.5, Z: 0},
 			pk.Boolean(false),
 		))
 		time.Sleep(300 * time.Millisecond)
@@ -231,16 +354,23 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 
 	if hasBlock {
 		tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 3.0, 9*time.Second)
+		px, py, pz := tb.World.Pos()
+		if dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py+1.62, pz) > 4.6 {
+			return map[string]any{"ok": false, "reason": "too_far", "pos": [3]int{bx, by, bz}, "hint": "距离方块太远够不到。"}
+		}
 		fresh := tb.World.GetBlockName(bx, by, bz)
 		held := equipped
 		if held == "" {
 			held = tb.World.HeldItem().Name
 		}
-		if tb.isAdventure() && (held == "bucket" || held == "water_bucket" || held == "lava_bucket") {
+		isBlockSwitch := world.IsDoor(fresh) || world.IsFenceGate(fresh) || strings.HasSuffix(fresh, "_trapdoor") ||
+			strings.HasSuffix(fresh, "_button") || fresh == "lever" || fresh == "bell" || fresh == "cauldron" || fresh == "note_block"
+		if tb.isAdventure() && !isBlockSwitch && (held == "bucket" || held == "water_bucket" || held == "lava_bucket") {
 			return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "冒险模式保护区内不能用桶打水或倒水。"}
 		}
 		tb.Ctrl.LookAt(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5)
-		if fresh == "water" || fresh == "lava" || liquidItems[held] {
+		time.Sleep(60 * time.Millisecond)
+		if !isBlockSwitch && (fresh == "water" || fresh == "lava" || liquidItems[held]) {
 			tb.World.Mu.RLock()
 			yaw, pitch := tb.World.Yaw, tb.World.Pitch
 			tb.World.Mu.RUnlock()
@@ -271,6 +401,22 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 		return map[string]any{"ok": true, "action": "activate_item", "item": held}
 	}
 	return map[string]any{"ok": false, "reason": "missing_target", "hint": "请提供 target、block/坐标 或 item。"}
+}
+
+func isValidForArmorSlot(itemName, slot string) bool {
+	switch slot {
+	case "head":
+		return strings.HasSuffix(itemName, "_helmet") || strings.HasSuffix(itemName, "_head") ||
+			strings.HasSuffix(itemName, "_skull") || itemName == "carved_pumpkin" || itemName == "turtle_helmet"
+	case "torso", "chest":
+		return strings.HasSuffix(itemName, "_chestplate") || itemName == "elytra"
+	case "legs":
+		return strings.HasSuffix(itemName, "_leggings")
+	case "feet":
+		return strings.HasSuffix(itemName, "_boots")
+	default:
+		return true
+	}
 }
 
 func (tb *Toolbox) useEquip(args map[string]any) map[string]any {
@@ -316,6 +462,10 @@ func (tb *Toolbox) useEquip(args map[string]any) map[string]any {
 	tb.World.Mu.RLock()
 	itemName := tb.World.Inv[srcIdx].Name
 	tb.World.Mu.RUnlock()
+
+	if !isValidForArmorSlot(itemName, targetSlot) {
+		return map[string]any{"ok": false, "reason": "incompatible_slot", "item": itemName, "slot": targetSlot, "hint": fmt.Sprintf("%s 不能装备到 %s 槽位。", itemName, targetSlot)}
+	}
 
 	if !tb.movePlayerSlot(srcIdx, dstIdx) {
 		return map[string]any{"ok": false, "reason": "equip_failed", "hint": "背包已满或 RCON 不可用，无法交换装备槽位。"}

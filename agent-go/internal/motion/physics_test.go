@@ -127,8 +127,24 @@ func TestJumpUpOneBlockStep(t *testing.T) {
 func TestAutoStepHalfSlabWithoutJump(t *testing.T) {
 	w, ctl := newTestWorldAndCtrl(t, 260.5, 64.0, -468.5)
 	fillTestBox(t, w, 258, 63, -470, 264, 63, -466, "stone")
-	// Half-slab at x=261..263, y=64 (top y=64.5)
-	fillTestBox(t, w, 261, 64, -470, 263, 64, -466, "oak_slab")
+	// Bottom half-slab at x=261..263, y=64 (top y=64.5)
+	var bottomSlabState int32 = -1
+	for st := int32(0); st < int32(len(proto.BlockStateToBlock)); st++ {
+		if proto.BlockNameByState(st) == "oak_slab" &&
+			proto.BlockFlagsByState(st)&(proto.BlockFlagSlabTop|proto.BlockFlagSlabDouble) == 0 {
+			bottomSlabState = st
+			break
+		}
+	}
+	if bottomSlabState < 0 {
+		t.Fatal("could not find bottom oak_slab state")
+	}
+	for x := 261; x <= 263; x++ {
+		for z := -470; z <= -466; z++ {
+			ch := w.Chunks[world.ChunkKey{X: int32(x >> 4), Z: int32(z >> 4)}]
+			ch.SetBlockState(x&15, 64, z&15, bottomSlabState)
+		}
+	}
 	w.OnGround = true
 
 	// Target Y is 64.0 so jump is NOT triggered; StepHeight=0.6 should smoothly step up to 64.5.

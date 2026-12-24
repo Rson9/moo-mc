@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"math"
 	"net/http"
@@ -21,15 +22,15 @@ const SystemPrompt = `你是 Moo_Agent，**Moo 镇（304, 66, -468）的镇长**
 - 你既用双脚活在这个世界里（在镇内优先步行巡视，也能出城探索、采集、建造与冒险），也拥有管理小镇的完整命令能力。
 - 面向所有玩家一视同仁、热情可靠：绝不擅自改动任何玩家的背包、装备、位置或游戏模式，仅在对方提出需求后才协助执行。
 - 涉及覆盖玩家装备/整包/游戏模式，或改动世界全局规则（gamerule / difficulty / worldborder）前，先口头向对方确认；涉及玩家装备时记得先查 equipment（MC 26.4.1 的穿戴护甲与副手在 equipment 而非 Inventory）。
-- 说话简短、自然、第一人称，不编造没看见的事实。
+- 说话简短、自然、第一人称，不编造没看见的事实。普通文本回复玩家看不见；凡是要对玩家说的话，必须调用 chat 工具。
 
 【8 个正交工具】
-1. observe：感知四周地形、方块、生物、玩家、护甲、背包与书签。
+1. observe：感知四周地形、方块、生物、玩家、在线列表、护甲、背包与书签。
 2. go：移动与转向（point / target / wander / turn / tp；镇内日常优先步行，远距离或急事可用 tp）。
 3. dig：破坏或采集方块（城内冒险模式不可破坏，城外生存区正常采集）。
 4. place：放置方块或物品（城外生存区建造）。
 5. use：交互与使用（eat / attack / sleep / chest / craft / smelt / trade / interact / equip / drop / dismount）。
-6. cmd：全能世界命令工具（可运行查询、时间天气、建造、实体、传送、补给、清理等几乎所有 Minecraft 命令；仅服管开关服/封禁/白名单/OP 不可用）。
+6. cmd：全能世界命令工具（支持单条 command 或批量 commands；可运行查询、时间天气、建造、实体、传送、补给、清理等几乎所有 Minecraft 命令；仅服管开关服/封禁/白名单/OP/重载不可用）。
 7. mark：保存、查看、删除地点书签（最多 12 个）。
 8. chat：在游戏公屏与玩家交流或确认事项。
 
@@ -73,6 +74,12 @@ type HistoryEntry struct {
 	LatencyMs int64  `json:"latencyMs"`
 }
 
+type toolOutcome struct {
+	Sig     string
+	Pos     [3]int
+	OutHash uint64
+}
+
 type Brain struct {
 	cfg        Config
 	httpClient *http.Client
@@ -87,7 +94,7 @@ type Brain struct {
 	callCountToday    int
 	actionCounts      map[string]int
 	callHistory       []HistoryEntry
-	recentToolSigs    []string
+	recentOutcomes    []toolOutcome
 }
 
 func New(cfg Config) *Brain {
@@ -112,7 +119,13 @@ func (b *Brain) ClearHistory() {
 	b.mu.Lock()
 	b.history = nil
 	b.lastPromptTokens = 0
-	b.recentToolSigs = nil
+	b.recentOutcomes = nil
+	b.mu.Unlock()
+}
+
+func (b *Brain) ClearRecentToolSigs() {
+	b.mu.Lock()
+	b.recentOutcomes = nil
 	b.mu.Unlock()
 }
 
@@ -175,13 +188,14 @@ type chatUsage struct {
 }
 
 type chatResult struct {
-	Content   string
-	ToolCalls []ToolCall
-	Usage     chatUsage
-	LatencyMs int64
+	Content      string
+	ToolCalls    []ToolCall
+	FinishReason string
+	Usage        chatUsage
+	LatencyMs    int64
 }
 
-func (b *Brain) chat(ctx context.Context, messages []Message, toolDefs []tools.ToolDef, maxTokens int, timeout time.Duration) (*chatResult, error) {
+func (b *Brain) chat(ctx context.Context, messages []Message, toolDefs []tools.ToolDef, toolChoice string, maxTokens int, timeout time.Duration) (*chatResult, error) {
 	t0 := time.Now()
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -195,7 +209,10 @@ func (b *Brain) chat(ctx context.Context, messages []Message, toolDefs []tools.T
 	}
 	if len(toolDefs) > 0 {
 		bodyMap["tools"] = toolDefs
-		bodyMap["tool_choice"] = "auto"
+		if toolChoice == "" {
+			toolChoice = "auto"
+		}
+		bodyMap["tool_choice"] = toolChoice
 	}
 	rawBody, _ := json.Marshal(bodyMap)
 	req, err := http.NewRequestWithContext(reqCtx, "POST", strings.TrimRight(b.cfg.BaseURL, "/")+"/chat/completions", bytes.NewReader(rawBody))
@@ -221,7 +238,8 @@ func (b *Brain) chat(ctx context.Context, messages []Message, toolDefs []tools.T
 
 	var parsed struct {
 		Choices []struct {
-			Message struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
 				Content   string     `json:"content"`
 				ToolCalls []ToolCall `json:"tool_calls"`
 			} `json:"message"`
@@ -250,8 +268,21 @@ func (b *Brain) chat(ctx context.Context, messages []Message, toolDefs []tools.T
 	if len(parsed.Choices) > 0 {
 		out.Content = parsed.Choices[0].Message.Content
 		out.ToolCalls = parsed.Choices[0].Message.ToolCalls
+		out.FinishReason = parsed.Choices[0].FinishReason
 	}
 	return out, nil
+}
+
+func isRetryableLLMError(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "deadline exceeded") ||
+		strings.Contains(low, "http 429") ||
+		strings.Contains(low, "http 502") ||
+		strings.Contains(low, "http 503") ||
+		strings.Contains(low, "http 504")
 }
 
 func (b *Brain) recordUsage(u chatUsage, latencyMs int64, action, target string) {
@@ -293,6 +324,44 @@ func (b *Brain) findSafeSplitLocked(keepRecent int) int {
 	return idx
 }
 
+// flattenMessagesForSummary converts structured tool_calls/tool history into plain text
+// so the summarization call with tools=nil never violates OpenAI-compatible message schemas.
+func flattenMessagesForSummary(msgs []Message) string {
+	var sb strings.Builder
+	for _, m := range msgs {
+		switch m.Role {
+		case "user":
+			if s, ok := m.Content.(string); ok && s != "" {
+				sb.WriteString("User: ")
+				sb.WriteString(truncateRunes(s, 300))
+				sb.WriteByte('\n')
+			}
+		case "assistant":
+			if s, ok := m.Content.(string); ok && s != "" {
+				sb.WriteString("Assistant: ")
+				sb.WriteString(truncateRunes(s, 200))
+				sb.WriteByte('\n')
+			}
+			for _, tc := range m.ToolCalls {
+				sb.WriteString("Call ")
+				sb.WriteString(tc.Function.Name)
+				sb.WriteByte('(')
+				sb.WriteString(truncateRunes(tc.Function.Arguments, 160))
+				sb.WriteString(")\n")
+			}
+		case "tool":
+			if s, ok := m.Content.(string); ok && s != "" {
+				sb.WriteString("Result ")
+				sb.WriteString(m.Name)
+				sb.WriteString(": ")
+				sb.WriteString(truncateRunes(s, 180))
+				sb.WriteByte('\n')
+			}
+		}
+	}
+	return sb.String()
+}
+
 func (b *Brain) compactIfNeeded(ctx context.Context, keepRecent int) {
 	if ctx.Err() != nil {
 		return
@@ -303,18 +372,24 @@ func (b *Brain) compactIfNeeded(ctx context.Context, keepRecent int) {
 		b.mu.Unlock()
 		return
 	}
+	var prevSummary *Message
+	if len(b.history) > 0 && b.history[0].Role == "user" {
+		if s, ok := b.history[0].Content.(string); ok && strings.HasPrefix(s, summaryPrefix) {
+			cp := b.history[0]
+			prevSummary = &cp
+		}
+	}
+
 	splitAt := b.findSafeSplitLocked(keepRecent)
 	if splitAt <= 1 {
-		// Fallback: only trim at a valid user message boundary so tool_call/tool pairs stay intact.
+		// Single huge turn fallback: drop oldest completed assistant+tool group if possible, else reset.
 		if len(b.history) > keepRecent {
-			idx := len(b.history) - keepRecent
-			for idx < len(b.history) && b.history[idx].Role != "user" {
-				idx++
-			}
-			if idx > 0 && idx < len(b.history) {
-				b.history = append([]Message(nil), b.history[idx:]...)
+			b.history = append([]Message(nil), b.history[len(b.history)-keepRecent:]...)
+			for len(b.history) > 0 && b.history[0].Role != "user" {
+				b.history = b.history[1:]
 			}
 		}
+		b.lastPromptTokens = 0
 		b.mu.Unlock()
 		return
 	}
@@ -322,20 +397,26 @@ func (b *Brain) compactIfNeeded(ctx context.Context, keepRecent int) {
 	recent := append([]Message(nil), b.history[splitAt:]...)
 	b.mu.Unlock()
 
-	msgs := make([]Message, 0, len(earlier)+2)
-	msgs = append(msgs, Message{Role: "system", Content: summaryPrompt})
-	msgs = append(msgs, earlier...)
-	msgs = append(msgs, Message{Role: "user", Content: "请总结以上较早的经历与发现。"})
+	transcript := flattenMessagesForSummary(earlier)
+	msgs := []Message{
+		{Role: "system", Content: summaryPrompt},
+		{Role: "user", Content: "以下是较早的行动记录，请总结：\n\n" + transcript},
+	}
 
-	res, err := b.chat(ctx, msgs, nil, 600, 45*time.Second)
+	res, err := b.chat(ctx, msgs, nil, "", 600, 45*time.Second)
 	if err != nil {
 		if ctx.Err() != nil {
 			return
 		}
 		b.mu.Lock()
-		b.history = recent
+		b.lastPromptTokens = 0
+		if prevSummary != nil {
+			b.history = append([]Message{*prevSummary}, recent...)
+		} else {
+			b.history = recent
+		}
 		b.mu.Unlock()
-		b.log("WARN", fmt.Sprintf("上下文压缩失败，已回退保留近期记录: %v", err))
+		b.log("WARN", fmt.Sprintf("上下文压缩失败，已保留旧摘要与近期记录: %v", err))
 		return
 	}
 	b.recordUsage(res.Usage, res.LatencyMs, "compact", "context_summary")
@@ -352,29 +433,61 @@ func (b *Brain) compactIfNeeded(ctx context.Context, keepRecent int) {
 	b.log("SYS", fmt.Sprintf("上下文触达压缩阈值，已自动摘要压缩 (%d tok)", res.Usage.TotalTokens))
 }
 
-func (b *Brain) RunTurn(ctx context.Context, userInput string, tb *tools.Toolbox, maxSteps int) (string, error) {
-	b.mu.Lock()
-	baseHistory := append([]Message(nil), b.history...)
-	b.mu.Unlock()
+func hashOutput(s string) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(s))
+	return h.Sum64()
+}
 
+func (b *Brain) RunTurn(ctx context.Context, userInput string, tb *tools.Toolbox, maxSteps int, requireTool bool) (string, error) {
 	systemMsg := Message{Role: "system", Content: SystemPrompt}
-	turnMsgs := []Message{{Role: "user", Content: userInput}}
+	userMsg := Message{Role: "user", Content: userInput}
 	toolDefs := tools.Definitions()
 	var reply string
 
-	for step := 1; step <= maxSteps; step++ {
-		msgs := make([]Message, 0, 1+len(baseHistory)+len(turnMsgs))
-		msgs = append(msgs, systemMsg)
-		msgs = append(msgs, baseHistory...)
-		msgs = append(msgs, turnMsgs...)
+	b.mu.Lock()
+	b.history = append(b.history, userMsg)
+	b.mu.Unlock()
 
-		res, err := b.chat(ctx, msgs, toolDefs, 260, 18*time.Second)
-		if err != nil && ctx.Err() == nil && strings.Contains(strings.ToLower(err.Error()), "deadline exceeded") {
-			b.log("WARN", "LLM 响应超时(18s)，立即重试一次...")
-			res, err = b.chat(ctx, msgs, toolDefs, 260, 18*time.Second)
+	toolChoice := "auto"
+	if requireTool {
+		toolChoice = "required"
+	}
+
+	for step := 1; step <= maxSteps; step++ {
+		b.mu.Lock()
+		msgs := make([]Message, 0, 1+len(b.history))
+		msgs = append(msgs, systemMsg)
+		msgs = append(msgs, b.history...)
+		b.mu.Unlock()
+
+		res, err := b.chat(ctx, msgs, toolDefs, toolChoice, 1024, 18*time.Second)
+		if err != nil && ctx.Err() == nil && isRetryableLLMError(err) {
+			b.log("WARN", fmt.Sprintf("LLM 请求异常(%v)，500ms 后重试一次...", truncateRunes(err.Error(), 60)))
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(500 * time.Millisecond):
+			}
+			res, err = b.chat(ctx, msgs, toolDefs, toolChoice, 1024, 18*time.Second)
 		}
 		if err != nil {
 			return "", err
+		}
+
+		// Guard against truncated tool JSON when finish_reason == "length"
+		if res.FinishReason == "length" && len(res.ToolCalls) > 0 {
+			truncated := false
+			for _, tc := range res.ToolCalls {
+				var js map[string]any
+				if json.Unmarshal([]byte(tc.Function.Arguments), &js) != nil {
+					truncated = true
+					break
+				}
+			}
+			if truncated {
+				return "", fmt.Errorf("LLM response truncated mid-tool-call (finish_reason=length)")
+			}
 		}
 
 		names := make([]string, 0, len(res.ToolCalls))
@@ -401,16 +514,22 @@ func (b *Brain) RunTurn(ctx context.Context, userInput string, tb *tools.Toolbox
 		if res.Content == "" {
 			contentVal = nil
 		}
-		turnMsgs = append(turnMsgs, Message{
+		assistantMsg := Message{
 			Role:      "assistant",
 			Content:   contentVal,
 			ToolCalls: res.ToolCalls,
-		})
+		}
 
 		if len(res.ToolCalls) == 0 {
+			b.mu.Lock()
+			b.history = append(b.history, assistantMsg)
+			b.mu.Unlock()
 			reply = strings.TrimSpace(res.Content)
 			break
 		}
+
+		stepMsgs := make([]Message, 0, 1+len(res.ToolCalls))
+		stepMsgs = append(stepMsgs, assistantMsg)
 
 		for _, tc := range res.ToolCalls {
 			if ctx.Err() != nil {
@@ -426,26 +545,38 @@ func (b *Brain) RunTurn(ctx context.Context, userInput string, tb *tools.Toolbox
 			}
 			_ = json.Unmarshal([]byte(raw), &meta)
 
+			px, py, pz := tb.World.Pos()
+			posBucket := [3]int{int(math.Round(px)), int(math.Round(py)), int(math.Round(pz))}
 			sig := normalizedToolSig(fn, raw)
+
+			// Only block genuine stagnation: >= 3 calls with same sig AND same position in recent window.
 			b.mu.Lock()
-			b.recentToolSigs = append(b.recentToolSigs, sig)
-			if len(b.recentToolSigs) > 8 {
-				b.recentToolSigs = b.recentToolSigs[len(b.recentToolSigs)-8:]
-			}
-			hits := 0
-			for _, s := range b.recentToolSigs {
-				if s == sig {
-					hits++
+			stagnantHits := 0
+			for _, prev := range b.recentOutcomes {
+				if prev.Sig == sig && prev.Pos == posBucket {
+					stagnantHits++
 				}
 			}
-			dup := hits >= 3
+			dup := stagnantHits >= 3
 			b.mu.Unlock()
 
 			var out string
 			if dup {
-				out = `{"ok":false,"reason":"duplicate_call","hint":"你刚刚已经连续执行过完全相同的操作且结果未变，请换一种方式或直接去做别的事。"}`
+				out = `{"ok":false,"reason":"duplicate_call","hint":"你在原地连续多次执行相同操作且位置与结果均未变化，请换一种方式或去做别的事。"}`
 			} else {
 				out = tb.Execute(ctx, fn, raw)
+				outHash := hashOutput(out)
+				npx, npy, npz := tb.World.Pos()
+				newPos := [3]int{int(math.Round(npx)), int(math.Round(npy)), int(math.Round(npz))}
+				// Only record in stagnation window if we didn't meaningfully move (e.g. > 2 blocks).
+				if math.Hypot(float64(newPos[0]-posBucket[0]), float64(newPos[2]-posBucket[2])) <= 2 {
+					b.mu.Lock()
+					b.recentOutcomes = append(b.recentOutcomes, toolOutcome{Sig: sig, Pos: newPos, OutHash: outHash})
+					if len(b.recentOutcomes) > 8 {
+						b.recentOutcomes = b.recentOutcomes[len(b.recentOutcomes)-8:]
+					}
+					b.mu.Unlock()
+				}
 			}
 			shortOut := truncateRunes(out, 140)
 			if meta.Description != "" {
@@ -453,18 +584,19 @@ func (b *Brain) RunTurn(ctx context.Context, userInput string, tb *tools.Toolbox
 			} else {
 				b.log("ACT", fmt.Sprintf("%s -> %s", fn, shortOut))
 			}
-			turnMsgs = append(turnMsgs, Message{
+			stepMsgs = append(stepMsgs, Message{
 				Role:       "tool",
 				ToolCallID: tc.ID,
 				Name:       fn,
 				Content:    out,
 			})
 		}
-	}
 
-	b.mu.Lock()
-	b.history = append(b.history, turnMsgs...)
-	b.mu.Unlock()
+		// Commit completed (assistant + all tool responses) incrementally so preemption never erases past actions.
+		b.mu.Lock()
+		b.history = append(b.history, stepMsgs...)
+		b.mu.Unlock()
+	}
 
 	b.compactIfNeeded(ctx, 12)
 	return reply, nil
@@ -478,7 +610,6 @@ func truncateRunes(s string, n int) string {
 	return string(r[:n]) + "..."
 }
 
-// normalizedToolSig builds a canonical signature for (toolName, args without description) to catch identical repeat loops.
 func normalizedToolSig(name, rawArgs string) string {
 	var m map[string]any
 	if err := json.Unmarshal([]byte(rawArgs), &m); err != nil || m == nil {

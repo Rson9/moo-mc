@@ -17,9 +17,10 @@ import (
 )
 
 type Slot struct {
-	ItemID int32
-	Name   string
-	Count  int32
+	ItemID   int32
+	Name     string
+	Count    int32
+	HasComps bool
 }
 
 type Entity struct {
@@ -67,6 +68,9 @@ type World struct {
 
 	ChunkParseErrors int
 	ChunksLoaded     int
+
+	LastOverlayMsg string
+	LastOverlayAt  time.Time
 }
 
 func New() *World {
@@ -79,6 +83,20 @@ func New() *World {
 		Entities:  make(map[int32]*Entity),
 		Players:   make(map[uuid.UUID]string),
 	}
+}
+
+func (w *World) GetBlockState(x, y, z int) int32 {
+	w.Mu.RLock()
+	defer w.Mu.RUnlock()
+	ch, ok := w.Chunks[ChunkKey{X: int32(x >> 4), Z: int32(z >> 4)}]
+	if !ok {
+		return 0
+	}
+	return ch.GetBlockState(x&15, y, z&15)
+}
+
+func (w *World) GetBlockFlags(x, y, z int) uint16 {
+	return proto.BlockFlagsByState(w.GetBlockState(x, y, z))
 }
 
 func (w *World) GetBlockName(x, y, z int) string {
@@ -133,7 +151,7 @@ func (w *World) InvSummary() map[string]int {
 	w.Mu.RLock()
 	defer w.Mu.RUnlock()
 	out := make(map[string]int)
-	for i := 5; i <= 45; i++ {
+	for i := 9; i <= 44; i++ {
 		if w.Inv[i].Count > 0 && w.Inv[i].Name != "" {
 			out[w.Inv[i].Name] += int(w.Inv[i].Count)
 		}
@@ -153,11 +171,23 @@ func (w *World) FindHotbarSlot(match func(name string) bool) int {
 	return -1
 }
 
+func dimensionBounds(dim string) (numSections, minY int) {
+	d := strings.TrimPrefix(dim, "minecraft:")
+	if d == "the_nether" || d == "the_end" {
+		return 16, 0
+	}
+	return OverworldSections, OverworldMinY
+}
+
 // HandlePacket updates world state from incoming S2C Play packets.
 func (w *World) HandlePacket(p pk.Packet) {
 	switch p.ID {
 	case proto.S2CPlayLevelChunkWithLight:
-		ch, err := ParseLevelChunkWithLight(p.Data, OverworldSections, OverworldMinY)
+		w.Mu.RLock()
+		dim := w.Dimension
+		w.Mu.RUnlock()
+		numSec, minY := dimensionBounds(dim)
+		ch, err := ParseLevelChunkWithLight(p.Data, numSec, minY)
 		w.Mu.Lock()
 		if err != nil {
 			w.ChunkParseErrors++
@@ -425,7 +455,71 @@ func (w *World) HandlePacket(p pk.Packet) {
 			w.OpenSlots = make([]Slot, 90)
 			w.Mu.Unlock()
 		}
+
+	case proto.S2CPlayContainerClose:
+		w.Mu.Lock()
+		w.OpenWindowID = 0
+		w.OpenWindowType = 0
+		w.OpenSlots = nil
+		w.Mu.Unlock()
+
+	case proto.S2CPlaySetEntityMotion:
+		w.handleEntityMotion(p.Data)
 	}
+}
+
+// handleEntityMotion decodes ClientboundSetEntityMotionPacket (MC 26.4.1: entityID VarInt + LpVec3 velocity).
+func (w *World) handleEntityMotion(data []byte) {
+	r := bytes.NewReader(data)
+	var eid pk.VarInt
+	if _, err := eid.ReadFrom(r); err != nil {
+		return
+	}
+	w.Mu.RLock()
+	selfID := w.EntityID
+	w.Mu.RUnlock()
+	if int32(eid) != selfID || selfID == 0 {
+		return
+	}
+	vx, vy, vz, ok := decodeLpVec3(r)
+	if !ok {
+		return
+	}
+	w.Mu.Lock()
+	w.VX, w.VY, w.VZ = vx, vy, vz
+	w.Mu.Unlock()
+}
+
+func decodeLpVec3(r *bytes.Reader) (float64, float64, float64, bool) {
+	b0, err := r.ReadByte()
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	if b0 == 0 {
+		return 0, 0, 0, true
+	}
+	b1, err := r.ReadByte()
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	var hi uint32
+	if err := binary.Read(r, binary.BigEndian, &hi); err != nil {
+		return 0, 0, 0, false
+	}
+	packed := uint64(b0) | (uint64(b1) << 8) | (uint64(hi) << 16)
+	scale := int64(b0 & 3)
+	if b0&4 != 0 {
+		var extra pk.VarInt
+		if _, err := extra.ReadFrom(r); err != nil {
+			return 0, 0, 0, false
+		}
+		scale |= int64(extra) << 2
+	}
+	unpack := func(bits uint64) float64 {
+		v := float64(bits&0x7FFF) / 32766.0
+		return (v*2.0 - 1.0) * float64(scale)
+	}
+	return unpack(packed >> 3), unpack(packed >> 18), unpack(packed >> 33), true
 }
 
 func gameModeName(id int) (string, bool) {
@@ -528,11 +622,20 @@ func (w *World) handleRespawn(data []byte) {
 		return
 	}
 	w.Mu.Lock()
+	dimChanged := dim != "" && dim != w.Dimension
 	if dim != "" {
 		w.Dimension = dim
 	}
 	if gm != "" {
 		w.GameMode = gm
+	}
+	if dimChanged {
+		w.Chunks = make(map[ChunkKey]*Chunk)
+		w.ChunksLoaded = 0
+		w.Entities = make(map[int32]*Entity)
+		w.PositionReady = false
+		w.OnGround = false
+		w.VX, w.VY, w.VZ = 0, 0, 0
 	}
 	w.Mu.Unlock()
 }
@@ -942,6 +1045,48 @@ func splitTopLevelSNBT(s string) []string {
 	return out
 }
 
+// stripNestedCompounds keeps only depth-1 fields of an SNBT `{...}` compound,
+// replacing any nested `{...}` or `[...]` with `{}`/`[]` so top-level regexes
+// never match inner items (e.g. inside shulker boxes or bundles).
+func stripNestedCompounds(obj string) string {
+	var b strings.Builder
+	b.Grow(len(obj))
+	depth := 0
+	inStr := false
+	for i := 0; i < len(obj); i++ {
+		c := obj[i]
+		if c == '"' && (i == 0 || obj[i-1] != '\\') {
+			inStr = !inStr
+			if depth <= 1 {
+				b.WriteByte(c)
+			}
+			continue
+		}
+		if inStr {
+			if depth <= 1 {
+				b.WriteByte(c)
+			}
+			continue
+		}
+		if c == '{' || c == '[' {
+			depth++
+			if depth <= 1 {
+				b.WriteByte(c)
+			}
+		} else if c == '}' || c == ']' {
+			if depth <= 1 {
+				b.WriteByte(c)
+			}
+			if depth > 0 {
+				depth--
+			}
+		} else if depth <= 1 {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
 // SyncInventoryFromSNBT updates player main/hotbar inventory slots from RCON `data get entity <user> Inventory`.
 // Preserves armor (5..8) and offhand (45) slots populated by SyncEquipmentFromSNBT (MC 26.4.1 stores them in `equipment`).
 func (w *World) SyncInventoryFromSNBT(snbt string) {
@@ -952,9 +1097,10 @@ func (w *World) SyncInventoryFromSNBT(snbt string) {
 	var next [46]Slot
 	next[5], next[6], next[7], next[8], next[45] = w.Inv[5], w.Inv[6], w.Inv[7], w.Inv[8], w.Inv[45]
 	for _, obj := range splitTopLevelSNBT(snbt) {
-		ms := reSNBTSlot.FindStringSubmatch(obj)
-		mc := reSNBTCount.FindStringSubmatch(obj)
-		mi := reSNBTID.FindStringSubmatch(obj)
+		top := stripNestedCompounds(obj)
+		ms := reSNBTSlot.FindStringSubmatch(top)
+		mc := reSNBTCount.FindStringSubmatch(top)
+		mi := reSNBTID.FindStringSubmatch(top)
 		if len(ms) < 2 || len(mc) < 2 || len(mi) < 2 {
 			continue
 		}
@@ -980,7 +1126,7 @@ func (w *World) SyncInventoryFromSNBT(snbt string) {
 		default:
 			continue
 		}
-		next[winSlot] = Slot{Name: name, Count: int32(cnt)}
+		next[winSlot] = Slot{Name: name, Count: int32(cnt), HasComps: strings.Contains(top, "components:")}
 	}
 	w.Inv = next
 	w.Mu.Unlock()
@@ -1019,14 +1165,15 @@ func (w *World) SyncEquipmentFromSNBT(snbt string) {
 		if len(objs) == 0 {
 			continue
 		}
-		mi := reSNBTID.FindStringSubmatch(objs[0])
+		top := stripNestedCompounds(objs[0])
+		mi := reSNBTID.FindStringSubmatch(top)
 		if len(mi) < 2 {
 			continue
 		}
 		cnt := 1
-		if mc := reSNBTCount.FindStringSubmatch(objs[0]); len(mc) >= 2 {
+		if mc := reSNBTCount.FindStringSubmatch(top); len(mc) >= 2 {
 			cnt, _ = strconv.Atoi(mc[1])
 		}
-		w.Inv[winSlot] = Slot{Name: mi[1], Count: int32(cnt)}
+		w.Inv[winSlot] = Slot{Name: mi[1], Count: int32(cnt), HasComps: strings.Contains(top, "components:")}
 	}
 }
