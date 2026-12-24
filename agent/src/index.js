@@ -21,7 +21,7 @@ const CFG = {
   apiKey: process.env.OPENAI_API_KEY || "",
   sessionId: process.env.OPENCODE_SESSION || "moo-agent-session-1",
   thinkIntervalSec: Number(process.env.THINK_INTERVAL_SEC ?? 0),
-  dailyTokenLimit: Number(process.env.DAILY_TOKEN_LIMIT || 300000),
+  maxContextTokens: Number(process.env.MAX_CONTEXT_TOKENS || 250000),
   apiPort: Number(process.env.API_PORT || 18081),
   viewerPort: Number(process.env.VIEWER_PORT || 3007),
 };
@@ -32,6 +32,7 @@ const metrics = {
   dailyTokens: 0,
   dailyPromptTokens: 0,
   dailyCachedTokens: 0,
+  lastPromptTokens: 0,
   callCountToday: 0,
   actionCounts: {},
   history: [],
@@ -54,6 +55,9 @@ function recordUsage(usage, latencyMs, action, target) {
   metrics.dailyTokens += usage.totalTokens;
   metrics.dailyPromptTokens += usage.promptTokens;
   metrics.dailyCachedTokens += usage.cachedTokens;
+  if (action !== "compact") {
+    metrics.lastPromptTokens = usage.promptTokens;
+  }
   metrics.callCountToday += 1;
   metrics.actionCounts[action] = (metrics.actionCounts[action] || 0) + 1;
   metrics.history.push({
@@ -74,7 +78,9 @@ function getBrainMetrics() {
   return {
     model: CFG.model,
     dailyTokens: metrics.dailyTokens,
-    dailyTokenLimit: CFG.dailyTokenLimit,
+    dailyTokenLimit: CFG.maxContextTokens,
+    lastPromptTokens: metrics.lastPromptTokens,
+    maxContextTokens: CFG.maxContextTokens,
     callCountToday: metrics.callCountToday,
     avgTokens,
     cacheRate,
@@ -219,8 +225,8 @@ function startBot() {
       return;
     }
     resetMetricsIfNewDay();
-    if (!CFG.apiKey || metrics.dailyTokens >= CFG.dailyTokenLimit) {
-      currentAction = "已达今日 Token 限额";
+    if (!CFG.apiKey) {
+      currentAction = "未配置 API Key";
       scheduleNext(30000);
       return;
     }
@@ -265,11 +271,13 @@ function startBot() {
       loopHistory = await compactHistory({
         config: llmCfg,
         history: [...loopHistory, ...result.newMessages],
-        maxMessages: 18,
-        keepRecent: 8,
+        lastPromptTokens: metrics.lastPromptTokens,
+        maxContextTokens: CFG.maxContextTokens,
+        keepRecent: 12,
         onUsage: (usage, latencyMs, act, tgt) => {
           recordUsage(usage, latencyMs, act, tgt);
-          pushLog("SYS", `上下文已压缩摘要 (${usage.totalTokens} tok)`);
+          metrics.lastPromptTokens = 0;
+          pushLog("SYS", `上下文触达压缩阈值，已自动摘要压缩 (${usage.totalTokens} tok)`);
         },
       });
 
@@ -402,9 +410,9 @@ const server = http.createServer((req, res) => {
             CFG.thinkIntervalSec = Number(data.thinkIntervalSec);
             pushLog("CTRL", CFG.thinkIntervalSec === 0 ? "已关闭待机冷却（连续运行）" : `决策间隔调整为 ${CFG.thinkIntervalSec}s`);
           }
-          if (Number(data.dailyTokenLimit) >= 10000 && Number(data.dailyTokenLimit) <= 2000000) {
-            CFG.dailyTokenLimit = Number(data.dailyTokenLimit);
-            pushLog("CTRL", `每日 Token 上限调整为 ${CFG.dailyTokenLimit}`);
+          if (Number(data.maxContextTokens) >= 16000 && Number(data.maxContextTokens) <= 500000) {
+            CFG.maxContextTokens = Number(data.maxContextTokens);
+            pushLog("CTRL", `上下文压缩上限调整为 ${CFG.maxContextTokens} tok`);
           }
           if (data.triggerNow && triggerNowFn) {
             pushLog("CTRL", "手动触发新一轮 Agent Loop");

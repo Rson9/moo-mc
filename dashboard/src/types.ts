@@ -54,6 +54,8 @@ export interface OverviewPayload {
     model: string;
     dailyTokens: number;
     dailyTokenLimit: number;
+    lastPromptTokens?: number;
+    maxContextTokens?: number;
     callCountToday: number;
     avgTokens: number;
     cacheRate: number;

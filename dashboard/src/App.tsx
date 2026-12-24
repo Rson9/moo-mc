@@ -47,10 +47,9 @@ export default function App() {
   const srv = data?.server;
   const invEntries = Object.entries(agent?.inv || {});
   const viewerUrl = `/viewer/?mode=${mode}&vd=${viewDist}`;
-  const tokenPct = Math.min(
-    100,
-    ((brain?.dailyTokens ?? 0) / Math.max(1, brain?.dailyTokenLimit ?? 300000)) * 100
-  );
+  const ctxMax = brain?.maxContextTokens ?? 250000;
+  const ctxUsed = brain?.lastPromptTokens ?? 0;
+  const ctxPct = Math.min(100, (ctxUsed / Math.max(1, ctxMax)) * 100);
 
   const handleSendCmd = async () => {
     if (!cmdText.trim()) return;
@@ -309,8 +308,8 @@ export default function App() {
             </div>
 
             <XpBar
-              pct={tokenPct}
-              label={`LV.${brain?.callCountToday ?? 0} · ${(brain?.dailyTokens ?? 0).toLocaleString()} TOK (${tokenPct.toFixed(1)}%)`}
+              pct={ctxPct}
+              label={`CTX ${ctxUsed.toLocaleString()} / ${ctxMax.toLocaleString()} (${ctxPct.toFixed(1)}%)`}
             />
 
             {/* 9-Slot Minecraft Hotbar */}
@@ -370,6 +369,8 @@ export default function App() {
                 history={brain.history}
                 dailyTokens={brain.dailyTokens}
                 dailyTokenLimit={brain.dailyTokenLimit}
+                lastPromptTokens={brain.lastPromptTokens}
+                maxContextTokens={brain.maxContextTokens}
                 avgTokens={brain.avgTokens}
                 cacheRate={brain.cacheRate}
                 actionCounts={brain.actionCounts}

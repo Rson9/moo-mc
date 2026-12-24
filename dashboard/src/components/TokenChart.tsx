@@ -5,6 +5,8 @@ interface Props {
   history: BrainCallRecord[];
   dailyTokens: number;
   dailyTokenLimit: number;
+  lastPromptTokens?: number;
+  maxContextTokens?: number;
   avgTokens: number;
   cacheRate: number;
   actionCounts: Record<string, number>;
@@ -29,12 +31,15 @@ export function TokenChart({
   history,
   dailyTokens,
   dailyTokenLimit,
+  lastPromptTokens = 0,
+  maxContextTokens,
   avgTokens,
   cacheRate,
   actionCounts,
 }: Props) {
   const maxTok = Math.max(300, ...history.map((h) => h.tokens));
-  const pct = Math.min(100, (dailyTokens / Math.max(1, dailyTokenLimit)) * 100);
+  const ctxLimit = maxContextTokens || dailyTokenLimit || 250000;
+  const pct = Math.min(100, (lastPromptTokens / Math.max(1, ctxLimit)) * 100);
   const actions = Object.entries(actionCounts).sort((a, b) => b[1] - a[1]);
 
   return (
@@ -42,18 +47,18 @@ export function TokenChart({
       <div className="flex items-center justify-between gap-2 mb-2.5">
         <div className="flex items-center gap-2">
           <img src="/mc/item/experience_bottle.png" alt="" className="w-5 h-5 mc-pixel" />
-          <h2 className="text-sm font-bold text-stone-100 mc-shadow">Token 消耗与决策效率</h2>
+          <h2 className="text-sm font-bold text-stone-100 mc-shadow">上下文水位与 Token 效率</h2>
         </div>
         <span className="mc-font text-[10px] text-stone-300 tabular-nums">
-          AVG {avgTokens} · CACHE {cacheRate}%
+          今日 {dailyTokens.toLocaleString()} · CACHE {cacheRate}%
         </span>
       </div>
 
-      {/* Minecraft XP Bar for Daily Token Budget */}
+      {/* Minecraft XP Bar for Context Window (auto-compacts at 80% of 250k) */}
       <div className="mb-3">
         <XpBar
           pct={pct}
-          label={`${dailyTokens.toLocaleString()} / ${dailyTokenLimit.toLocaleString()} TOK (${pct.toFixed(1)}%)`}
+          label={`CTX ${lastPromptTokens.toLocaleString()} / ${ctxLimit.toLocaleString()} (${pct.toFixed(1)}%)`}
         />
       </div>
 
