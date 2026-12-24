@@ -127,62 +127,80 @@ func readPacket(r io.Reader) (id int32, ptype int32, body string, err error) {
 	return id, ptype, body, nil
 }
 
-// execRawCommand sends one command + a sentinel packet so >4096-byte multi-packet
-// RCON responses (full inventories, chests, villager recipes) are reassembled completely
-// without ever desynchronizing subsequent commands in a batch.
-func execRawCommand(conn net.Conn, seq int32, cmd string) (string, error) {
-	sentinel := seq + 1
+// execRawCommand sends one command and reads its response.
+// Vanilla MC RconClient.java reads one TCP buffer per loop and drops pipelined packets,
+// so we never pipeline a sentinel. Instead, if the first chunk is near the 4096-byte
+// split boundary (>= 3900 bytes), we drain any immediate continuation chunks with a short deadline.
+func execRawCommand(conn net.Conn, seq int32, cmd string, overallDeadline time.Time) (string, error) {
 	if _, err := conn.Write(encodePacket(seq, 2, cmd)); err != nil {
 		return "", err
 	}
-	if _, err := conn.Write(encodePacket(sentinel, 0, "")); err != nil {
+	id, _, body, err := readPacket(conn)
+	if err != nil {
 		return "", err
 	}
-	var sb strings.Builder
-	for {
-		id, _, body, err := readPacket(conn)
-		if err != nil {
-			return sb.String(), err
-		}
-		if id == sentinel {
-			return sb.String(), nil
-		}
-		if id == seq {
-			sb.WriteString(body)
-		}
+	if id != seq {
+		return "", fmt.Errorf("unexpected rcon response id %d (want %d)", id, seq)
 	}
+	if len(body) < 3900 {
+		return body, nil
+	}
+
+	var sb strings.Builder
+	sb.WriteString(body)
+	for len(body) >= 3900 {
+		shortDeadline := time.Now().Add(80 * time.Millisecond)
+		if overallDeadline.Before(shortDeadline) {
+			shortDeadline = overallDeadline
+		}
+		_ = conn.SetReadDeadline(shortDeadline)
+		nid, _, chunk, rerr := readPacket(conn)
+		_ = conn.SetDeadline(overallDeadline)
+		if rerr != nil {
+			if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+				break
+			}
+			return sb.String(), rerr
+		}
+		if nid == seq {
+			sb.WriteString(chunk)
+		}
+		body = chunk
+	}
+	return sb.String(), nil
 }
 
-func (c *Client) dialAndAuth(cmdCount int) (net.Conn, error) {
+func (c *Client) dialAndAuth(cmdCount int) (net.Conn, time.Time, error) {
 	if c == nil || c.Password == "" {
-		return nil, errors.New("rcon not configured")
+		return nil, time.Time{}, errors.New("rcon not configured")
 	}
 	conn, err := net.DialTimeout("tcp", c.Addr, rconDialTimeout)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	timeout := rconBaseTimeout + time.Duration(cmdCount)*rconPerCmdBudget
 	if timeout > rconMaxTimeout {
 		timeout = rconMaxTimeout
 	}
-	_ = conn.SetDeadline(time.Now().Add(timeout))
+	deadline := time.Now().Add(timeout)
+	_ = conn.SetDeadline(deadline)
 
 	if _, err := conn.Write(encodePacket(1, 3, c.Password)); err != nil {
 		_ = conn.Close()
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	for {
 		id, ptype, _, err := readPacket(conn)
 		if err != nil {
 			_ = conn.Close()
-			return nil, err
+			return nil, time.Time{}, err
 		}
 		if ptype == 2 {
 			if id == -1 {
 				_ = conn.Close()
-				return nil, errors.New("rcon authentication failed")
+				return nil, time.Time{}, errors.New("rcon authentication failed")
 			}
-			return conn, nil
+			return conn, deadline, nil
 		}
 	}
 }
@@ -194,7 +212,7 @@ func (c *Client) ExecBatch(cmds []string) ([]string, error) {
 	if len(cmds) == 0 {
 		return out, nil
 	}
-	conn, err := c.dialAndAuth(len(cmds))
+	conn, deadline, err := c.dialAndAuth(len(cmds))
 	if err != nil {
 		return out, err
 	}
@@ -202,12 +220,12 @@ func (c *Client) ExecBatch(cmds []string) ([]string, error) {
 
 	var seq int32 = 10
 	for i, cmd := range cmds {
-		body, err := execRawCommand(conn, seq, cmd)
+		body, err := execRawCommand(conn, seq, cmd, deadline)
 		if err != nil {
 			return out, fmt.Errorf("rcon cmd[%d] %q: %w", i, cmd, err)
 		}
 		out[i] = body
-		seq += 2
+		seq++
 	}
 	return out, nil
 }

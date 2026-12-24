@@ -182,7 +182,7 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "chat",
-				Description: "在游戏公屏发言（回应玩家、重要汇报或需要口头确认时使用）。",
+				Description: "在游戏公屏发言。仅在回应玩家、需要口头确认或遇到紧急情况时使用；日常巡视不要主动刷屏。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
