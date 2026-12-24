@@ -10,13 +10,9 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 )
 
-const (
-	mcWikiZH = "https://zh.minecraft.wiki/api.php"
-	mcWikiEN = "https://minecraft.wiki/api.php"
-)
+const mcWikiAPI = "https://minecraft.wiki/api.php"
 
 type wikiCacheEntry struct {
 	result map[string]any
@@ -29,17 +25,8 @@ var (
 	wikiHTTP  = &http.Client{Timeout: 10 * time.Second}
 )
 
-func hasCJK(s string) bool {
-	for _, r := range s {
-		if unicode.Is(unicode.Han, r) {
-			return true
-		}
-	}
-	return false
-}
-
-func wikiGetJSON(ctx context.Context, endpoint string, params url.Values, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"?"+params.Encode(), nil)
+func wikiGetJSON(ctx context.Context, params url.Values, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, mcWikiAPI+"?"+params.Encode(), nil)
 	if err != nil {
 		return err
 	}
@@ -59,8 +46,66 @@ func wikiGetJSON(ctx context.Context, endpoint string, params url.Values, out an
 	return json.Unmarshal(body, out)
 }
 
-func extractWikiSection(fullText, sectionKW string, maxRunes int) string {
-	text := strings.TrimSpace(fullText)
+// listWikiSections returns top-level (== Heading ==) section names from MediaWiki plaintext.
+func listWikiSections(fullText string) []string {
+	var sections []string
+	for _, line := range strings.Split(fullText, "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "== ") && strings.HasSuffix(t, " ==") && !strings.HasPrefix(t, "===") {
+			name := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(t, "== "), " =="))
+			if name != "" {
+				sections = append(sections, name)
+			}
+		}
+	}
+	return sections
+}
+
+func headingLevel(s string) int {
+	t := strings.TrimSpace(s)
+	if !strings.HasPrefix(t, "==") || !strings.HasSuffix(t, "==") {
+		return 0
+	}
+	n := 0
+	for n < len(t) && t[n] == '=' {
+		n++
+	}
+	return n
+}
+
+// stripEmptyHeadings removes MediaWiki headings that have no body text or child subheadings.
+func stripEmptyHeadings(text string) string {
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines))
+	for i := 0; i < len(lines); i++ {
+		if lvl := headingLevel(lines[i]); lvl > 0 {
+			hasContent := false
+			for j := i + 1; j < len(lines); j++ {
+				t := strings.TrimSpace(lines[j])
+				if t == "" {
+					continue
+				}
+				nextLvl := headingLevel(lines[j])
+				if nextLvl == 0 || nextLvl > lvl {
+					hasContent = true
+				}
+				break
+			}
+			if !hasContent {
+				continue
+			}
+		}
+		out = append(out, lines[i])
+	}
+	cleaned := strings.TrimSpace(strings.Join(out, "\n"))
+	for strings.Contains(cleaned, "\n\n\n") {
+		cleaned = strings.ReplaceAll(cleaned, "\n\n\n", "\n\n")
+	}
+	return cleaned
+}
+
+func extractWikiSection(fullText, sectionKW string, maxRunes int) (string, bool) {
+	text := stripEmptyHeadings(fullText)
 	if sectionKW != "" {
 		kw := strings.ToLower(strings.TrimSpace(sectionKW))
 		lines := strings.Split(text, "\n")
@@ -72,44 +117,63 @@ func extractWikiSection(fullText, sectionKW string, maxRunes int) string {
 				break
 			}
 		}
-		if start >= 0 {
-			var sb strings.Builder
-			sb.WriteString(lines[start])
-			for i := start + 1; i < len(lines); i++ {
-				t := strings.TrimSpace(lines[i])
-				if strings.HasPrefix(t, "== ") && !strings.HasPrefix(t, "===") {
-					break
-				}
-				sb.WriteByte('\n')
-				sb.WriteString(lines[i])
-			}
-			text = strings.TrimSpace(sb.String())
+		if start < 0 {
+			return "", false
 		}
+		var sb strings.Builder
+		sb.WriteString(lines[start])
+		for i := start + 1; i < len(lines); i++ {
+			t := strings.TrimSpace(lines[i])
+			if strings.HasPrefix(t, "== ") && !strings.HasPrefix(t, "===") {
+				break
+			}
+			sb.WriteByte('\n')
+			sb.WriteString(lines[i])
+		}
+		text = strings.TrimSpace(sb.String())
 	}
-	// Collapse excessive blank lines for compact token usage
-	for strings.Contains(text, "\n\n\n") {
-		text = strings.ReplaceAll(text, "\n\n\n", "\n\n")
-	}
-	return truncateRunes(text, maxRunes)
+	return truncateRunes(text, maxRunes), true
 }
 
-// Wiki queries official Minecraft Wiki (zh.minecraft.wiki / minecraft.wiki) via MediaWiki JSON API.
+func fetchWikiExtract(ctx context.Context, title string) (pageTitle, pageText string, found bool, err error) {
+	params := url.Values{
+		"action":      {"query"},
+		"prop":        {"extracts"},
+		"explaintext": {"1"},
+		"redirects":   {"1"},
+		"titles":      {title},
+		"format":      {"json"},
+	}
+	var resp struct {
+		Query struct {
+			Pages map[string]struct {
+				PageID  int    `json:"pageid"`
+				Title   string `json:"title"`
+				Extract string `json:"extract"`
+			} `json:"pages"`
+		} `json:"query"`
+	}
+	if err := wikiGetJSON(ctx, params, &resp); err != nil {
+		return "", "", false, err
+	}
+	for id, p := range resp.Query.Pages {
+		if id == "-1" || p.PageID == 0 || strings.TrimSpace(p.Extract) == "" {
+			return "", "", false, nil
+		}
+		return p.Title, p.Extract, true, nil
+	}
+	return "", "", false, nil
+}
+
+// Wiki queries the official English Minecraft Wiki (minecraft.wiki) and local craft recipes.
 func (tb *Toolbox) Wiki(ctx context.Context, args map[string]any) map[string]any {
 	query := strings.TrimSpace(strArg(args, "query"))
 	if query == "" {
-		return map[string]any{"ok": false, "reason": "missing_query", "hint": "请提供要查询的 Minecraft 词条或关键词，如 漏斗 / copper_ore / hopper"}
+		return map[string]any{"ok": false, "reason": "missing_query", "hint": "Provide an English Minecraft term, e.g. hopper, copper_ore, redstone_repeater, Commands/fill."}
 	}
 	section := strings.TrimSpace(strArg(args, "section"))
-	lang := strings.ToLower(strings.TrimSpace(strArg(args, "lang")))
-	endpoint := mcWikiEN
-	if lang == "zh" || (lang == "" && hasCJK(query)) {
-		endpoint = mcWikiZH
-		lang = "zh"
-	} else {
-		lang = "en"
-	}
 
-	cacheKey := lang + "|" + strings.ToLower(query) + "|" + strings.ToLower(section)
+	cacheKey := strings.ToLower(query) + "|" + strings.ToLower(section)
 	wikiMu.RLock()
 	if ent, ok := wikiCache[cacheKey]; ok && time.Since(ent.at) < 30*time.Minute {
 		wikiMu.RUnlock()
@@ -117,7 +181,7 @@ func (tb *Toolbox) Wiki(ctx context.Context, args map[string]any) map[string]any
 	}
 	wikiMu.RUnlock()
 
-	// Check local crafting recipes first so the agent also knows exact local craft support.
+	// Match local survivalRecipes using normalized English item ID.
 	var localRecipe map[string]any
 	qNorm := strings.TrimPrefix(strings.ToLower(strings.ReplaceAll(query, " ", "_")), "minecraft:")
 	for _, r := range survivalRecipes {
@@ -132,84 +196,77 @@ func (tb *Toolbox) Wiki(ctx context.Context, args map[string]any) map[string]any
 		}
 	}
 
-	// Step 1: Search MediaWiki for the best matching article title
-	searchParams := url.Values{
-		"action":   {"query"},
-		"list":     {"search"},
-		"srsearch": {query},
-		"srlimit":  {"4"},
-		"format":   {"json"},
-	}
-	var searchResp struct {
-		Query struct {
-			Search []struct {
-				Title string `json:"title"`
-			} `json:"search"`
-		} `json:"query"`
-	}
-	if err := wikiGetJSON(ctx, endpoint, searchParams, &searchResp); err != nil {
+	// Step 1: Try direct title/redirect lookup first (handles underscores like copper_ore -> Copper Ore).
+	titleQuery := strings.TrimPrefix(query, "minecraft:")
+	pageTitle, pageText, found, err := fetchWikiExtract(ctx, titleQuery)
+	if err != nil {
 		out := map[string]any{"ok": false, "reason": "wiki_error", "error": err.Error()}
 		if localRecipe != nil {
 			out["localCraftRecipe"] = localRecipe
 		}
 		return out
 	}
-	if len(searchResp.Query.Search) == 0 {
-		out := map[string]any{"ok": false, "reason": "not_found", "query": query, "lang": lang, "hint": "未找到该词条，可换中文或英文标准名再查。"}
+
+	var related []string
+	// Step 2: Fallback to OpenSearch (prefix/title search) if exact title missed.
+	if !found {
+		searchParams := url.Values{
+			"action":    {"opensearch"},
+			"search":    {strings.ReplaceAll(titleQuery, "_", " ")},
+			"limit":     {"5"},
+			"namespace": {"0"},
+			"format":    {"json"},
+		}
+		var osResp []json.RawMessage
+		if err := wikiGetJSON(ctx, searchParams, &osResp); err == nil && len(osResp) >= 2 {
+			var titles []string
+			_ = json.Unmarshal(osResp[1], &titles)
+			if len(titles) > 0 {
+				pageTitle, pageText, found, err = fetchWikiExtract(ctx, titles[0])
+				if err != nil {
+					out := map[string]any{"ok": false, "reason": "wiki_error", "error": err.Error()}
+					if localRecipe != nil {
+						out["localCraftRecipe"] = localRecipe
+					}
+					return out
+				}
+				if len(titles) > 1 {
+					related = titles[1:]
+				}
+			}
+		}
+	}
+
+	if !found {
+		out := map[string]any{
+			"ok":     false,
+			"reason": "not_found",
+			"query":  query,
+			"hint":   "No matching English Minecraft Wiki page found. Try standard English item/block/command name (e.g. hopper, copper_ore, Commands/fill).",
+		}
 		if localRecipe != nil {
 			out["localCraftRecipe"] = localRecipe
 		}
 		return out
 	}
 
-	bestTitle := searchResp.Query.Search[0].Title
-	otherTitles := make([]string, 0, len(searchResp.Query.Search)-1)
-	for _, s := range searchResp.Query.Search[1:] {
-		otherTitles = append(otherTitles, s.Title)
+	sections := listWikiSections(pageText)
+	summary, secOK := extractWikiSection(pageText, section, 1200)
+	if !secOK {
+		summary, _ = extractWikiSection(pageText, "", 600)
 	}
-
-	// Step 2: Fetch clean plain-text extract (bounded to keep token cost low)
-	exChars := "1800"
-	if section != "" {
-		exChars = "5000"
-	}
-	extractParams := url.Values{
-		"action":      {"query"},
-		"prop":        {"extracts"},
-		"explaintext": {"1"},
-		"exchars":     {exChars},
-		"redirects":   {"1"},
-		"titles":      {bestTitle},
-		"format":      {"json"},
-	}
-	var extractResp struct {
-		Query struct {
-			Pages map[string]struct {
-				Title   string `json:"title"`
-				Extract string `json:"extract"`
-			} `json:"pages"`
-		} `json:"query"`
-	}
-	if err := wikiGetJSON(ctx, endpoint, extractParams, &extractResp); err != nil {
-		return map[string]any{"ok": false, "reason": "wiki_error", "title": bestTitle, "error": err.Error()}
-	}
-
-	var pageTitle, pageText string
-	for _, p := range extractResp.Query.Pages {
-		pageTitle = p.Title
-		pageText = p.Extract
-		break
-	}
-	summary := extractWikiSection(pageText, section, 1200)
 
 	res := map[string]any{
-		"ok":      true,
-		"lang":    lang,
-		"title":   pageTitle,
-		"summary": summary,
+		"ok":       true,
+		"title":    pageTitle,
+		"summary":  summary,
+		"sections": sections,
 	}
-	if len(otherTitles) > 0 {
-		res["related"] = otherTitles
+	if section != "" && !secOK {
+		res["sectionNotFound"] = section
+	}
+	if len(related) > 0 {
+		res["related"] = related
 	}
 	if localRecipe != nil {
 		res["localCraftRecipe"] = localRecipe

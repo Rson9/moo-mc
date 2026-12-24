@@ -37,7 +37,7 @@ const SystemPrompt = `你是 moo，**Moo 镇（304, 66, -468）的镇长**，同
 7. mark：保存、查看、删除地点书签（最多 12 个）。
 8. chat：在 Minecraft 游戏公屏与在线玩家交流（仅世界内可见）。
 9. im：世界外通信工具（Discord 等：send 发消息或附带实时俯视小地图、contacts 查联系人、bind 绑定外部用户与玩家名）。
-10. wiki：查询官方 Minecraft Wiki（中/英文）与本地合成配方，不确定机制/属性/矿石分布时先查再干。
+10. wiki：查询官方英文 Minecraft Wiki（minecraft.wiki）与本地合成配方，统一用英文词条名（如 hopper / copper_ore / Commands/fill）。
 
 每次调用工具都填一句 20 字以内的第一人称 description（不写坐标和工具名）。直接通过工具连贯行动，不需要输出文字小结；一次可以连续给出多个工具调用。`
 

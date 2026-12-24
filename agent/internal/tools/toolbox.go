@@ -229,14 +229,13 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "wiki",
-				Description: "查询官方 Minecraft Wiki（中文 zh.minecraft.wiki / 英文 minecraft.wiki）及本地合成配方表：适合查物品机制、红石特性、矿石分布、生物行为或命令语法。",
+				Description: "查询官方英文 Minecraft Wiki（minecraft.wiki）与本地合成配方：适合查物品机制、红石特性、矿石分布、生物行为或命令语法。统一用英文词条名（如 hopper、copper_ore、redstone_repeater、Commands/fill）。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"description": desc,
-						"query":       map[string]any{"type": "string", "description": "词条名或关键词（中文自动查中文 Wiki，英文自动查英文 Wiki）"},
-						"section":     map[string]any{"type": "string", "description": "可选：只截取指定章节，如 用途 / 获取 / Crafting / Usage"},
-						"lang":        map[string]any{"type": "string", "enum": []string{"zh", "en"}, "description": "可选：强制指定中文或英文 Wiki"},
+						"query":       map[string]any{"type": "string", "description": "英文词条或物品/方块 ID（如 hopper / copper_ore / Commands/fill）"},
+						"section":     map[string]any{"type": "string", "description": "可选：只截取指定章节，如 Obtaining / Usage / Crafting / Syntax"},
 					},
 					"required": []string{"description", "query"},
 				},
