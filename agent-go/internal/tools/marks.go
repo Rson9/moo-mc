@@ -1,0 +1,100 @@
+package tools
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"sync"
+)
+
+const MarkLimit = 12
+
+type Mark struct {
+	Name string `json:"name"`
+	Pos  [3]int `json:"pos"`
+	Note string `json:"note,omitempty"`
+}
+
+type MarkStore struct {
+	mu       sync.RWMutex
+	filePath string
+	items    []Mark
+}
+
+func NewMarkStore(filePath string) *MarkStore {
+	if filePath == "" {
+		filePath = "/tmp/moo-agent-marks.json"
+	}
+	ms := &MarkStore{filePath: filePath}
+	if raw, err := os.ReadFile(filePath); err == nil {
+		var list []Mark
+		if json.Unmarshal(raw, &list) == nil {
+			if len(list) > MarkLimit {
+				list = list[:MarkLimit]
+			}
+			ms.items = list
+		}
+	}
+	return ms
+}
+
+func (ms *MarkStore) persistLocked() {
+	if raw, err := json.MarshalIndent(ms.items, "", "  "); err == nil {
+		_ = os.WriteFile(ms.filePath, raw, 0644)
+	}
+}
+
+func (ms *MarkStore) List() []Mark {
+	ms.mu.RLock()
+	defer ms.mu.RUnlock()
+	out := make([]Mark, len(ms.items))
+	copy(out, ms.items)
+	return out
+}
+
+func (ms *MarkStore) Find(name string) (Mark, bool) {
+	ms.mu.RLock()
+	defer ms.mu.RUnlock()
+	for _, m := range ms.items {
+		if m.Name == name {
+			return m, true
+		}
+	}
+	return Mark{}, false
+}
+
+func (ms *MarkStore) Save(name string, pos [3]int, note string) map[string]any {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	entry := Mark{Name: name, Pos: pos, Note: note}
+	for i := range ms.items {
+		if ms.items[i].Name == name {
+			ms.items[i] = entry
+			ms.persistLocked()
+			return map[string]any{"ok": true, "saved": entry, "count": len(ms.items)}
+		}
+	}
+	if len(ms.items) >= MarkLimit {
+		return map[string]any{
+			"ok":     false,
+			"reason": "limit_reached",
+			"hint":   fmt.Sprintf("最多只能记住 %d 个地点，请先 delete 删掉一个再保存。", MarkLimit),
+		}
+	}
+	ms.items = append(ms.items, entry)
+	ms.persistLocked()
+	return map[string]any{"ok": true, "saved": entry, "count": len(ms.items)}
+}
+
+func (ms *MarkStore) Remove(name string) map[string]any {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	for i := range ms.items {
+		if ms.items[i].Name == name {
+			ms.items = append(ms.items[:i], ms.items[i+1:]...)
+			ms.persistLocked()
+			return map[string]any{"ok": true, "deleted": name, "count": len(ms.items)}
+		}
+	}
+	return map[string]any{"ok": false, "reason": "not_found", "hint": "没有找到这个名称的地点书签"}
+}

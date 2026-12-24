@@ -1,0 +1,549 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"math"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	pk "github.com/Tnze/go-mc/net/packet"
+	"github.com/minorcell/moo-mc/agent-go/internal/brain"
+	"github.com/minorcell/moo-mc/agent-go/internal/motion"
+	"github.com/minorcell/moo-mc/agent-go/internal/proto"
+	"github.com/minorcell/moo-mc/agent-go/internal/rcon"
+	"github.com/minorcell/moo-mc/agent-go/internal/tools"
+	"github.com/minorcell/moo-mc/agent-go/internal/world"
+)
+
+type Config struct {
+	MCAddr           string
+	Username         string
+	AuthPass         string
+	BaseURL          string
+	Model            string
+	APIKey           string
+	SessionID        string
+	ThinkIntervalSec int
+	MaxContextTokens int
+	APIPort          int
+}
+
+type LogEntry struct {
+	TS    string `json:"ts"`
+	Level string `json:"level"`
+	Msg   string `json:"msg"`
+}
+
+type MooAgent struct {
+	cfg   Config
+	rcon  *rcon.Client
+	marks *tools.MarkStore
+	brain *brain.Brain
+
+	mu            sync.RWMutex
+	world         *world.World
+	client        *proto.Client
+	ctrl          *motion.Controller
+	toolbox       *tools.Toolbox
+	online        bool
+	paused        bool
+	awayTurns     int
+	currentAction string
+	logs          []LogEntry
+	pendingInputs []string
+	recentSummary []string
+	telemetry     rcon.Telemetry
+	triggerCh     chan struct{}
+}
+
+func New(cfg Config) *MooAgent {
+	a := &MooAgent{
+		cfg:           cfg,
+		rcon:          rcon.NewFromEnv(),
+		marks:         tools.NewMarkStore("/tmp/moo-agent-marks.json"),
+		currentAction: "初始化中",
+		telemetry:     rcon.Telemetry{Production: []rcon.ProductionItem{}},
+		triggerCh:     make(chan struct{}, 4),
+	}
+	a.brain = brain.New(brain.Config{
+		BaseURL:          cfg.BaseURL,
+		Model:            cfg.Model,
+		APIKey:           cfg.APIKey,
+		SessionID:        cfg.SessionID,
+		MaxContextTokens: cfg.MaxContextTokens,
+		OnLog:            a.Log,
+	})
+	return a
+}
+
+func (a *MooAgent) Log(level, msg string) {
+	entry := LogEntry{
+		TS:    time.Now().UTC().Format(time.RFC3339),
+		Level: level,
+		Msg:   msg,
+	}
+	a.mu.Lock()
+	a.logs = append(a.logs, entry)
+	if len(a.logs) > 150 {
+		a.logs = a.logs[len(a.logs)-150:]
+	}
+	a.mu.Unlock()
+	log.Printf("[%s] %s", level, msg)
+}
+
+func (a *MooAgent) Run(ctx context.Context) {
+	go a.startAPIServer()
+	go a.pollTelemetryLoop(ctx)
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		a.connectAndServe(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		a.mu.Lock()
+		a.online = false
+		a.currentAction = "断线重连中..."
+		a.mu.Unlock()
+		a.Log("SYS", "连接断开，10秒后重连...")
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(10 * time.Second):
+		}
+	}
+}
+
+func (a *MooAgent) connectAndServe(parentCtx context.Context) {
+	a.Log("SYS", fmt.Sprintf("直连 %s -> %s (MC %s / Protocol %d)...", a.cfg.Username, a.cfg.MCAddr, proto.MCVersion, proto.ProtocolVersion))
+	w := world.New()
+
+	var (
+		client     *proto.Client
+		authMu     sync.Mutex
+		lastAuthAt time.Time
+	)
+
+	handlers := proto.Handlers{
+		OnLogin: func(entityID int32) {
+			w.Mu.Lock()
+			w.EntityID = entityID
+			w.Mu.Unlock()
+			a.Log("SYS", fmt.Sprintf("%s 已直连进入 Moo Town! entityID=%d", a.cfg.Username, entityID))
+		},
+		OnPlayerPosition: func(pos proto.PlayerPos) {
+			w.Mu.Lock()
+			w.X, w.Y, w.Z = pos.X, pos.Y, pos.Z
+			w.Yaw, w.Pitch = pos.Yaw, pos.Pitch
+			w.VY = 0
+			w.Mu.Unlock()
+		},
+		OnHealth: func(h proto.HealthState) {
+			w.Mu.Lock()
+			w.Health = h.Health
+			w.Food = h.Food
+			w.Saturation = h.Saturation
+			w.Mu.Unlock()
+		},
+		OnSystemChat: func(msg string, overlay bool) {
+			if msg == "" || overlay {
+				return
+			}
+			lower := strings.ToLower(msg)
+			if a.cfg.AuthPass != "" && client != nil {
+				authMu.Lock()
+				if time.Since(lastAuthAt) >= 4*time.Second {
+					if strings.Contains(lower, "/register") || strings.Contains(lower, "registerrequired") {
+						lastAuthAt = time.Now()
+						a.Log("AUTH", "EasyAuth 请求注册 -> /register")
+						_ = client.SendCommand("register " + a.cfg.AuthPass + " " + a.cfg.AuthPass)
+					} else if strings.Contains(lower, "/login") || strings.Contains(lower, "enterpassword") || strings.Contains(lower, "loginrequired") {
+						lastAuthAt = time.Now()
+						a.Log("AUTH", "EasyAuth 请求登录 -> /login")
+						_ = client.SendCommand("login " + a.cfg.AuthPass)
+					}
+				}
+				authMu.Unlock()
+			}
+			// Forward player chat "<Player> message" to pendingInputs
+			if strings.HasPrefix(msg, "<") {
+				if idx := strings.Index(msg, "> "); idx > 1 {
+					sender := msg[1:idx]
+					body := msg[idx+2:]
+					if sender != a.cfg.Username {
+						a.Log("CHAT", msg)
+						a.mu.Lock()
+						a.pendingInputs = append(a.pendingInputs, fmt.Sprintf("%s 说：%s", sender, body))
+						a.mu.Unlock()
+						select {
+						case a.triggerCh <- struct{}{}:
+						default:
+						}
+					}
+				}
+			}
+		},
+		OnRawPacket: func(p pk.Packet) {
+			w.HandlePacket(p)
+		},
+	}
+
+	var err error
+	client, err = proto.DialAndJoin(parentCtx, a.cfg.MCAddr, a.cfg.Username, handlers, false)
+	if err != nil {
+		a.Log("ERR", "连接失败: "+err.Error())
+		return
+	}
+	defer client.Close()
+
+	ctrl := motion.NewController(client, w)
+	tb := &tools.Toolbox{
+		Client:   client,
+		World:    w,
+		Ctrl:     ctrl,
+		RCON:     a.rcon,
+		Marks:    a.marks,
+		Username: a.cfg.Username,
+		OnAction: func(label string) {
+			a.mu.Lock()
+			a.currentAction = label
+			a.mu.Unlock()
+		},
+	}
+
+	a.mu.Lock()
+	a.world = w
+	a.client = client
+	a.ctrl = ctrl
+	a.toolbox = tb
+	a.online = true
+	a.currentAction = "已进服就绪"
+	a.mu.Unlock()
+
+	sessionCtx, cancel := context.WithCancel(parentCtx)
+	defer cancel()
+
+	go ctrl.Run(sessionCtx)
+	go func() {
+		for {
+			if raw := a.rcon.ExecOne("data get entity " + a.cfg.Username + " Inventory"); raw != "" {
+				w.SyncInventoryFromSNBT(raw)
+			}
+			select {
+			case <-sessionCtx.Done():
+				return
+			case <-time.After(20 * time.Second):
+			}
+		}
+	}()
+	go a.thinkLoop(sessionCtx, tb)
+
+	if err := client.RunPlay(sessionCtx); err != nil && parentCtx.Err() == nil {
+		a.Log("WARN", "Play 会话结束: "+err.Error())
+	}
+}
+
+func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
+	// Wait 3s after join for EasyAuth + initial chunks
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(3 * time.Second):
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		a.mu.RLock()
+		paused := a.paused
+		interval := a.cfg.ThinkIntervalSec
+		apiKey := a.cfg.APIKey
+		a.mu.RUnlock()
+
+		if paused {
+			a.mu.Lock()
+			a.currentAction = "已暂停"
+			a.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return
+			case <-a.triggerCh:
+			case <-time.After(2 * time.Second):
+			}
+			continue
+		}
+		if apiKey == "" {
+			a.mu.Lock()
+			a.currentAction = "未配置 API Key"
+			a.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(30 * time.Second):
+			}
+			continue
+		}
+
+		pulse := tb.Heartbeat()
+		distHome, _ := pulse["distFromHome"].(int)
+		timeStr, _ := pulse["time"].(string)
+		if distHome > 55 {
+			a.awayTurns++
+		} else {
+			a.awayTurns = 0
+		}
+		homeNudge := ""
+		if a.awayTurns >= 16 {
+			homeNudge = "\n提示：你已经在野外离家 Moo 镇较久了，请尽快回 Moo 镇（304, 66, -468）存货、休息或巡视家园。"
+		} else if distHome > 55 && timeStr == "night" {
+			homeNudge = "\n提示：天黑了且你还在城外，记得回 Moo 镇（304, 66, -468）睡床过夜。"
+		}
+
+		a.mu.Lock()
+		queued := a.pendingInputs
+		if len(queued) > 5 {
+			queued = queued[:5]
+			a.pendingInputs = a.pendingInputs[5:]
+		} else {
+			a.pendingInputs = nil
+		}
+		a.mu.Unlock()
+
+		pulseJSON, _ := json.Marshal(pulse)
+		var userInput string
+		if len(queued) > 0 {
+			userInput = fmt.Sprintf("状态：%s\n收到消息：\n%s", string(pulseJSON), strings.Join(queued, "\n"))
+		} else {
+			userInput = fmt.Sprintf("状态：%s%s\n自由决定你现在想做什么。", string(pulseJSON), homeNudge)
+		}
+
+		reply, err := a.brain.RunTurn(ctx, userInput, tb, 5)
+		if err != nil {
+			a.Log("ERR", "Loop 执行异常: "+err.Error())
+			low := strings.ToLower(err.Error())
+			if strings.Contains(low, "http 400") || strings.Contains(low, "context") || strings.Contains(low, "token") {
+				a.brain.ClearHistory()
+				a.Log("WARN", "检测到上下文格式或长度错误，已清空历史重试")
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(4 * time.Second):
+			}
+			continue
+		}
+		if reply != "" {
+			a.mu.Lock()
+			a.recentSummary = append(a.recentSummary, reply)
+			if len(a.recentSummary) > 6 {
+				a.recentSummary = a.recentSummary[len(a.recentSummary)-6:]
+			}
+			a.mu.Unlock()
+			a.Log("SYS", reply)
+		}
+
+		delay := 250 * time.Millisecond
+		if interval > 0 {
+			delay = time.Duration(interval) * time.Second
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-a.triggerCh:
+		case <-time.After(delay):
+		}
+	}
+}
+
+func (a *MooAgent) pollTelemetryLoop(ctx context.Context) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(3 * time.Second):
+	}
+	for {
+		t := a.rcon.PollTelemetry()
+		a.mu.Lock()
+		a.telemetry = t
+		a.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(15 * time.Second):
+		}
+	}
+}
+
+func (a *MooAgent) snapshot() map[string]any {
+	a.mu.RLock()
+	w := a.world
+	online := a.online
+	paused := a.paused
+	action := a.currentAction
+	interval := a.cfg.ThinkIntervalSec
+	recent := append([]string(nil), a.recentSummary...)
+	logs := a.logs
+	if len(logs) > 80 {
+		logs = logs[len(logs)-80:]
+	}
+	logsCopy := append([]LogEntry(nil), logs...)
+	telem := a.telemetry
+	a.mu.RUnlock()
+
+	var pos any
+	var gameMode any
+	var yaw, pitch any
+	var dim any
+	hp, food := 0, 0
+	timeStr := "day"
+	players := []map[string]any{}
+	hostiles := []map[string]any{}
+	inv := map[string]int{}
+
+	if w != nil {
+		w.Mu.RLock()
+		px, py, pz := w.X, w.Y, w.Z
+		pos = [3]int{int(math.Round(px)), int(math.Round(py)), int(math.Round(pz))}
+		gameMode = w.GameMode
+		yaw = int(math.Round(float64(w.Yaw)))
+		pitch = int(math.Round(float64(w.Pitch)))
+		dim = w.Dimension
+		hp = int(math.Round(float64(w.Health)))
+		food = int(w.Food)
+		if w.DayTime >= 12500 && w.DayTime <= 23500 {
+			timeStr = "night"
+		}
+		for _, e := range w.Entities {
+			if e.ID == w.EntityID {
+				continue
+			}
+			d := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
+			if e.TypeName == "player" {
+				name := e.PlayerName
+				if name == "" {
+					name = "player"
+				}
+				players = append(players, map[string]any{
+					"name": name, "type": "player",
+					"pos": [3]int{int(math.Round(e.X)), int(math.Round(e.Y)), int(math.Round(e.Z))},
+					"dist": int(math.Round(d)),
+				})
+			} else if world.HostileNames[e.TypeName] && d <= 24 && len(hostiles) < 12 {
+				hostiles = append(hostiles, map[string]any{
+					"name": e.TypeName, "type": "hostile",
+					"pos": [3]int{int(math.Round(e.X)), int(math.Round(e.Y)), int(math.Round(e.Z))},
+					"dist": int(math.Round(d)),
+				})
+			}
+		}
+		w.Mu.RUnlock()
+		inv = w.InvSummary()
+	}
+
+	return map[string]any{
+		"agent": map[string]any{
+			"online":           online,
+			"paused":           paused,
+			"username":         a.cfg.Username,
+			"thinkIntervalSec": interval,
+			"currentAction":    action,
+			"pos":              pos,
+			"gameMode":         gameMode,
+			"yaw":              yaw,
+			"pitch":            pitch,
+			"dimension":        dim,
+			"hp":               hp,
+			"food":             food,
+			"time":             timeStr,
+			"players":          players,
+			"hostiles":         hostiles,
+			"inv":              inv,
+			"recent":           recent,
+		},
+		"brain":  a.brain.GetMetrics(),
+		"server": telem,
+		"marks":  a.marks.List(),
+		"logs":   logsCopy,
+	}
+}
+
+func (a *MooAgent) startAPIServer() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/overview", func(w http.ResponseWriter, r *http.Request) {
+		setCORS(w)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(a.snapshot())
+	})
+	mux.HandleFunc("/api/state", func(w http.ResponseWriter, r *http.Request) {
+		setCORS(w)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(a.snapshot())
+	})
+	mux.HandleFunc("/api/control", func(w http.ResponseWriter, r *http.Request) {
+		setCORS(w)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		var body struct {
+			Paused           *bool `json:"paused"`
+			ThinkIntervalSec *int  `json:"thinkIntervalSec"`
+			MaxContextTokens *int  `json:"maxContextTokens"`
+			TriggerNow       bool  `json:"triggerNow"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		a.mu.Lock()
+		if body.Paused != nil {
+			a.paused = *body.Paused
+		}
+		if body.ThinkIntervalSec != nil && *body.ThinkIntervalSec >= 0 && *body.ThinkIntervalSec <= 600 {
+			a.cfg.ThinkIntervalSec = *body.ThinkIntervalSec
+		}
+		a.mu.Unlock()
+		if body.MaxContextTokens != nil && *body.MaxContextTokens >= 16000 && *body.MaxContextTokens <= 500000 {
+			a.brain.SetMaxContextTokens(*body.MaxContextTokens)
+		}
+		if body.TriggerNow {
+			select {
+			case a.triggerCh <- struct{}{}:
+			default:
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	})
+
+	addr := fmt.Sprintf("0.0.0.0:%d", a.cfg.APIPort)
+	a.Log("SYS", fmt.Sprintf("Moo_Agent (Go) 遥测与控制 API 已监听 %s", addr))
+	if err := http.ListenAndServe(addr, mux); err != nil {
+		a.Log("ERR", "API 服务异常: "+err.Error())
+	}
+}
+
+func setCORS(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+}

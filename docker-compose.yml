@@ -36,38 +36,15 @@ services:
       - "${MC_DATA_DIR:-./data}:/data"
     mem_limit: 6300m
 
-  viaproxy:
-    build: ./viaproxy
-    container_name: minorcell-viaproxy
-    restart: unless-stopped
-    depends_on:
-      - mc
-    command:
-      - java
-      - -Xmx512m
-      - -jar
-      - /app/ViaProxy.jar
-      - cli
-      - --bind-address
-      - 0.0.0.0:25568
-      - --target-address
-      - mc:25565
-      - --target-version
-      - "${MC_VERSION:-26.4.1}"
-      - --auth-method
-      - NONE
-    mem_limit: 640m
-
   moo-agent:
-    build: ./agent
+    build: ./agent-go
     container_name: minorcell-agent
     restart: unless-stopped
     depends_on:
-      - viaproxy
+      - mc
     environment:
-      MC_HOST: "viaproxy"
-      MC_PORT: "25568"
-      MC_VERSION: "${AGENT_MC_PROTOCOL:-1.20.1}"
+      MC_HOST: "mc"
+      MC_PORT: "25565"
       MC_USERNAME: "${AGENT_USERNAME:-Moo_Agent}"
       BOT_AUTH_PASS: "${AGENT_AUTH_PASS}"
       RCON_HOST: "mc"
@@ -82,7 +59,7 @@ services:
       API_PORT: "18081"
     volumes:
       - "${MC_DATA_DIR:-./data}/server.properties:/mc-data/server.properties:ro"
-    mem_limit: 384m
+    mem_limit: 128m
 
   moo-dashboard:
     build: ./dashboard

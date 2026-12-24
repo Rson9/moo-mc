@@ -1,0 +1,276 @@
+package world
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"io"
+
+	pk "github.com/Tnze/go-mc/net/packet"
+	"github.com/minorcell/moo-mc/agent-go/internal/proto"
+)
+
+const (
+	OverworldMinY       = -64
+	OverworldHeight     = 384
+	OverworldSections   = OverworldHeight / 16 // 24
+	BlocksPerSection    = 4096
+	BiomesPerSection    = 64
+	DirectBlockBits     = 15 // ceil(log2(37840)) = 16 -> actually 16 bits for 37840 states!
+)
+
+type ChunkKey struct {
+	X, Z int32
+}
+
+type Section struct {
+	SingleState int32   // used when Blocks == nil
+	Blocks      []int32 // 4096 entries indexed by (y<<8)|(z<<4)|x
+}
+
+func (s *Section) Get(lx, ly, lz int) int32 {
+	if s == nil {
+		return 0
+	}
+	if s.Blocks == nil {
+		return s.SingleState
+	}
+	return s.Blocks[(ly<<8)|(lz<<4)|lx]
+}
+
+func (s *Section) Set(lx, ly, lz int, state int32) {
+	if s.Blocks == nil {
+		if s.SingleState == state {
+			return
+		}
+		s.Blocks = make([]int32, BlocksPerSection)
+		if s.SingleState != 0 {
+			for i := range s.Blocks {
+				s.Blocks[i] = s.SingleState
+			}
+		}
+	}
+	s.Blocks[(ly<<8)|(lz<<4)|lx] = state
+}
+
+type Chunk struct {
+	X, Z     int32
+	MinY     int
+	Sections []*Section
+}
+
+func (c *Chunk) GetBlockState(lx, y, lz int) int32 {
+	secIdx := (y - c.MinY) >> 4
+	if secIdx < 0 || secIdx >= len(c.Sections) {
+		return 0
+	}
+	return c.Sections[secIdx].Get(lx, (y-c.MinY)&15, lz)
+}
+
+func (c *Chunk) SetBlockState(lx, y, lz int, state int32) {
+	secIdx := (y - c.MinY) >> 4
+	if secIdx < 0 || secIdx >= len(c.Sections) {
+		return
+	}
+	if c.Sections[secIdx] == nil {
+		c.Sections[secIdx] = &Section{}
+	}
+	c.Sections[secIdx].Set(lx, (y-c.MinY)&15, lz, state)
+}
+
+// ParseLevelChunkWithLight parses S2CPlayLevelChunkWithLight (MC 26.4.1 / 1.21.5+ format).
+func ParseLevelChunkWithLight(data []byte, numSections, minY int) (*Chunk, error) {
+	r := bytes.NewReader(data)
+	var cx, cz pk.Int
+	if _, err := cx.ReadFrom(r); err != nil {
+		return nil, err
+	}
+	if _, err := cz.ReadFrom(r); err != nil {
+		return nil, err
+	}
+
+	// Heightmaps: VarInt count, each entry is HeightmapType(VarInt) + VarInt(longCount) + []uint64
+	var hmCount pk.VarInt
+	if _, err := hmCount.ReadFrom(r); err != nil {
+		return nil, fmt.Errorf("heightmaps count: %w", err)
+	}
+	for i := 0; i < int(hmCount); i++ {
+		var hmType, arrLen pk.VarInt
+		if _, err := hmType.ReadFrom(r); err != nil {
+			return nil, fmt.Errorf("heightmap[%d] type: %w", i, err)
+		}
+		if _, err := arrLen.ReadFrom(r); err != nil {
+			return nil, fmt.Errorf("heightmap[%d] len: %w", i, err)
+		}
+		if arrLen < 0 || int64(arrLen)*8 > int64(r.Len()) {
+			return nil, fmt.Errorf("heightmap[%d] invalid len %d", i, arrLen)
+		}
+		if _, err := r.Seek(int64(arrLen)*8, io.SeekCurrent); err != nil {
+			return nil, err
+		}
+	}
+
+	// Chunk section raw byte array
+	var secDataLen pk.VarInt
+	if _, err := secDataLen.ReadFrom(r); err != nil {
+		return nil, fmt.Errorf("section data len: %w", err)
+	}
+	if secDataLen < 0 || int(secDataLen) > r.Len() {
+		return nil, fmt.Errorf("invalid section data len %d (rem %d)", secDataLen, r.Len())
+	}
+	secBytes := make([]byte, secDataLen)
+	if _, err := io.ReadFull(r, secBytes); err != nil {
+		return nil, err
+	}
+
+	ch := &Chunk{
+		X:        int32(cx),
+		Z:        int32(cz),
+		MinY:     minY,
+		Sections: make([]*Section, numSections),
+	}
+
+	sr := bytes.NewReader(secBytes)
+	for i := 0; i < numSections && sr.Len() > 0; i++ {
+		var blockCount int16
+		if err := binary.Read(sr, binary.BigEndian, &blockCount); err != nil {
+			return ch, fmt.Errorf("section %d blockCount: %w", i, err)
+		}
+		var fluidCount int16
+		if err := binary.Read(sr, binary.BigEndian, &fluidCount); err != nil {
+			return ch, fmt.Errorf("section %d fluidCount: %w", i, err)
+		}
+		// Block states PalettedContainer (4096 entries, indirect threshold 8)
+		sec, err := readBlockPalettedContainer(sr)
+		if err != nil {
+			return ch, fmt.Errorf("section %d blocks: %w", i, err)
+		}
+		ch.Sections[i] = sec
+
+		// Biomes PalettedContainer (64 entries, indirect threshold 3) — skip cleanly
+		if err := skipBiomePalettedContainer(sr); err != nil {
+			return ch, fmt.Errorf("section %d biomes: %w", i, err)
+		}
+	}
+	return ch, nil
+}
+
+func readBlockPalettedContainer(r *bytes.Reader) (*Section, error) {
+	bpe, err := r.ReadByte()
+	if err != nil {
+		return nil, err
+	}
+	if bpe == 0 {
+		var single pk.VarInt
+		if _, err := single.ReadFrom(r); err != nil {
+			return nil, err
+		}
+		return &Section{SingleState: int32(single)}, nil
+	}
+
+	var palette []int32
+	if bpe <= 8 {
+		var pLen pk.VarInt
+		if _, err := pLen.ReadFrom(r); err != nil {
+			return nil, err
+		}
+		if pLen < 0 || pLen > 4096 {
+			return nil, fmt.Errorf("invalid block palette len %d", pLen)
+		}
+		palette = make([]int32, pLen)
+		for i := range palette {
+			var v pk.VarInt
+			if _, err := v.ReadFrom(r); err != nil {
+				return nil, err
+			}
+			palette[i] = int32(v)
+		}
+	}
+
+	// MC 1.21.5+: No VarInt data array length prefix; number of uint64 longs is deterministic.
+	// If direct (bpe > 8), bits per entry is ceil(log2(stateCount)) = 16 for 37840 states.
+	bits := int(bpe)
+	if bits > 8 {
+		bits = bitWidth(proto.MaxBlockStateID + 1)
+	}
+	entriesPerLong := 64 / bits
+	numLongs := (BlocksPerSection + entriesPerLong - 1) / entriesPerLong
+	mask := uint64((1 << bits) - 1)
+
+	blocks := make([]int32, BlocksPerSection)
+	idx := 0
+	for l := 0; l < numLongs; l++ {
+		var word uint64
+		if err := binary.Read(r, binary.BigEndian, &word); err != nil {
+			return nil, err
+		}
+		for e := 0; e < entriesPerLong && idx < BlocksPerSection; e++ {
+			val := int32((word >> (e * bits)) & mask)
+			if palette != nil {
+				if int(val) < len(palette) {
+					blocks[idx] = palette[val]
+				}
+			} else {
+				blocks[idx] = val
+			}
+			idx++
+		}
+	}
+	return &Section{Blocks: blocks}, nil
+}
+
+func skipBiomePalettedContainer(r *bytes.Reader) error {
+	bpe, err := r.ReadByte()
+	if err != nil {
+		return err
+	}
+	if bpe == 0 {
+		var single pk.VarInt
+		_, err := single.ReadFrom(r)
+		return err
+	}
+	if bpe <= 3 {
+		var pLen pk.VarInt
+		if _, err := pLen.ReadFrom(r); err != nil {
+			return err
+		}
+		for i := 0; i < int(pLen); i++ {
+			var v pk.VarInt
+			if _, err := v.ReadFrom(r); err != nil {
+				return err
+			}
+		}
+	}
+	bits := int(bpe)
+	if bits > 3 {
+		bits = 6 // ~64 vanilla biomes
+	}
+	entriesPerLong := 64 / bits
+	numLongs := (BiomesPerSection + entriesPerLong - 1) / entriesPerLong
+	_, err = r.Seek(int64(numLongs)*8, io.SeekCurrent)
+	return err
+}
+
+func bitWidth(n int) int {
+	w := 0
+	for (1 << w) < n {
+		w++
+	}
+	if w < 1 {
+		return 1
+	}
+	return w
+}
+
+// DecodeBlockPos decodes MC's 64-bit packed BlockPos (x:26 | z:26 | y:12).
+func DecodeBlockPos(v int64) (x, y, z int) {
+	x = int(v >> 38)
+	z = int((v << 26) >> 38)
+	y = int((v << 52) >> 52)
+	return
+}
+
+// EncodeBlockPos encodes (x, y, z) into MC's 64-bit packed BlockPos.
+func EncodeBlockPos(x, y, z int) int64 {
+	return ((int64(x) & 0x3FFFFFF) << 38) | ((int64(z) & 0x3FFFFFF) << 12) | (int64(y) & 0xFFF)
+}
