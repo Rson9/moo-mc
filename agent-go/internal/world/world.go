@@ -373,7 +373,42 @@ func (w *World) HandlePacket(p pk.Packet) {
 	}
 }
 
-var reInvEntry = regexp.MustCompile(`\{[^}]*Slot:\s*(-?\d+)b[^}]*count:\s*(\d+)[^}]*id:\s*"minecraft:([^"]+)"`)
+var (
+	reSNBTSlot  = regexp.MustCompile(`Slot:\s*(-?\d+)b`)
+	reSNBTCount = regexp.MustCompile(`count:\s*(\d+)`)
+	reSNBTID    = regexp.MustCompile(`id:\s*"minecraft:([^"]+)"`)
+)
+
+// splitTopLevelSNBT extracts top-level `{...}` items from a `[...]` SNBT list, handling nested components.
+func splitTopLevelSNBT(s string) []string {
+	var out []string
+	depth := 0
+	start := -1
+	inStr := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '"' && (i == 0 || s[i-1] != '\\') {
+			inStr = !inStr
+			continue
+		}
+		if inStr {
+			continue
+		}
+		if c == '{' {
+			if depth == 0 {
+				start = i
+			}
+			depth++
+		} else if c == '}' {
+			depth--
+			if depth == 0 && start >= 0 {
+				out = append(out, s[start:i+1])
+				start = -1
+			}
+		}
+	}
+	return out
+}
 
 // SyncInventoryFromSNBT updates player inventory slots from RCON `data get entity <user> Inventory`.
 func (w *World) SyncInventoryFromSNBT(snbt string) {
@@ -381,10 +416,16 @@ func (w *World) SyncInventoryFromSNBT(snbt string) {
 		return
 	}
 	var next [46]Slot
-	for _, m := range reInvEntry.FindAllStringSubmatch(snbt, -1) {
-		nbtSlot, _ := strconv.Atoi(m[1])
-		cnt, _ := strconv.Atoi(m[2])
-		name := m[3]
+	for _, obj := range splitTopLevelSNBT(snbt) {
+		ms := reSNBTSlot.FindStringSubmatch(obj)
+		mc := reSNBTCount.FindStringSubmatch(obj)
+		mi := reSNBTID.FindStringSubmatch(obj)
+		if len(ms) < 2 || len(mc) < 2 || len(mi) < 2 {
+			continue
+		}
+		nbtSlot, _ := strconv.Atoi(ms[1])
+		cnt, _ := strconv.Atoi(mc[1])
+		name := mi[1]
 		var winSlot int
 		switch {
 		case nbtSlot >= 0 && nbtSlot <= 8:
