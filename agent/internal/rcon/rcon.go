@@ -64,7 +64,24 @@ type Client struct {
 	Password string
 
 	mu       sync.Mutex
+	propPath string
 	lastGood *Telemetry
+}
+
+func readRconPassword(propPath string) string {
+	if propPath == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(propPath)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(line, "rcon.password=") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "rcon.password="))
+		}
+	}
+	return ""
 }
 
 func NewFromEnv() *Client {
@@ -76,24 +93,18 @@ func NewFromEnv() *Client {
 	if port == "" {
 		port = "25575"
 	}
+	propPath := os.Getenv("SERVER_PROPERTIES_PATH")
+	if propPath == "" {
+		propPath = "/mc-data/server.properties"
+	}
 	pass := os.Getenv("RCON_PASSWORD")
 	if pass == "" {
-		propPath := os.Getenv("SERVER_PROPERTIES_PATH")
-		if propPath == "" {
-			propPath = "/mc-data/server.properties"
-		}
-		if raw, err := os.ReadFile(propPath); err == nil {
-			for _, line := range strings.Split(string(raw), "\n") {
-				if strings.HasPrefix(line, "rcon.password=") {
-					pass = strings.TrimSpace(strings.TrimPrefix(line, "rcon.password="))
-					break
-				}
-			}
-		}
+		pass = readRconPassword(propPath)
 	}
 	return &Client{
 		Addr:     fmt.Sprintf("%s:%s", host, port),
 		Password: pass,
+		propPath: propPath,
 	}
 }
 
@@ -171,38 +182,63 @@ func execRawCommand(conn net.Conn, seq int32, cmd string, overallDeadline time.T
 }
 
 func (c *Client) dialAndAuth(cmdCount int) (net.Conn, time.Time, error) {
-	if c == nil || c.Password == "" {
+	if c == nil {
 		return nil, time.Time{}, errors.New("rcon not configured")
 	}
-	conn, err := net.DialTimeout("tcp", c.Addr, rconDialTimeout)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	timeout := rconBaseTimeout + time.Duration(cmdCount)*rconPerCmdBudget
-	if timeout > rconMaxTimeout {
-		timeout = rconMaxTimeout
-	}
-	deadline := time.Now().Add(timeout)
-	_ = conn.SetDeadline(deadline)
+	for attempt := 0; attempt < 2; attempt++ {
+		c.mu.Lock()
+		pass := c.Password
+		if pass == "" && c.propPath != "" {
+			pass = readRconPassword(c.propPath)
+			c.Password = pass
+		}
+		c.mu.Unlock()
+		if pass == "" {
+			return nil, time.Time{}, errors.New("rcon not configured")
+		}
 
-	if _, err := conn.Write(encodePacket(1, 3, c.Password)); err != nil {
-		_ = conn.Close()
-		return nil, time.Time{}, err
-	}
-	for {
-		id, ptype, _, err := readPacket(conn)
+		conn, err := net.DialTimeout("tcp", c.Addr, rconDialTimeout)
 		if err != nil {
+			return nil, time.Time{}, err
+		}
+		timeout := rconBaseTimeout + time.Duration(cmdCount)*rconPerCmdBudget
+		if timeout > rconMaxTimeout {
+			timeout = rconMaxTimeout
+		}
+		deadline := time.Now().Add(timeout)
+		_ = conn.SetDeadline(deadline)
+
+		if _, err := conn.Write(encodePacket(1, 3, pass)); err != nil {
 			_ = conn.Close()
 			return nil, time.Time{}, err
 		}
-		if ptype == 2 {
-			if id == -1 {
+		authFailed := false
+		for {
+			id, ptype, _, err := readPacket(conn)
+			if err != nil {
 				_ = conn.Close()
-				return nil, time.Time{}, errors.New("rcon authentication failed")
+				return nil, time.Time{}, err
 			}
-			return conn, deadline, nil
+			if ptype == 2 {
+				if id == -1 {
+					_ = conn.Close()
+					authFailed = true
+					break
+				}
+				return conn, deadline, nil
+			}
 		}
+		if authFailed && attempt == 0 && c.propPath != "" {
+			if fresh := readRconPassword(c.propPath); fresh != "" && fresh != pass {
+				c.mu.Lock()
+				c.Password = fresh
+				c.mu.Unlock()
+				continue
+			}
+		}
+		return nil, time.Time{}, errors.New("rcon authentication failed")
 	}
+	return nil, time.Time{}, errors.New("rcon authentication failed")
 }
 
 // ExecBatch executes an ordered slice of RCON commands sequentially on a single connection.

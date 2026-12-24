@@ -796,7 +796,7 @@ func (a *MooAgent) startAPIServer(ctx context.Context) {
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
 	}()
-	a.Log("SYS", fmt.Sprintf("Moo_Agent (Go) 遥测与控制 API 已监听 %s", addr))
+	a.Log("SYS", fmt.Sprintf("moo (Go) 遥测与控制 API 已监听 %s", addr))
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		a.Log("ERR", "API 服务异常: "+err.Error())
 	}

@@ -7,6 +7,7 @@ import (
 	"math"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	pk "github.com/Tnze/go-mc/net/packet"
@@ -681,10 +682,37 @@ func strArg(m map[string]any, k string) string {
 }
 
 func numArg(m map[string]any, k string, def float64) float64 {
-	if v, ok := m[k].(float64); ok && !math.IsNaN(v) && !math.IsInf(v, 0) {
-		return v
+	raw, exists := m[k]
+	if !exists || raw == nil {
+		return def
 	}
-	return def
+	var f float64
+	switch v := raw.(type) {
+	case float64:
+		f = v
+	case int:
+		f = float64(v)
+	case int64:
+		f = float64(v)
+	case json.Number:
+		parsed, err := v.Float64()
+		if err != nil {
+			return def
+		}
+		f = parsed
+	case string:
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err != nil {
+			return def
+		}
+		f = parsed
+	default:
+		return def
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return def
+	}
+	return f
 }
 
 func truncateRunes(s string, maxRunes int) string {

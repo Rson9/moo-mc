@@ -113,3 +113,28 @@ func TestArmorSlotCompatibility(t *testing.T) {
 		t.Fatal("expected non-armor items to be rejected for armor slots")
 	}
 }
+
+func TestNumArgParsesStringsAndNumbers(t *testing.T) {
+	args := map[string]any{
+		"x":    float64(307),
+		"z":    "-464",
+		"y":    " 66.5 ",
+		"bad":  "not_a_number",
+		"null": nil,
+	}
+	if got := numArg(args, "x", 0); got != 307 {
+		t.Fatalf("x: got %v, want 307", got)
+	}
+	if got := numArg(args, "z", 0); got != -464 {
+		t.Fatalf("z: got %v, want -464", got)
+	}
+	if got := numArg(args, "y", 0); got != 66.5 {
+		t.Fatalf("y: got %v, want 66.5", got)
+	}
+	if got := numArg(args, "bad", 42); got != 42 {
+		t.Fatalf("bad: got %v, want fallback 42", got)
+	}
+	if got := numArg(args, "null", 9); got != 9 {
+		t.Fatalf("null: got %v, want fallback 9", got)
+	}
+}
