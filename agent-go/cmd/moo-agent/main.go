@@ -61,6 +61,13 @@ func main() {
 		ThinkIntervalSec: envInt("THINK_INTERVAL_SEC", 0),
 		MaxContextTokens: envInt("MAX_CONTEXT_TOKENS", 250000),
 		DataDir:          envOr("AGENT_DATA_DIR", "/agent-data"),
+		PublicMapURL:     envOr("PUBLIC_MAP_URL", "https://agent.minorcell.dev/map"),
+		WeComCorpID:      os.Getenv("WECOM_CORP_ID"),
+		WeComAgentID:     envInt("WECOM_AGENT_ID", 0),
+		WeComSecret:      os.Getenv("WECOM_SECRET"),
+		WeComToken:       os.Getenv("WECOM_TOKEN"),
+		WeComAESKey:      os.Getenv("WECOM_AES_KEY"),
+		WeComDefaultUser: os.Getenv("WECOM_TO_USER"),
 		APIPort:          envInt("API_PORT", 18081),
 	}
 

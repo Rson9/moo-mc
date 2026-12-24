@@ -10,7 +10,7 @@ services:
       EULA: "TRUE"
       TYPE: "FABRIC"
       VERSION: "${MC_VERSION:-26.4.1}"
-      MODRINTH_PROJECTS: "carpet,fabric-api,easyauth"
+      MODRINTH_PROJECTS: "carpet,fabric-api,easyauth,bluemap"
       LEVEL: "moo"
       MOTD: "moo - Minorcell Living Town"
       DIFFICULTY: "${MC_DIFFICULTY:-hard}"
@@ -57,6 +57,15 @@ services:
       THINK_INTERVAL_SEC: "${THINK_INTERVAL_SEC:-0}"
       MAX_CONTEXT_TOKENS: "${MAX_CONTEXT_TOKENS:-250000}"
       AGENT_DATA_DIR: "/agent-data"
+      PUBLIC_MAP_URL: "${PUBLIC_MAP_URL:-https://agent.minorcell.dev/map}"
+      WECOM_CORP_ID: "${WECOM_CORP_ID:-}"
+      WECOM_AGENT_ID: "${WECOM_AGENT_ID:-}"
+      WECOM_SECRET: "${WECOM_SECRET:-}"
+      WECOM_TOKEN: "${WECOM_TOKEN:-}"
+      WECOM_AES_KEY: "${WECOM_AES_KEY:-}"
+      WECOM_TO_USER: "${WECOM_TO_USER:-}"
+      WECOM_BOT_ID: "${WECOM_BOT_ID:-}"
+      WECOM_BOT_SECRET: "${WECOM_BOT_SECRET:-}"
       API_PORT: "18081"
     volumes:
       - "${MC_DATA_DIR:-./data}/server.properties:/mc-data/server.properties:ro"
@@ -71,4 +80,6 @@ services:
       - moo-agent
     ports:
       - "${DASHBOARD_BIND:-127.0.0.1:18080}:80"
+    volumes:
+      - "${MC_DATA_DIR:-./data}/bluemap/web:/usr/share/nginx/bluemap:ro"
     mem_limit: 64m

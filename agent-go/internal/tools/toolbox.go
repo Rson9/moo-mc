@@ -39,6 +39,7 @@ type Toolbox struct {
 	Marks    *MarkStore
 	Username string
 	OnAction func(label string)
+	OnChat   func(msg string)
 }
 
 func Definitions() []ToolDef {
@@ -299,6 +300,9 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 		} else if err := tb.Client.SendChat(msg); err != nil {
 			res = map[string]any{"ok": false, "error": err.Error()}
 		} else {
+			if tb.OnChat != nil {
+				tb.OnChat(msg)
+			}
 			res = map[string]any{"ok": true, "said": msg}
 		}
 	default:
