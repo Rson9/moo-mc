@@ -174,6 +174,7 @@ function getSnapshot() {
       thinkIntervalSec: CFG.thinkIntervalSec,
       currentAction,
       pos: pos ? [Math.round(pos.x), Math.round(pos.y), Math.round(pos.z)] : null,
+      gameMode: bot?.game?.gameMode || null,
       yaw: yawDeg,
       pitch: pitchDeg,
       dimension: bot?.game?.dimension || null,
@@ -328,9 +329,13 @@ function startBot() {
       }
     } catch (e) {
       pushLog("ERR", "Loop 执行异常: " + e.message);
-      loopHistory = [];
+      if (/HTTP 400|context|length|token/i.test(e.message)) {
+        loopHistory = [];
+        metrics.lastPromptTokens = 0;
+        pushLog("WARN", "检测到上下文格式或长度错误，已清空历史重试");
+      }
       busy = false;
-      scheduleNext(3000);
+      scheduleNext(4000);
       return;
     } finally {
       if (busy) {
@@ -352,6 +357,8 @@ function startBot() {
   function ensureInit() {
     if (initialized || !bot.entity) return;
     initialized = true;
+    bot.removeListener("health", ensureInit);
+    bot.removeListener("move", ensureInit);
     online = true;
     currentAction = "已进服就绪";
     pushLog("SYS", `Moo_Agent 已进入 Moo Town! 坐标=${bot.entity.position.toString()}`);

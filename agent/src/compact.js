@@ -55,11 +55,13 @@ async function compactHistory({
         { role: "user", content: "请总结以上较早的经历与发现。" },
       ],
       tools: [],
+      maxTokens: 600,
+      timeoutMs: 45000,
     });
     onUsage?.(res.usage, res.latencyMs, "compact", "context_summary");
     const summary = (res.content || "").trim();
     if (!summary) return trimHistory(history, keepRecent);
-    return [{ role: "assistant", content: `${SUMMARY_PREFIX}\n${summary}` }, ...recent];
+    return [{ role: "user", content: `${SUMMARY_PREFIX}\n${summary}` }, ...recent];
   } catch {
     return trimHistory(history, keepRecent);
   }

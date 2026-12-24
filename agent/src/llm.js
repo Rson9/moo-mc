@@ -1,4 +1,4 @@
-async function chat({ config, messages, tools }) {
+async function chat({ config, messages, tools, maxTokens = 260, timeoutMs = 30000 }) {
   const t0 = Date.now();
   const res = await fetch(`${config.baseUrl}/chat/completions`, {
     method: "POST",
@@ -7,10 +7,11 @@ async function chat({ config, messages, tools }) {
       Authorization: `Bearer ${config.apiKey}`,
       "x-opencode-session": config.sessionId,
     },
+    signal: AbortSignal.timeout(timeoutMs),
     body: JSON.stringify({
       model: config.model,
       temperature: 0.4,
-      max_tokens: 220,
+      max_tokens: maxTokens,
       reasoning_effort: "none",
       messages,
       ...(tools && tools.length > 0 ? { tools, tool_choice: "auto" } : {}),

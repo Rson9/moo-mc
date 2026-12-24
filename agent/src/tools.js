@@ -150,10 +150,18 @@ const TOOL_SCHEMAS = [
   },
 ];
 
+function withTimeout(promise, ms = 4000, msg = "open_timeout") {
+  return Promise.race([
+    promise,
+    new Promise((_, rej) => setTimeout(() => rej(new Error(msg)), ms)),
+  ]);
+}
+
 async function gotoGoal(bot, goal, timeoutMs = 14000) {
   return new Promise((resolve) => {
     let done = false;
-    let lastPos = bot.entity ? bot.entity.position.clone() : null;
+    const startPos = bot.entity ? bot.entity.position.clone() : null;
+    let lastPos = startPos ? startPos.clone() : null;
     let stuckSec = 0;
 
     const finish = (ok, reason = "reached") => {
@@ -164,7 +172,8 @@ async function gotoGoal(bot, goal, timeoutMs = 14000) {
       bot.removeListener("goal_reached", onReached);
       bot.removeListener("path_update", onPath);
       bot.pathfinder.setGoal(null);
-      resolve({ ok, reason });
+      const moved = startPos && bot.entity ? Math.round(bot.entity.position.distanceTo(startPos)) : 0;
+      resolve({ ok, reason, moved });
     };
 
     const onReached = () => finish(true, "reached");
@@ -188,6 +197,25 @@ async function gotoGoal(bot, goal, timeoutMs = 14000) {
     bot.on("path_update", onPath);
     bot.pathfinder.setGoal(goal);
   });
+}
+
+function goMoveResult(bot, mode, res) {
+  const p = bot.entity.position;
+  if (res.ok) {
+    return JSON.stringify({ ok: true, mode, pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)], near: buildNearSummary(bot) });
+  }
+  if (res.reason === "timeout" && (res.moved || 0) >= 6) {
+    return JSON.stringify({
+      ok: true,
+      mode,
+      arrived: false,
+      moved: res.moved,
+      pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)],
+      near: buildNearSummary(bot),
+      hint: `已顺利前进 ${res.moved} 格但路途较远尚未抵达，可继续朝目标前进。`,
+    });
+  }
+  return goBlockedResponse(bot, res.reason);
 }
 
 function goBlockedResponse(bot, reason) {
@@ -305,9 +333,7 @@ async function executeTool(name, rawArgs, ctx) {
       if (!ent) return JSON.stringify({ ok: false, reason: "not_found", hint: "附近没找到目标，先 observe 看看。" });
       const res = await gotoGoal(bot, new goals.GoalNear(ent.position.x, ent.position.y, ent.position.z, 2), 12000);
       if (bot.entities[ent.id]) await bot.lookAt(ent.position.offset(0, ent.height * 0.8, 0), false).catch(() => {});
-      if (!res.ok) return goBlockedResponse(bot, res.reason);
-      const p = bot.entity.position;
-      return JSON.stringify({ ok: true, mode: "target", pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)], near: buildNearSummary(bot) });
+      return goMoveResult(bot, "target", res);
     }
 
     if (mode === "wander") {
@@ -326,9 +352,7 @@ async function executeTool(name, rawArgs, ctx) {
         tz = Math.round(bot.entity.position.z + (Math.random() * 2 - 1) * r);
       }
       const res = await gotoGoal(bot, new goals.GoalXZ(tx, tz), 14000);
-      if (!res.ok) return goBlockedResponse(bot, res.reason);
-      const p = bot.entity.position;
-      return JSON.stringify({ ok: true, mode: "wander", pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)], near: buildNearSummary(bot) });
+      return goMoveResult(bot, "wander", res);
     }
 
     // point
@@ -341,9 +365,7 @@ async function executeTool(name, rawArgs, ctx) {
       ? new goals.GoalNear(tx, ty, tz, 2)
       : new goals.GoalXZ(tx, tz);
     const res = await gotoGoal(bot, goal, 15000);
-    if (!res.ok) return goBlockedResponse(bot, res.reason);
-    const p = bot.entity.position;
-    return JSON.stringify({ ok: true, mode: "point", pos: [Math.round(p.x), Math.round(p.y), Math.round(p.z)], near: buildNearSummary(bot) });
+    return goMoveResult(bot, "point", res);
   }
 
   if (name === "dig") {
@@ -500,7 +522,7 @@ async function executeTool(name, rawArgs, ctx) {
       const wanted = args.target ? String(args.target).toLowerCase() : "";
       const target = bot.nearestEntity((e) => {
         if (!e || !HOSTILE_NAMES.has(e.name)) return false;
-        if (e.position.distanceTo(pos) > 18 || Math.abs(e.position.y - pos.y) > 3.5) return false;
+        if (e.position.distanceTo(pos) > 18 || Math.abs(e.position.y - pos.y) > 5) return false;
         return !wanted || e.name.toLowerCase().includes(wanted);
       });
       if (!target) return JSON.stringify({ ok: false, reason: "no_target", hint: "附近同高度没有敌怪。" });
@@ -560,10 +582,7 @@ async function executeTool(name, rawArgs, ctx) {
         return JSON.stringify({ ok: false, reason: "too_far", hint: "走不到箱子旁，别再试它了。" });
       }
       try {
-        const chest = await Promise.race([
-          bot.openContainer(block),
-          new Promise((_, rej) => setTimeout(() => rej(new Error("open_timeout")), 4000)),
-        ]);
+        const chest = await withTimeout(bot.openContainer(block), 4000, "open_timeout");
         const summary = {};
         for (const item of chest.containerItems()) summary[item.name] = (summary[item.name] || 0) + item.count;
         const filterItem = args.item ? String(args.item).toLowerCase() : null;
@@ -646,10 +665,7 @@ async function executeTool(name, rawArgs, ctx) {
       if (!block) return JSON.stringify({ ok: false, reason: "no_furnace", hint: "附近 12 格内没找到熔炉/高炉/烟熏炉。" });
       await gotoGoal(bot, new goals.GoalNear(block.position.x, block.position.y, block.position.z, 2.5), 9000);
       try {
-        const furnace = await Promise.race([
-          bot.openFurnace(block),
-          new Promise((_, rej) => setTimeout(() => rej(new Error("open_timeout")), 4000)),
-        ]);
+        const furnace = await withTimeout(bot.openFurnace(block), 4000, "open_timeout");
         const state = () => ({
           input: furnace.inputItem() ? `${furnace.inputItem().name}x${furnace.inputItem().count}` : null,
           fuel: furnace.fuelItem() ? `${furnace.fuelItem().name}x${furnace.fuelItem().count}` : null,
@@ -705,10 +721,7 @@ async function executeTool(name, rawArgs, ctx) {
       if (!v) return JSON.stringify({ ok: false, reason: "no_villager", hint: "附近 14 格内没有村民。" });
       await gotoGoal(bot, new goals.GoalNear(v.position.x, v.position.y, v.position.z, 2.5), 9000);
       try {
-        const win = await Promise.race([
-          bot.openVillager(v),
-          new Promise((_, rej) => setTimeout(() => rej(new Error("open_timeout")), 4000)),
-        ]);
+        const win = await withTimeout(bot.openVillager(v), 4000, "open_timeout");
         const trades = (win.trades || []).slice(0, 10).map((t, idx) => ({
           index: idx,
           give: [t.inputItem1 && `${t.inputItem1.name}x${t.inputItem1.count}`, t.inputItem2 && `${t.inputItem2.name}x${t.inputItem2.count}`].filter(Boolean),
@@ -777,8 +790,9 @@ async function executeTool(name, rawArgs, ctx) {
         const fresh = bot.blockAt(block.position);
         if (!fresh) return JSON.stringify({ ok: false, reason: "block_gone" });
         const isLiquidOrBucket = fresh.name === "water" || fresh.name === "lava" || LIQUID_INTERACT_ITEMS.has(equipped || bot.heldItem?.name);
-        if (isLiquidOrBucket && bot.game?.gameMode === "adventure" && (equipped === "water_bucket" || equipped === "lava_bucket")) {
-          return JSON.stringify({ ok: false, reason: "adventure_mode", hint: "冒险模式保护区内不能倒水或岩浆。" });
+        const held = equipped || bot.heldItem?.name || "";
+        if (bot.game?.gameMode === "adventure" && (held === "bucket" || held === "water_bucket" || held === "lava_bucket")) {
+          return JSON.stringify({ ok: false, reason: "adventure_mode", hint: "冒险模式保护区内不能用桶打水或倒水。" });
         }
         try {
           await bot.lookAt(fresh.position.offset(0.5, 0.5, 0.5), true);
