@@ -13,8 +13,6 @@ const agent = new MooAgent({
   thinkIntervalSec: Number(process.env.THINK_INTERVAL_SEC ?? 0),
   maxContextTokens: Number(process.env.MAX_CONTEXT_TOKENS || 250000),
   apiPort: Number(process.env.API_PORT || 18081),
-  viewerPort: Number(process.env.VIEWER_PORT || 3007),
-  viewerDistance: Number(process.env.VIEWER_DISTANCE || 4),
 });
 
 agent.start();

@@ -2,7 +2,6 @@ const http = require("http");
 const mineflayer = require("mineflayer");
 const { pathfinder, Movements } = require("mineflayer-pathfinder");
 const pvp = require("mineflayer-pvp").plugin;
-const { startFirstPersonViewer } = require("./viewer");
 const { HOSTILE_NAMES } = require("./world");
 const { Brain } = require("./brain");
 const { Toolbox } = require("./tools");
@@ -15,7 +14,6 @@ class MooAgent {
     this.cfg = cfg;
     this.bot = null;
     this.toolbox = null;
-    this.viewer = null;
     this.marks = new MarkStore();
     this.brain = new Brain(
       { baseUrl: cfg.baseUrl, model: cfg.model, apiKey: cfg.apiKey, sessionId: cfg.sessionId },
@@ -24,7 +22,6 @@ class MooAgent {
 
     this.paused = false;
     this.online = false;
-    this.viewerReady = false;
     this.busy = false;
     this.awayTurns = 0;
     this.thinkTimer = null;
@@ -82,14 +79,6 @@ class MooAgent {
       bot.pathfinder.setMovements(movements);
 
       this.toolbox = new Toolbox(bot, this.marks, (label) => { this.currentAction = label; });
-      try {
-        this.viewer = startFirstPersonViewer(bot, { port: this.cfg.viewerPort, viewDistance: this.cfg.viewerDistance, prefix: "/viewer" });
-        this.viewerReady = true;
-        this.log("SYS", `第一人称 3D 渲染服务已启动 :${this.cfg.viewerPort}/viewer/`);
-      } catch (e) {
-        this.viewerReady = false;
-        this.log("WARN", `3D 渲染服务启动失败: ${e.message}`);
-      }
       this.scheduleNext(2000);
     };
     bot.once("spawn", ensureInit);
@@ -122,9 +111,6 @@ class MooAgent {
     bot.on("error", (e) => this.log("ERR", "连接错误: " + e.message));
     bot.on("end", (reason) => {
       this.online = false;
-      this.viewerReady = false;
-      try { this.viewer?.close?.(); } catch {}
-      this.viewer = null;
       this.currentAction = "断线重连中...";
       this.log("SYS", `连接断开 (${reason})，12秒后重连...`);
       if (this.thinkTimer) clearTimeout(this.thinkTimer);
@@ -215,7 +201,6 @@ class MooAgent {
       agent: {
         online: this.online,
         paused: this.paused,
-        viewerReady: this.viewerReady,
         username: this.cfg.username,
         thinkIntervalSec: this.cfg.thinkIntervalSec,
         currentAction: this.currentAction,

@@ -80,7 +80,6 @@ services:
       THINK_INTERVAL_SEC: "${THINK_INTERVAL_SEC:-0}"
       MAX_CONTEXT_TOKENS: "${MAX_CONTEXT_TOKENS:-250000}"
       API_PORT: "18081"
-      VIEWER_PORT: "3007"
     volumes:
       - "${MC_DATA_DIR:-./data}/server.properties:/mc-data/server.properties:ro"
     mem_limit: 768m
