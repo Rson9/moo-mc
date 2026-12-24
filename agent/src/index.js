@@ -20,7 +20,7 @@ const CFG = {
   model: process.env.OPENAI_MODEL || "deepseek-v4.1-flash",
   apiKey: process.env.OPENAI_API_KEY || "",
   sessionId: process.env.OPENCODE_SESSION || "moo-agent-session-1",
-  thinkIntervalSec: Number(process.env.THINK_INTERVAL_SEC || 5),
+  thinkIntervalSec: Number(process.env.THINK_INTERVAL_SEC ?? 0),
   dailyTokenLimit: Number(process.env.DAILY_TOKEN_LIMIT || 300000),
   apiPort: Number(process.env.API_PORT || 18081),
   viewerPort: Number(process.env.VIEWER_PORT || 3007),
@@ -280,12 +280,18 @@ function startBot() {
       }
     } catch (e) {
       pushLog("ERR", "Loop 执行异常: " + e.message);
-      // Reset potentially broken history slice on API format errors
       loopHistory = [];
-    } finally {
       busy = false;
-      if (!paused) currentAction = `待机冷却 (${CFG.thinkIntervalSec}s)`;
-      scheduleNext(CFG.thinkIntervalSec * 1000);
+      scheduleNext(3000);
+      return;
+    } finally {
+      if (busy) {
+        busy = false;
+        if (!paused && CFG.thinkIntervalSec > 0) {
+          currentAction = `待机冷却 (${CFG.thinkIntervalSec}s)`;
+        }
+        scheduleNext(Math.max(250, CFG.thinkIntervalSec * 1000));
+      }
     }
   }
 
@@ -392,9 +398,9 @@ const server = http.createServer((req, res) => {
             paused = data.paused;
             pushLog("CTRL", paused ? "面板暂停自主行动" : "面板恢复自主行动");
           }
-          if (Number(data.thinkIntervalSec) >= 2 && Number(data.thinkIntervalSec) <= 600) {
+          if (Number(data.thinkIntervalSec) >= 0 && Number(data.thinkIntervalSec) <= 600) {
             CFG.thinkIntervalSec = Number(data.thinkIntervalSec);
-            pushLog("CTRL", `决策间隔调整为 ${CFG.thinkIntervalSec}s`);
+            pushLog("CTRL", CFG.thinkIntervalSec === 0 ? "已关闭待机冷却（连续运行）" : `决策间隔调整为 ${CFG.thinkIntervalSec}s`);
           }
           if (Number(data.dailyTokenLimit) >= 10000 && Number(data.dailyTokenLimit) <= 2000000) {
             CFG.dailyTokenLimit = Number(data.dailyTokenLimit);
