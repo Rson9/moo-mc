@@ -1,7 +1,7 @@
 services:
   mc:
     image: itzg/minecraft-server:latest
-    container_name: minorcell-mc
+    container_name: moo-mc
     restart: unless-stopped
     ports:
       - "0.0.0.0:25565:25565"
@@ -36,9 +36,9 @@ services:
       - "${MC_DATA_DIR:-./data}:/data"
     mem_limit: 6300m
 
-  moo-agent:
+  agent:
     build: ./agent
-    container_name: minorcell-agent
+    container_name: moo-agent
     restart: unless-stopped
     depends_on:
       - mc
@@ -65,12 +65,12 @@ services:
       - "./agent-data:/agent-data"
     mem_limit: 192m
 
-  moo-dashboard:
+  dashboard:
     build: ./dashboard
-    container_name: minorcell-agent-ui
+    container_name: moo-dashboard
     restart: unless-stopped
     depends_on:
-      - moo-agent
+      - agent
     ports:
       - "${DASHBOARD_BIND:-127.0.0.1:18080}:80"
     mem_limit: 64m
