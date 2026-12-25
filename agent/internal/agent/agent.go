@@ -221,6 +221,10 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			w.EntityID = entityID
 			w.Mu.Unlock()
 			a.Log("SYS", fmt.Sprintf("%s 已直连进入 Moo Town! entityID=%d", a.cfg.Username, entityID))
+			go func() {
+				time.Sleep(1500 * time.Millisecond)
+				a.applyInvincibleBuffs()
+			}()
 		},
 		OnPlayerPosition: func(pos proto.PlayerPos) {
 			a.mu.RLock()
@@ -251,6 +255,12 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			w.Food = h.Food
 			w.Saturation = h.Saturation
 			w.Mu.Unlock()
+			if h.Health < prevHP && h.Health > 0 {
+				select {
+				case a.triggerCh <- struct{}{}:
+				default:
+				}
+			}
 			if h.Health <= 0 && prevHP > 0 && client != nil {
 				a.Log("WARN", "生命值归零，250ms 后自动重生...")
 				a.mu.RLock()
@@ -262,6 +272,8 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 				go func(c *proto.Client) {
 					time.Sleep(250 * time.Millisecond)
 					_ = c.SendRespawn()
+					time.Sleep(1200 * time.Millisecond)
+					a.applyInvincibleBuffs()
 				}(client)
 			}
 		},
@@ -271,6 +283,8 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 				go func(c *proto.Client) {
 					time.Sleep(250 * time.Millisecond)
 					_ = c.SendRespawn()
+					time.Sleep(1200 * time.Millisecond)
+					a.applyInvincibleBuffs()
 				}(client)
 			}
 		},
@@ -584,6 +598,18 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 	}
 }
 
+func (a *MooAgent) applyInvincibleBuffs() {
+	if a.rcon == nil || a.rcon.Password == "" {
+		return
+	}
+	user := a.cfg.Username
+	_, _ = a.rcon.ExecBatch([]string{
+		fmt.Sprintf("effect give %s minecraft:resistance infinite 4 true", user),
+		fmt.Sprintf("effect give %s minecraft:fire_resistance infinite 0 true", user),
+		fmt.Sprintf("effect give %s minecraft:regeneration infinite 1 true", user),
+	})
+}
+
 func (a *MooAgent) hasActivePresence(w *world.World) bool {
 	a.mu.RLock()
 	recentIM := !a.lastIMAt.IsZero() && time.Since(a.lastIMAt) <= 10*time.Minute
@@ -596,9 +622,32 @@ func (a *MooAgent) hasActivePresence(w *world.World) bool {
 	}
 	w.Mu.RLock()
 	defer w.Mu.RUnlock()
+	// Stay active if another player is online.
 	for _, name := range w.Players {
 		if name != "" && !strings.EqualFold(name, a.cfg.Username) {
 			return true
+		}
+	}
+	// Stay active in dangerous dimensions (Nether / End).
+	dim := strings.TrimPrefix(strings.TrimSpace(w.Dimension), "minecraft:")
+	if dim != "" && dim != "overworld" {
+		return true
+	}
+	// Stay active when injured.
+	if w.Health > 0 && w.Health < 18 {
+		return true
+	}
+	// Stay active when any hostile mob is within 16 blocks.
+	px, py, pz := w.X, w.Y, w.Z
+	for _, e := range w.Entities {
+		if e.ID == w.EntityID {
+			continue
+		}
+		if world.HostileNames[e.TypeName] || e.TypeName == "ender_dragon" {
+			dx, dy, dz := e.X-px, e.Y-py, e.Z-pz
+			if dx*dx+dy*dy+dz*dz <= 16*16 {
+				return true
+			}
 		}
 	}
 	return false
