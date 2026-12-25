@@ -18,6 +18,7 @@ import (
 	pk "github.com/Tnze/go-mc/net/packet"
 	"github.com/minorcell/moo-mc/agent/internal/brain"
 	"github.com/minorcell/moo-mc/agent/internal/discord"
+	"github.com/minorcell/moo-mc/agent/internal/maprender"
 	"github.com/minorcell/moo-mc/agent/internal/motion"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/rcon"
@@ -73,6 +74,13 @@ type MooAgent struct {
 	telemetry     rcon.Telemetry
 	triggerCh     chan struct{}
 	lastIMAt      time.Time
+	viewMu        sync.Mutex
+	viewCache     map[string]cachedView
+}
+
+type cachedView struct {
+	png []byte
+	at  time.Time
 }
 
 func (a *MooAgent) enqueueInput(line string) {
@@ -834,6 +842,60 @@ func (a *MooAgent) startAPIServer(ctx context.Context) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(a.snapshot())
+	})
+	mux.HandleFunc("/api/view", func(w http.ResponseWriter, r *http.Request) {
+		setCORS(w)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		mode := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("mode")))
+		if mode != "iso" {
+			mode = "pov"
+		}
+		a.mu.RLock()
+		worldRef := a.world
+		a.mu.RUnlock()
+		if worldRef == nil {
+			http.Error(w, "world not ready", http.StatusServiceUnavailable)
+			return
+		}
+
+		// Single-flight 1.5s frame cache per mode: caps CPU regardless of concurrent viewer count.
+		a.viewMu.Lock()
+		if a.viewCache == nil {
+			a.viewCache = map[string]cachedView{}
+		}
+		if cv, ok := a.viewCache[mode]; ok && len(cv.png) > 0 && time.Since(cv.at) < 1500*time.Millisecond {
+			pngBytes := cv.png
+			a.viewMu.Unlock()
+			w.Header().Set("Content-Type", "image/png")
+			w.Header().Set("Cache-Control", "no-store")
+			_, _ = w.Write(pngBytes)
+			return
+		}
+		var pngBytes []byte
+		var err error
+		if mode == "iso" {
+			pngBytes, err = maprender.RenderIso(worldRef)
+		} else {
+			pngBytes, err = maprender.RenderPOV(worldRef)
+		}
+		if err == nil && len(pngBytes) > 0 {
+			a.viewCache[mode] = cachedView{png: pngBytes, at: time.Now()}
+		}
+		a.viewMu.Unlock()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(pngBytes)
 	})
 	mux.HandleFunc("/api/control", func(w http.ResponseWriter, r *http.Request) {
 		setCORS(w)

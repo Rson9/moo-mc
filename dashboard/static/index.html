@@ -79,6 +79,103 @@
     }
     .tps { color: #80ff20; }
     .ctx { color: #fcd34d; }
+
+    .workspace {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: row;
+    }
+    .viewport-pane {
+      width: 52%;
+      min-width: 340px;
+      display: flex;
+      flex-direction: column;
+      background: #0e1014;
+      border-right: 2px solid #0a0b0e;
+      padding: 12px;
+      gap: 10px;
+    }
+    .cam-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .cam-label {
+      font-size: 11px;
+      color: #a8a29e;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .live-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #80ff20;
+      box-shadow: 0 0 8px rgba(128, 255, 32, 0.8);
+      display: inline-block;
+    }
+    .live-dot.paused {
+      background: #78716c;
+      box-shadow: none;
+    }
+    .cam-btns {
+      display: flex;
+      gap: 6px;
+    }
+    .btn {
+      background: #232730;
+      color: #d6d3d1;
+      border: 1px solid #3a404f;
+      padding: 4px 10px;
+      font-size: 11px;
+      cursor: pointer;
+      border-radius: 3px;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .btn:hover { background: #2e3440; }
+    .btn.active {
+      background: #2f5e24;
+      border-color: #80ff20;
+      color: #fff;
+    }
+    .cam-stage {
+      position: relative;
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #090a0d;
+      border: 1px solid #262a33;
+      border-radius: 4px;
+      overflow: hidden;
+    }
+    .cam-img {
+      max-width: 100%;
+      max-height: 100%;
+      width: auto;
+      height: auto;
+      object-fit: contain;
+      display: block;
+    }
+    .cam-hud {
+      position: absolute;
+      left: 10px;
+      bottom: 10px;
+      background: rgba(12, 14, 18, 0.72);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      padding: 4px 8px;
+      border-radius: 3px;
+      font-size: 10px;
+      color: #e7e5e4;
+      pointer-events: none;
+      backdrop-filter: blur(4px);
+    }
+
     .logs {
       flex: 1;
       min-height: 0;
@@ -116,6 +213,17 @@
       color: #e7e5e4;
       word-break: break-all;
     }
+
+    @media (max-width: 900px) {
+      .workspace { flex-direction: column; }
+      .viewport-pane {
+        width: 100%;
+        min-width: 0;
+        height: 44%;
+        border-right: 0;
+        border-bottom: 2px solid #0a0b0e;
+      }
+    }
   </style>
 </head>
 <body>
@@ -133,7 +241,27 @@
         <span id="ctx" class="ctx">脑容量 --</span>
       </div>
     </header>
-    <main id="logs" class="logs"></main>
+
+    <div class="workspace">
+      <section class="viewport-pane">
+        <div class="cam-bar">
+          <div class="cam-label">
+            <span id="liveDot" class="live-dot"></span>
+            <span id="camTitle">第一人称实时视角（每 2s 刷新）</span>
+          </div>
+          <div class="cam-btns">
+            <button id="btnPov" class="btn active" type="button">第一人称 POV</button>
+            <button id="btnIso" class="btn" type="button">2.5D 鸟瞰</button>
+            <button id="btnPause" class="btn" type="button">暂停</button>
+          </div>
+        </div>
+        <div class="cam-stage">
+          <img id="camImg" class="cam-img" alt="MOO 实时画面" />
+          <div id="camHud" class="mc-font cam-hud">加载视角中...</div>
+        </div>
+      </section>
+      <main id="logs" class="logs"></main>
+    </div>
   </div>
 
   <script>
@@ -143,6 +271,17 @@
     const $tps = document.getElementById("tps");
     const $ctx = document.getElementById("ctx");
     const $logs = document.getElementById("logs");
+    const $camImg = document.getElementById("camImg");
+    const $camHud = document.getElementById("camHud");
+    const $camTitle = document.getElementById("camTitle");
+    const $liveDot = document.getElementById("liveDot");
+    const $btnPov = document.getElementById("btnPov");
+    const $btnIso = document.getElementById("btnIso");
+    const $btnPause = document.getElementById("btnPause");
+
+    let viewMode = "pov";
+    let viewPaused = false;
+    let frameBusy = false;
 
     const pad2 = (n) => String(n).padStart(2, "0");
     function formatLocalTime(ts) {
@@ -153,6 +292,39 @@
         pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds())
       );
     }
+
+    function refreshFrame() {
+      if (viewPaused || document.hidden || frameBusy) return;
+      frameBusy = true;
+      const next = new Image();
+      next.onload = () => {
+        $camImg.src = next.src;
+        frameBusy = false;
+      };
+      next.onerror = () => { frameBusy = false; };
+      next.src = `/api/view?mode=${viewMode}&t=${Date.now()}`;
+    }
+
+    function setMode(m) {
+      viewMode = m;
+      $btnPov.classList.toggle("active", m === "pov");
+      $btnIso.classList.toggle("active", m === "iso");
+      $camTitle.textContent = m === "pov" ? "第一人称实时视角（每 2s 刷新）" : "2.5D 立体鸟瞰视角（每 2s 刷新）";
+      frameBusy = false;
+      refreshFrame();
+    }
+
+    $btnPov.addEventListener("click", () => setMode("pov"));
+    $btnIso.addEventListener("click", () => setMode("iso"));
+    $btnPause.addEventListener("click", () => {
+      viewPaused = !viewPaused;
+      $btnPause.textContent = viewPaused ? "恢复" : "暂停";
+      $liveDot.classList.toggle("paused", viewPaused);
+      if (!viewPaused) refreshFrame();
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && !viewPaused) refreshFrame();
+    });
 
     let lastLogKey = "";
 
@@ -166,7 +338,12 @@
       $xyz.textContent = "XYZ " + (Array.isArray(agent.pos) ? agent.pos.join(", ") : "--");
       $tps.textContent = srv.tps != null ? Number(srv.tps).toFixed(1) + " TPS" : "-- TPS";
 
-      const ctxMax = brain.maxContextTokens || 250000;
+      const dim = (agent.dimension || "overworld").replace(/^minecraft:/, "");
+      const hp = agent.hp != null ? agent.hp : "--";
+      const posStr = Array.isArray(agent.pos) ? agent.pos.join(", ") : "--";
+      $camHud.textContent = `${dim} · XYZ ${posStr} · HP ${hp}/20`;
+
+      const ctxMax = brain.maxContextTokens || 400000;
       const ctxUsed = brain.lastPromptTokens || 0;
       const ctxPct = Math.min(100, (ctxUsed / Math.max(1, ctxMax)) * 100);
       $ctx.textContent = `脑容量 ${ctxUsed.toLocaleString()} / ${ctxMax.toLocaleString()} (${ctxPct.toFixed(1)}%)`;
@@ -208,7 +385,9 @@
     }
 
     poll();
+    refreshFrame();
     setInterval(poll, 2000);
+    setInterval(refreshFrame, 2000);
   </script>
 </body>
 </html>

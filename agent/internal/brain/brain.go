@@ -128,7 +128,7 @@ func New(cfg Config) *Brain {
 		cfg.MaxContextTokens = 400000
 	}
 	if cfg.ReasoningEffort == "" {
-		cfg.ReasoningEffort = "low"
+		cfg.ReasoningEffort = "none"
 	}
 	b := &Brain{
 		cfg:          cfg,
