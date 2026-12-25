@@ -24,26 +24,22 @@ const (
 )
 
 func (tb *Toolbox) equipBestToolFor(blockName string) {
+	spec, ok := world.BlockDigSpecs[blockName]
+	if !ok || spec.Tool == world.ToolNone {
+		return
+	}
 	var match func(string) bool
-	switch {
-	case strings.Contains(blockName, "log") || strings.Contains(blockName, "plank") || strings.Contains(blockName, "wood") ||
-		strings.Contains(blockName, "fence") || strings.Contains(blockName, "door") || strings.Contains(blockName, "chest") ||
-		blockName == "barrel" || blockName == "crafting_table" || blockName == "bookshelf" || blockName == "melon" || blockName == "pumpkin":
-		match = func(n string) bool { return strings.Contains(n, "axe") && !strings.Contains(n, "pickaxe") }
-	case strings.Contains(blockName, "ore") || strings.Contains(blockName, "stone") || strings.Contains(blockName, "cobble") ||
-		strings.Contains(blockName, "deepslate") || strings.Contains(blockName, "brick") || strings.Contains(blockName, "obsidian") ||
-		strings.Contains(blockName, "netherrack") || strings.Contains(blockName, "basalt") || strings.Contains(blockName, "terracotta") ||
-		strings.Contains(blockName, "concrete") || strings.Contains(blockName, "furnace") || strings.Contains(blockName, "ice") ||
-		strings.Contains(blockName, "iron_block") || strings.Contains(blockName, "copper"):
-		match = func(n string) bool { return strings.Contains(n, "pickaxe") }
-	case strings.Contains(blockName, "dirt") || strings.Contains(blockName, "sand") || strings.Contains(blockName, "gravel") ||
-		strings.Contains(blockName, "grass") || strings.Contains(blockName, "clay") || strings.Contains(blockName, "snow") ||
-		blockName == "farmland" || blockName == "mud" || blockName == "mycelium":
-		match = func(n string) bool { return strings.Contains(n, "shovel") }
-	case strings.Contains(blockName, "wool") || blockName == "cobweb" || blockName == "vine":
+	switch spec.Tool {
+	case world.ToolAxe:
+		match = func(n string) bool { return strings.HasSuffix(n, "_axe") }
+	case world.ToolPickaxe:
+		match = func(n string) bool { return strings.HasSuffix(n, "_pickaxe") }
+	case world.ToolShovel:
+		match = func(n string) bool { return strings.HasSuffix(n, "_shovel") }
+	case world.ToolHoe:
+		match = func(n string) bool { return strings.HasSuffix(n, "_hoe") }
+	case world.ToolShears:
 		match = func(n string) bool { return n == "shears" }
-	case strings.Contains(blockName, "leaves") || strings.Contains(blockName, "hay") || strings.Contains(blockName, "sculk"):
-		match = func(n string) bool { return strings.Contains(n, "hoe") }
 	default:
 		return
 	}
@@ -85,10 +81,20 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 	tb.equipBestToolFor(blk)
 	tb.World.Mu.RLock()
 	isCreative := tb.World.GameMode == "creative"
+	onGround := tb.World.OnGround
+	hasteLvl := int(tb.World.Effects[world.EffectHaste])
+	if conduit := int(tb.World.Effects[world.EffectConduitPower]); conduit > hasteLvl {
+		hasteLvl = conduit
+	}
+	fatigueLvl := int(tb.World.Effects[world.EffectMiningFatigue])
 	tb.World.Mu.RUnlock()
+
+	headBlk := tb.World.GetBlockName(int(math.Floor(px)), int(math.Floor(py+1.62)), int(math.Floor(pz)))
+	inWater := headBlk == "water" || headBlk == "bubble_column"
+
 	dur := 0
 	if !isCreative {
-		dur = world.DigDurationMs(blk, tb.World.HeldItem().Name)
+		dur = world.DigTimeMs(blk, tb.World.HeldItem().Name, 0, hasteLvl, fatigueLvl, onGround, inWater)
 		if dur < 0 {
 			return "", "unbreakable"
 		}
@@ -96,11 +102,33 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 	tb.Ctrl.LookAt(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5)
 	packedPos := pk.Long(world.EncodeBlockPos(bx, by, bz))
 	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionStartDestroyBlock), packedPos, pk.Byte(1), pk.VarInt(tb.Ctrl.NextSeq())))
-	select {
-	case <-ctx.Done():
-		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionAbortDestroyBlock), packedPos, pk.Byte(1), pk.VarInt(tb.Ctrl.NextSeq())))
-		return "", "cancelled"
-	case <-time.After(time.Duration(dur+150) * time.Millisecond):
+	// Swing arm immediately (MC 26.4.1 ServerboundPunchPacket = 0-byte unit packet) and every 250ms while digging like mineflayer.
+	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+	if dur > 0 {
+		totalWait := time.Duration(dur+120) * time.Millisecond
+		deadline := time.Now().Add(totalWait)
+		swingTicker := time.NewTicker(250 * time.Millisecond)
+		defer swingTicker.Stop()
+	digWait:
+		for {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionAbortDestroyBlock), packedPos, pk.Byte(1), pk.VarInt(tb.Ctrl.NextSeq())))
+				return "", "cancelled"
+			case <-swingTicker.C:
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+				// Stop early if server already confirmed block broken
+				if tb.World.GetBlockName(bx, by, bz) != blk {
+					break digWait
+				}
+			case <-time.After(rem):
+				break digWait
+			}
+		}
 	}
 	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionStopDestroyBlock), packedPos, pk.Byte(1), pk.VarInt(tb.Ctrl.NextSeq())))
 	for i := 0; i < 6; i++ {

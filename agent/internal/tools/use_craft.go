@@ -148,7 +148,12 @@ func (tb *Toolbox) useCraft(ctx context.Context, args map[string]any) map[string
 		if dist3(float64(tables[0][0])+0.5, float64(tables[0][1])+0.5, float64(tables[0][2])+0.5, px, py+1.62, pz) > 4.6 {
 			return map[string]any{"ok": false, "reason": "too_far_from_table", "hint": "走不到工作台旁。"}
 		}
-		tb.Ctrl.LookAt(float64(tables[0][0])+0.5, float64(tables[0][1])+0.5, float64(tables[0][2])+0.5)
+		// Open the real crafting table screen via MC 26.4.1 protocol so the server verifies reachability & line-of-sight.
+		if winID, opened := tb.openBlockWindow(ctx, tables[0][0], tables[0][1], tables[0][2]); opened {
+			defer tb.closeWindow(winID)
+		} else {
+			return map[string]any{"ok": false, "reason": "cannot_open_table", "hint": "无法打开工作台（可能被方块挡住或距离不够）。"}
+		}
 	}
 
 	// Execute clear commands first and verify every ingredient was actually removed before granting output.

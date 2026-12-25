@@ -67,7 +67,11 @@ type World struct {
 	// Open non-player container
 	OpenWindowID   int32
 	OpenWindowType int32
+	WindowStateID  int32
 	OpenSlots      []Slot
+
+	// Active potion/mob effects on self (MC 26.4.1 registry ID -> level 1..N, i.e., amplifier+1)
+	Effects map[int32]int32
 
 	ChunkParseErrors int
 	ChunksLoaded     int
@@ -96,6 +100,26 @@ func (w *World) recordDirtySectionLocked(cx int32, sy int, cz int32) {
 	}
 }
 
+// MC 26.4.1 minecraft:mob_effect protocol IDs (verified from registries.json).
+const (
+	EffectSpeed         int32 = 0
+	EffectSlowness      int32 = 1
+	EffectHaste         int32 = 2
+	EffectMiningFatigue int32 = 3
+	EffectJumpBoost     int32 = 7
+	EffectLevitation    int32 = 24
+	EffectSlowFalling   int32 = 27
+	EffectConduitPower  int32 = 28
+	EffectDolphinsGrace int32 = 29
+)
+
+func (w *World) EffectLevel(effectID int32) int {
+	w.Mu.RLock()
+	lvl := int(w.Effects[effectID])
+	w.Mu.RUnlock()
+	return lvl
+}
+
 func New() *World {
 	return &World{
 		GameMode:    "survival",
@@ -106,6 +130,7 @@ func New() *World {
 		Entities:    make(map[int32]*Entity),
 		Players:     make(map[uuid.UUID]string),
 		PlayerSkins: make(map[uuid.UUID]string),
+		Effects:     make(map[int32]int32),
 	}
 }
 
@@ -465,12 +490,16 @@ func (w *World) HandlePacket(p pk.Packet) {
 			}
 		}
 		w.Mu.Lock()
+		w.WindowStateID = int32(stateID)
 		if winID == 0 && slotIdx >= 0 && int(slotIdx) < len(w.Inv) {
 			w.Inv[slotIdx] = slot
 		} else if int32(winID) == w.OpenWindowID && slotIdx >= 0 && int(slotIdx) < len(w.OpenSlots) {
 			w.OpenSlots[slotIdx] = slot
 		}
 		w.Mu.Unlock()
+
+	case proto.S2CPlayContainerSetContent:
+		w.handleContainerSetContent(p.Data)
 
 	case proto.S2CPlayOpenScreen:
 		var (
@@ -492,9 +521,58 @@ func (w *World) HandlePacket(p pk.Packet) {
 		w.OpenSlots = nil
 		w.Mu.Unlock()
 
+	case proto.S2CPlayUpdateMobEffect:
+		var (
+			eid  pk.VarInt
+			eff  pk.VarInt
+			amp  pk.VarInt
+			dur  pk.VarInt
+			flag pk.Byte
+		)
+		if err := p.Scan(&eid, &eff, &amp, &dur, &flag); err == nil {
+			w.Mu.Lock()
+			if int32(eid) == w.EntityID && w.EntityID != 0 {
+				if w.Effects == nil {
+					w.Effects = make(map[int32]int32)
+				}
+				w.Effects[int32(eff)] = int32(amp) + 1
+			}
+			w.Mu.Unlock()
+		}
+
+	case proto.S2CPlayRemoveMobEffect:
+		var (
+			eid pk.VarInt
+			eff pk.VarInt
+		)
+		if err := p.Scan(&eid, &eff); err == nil {
+			w.Mu.Lock()
+			if int32(eid) == w.EntityID && w.EntityID != 0 {
+				delete(w.Effects, int32(eff))
+			}
+			w.Mu.Unlock()
+		}
+
 	case proto.S2CPlaySetEntityMotion:
 		w.handleEntityMotion(p.Data)
 	}
+}
+
+// handleContainerSetContent captures WindowStateID from S2CPlayContainerSetContent (winID VarInt + stateID VarInt + ...).
+func (w *World) handleContainerSetContent(data []byte) {
+	r := bytes.NewReader(data)
+	var winID, stateID pk.VarInt
+	if _, err := winID.ReadFrom(r); err != nil {
+		return
+	}
+	if _, err := stateID.ReadFrom(r); err != nil {
+		return
+	}
+	w.Mu.Lock()
+	if int32(winID) == 0 || int32(winID) == w.OpenWindowID {
+		w.WindowStateID = int32(stateID)
+	}
+	w.Mu.Unlock()
 }
 
 // handleEntityMotion decodes ClientboundSetEntityMotionPacket (MC 26.4.1: entityID VarInt + LpVec3 velocity).
@@ -666,6 +744,7 @@ func (w *World) handleRespawn(data []byte) {
 		w.OnGround = false
 		w.VX, w.VY, w.VZ = 0, 0, 0
 	}
+	w.Effects = make(map[int32]int32)
 	w.Mu.Unlock()
 }
 

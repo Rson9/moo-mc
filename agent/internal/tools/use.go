@@ -280,6 +280,37 @@ doneBow:
 	}
 }
 
+// weaponAttackCooldown returns exact vanilla MC 26.4.1 full-charge melee attack cooldown.
+func weaponAttackCooldown(held string) time.Duration {
+	h := strings.TrimPrefix(strings.ToLower(held), "minecraft:")
+	switch {
+	case strings.HasSuffix(h, "_sword"):
+		return 625 * time.Millisecond // 1.6 attacks/sec
+	case h == "wooden_axe" || h == "stone_axe":
+		return 1250 * time.Millisecond // 0.8 attacks/sec
+	case h == "iron_axe":
+		return 1111 * time.Millisecond // 0.9 attacks/sec
+	case strings.HasSuffix(h, "_axe"):
+		return 1000 * time.Millisecond // 1.0 attacks/sec (diamond/netherite/golden)
+	case strings.HasSuffix(h, "_pickaxe"):
+		return 833 * time.Millisecond // 1.2 attacks/sec
+	case strings.HasSuffix(h, "_shovel"):
+		return 1000 * time.Millisecond // 1.0 attacks/sec
+	case h == "trident":
+		return 909 * time.Millisecond // 1.1 attacks/sec
+	case h == "mace":
+		return 1667 * time.Millisecond // 0.6 attacks/sec
+	case h == "wooden_hoe" || h == "golden_hoe":
+		return 1000 * time.Millisecond
+	case h == "stone_hoe":
+		return 500 * time.Millisecond
+	case h == "iron_hoe":
+		return 333 * time.Millisecond
+	default:
+		return 250 * time.Millisecond // bare hand / 4.0 attacks/sec
+	}
+}
+
 func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[string]any {
 	wanted := strings.ToLower(strArg(args, "target"))
 	heldName := tb.World.HeldItem().Name
@@ -333,10 +364,7 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		tb.selectHotbar(axe)
 	}
 
-	swingDelay := 650 * time.Millisecond
-	if held := tb.World.HeldItem().Name; strings.Contains(held, "axe") && !strings.Contains(held, "pickaxe") {
-		swingDelay = 1050 * time.Millisecond
-	}
+	swingDelay := weaponAttackCooldown(tb.World.HeldItem().Name) + 25*time.Millisecond
 
 	maxSec := numArg(args, "count", 5)
 	if maxSec < 3 {
@@ -386,6 +414,7 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		}
 		tb.Ctrl.LookAt(ex, ey+1.0, ez)
 		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(target.ID)))
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
 		hits++
 		select {
 		case <-ctx.Done():

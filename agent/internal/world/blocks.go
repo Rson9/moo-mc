@@ -1,6 +1,9 @@
 package world
 
-import "strings"
+import (
+	"math"
+	"strings"
+)
 
 var HostileNames = map[string]bool{
 	"zombie": true, "skeleton": true, "creeper": true, "spider": true, "cave_spider": true,
@@ -148,72 +151,155 @@ func BlockHeight(name string) float64 {
 	return 1.0
 }
 
-// DigDurationMs returns an approximate survival dig duration in milliseconds.
-func DigDurationMs(blockName, heldItem string) int {
+// IsReplaceable reports whether placing a block at this position replaces the existing block (MC 26.4.1 #minecraft:replaceable).
+func IsReplaceable(name string) bool {
+	if IsAir(name) || IsLiquid(name) {
+		return true
+	}
+	if spec, ok := BlockDigSpecs[name]; ok {
+		return spec.Flags&DigFlagReplaceable != 0
+	}
+	return false
+}
+
+// ParseToolInfo returns (toolKind, tier, baseMultiplier) for a held item name.
+func ParseToolInfo(heldItem string) (toolKind uint8, tier uint8, mult float64) {
+	item := strings.TrimPrefix(strings.ToLower(heldItem), "minecraft:")
+	if item == "" {
+		return ToolNone, TierAny, 1.0
+	}
+	if item == "shears" {
+		return ToolShears, TierIron, 1.0
+	}
+	switch {
+	case strings.HasPrefix(item, "netherite_"):
+		tier, mult = TierDiamond, 9.0
+	case strings.HasPrefix(item, "diamond_"):
+		tier, mult = TierDiamond, 8.0
+	case strings.HasPrefix(item, "iron_"):
+		tier, mult = TierIron, 6.0
+	case strings.HasPrefix(item, "stone_"):
+		tier, mult = TierStone, 4.0
+	case strings.HasPrefix(item, "wooden_"):
+		tier, mult = TierWood, 2.0
+	case strings.HasPrefix(item, "golden_"):
+		tier, mult = TierWood, 12.0
+	default:
+		return ToolNone, TierAny, 1.0
+	}
+	switch {
+	case strings.HasSuffix(item, "_pickaxe"):
+		return ToolPickaxe, tier, mult
+	case strings.HasSuffix(item, "_axe"):
+		return ToolAxe, tier, mult
+	case strings.HasSuffix(item, "_shovel"):
+		return ToolShovel, tier, mult
+	case strings.HasSuffix(item, "_hoe"):
+		return ToolHoe, tier, mult
+	case strings.HasSuffix(item, "_sword"):
+		return ToolSword, tier, 1.5
+	default:
+		return ToolNone, TierAny, 1.0
+	}
+}
+
+// DigTimeMs computes the exact vanilla Minecraft / prismarine-block survival dig duration in milliseconds.
+// Returns -1 for unbreakable blocks and 0 for instant-break blocks.
+func DigTimeMs(blockName, heldItem string, effLevel, hasteLevel, fatigueLevel int, onGround, inWaterNoAqua bool) int {
 	if IsAir(blockName) || IsLiquid(blockName) {
 		return 0
 	}
-	switch blockName {
-	case "bedrock", "barrier", "command_block", "end_portal_frame":
+	spec, ok := BlockDigSpecs[blockName]
+	if !ok {
+		return 800
+	}
+	if spec.Flags&DigFlagUnbreakable != 0 || spec.Hardness < 0 {
 		return -1
-	case "obsidian", "crying_obsidian", "ancient_debris":
-		if strings.Contains(heldItem, "netherite_pickaxe") {
-			return 8350
-		}
-		if strings.Contains(heldItem, "diamond_pickaxe") {
-			return 9400
-		}
-		return 25000
 	}
-	// Fast-break blocks
-	if IsPassable(blockName) || strings.Contains(blockName, "leaves") || blockName == "slime_block" || blockName == "tnt" {
-		return 150
+	if spec.Hardness == 0 {
+		return 0
 	}
-	hasNetherite := strings.HasPrefix(heldItem, "netherite_")
-	hasDiamond := hasNetherite || strings.HasPrefix(heldItem, "diamond_")
-	hasIron := hasDiamond || strings.HasPrefix(heldItem, "iron_")
-	hasStone := hasIron || strings.HasPrefix(heldItem, "stone_")
-	if strings.Contains(blockName, "dirt") || strings.Contains(blockName, "grass_block") ||
-		strings.Contains(blockName, "sand") || strings.Contains(blockName, "gravel") || blockName == "clay" {
-		if hasDiamond && strings.Contains(heldItem, "shovel") {
-			return 200
+
+	toolKind, tier, toolMult := ParseToolInfo(heldItem)
+	speed := 1.0
+	isBestTool := false
+
+	if toolKind == ToolShears {
+		switch {
+		case blockName == "cobweb" || strings.Contains(blockName, "leaves"):
+			speed = 15.0
+			isBestTool = true
+		case strings.Contains(blockName, "wool"):
+			speed = 5.0
+			isBestTool = true
+		case blockName == "vine" || blockName == "glow_lichen":
+			speed = 2.0
+			isBestTool = true
 		}
-		if hasStone && strings.Contains(heldItem, "shovel") {
-			return 350
+	} else if toolKind == ToolSword {
+		if blockName == "cobweb" {
+			speed = 15.0
+			isBestTool = true
+		} else if blockName == "bamboo" || blockName == "bamboo_sapling" {
+			return 0 // sword instant-breaks bamboo
+		} else if spec.Tool == ToolNone {
+			speed = 1.5
 		}
-		return 750
+	} else if toolKind != ToolNone && toolKind == spec.Tool {
+		speed = toolMult
+		isBestTool = true
 	}
-	if strings.Contains(blockName, "log") || strings.Contains(blockName, "planks") || strings.Contains(blockName, "wood") {
-		if hasDiamond && strings.Contains(heldItem, "axe") {
-			return 400
-		}
-		if hasStone && strings.Contains(heldItem, "axe") {
-			return 750
-		}
-		return 3000
+
+	if isBestTool && effLevel > 0 {
+		speed += float64(effLevel*effLevel + 1)
 	}
-	if strings.Contains(blockName, "deepslate") {
-		if hasDiamond && strings.Contains(heldItem, "pickaxe") {
-			return 850
-		}
-		if hasIron && strings.Contains(heldItem, "pickaxe") {
-			return 1150
-		}
-		return 15000
+	if hasteLevel > 0 {
+		speed *= 1.0 + 0.2*float64(hasteLevel)
 	}
-	if strings.Contains(blockName, "ore") || strings.Contains(blockName, "stone") ||
-		strings.Contains(blockName, "cobblestone") || strings.Contains(blockName, "brick") ||
-		strings.Contains(blockName, "iron_block") || strings.Contains(blockName, "copper") {
-		if hasDiamond && strings.Contains(heldItem, "pickaxe") {
-			return 450
+	if fatigueLevel > 0 {
+		switch fatigueLevel {
+		case 1:
+			speed *= 0.3
+		case 2:
+			speed *= 0.09
+		case 3:
+			speed *= 0.0027
+		default:
+			speed *= 0.00081
 		}
-		if hasIron && strings.Contains(heldItem, "pickaxe") {
-			return 650
-		}
-		if hasStone && strings.Contains(heldItem, "pickaxe") {
-			return 950
-		}
-		return 7500
 	}
-	return 800
+	if inWaterNoAqua {
+		speed /= 5.0
+	}
+	if !onGround {
+		speed /= 5.0
+	}
+
+	canHarvest := true
+	if spec.Flags&DigFlagRequiresTool != 0 {
+		if spec.Tool == ToolShears {
+			canHarvest = toolKind == ToolShears || (blockName == "cobweb" && toolKind == ToolSword)
+		} else if spec.Tool != ToolNone {
+			canHarvest = (toolKind == spec.Tool) && (tier >= spec.MinTier)
+		}
+	}
+
+	divisor := 30.0
+	if !canHarvest {
+		divisor = 100.0
+	}
+	damage := speed / float64(spec.Hardness) / divisor
+	if damage >= 1.0 {
+		return 0
+	}
+	if damage <= 0 {
+		return -1
+	}
+	ticks := int(math.Ceil(1.0 / damage))
+	return ticks * 50
+}
+
+// DigDurationMs returns the survival dig duration assuming grounded, dry, unenchanted conditions.
+func DigDurationMs(blockName, heldItem string) int {
+	return DigTimeMs(blockName, heldItem, 0, 0, 0, true, false)
 }

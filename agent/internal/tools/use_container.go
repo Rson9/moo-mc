@@ -9,8 +9,6 @@ import (
 	"strings"
 	"time"
 
-	pk "github.com/Tnze/go-mc/net/packet"
-	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -183,23 +181,8 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 		return map[string]any{"ok": false, "reason": "rcon_unavailable", "hint": "RCON 未配置，无法读写箱子。"}
 	}
 
-	tb.Ctrl.LookAt(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5)
-	_ = tb.Client.WritePacket(pk.Marshal(
-		proto.C2SPlayUseItemOn, pk.VarInt(0),
-		pk.Long(world.EncodeBlockPos(bx, by, bz)),
-		pk.VarInt(1), pk.Float(0.5), pk.Float(0.5), pk.Float(0.5),
-		pk.Boolean(false), pk.Boolean(false), pk.VarInt(tb.Ctrl.NextSeq()),
-	))
-	time.Sleep(200 * time.Millisecond)
-
-	defer func() {
-		tb.World.Mu.RLock()
-		winID := tb.World.OpenWindowID
-		tb.World.Mu.RUnlock()
-		if winID != 0 {
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayContainerClose, pk.VarInt(winID)))
-		}
-	}()
+	winID, _ := tb.openBlockWindow(ctx, bx, by, bz)
+	defer tb.closeWindow(winID)
 
 	chestPosList := tb.chestPositions(bx, by, bz)
 	readCmds := make([]string, len(chestPosList))
@@ -274,7 +257,12 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 				continue
 			}
 			need := want - taken
-			if need >= s.Count || s.HasComps {
+			if winID != 0 && len(chestPosList) == 1 && !s.HasComps && need >= s.Count && tb.findEmptyPlayerSlot() >= 0 {
+				// Pure MC 26.4.1 protocol shift-click transfer (QUICK_MOVE) — server-authoritative, zero RCON needed.
+				tb.clickContainerSlot(winID, int16(s.Slot), 0, clickModeQuickMove)
+				taken += s.Count
+				takenName = s.Name
+			} else if need >= s.Count || s.HasComps {
 				emptyP := tb.findEmptyPlayerSlot()
 				if emptyP < 0 {
 					break
@@ -542,23 +530,8 @@ func (tb *Toolbox) useSmelt(ctx context.Context, args map[string]any) map[string
 		return map[string]any{"ok": false, "reason": "too_far", "pos": [3]int{bx, by, bz}, "hint": "走不到熔炉旁。"}
 	}
 
-	tb.Ctrl.LookAt(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5)
-	_ = tb.Client.WritePacket(pk.Marshal(
-		proto.C2SPlayUseItemOn, pk.VarInt(0),
-		pk.Long(world.EncodeBlockPos(bx, by, bz)),
-		pk.VarInt(1), pk.Float(0.5), pk.Float(0.5), pk.Float(0.5),
-		pk.Boolean(false), pk.Boolean(false), pk.VarInt(tb.Ctrl.NextSeq()),
-	))
-	time.Sleep(200 * time.Millisecond)
-
-	defer func() {
-		tb.World.Mu.RLock()
-		winID := tb.World.OpenWindowID
-		tb.World.Mu.RUnlock()
-		if winID != 0 {
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayContainerClose, pk.VarInt(winID)))
-		}
-	}()
+	winID, _ := tb.openBlockWindow(ctx, bx, by, bz)
+	defer tb.closeWindow(winID)
 
 	raw, err := tb.RCON.ExecOne(fmt.Sprintf("data get block %d %d %d Items", bx, by, bz))
 	if err != nil {

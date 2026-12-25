@@ -971,6 +971,9 @@ func (ctl *Controller) step() {
 				jumpMul = HoneyBlockJumpSpeed
 			}
 			vel.Y = float64(float32(JumpVel)) * jumpMul
+			if jumpBoost := ctl.world.EffectLevel(world.EffectJumpBoost); jumpBoost > 0 {
+				vel.Y += 0.1 * float64(jumpBoost)
+			}
 			if ctrl.sprint {
 				yawRad := float64(yaw) * math.Pi / 180.0
 				vel.X -= math.Sin(yawRad) * 0.2
@@ -997,6 +1000,9 @@ func (ctl *Controller) step() {
 		liqGrav := LavaGravity
 		if inWater {
 			inertia = WaterInertia
+			if ctl.world.EffectLevel(world.EffectDolphinsGrace) > 0 {
+				inertia = 0.96
+			}
 			liqGrav = WaterGravity
 		}
 		applyHeading(&vel, yaw, strafe, forward, LiquidAccel)
@@ -1024,6 +1030,12 @@ func (ctl *Controller) step() {
 			attrSpeed := PlayerSpeed
 			if ctrl.sprint {
 				attrSpeed *= 1.0 + SprintSpeed
+			}
+			if spd := ctl.world.EffectLevel(world.EffectSpeed); spd > 0 {
+				attrSpeed *= 1.0 + 0.2*float64(spd)
+			}
+			if slow := ctl.world.EffectLevel(world.EffectSlowness); slow > 0 {
+				attrSpeed *= math.Max(0, 1.0-0.15*float64(slow))
 			}
 			inertia = blockSlipperiness(blockUnder) * 0.91
 			accel = attrSpeed * (0.1627714 / (inertia * inertia * inertia))
@@ -1062,8 +1074,14 @@ func (ctl *Controller) step() {
 			vel.Y = LadderClimbSpeed
 		}
 
-		// Vanilla gravity & drag
-		vel.Y -= Gravity
+		// Vanilla gravity, levitation, slow falling & drag
+		if lev := ctl.world.EffectLevel(world.EffectLevitation); lev > 0 {
+			vel.Y += (0.05*float64(lev) - vel.Y) * 0.2
+		} else if vel.Y <= 0 && ctl.world.EffectLevel(world.EffectSlowFalling) > 0 {
+			vel.Y -= 0.01
+		} else {
+			vel.Y -= Gravity
+		}
 		vel.Y *= float64(float32(AirDrag))
 		vel.X *= inertia
 		vel.Z *= inertia

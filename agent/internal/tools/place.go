@@ -18,8 +18,8 @@ type placeSupport struct {
 	cx, cy, cz       float32
 }
 
-// findPlaceSupport finds an adjacent solid block to place against (preferring below/top-face first).
-func (tb *Toolbox) findPlaceSupport(tx, ty, tz int, onlyBelow bool) (placeSupport, bool) {
+// findPlaceSupport finds an adjacent solid block to place against, preferring the closest visible face to player eyes.
+func (tb *Toolbox) findPlaceSupport(tx, ty, tz int, eyeX, eyeY, eyeZ float64, onlyBelow bool) (placeSupport, bool) {
 	candidates := []placeSupport{
 		{tx, ty - 1, tz, 1, 0.5, 1.0, 0.5}, // Top of block below
 	}
@@ -32,11 +32,28 @@ func (tb *Toolbox) findPlaceSupport(tx, ty, tz int, onlyBelow bool) (placeSuppor
 			placeSupport{tx, ty + 1, tz, 0, 0.5, 0.0, 0.5}, // Bottom of block above
 		)
 	}
-	for _, c := range candidates {
+	bestIdx := -1
+	bestScore := math.MaxFloat64
+	for i, c := range candidates {
 		blk := tb.World.GetBlockName(c.refX, c.refY, c.refZ)
-		if world.IsSolid(blk) {
-			return c, true
+		if !world.IsSolid(blk) {
+			continue
 		}
+		// Compute hit-point distance from eyes; give floor support a slight preference for stability.
+		hx := float64(c.refX) + float64(c.cx)
+		hy := float64(c.refY) + float64(c.cy)
+		hz := float64(c.refZ) + float64(c.cz)
+		score := dist3(hx, hy, hz, eyeX, eyeY, eyeZ)
+		if c.face == 1 {
+			score -= 0.4
+		}
+		if score < bestScore {
+			bestScore = score
+			bestIdx = i
+		}
+	}
+	if bestIdx >= 0 {
+		return candidates[bestIdx], true
 	}
 	return placeSupport{}, false
 }
@@ -110,7 +127,7 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 	}
 
 	prevBlk := tb.World.GetBlockName(tx, ty, tz)
-	if !world.IsPassable(prevBlk) {
+	if !world.IsReplaceable(prevBlk) && !world.IsPassable(prevBlk) {
 		return map[string]any{"ok": false, "reason": "occupied", "pos": [3]int{tx, ty, tz}, "hint": fmt.Sprintf("目标位置已有 %s，无法覆盖放置。", prevBlk)}
 	}
 	// Reject placing a solid block inside the player's own AABB (server silently ignores it).
@@ -123,7 +140,7 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 		return map[string]any{"ok": false, "reason": "self_overlap", "pos": [3]int{tx, ty, tz}, "hint": "目标坐标与你自己的身体重叠，请退后一格再放置。"}
 	}
 
-	sup, ok := tb.findPlaceSupport(tx, ty, tz, isSeed)
+	sup, ok := tb.findPlaceSupport(tx, ty, tz, px, py+1.62, pz, isSeed)
 	if !ok {
 		return map[string]any{"ok": false, "reason": "no_support", "hint": "目标周围没有实体支撑方块，换个靠地或靠墙的坐标再放。"}
 	}
@@ -150,6 +167,7 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 		pk.Boolean(false), pk.Boolean(false),
 		pk.VarInt(tb.Ctrl.NextSeq()),
 	))
+	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
 	for i := 0; i < 6; i++ {
 		time.Sleep(50 * time.Millisecond)
 		if cur := tb.World.GetBlockName(tx, ty, tz); cur != prevBlk {
