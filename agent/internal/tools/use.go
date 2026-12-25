@@ -99,18 +99,232 @@ func (tb *Toolbox) useEat(ctx context.Context) map[string]any {
 	return map[string]any{"ok": true, "ate": ateName, "food": newFood}
 }
 
+// calcBowAngles computes exact Minecraft (yaw, pitch) in degrees for a full-draw bow arrow
+// (v0 = 3.0 blocks/tick, gravity = 0.05 blocks/tick^2) with mild air-drag compensation.
+func calcBowAngles(eyeX, eyeY, eyeZ, targetX, targetY, targetZ float64) (yaw, pitch float32) {
+	dx := targetX - eyeX
+	dy := targetY - eyeY
+	dz := targetZ - eyeZ
+	horiz := math.Hypot(dx, dz)
+	yaw = float32(math.Atan2(-dx, dz) * 180.0 / math.Pi)
+	if horiz < 0.1 {
+		if dy >= 0 {
+			return yaw, -90
+		}
+		return yaw, 90
+	}
+	const v = 3.0
+	const g = 0.05
+	v2 := v * v
+	v4 := v2 * v2
+	disc := v4 - g*(g*horiz*horiz+2*dy*v2)
+	var angleRad float64
+	if disc >= 0 {
+		tanTheta := (v2 - math.Sqrt(disc)) / (g * horiz)
+		// Compensate slightly for 1%/tick aerodynamic drag at medium/long range.
+		tanTheta += 0.0055 * horiz * (horiz / 30.0)
+		angleRad = math.Atan(tanTheta)
+	} else {
+		// Out of optimal range: aim at 45° max-range elevation.
+		angleRad = math.Pi / 4.0
+	}
+	pitch = float32(-angleRad * 180.0 / math.Pi)
+	if pitch < -89 {
+		pitch = -89
+	} else if pitch > 89 {
+		pitch = 89
+	}
+	return yaw, pitch
+}
+
+func targetCenterHeight(typeName string) float64 {
+	switch typeName {
+	case "ghast":
+		return 2.0
+	case "ender_dragon":
+		return 2.0
+	case "enderman", "iron_golem", "wither":
+		return 1.6
+	case "phantom":
+		return 0.4
+	default:
+		return 1.0
+	}
+}
+
+// findRangedTarget locates a hostile (or explicitly named) entity within maxDist with NO altitude cap.
+func (tb *Toolbox) findRangedTarget(maxDist float64, wanted string) *world.Entity {
+	px, py, pz := tb.World.Pos()
+	tb.World.Mu.RLock()
+	defer tb.World.Mu.RUnlock()
+	var best *world.Entity
+	bestDist := maxDist
+	for _, e := range tb.World.Entities {
+		if e.ID == tb.World.EntityID || e.TypeName == "player" || e.TypeName == "item" || e.TypeName == "experience_orb" {
+			continue
+		}
+		if wanted != "" {
+			if !strings.Contains(strings.ToLower(e.TypeName), wanted) {
+				continue
+			}
+		} else if !world.HostileNames[e.TypeName] && e.TypeName != "ender_dragon" && e.TypeName != "ghast" {
+			continue
+		}
+		d := dist3(e.X, e.Y, e.Z, px, py, pz)
+		if d < bestDist {
+			bestDist = d
+			cp := *e
+			best = &cp
+		}
+	}
+	return best
+}
+
+func (tb *Toolbox) hasArrowsInInv() bool {
+	inv := tb.World.InvSummary()
+	for name, cnt := range inv {
+		if cnt > 0 && (name == "arrow" || name == "spectral_arrow" || name == "tipped_arrow") {
+			return true
+		}
+	}
+	return false
+}
+
+func (tb *Toolbox) useBowAttack(ctx context.Context, target *world.Entity, bowSlot int, maxShots int) map[string]any {
+	tb.selectHotbar(bowSlot)
+	time.Sleep(80 * time.Millisecond)
+
+	shots := 0
+	for i := 0; i < maxShots; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		tb.World.Mu.RLock()
+		e, exists := tb.World.Entities[target.ID]
+		var ex, ey, ez float64
+		if exists {
+			ex, ey, ez = e.X, e.Y, e.Z
+		}
+		px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+		onGround := tb.World.OnGround
+		tb.World.Mu.RUnlock()
+		if !exists {
+			break
+		}
+		if dist3(ex, ey, ez, px, py, pz) > 68 {
+			break
+		}
+
+		aimY := ey + targetCenterHeight(target.TypeName)
+		yaw, pitch := calcBowAngles(px, py+1.62, pz, ex, aimY, ez)
+		tb.World.Mu.Lock()
+		tb.World.Yaw, tb.World.Pitch = yaw, pitch
+		tb.World.Mu.Unlock()
+		var flags byte
+		if onGround {
+			flags = 1
+		}
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayMovePlayerRot, pk.Float(yaw), pk.Float(pitch), pk.Byte(flags)))
+		// Start drawing bow (main hand = 0)
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(yaw), pk.Float(pitch)))
+
+		// Hold draw for 1.05s (full charge = 20 ticks), tracking target's live motion mid-draw.
+		for tick := 0; tick < 5; tick++ {
+			select {
+			case <-ctx.Done():
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+				goto doneBow
+			case <-time.After(210 * time.Millisecond):
+			}
+			tb.World.Mu.RLock()
+			if live, ok := tb.World.Entities[target.ID]; ok {
+				ex, ey, ez = live.X, live.Y, live.Z
+			}
+			px, py, pz = tb.World.X, tb.World.Y, tb.World.Z
+			onGround = tb.World.OnGround
+			tb.World.Mu.RUnlock()
+			yaw, pitch = calcBowAngles(px, py+1.62, pz, ex, ey+targetCenterHeight(target.TypeName), ez)
+			tb.World.Mu.Lock()
+			tb.World.Yaw, tb.World.Pitch = yaw, pitch
+			tb.World.Mu.Unlock()
+			flags = 0
+			if onGround {
+				flags = 1
+			}
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayMovePlayerRot, pk.Float(yaw), pk.Float(pitch), pk.Byte(flags)))
+		}
+
+		// Release fully charged arrow!
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+		shots++
+		// Brief pause for arrow flight / hit registration
+		select {
+		case <-ctx.Done():
+			goto doneBow
+		case <-time.After(450 * time.Millisecond):
+		}
+	}
+
+doneBow:
+	tb.World.Mu.RLock()
+	_, stillAlive := tb.World.Entities[target.ID]
+	hp := int(math.Round(float64(tb.World.Health)))
+	tb.World.Mu.RUnlock()
+	return map[string]any{
+		"ok":       shots > 0 || !stillAlive,
+		"mode":     "bow",
+		"target":   target.TypeName,
+		"shots":    shots,
+		"defeated": !stillAlive,
+		"hp":       hp,
+	}
+}
+
 func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[string]any {
 	wanted := strings.ToLower(strArg(args, "target"))
+	heldName := tb.World.HeldItem().Name
+	bowSlot := tb.ensureInHotbar(func(n string) bool { return n == "bow" })
+	canShoot := bowSlot >= 0 && tb.hasArrowsInInv()
+
+	// 1. Prefer melee-range target first; if none (or flying/distant), search full 3D 64-block ranged sphere!
 	target := tb.findNearestHostile(18, wanted)
 	if target == nil && wanted != "" {
-		// Allow explicitly attacking named passive/neutral mobs (e.g. cow, pig, sheep, piglin).
 		if e := tb.findEntityByName(wanted, 18); e != nil && e.TypeName != "player" && e.TypeName != "item" && e.TypeName != "experience_orb" {
 			target = e
 		}
 	}
-	if target == nil {
-		return map[string]any{"ok": false, "reason": "no_target", "hint": "附近同高度没有可攻击目标。"}
+	if target == nil && canShoot {
+		target = tb.findRangedTarget(64, wanted)
 	}
+	if target == nil {
+		// Check if there IS a flying/distant target out of melee reach when lacking bow/arrows.
+		if far := tb.findRangedTarget(64, wanted); far != nil {
+			px, py, pz := tb.World.Pos()
+			return map[string]any{
+				"ok":     false,
+				"reason": "out_of_melee_reach",
+				"target": far.TypeName,
+				"dist":   math.Round(dist3(far.X, far.Y, far.Z, px, py, pz)*10) / 10,
+				"dy":     math.Round((far.Y-py)*10) / 10,
+				"hint":   "目标在空中或较远处，需要背包里有弓（bow）和箭（arrow）才能远程射击。",
+			}
+		}
+		return map[string]any{"ok": false, "reason": "no_target", "hint": "附近 64 格内没有可攻击目标。"}
+	}
+
+	px, py, pz := tb.World.Pos()
+	initDist := dist3(target.X, target.Y, target.Z, px, py, pz)
+	isFlyingMob := target.TypeName == "ghast" || target.TypeName == "ender_dragon" || target.TypeName == "phantom" || target.TypeName == "blaze"
+	if canShoot && (heldName == "bow" || isFlyingMob || initDist > 4.8 || math.Abs(target.Y-py) > 3.5) {
+		shots := int(numArg(args, "count", 3))
+		if shots < 1 {
+			shots = 1
+		} else if shots > 6 {
+			shots = 6
+		}
+		return tb.useBowAttack(ctx, target, bowSlot, shots)
+	}
+
 	if sword := tb.ensureInHotbar(func(n string) bool { return strings.Contains(n, "netherite_sword") || strings.Contains(n, "diamond_sword") }); sword >= 0 {
 		tb.selectHotbar(sword)
 	} else if sword := tb.ensureInHotbar(func(n string) bool { return strings.Contains(n, "sword") }); sword >= 0 {
