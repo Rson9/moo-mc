@@ -11,14 +11,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/minorcell/moo-mc/agent/internal/maprender"
-	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
 const (
-	worldStreamChunkRadius = 4  // 9x9 chunks (144x144 blocks) around Moo
-	worldMaxChunksPerReq   = 24 // cap per HTTP request
+	worldStreamChunkRadius = 5  // 11x11 chunks (176x176 blocks) around Moo
+	worldMaxChunksPerReq   = 25 // cap per HTTP request
 )
 
 type worldEntityDTO struct {
@@ -52,12 +50,12 @@ type chunkSectionDTO struct {
 }
 
 type chunkPayloadDTO struct {
-	CX       int32                   `json:"cx"`
-	CZ       int32                   `json:"cz"`
-	Rev      uint32                  `json:"rev"`
-	MinY     int                     `json:"minY"`
-	Palette  []maprender.BlockVisual `json:"palette"`
-	Sections []chunkSectionDTO       `json:"sections"`
+	CX       int32             `json:"cx"`
+	CZ       int32             `json:"cz"`
+	Rev      uint32            `json:"rev"`
+	MinY     int               `json:"minY"`
+	States   []uint16          `json:"states"`
+	Sections []chunkSectionDTO `json:"sections"`
 }
 
 func (a *MooAgent) buildWorldStateDTO() worldStateDTO {
@@ -307,28 +305,16 @@ func (a *MooAgent) handleWorldChunks(rw http.ResponseWriter, r *http.Request) {
 }
 
 func encodeChunkPayload(snap rawChunkSnap) chunkPayloadDTO {
-	// Palette index 0 is always air / skip.
-	palette := []maprender.BlockVisual{{Skip: true, Top: -1, Side: -1, Bottom: -1}}
+	// States index 0 is always air (stateID 0). Losslessly preserves exact MC 26.4.1 blockState IDs!
+	states := []uint16{0}
 	stateToPal := map[uint16]int{0: 0}
-	visualToPal := map[maprender.BlockVisual]int{}
 
 	resolveState := func(st uint16) int {
 		if idx, ok := stateToPal[st]; ok {
 			return idx
 		}
-		name := proto.BlockNameByState(int32(st))
-		vis := maprender.ResolveBlockVisual(name)
-		if vis.Skip {
-			stateToPal[st] = 0
-			return 0
-		}
-		if idx, ok := visualToPal[vis]; ok {
-			stateToPal[st] = idx
-			return idx
-		}
-		idx := len(palette)
-		palette = append(palette, vis)
-		visualToPal[vis] = idx
+		idx := len(states)
+		states = append(states, st)
 		stateToPal[st] = idx
 		return idx
 	}
@@ -347,7 +333,6 @@ func encodeChunkPayload(snap rawChunkSnap) chunkPayloadDTO {
 			continue
 		}
 
-		// RLE encode 4096 entries; skip section if all entries map to 0 (air/skip)
 		rle := make([]int, 0, 256)
 		curVal := resolveState(sec.blocks[0])
 		curRun := 1
@@ -380,7 +365,7 @@ func encodeChunkPayload(snap rawChunkSnap) chunkPayloadDTO {
 		CZ:       snap.cz,
 		Rev:      snap.rev,
 		MinY:     snap.minY,
-		Palette:  palette,
+		States:   states,
 		Sections: sections,
 	}
 }

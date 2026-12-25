@@ -28,18 +28,53 @@
       font-family: "Silkscreen", ui-monospace, SFMono-Regular, Menlo, monospace;
     }
 
-    /* Slim Top Navigation Bar */
+    /* Fullscreen 3D Canvas Layer */
+    .stage {
+      position: fixed;
+      inset: 0;
+      background: #0b0d11;
+      user-select: none;
+    }
+    .stage canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    /* Minecraft center crosshair */
+    .crosshair {
+      position: fixed;
+      left: 50%;
+      top: 50%;
+      width: 16px;
+      height: 16px;
+      transform: translate(-50%, -50%);
+      pointer-events: none;
+      z-index: 10;
+      opacity: 0.78;
+    }
+    .crosshair::before, .crosshair::after {
+      content: "";
+      position: absolute;
+      background: #ffffff;
+      box-shadow: 0 0 2px rgba(0, 0, 0, 0.9);
+    }
+    .crosshair::before { left: 7px; top: 0; width: 2px; height: 16px; }
+    .crosshair::after  { left: 0; top: 7px; width: 16px; height: 2px; }
+
+    /* Floating top bar */
     .topbar {
       position: fixed;
       top: 0;
       left: 0;
       right: 0;
-      height: 44px;
       z-index: 30;
-      padding: 0 14px;
-      background: #14171d;
-      border-bottom: 1px solid #090b0f;
+      padding: 8px 14px;
+      background: rgba(16, 18, 24, 0.72);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      backdrop-filter: blur(8px);
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 10px;
@@ -62,28 +97,17 @@
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      max-width: 36vw;
+      max-width: 38vw;
     }
     .topbar-right {
       display: flex;
       align-items: center;
       gap: 12px;
-      flex-shrink: 0;
+      flex-wrap: wrap;
     }
-    .stats {
-      font-size: 10px;
-      color: #d6d3d1;
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      font-variant-numeric: tabular-nums;
-    }
-    .tps { color: #80ff20; }
-    .ctx { color: #fcd34d; }
-
     .tabs {
       display: flex;
-      background: rgba(0, 0, 0, 0.4);
+      background: rgba(0, 0, 0, 0.35);
       border: 1px solid rgba(255, 255, 255, 0.12);
       border-radius: 4px;
       padding: 2px;
@@ -104,42 +128,18 @@
       background: #2f5e24;
       color: #fff;
     }
-
-    /* Fullscreen BlueMap 3D Viewport */
-    .map-frame {
-      position: fixed;
-      top: 44px;
-      left: 0;
-      width: 100%;
-      height: calc(100% - 44px);
-      border: 0;
-      background: #0b0d11;
-      z-index: 10;
+    .stats {
+      font-size: 10px;
+      color: #d6d3d1;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-variant-numeric: tabular-nums;
     }
+    .tps { color: #80ff20; }
+    .ctx { color: #fcd34d; }
 
-    /* Minecraft center crosshair (POV mode only) */
-    .crosshair {
-      position: fixed;
-      left: 50%;
-      top: calc(50% + 22px);
-      width: 16px;
-      height: 16px;
-      transform: translate(-50%, -50%);
-      pointer-events: none;
-      z-index: 15;
-      opacity: 0.78;
-      display: none;
-    }
-    .crosshair::before, .crosshair::after {
-      content: "";
-      position: absolute;
-      background: #ffffff;
-      box-shadow: 0 0 2px rgba(0, 0, 0, 0.9);
-    }
-    .crosshair::before { left: 7px; top: 0; width: 2px; height: 16px; }
-    .crosshair::after  { left: 0; top: 7px; width: 16px; height: 2px; }
-
-    /* Bottom Floating HUD & Camera Controls */
+    /* Bottom game HUD overlays */
     .hud-bottom {
       position: fixed;
       left: 14px;
@@ -149,14 +149,14 @@
       display: flex;
       align-items: flex-end;
       justify-content: space-between;
-      gap: 10px;
+      gap: 12px;
       pointer-events: none;
       flex-wrap: wrap;
     }
     .hud-box {
       pointer-events: auto;
-      background: rgba(14, 16, 22, 0.78);
-      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(14, 16, 22, 0.72);
+      border: 1px solid rgba(255, 255, 255, 0.12);
       backdrop-filter: blur(6px);
       border-radius: 4px;
       padding: 6px 10px;
@@ -176,30 +176,43 @@
       flex-wrap: wrap;
     }
     .btn {
-      background: rgba(20, 24, 32, 0.85);
+      background: rgba(24, 28, 36, 0.82);
       color: #d6d3d1;
       border: 1px solid rgba(255, 255, 255, 0.16);
       backdrop-filter: blur(6px);
-      padding: 5px 11px;
+      padding: 5px 10px;
       font-size: 11px;
       cursor: pointer;
       border-radius: 4px;
       transition: background 0.15s, border-color 0.15s;
     }
-    .btn:hover { background: rgba(40, 46, 58, 0.92); }
+    .btn:hover { background: rgba(42, 48, 60, 0.9); }
     .btn.active {
-      background: rgba(47, 94, 36, 0.92);
+      background: rgba(47, 94, 36, 0.9);
       border-color: #80ff20;
       color: #fff;
+    }
+    .cam-hint {
+      position: fixed;
+      left: 50%;
+      bottom: 58px;
+      transform: translateX(-50%);
+      z-index: 20;
+      background: rgba(14, 16, 22, 0.72);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      padding: 4px 10px;
+      border-radius: 4px;
+      font-size: 11px;
+      color: #d6d3d1;
+      pointer-events: none;
+      display: none;
     }
 
     /* Fullscreen Logs Tab Panel */
     .logs-panel {
       position: fixed;
-      top: 44px;
-      left: 0;
-      right: 0;
-      bottom: 0;
+      inset: 0;
+      padding-top: 52px;
       z-index: 25;
       background-color: #121418;
       background-image:
@@ -254,12 +267,17 @@
 
     @media (max-width: 720px) {
       .stats { display: none; }
-      .action { max-width: 44vw; }
+      .action { max-width: 48vw; }
     }
   </style>
 </head>
 <body>
-  <!-- Slim Top Bar -->
+  <!-- Fullscreen 3D WebGL Viewport -->
+  <div id="camStage" class="stage"></div>
+  <div id="crosshair" class="crosshair"></div>
+  <div id="camHint" class="cam-hint"></div>
+
+  <!-- Floating Top Navigation Bar -->
   <header class="topbar">
     <div class="brand">
       <img src="/mc/block/grass_block_side.png" alt="" width="16" height="16" class="mc-pixel" />
@@ -279,21 +297,19 @@
     </div>
   </header>
 
-  <!-- Fullscreen BlueMap Vanilla 3D World -->
-  <iframe id="mapFrame" class="map-frame" src="/map/" allow="fullscreen"></iframe>
-  <div id="crosshair" class="crosshair"></div>
-
-  <!-- Bottom Floating HUD -->
+  <!-- Floating Bottom Game HUD -->
   <div id="hudBottom" class="hud-bottom">
     <div class="mc-font hud-box">
       <span id="hudHp" class="hp-bar">♥ 20/20</span>
       <span id="hudFood" class="food-bar">🍖 20/20</span>
       <span id="hudPos">XYZ --</span>
+      <span id="hudPerf">-- FPS</span>
     </div>
     <div class="cam-controls">
-      <button id="btnFollow" class="btn active" type="button">跟随 Moo</button>
-      <button id="btnPov" class="btn" type="button">第一人称</button>
+      <button id="btnPov" class="btn active" type="button">第一人称</button>
+      <button id="btnThird" class="btn" type="button">第三人称</button>
       <button id="btnFree" class="btn" type="button">自由漫游</button>
+      <button id="btnShadow" class="btn active" type="button">光影: 开</button>
     </div>
   </div>
 
@@ -302,46 +318,42 @@
     <main id="logs" class="logs"></main>
   </section>
 
-  <script>
+  <script type="module">
+    import { MooWebGLViewer } from "/viewer.js";
+
     const $lamp = document.getElementById("lamp");
     const $action = document.getElementById("action");
     const $tps = document.getElementById("tps");
     const $ctx = document.getElementById("ctx");
     const $logs = document.getElementById("logs");
     const $logsPanel = document.getElementById("logsPanel");
-    const $mapFrame = document.getElementById("mapFrame");
+    const $camStage = document.getElementById("camStage");
     const $hudBottom = document.getElementById("hudBottom");
     const $hudHp = document.getElementById("hudHp");
     const $hudFood = document.getElementById("hudFood");
     const $hudPos = document.getElementById("hudPos");
+    const $hudPerf = document.getElementById("hudPerf");
+    const $camHint = document.getElementById("camHint");
     const $crosshair = document.getElementById("crosshair");
     const $tabView = document.getElementById("tabView");
     const $tabLogs = document.getElementById("tabLogs");
-    const $btnFollow = document.getElementById("btnFollow");
     const $btnPov = document.getElementById("btnPov");
+    const $btnThird = document.getElementById("btnThird");
     const $btnFree = document.getElementById("btnFree");
+    const $btnShadow = document.getElementById("btnShadow");
 
     let activeTab = "view";
-    let camMode = "follow"; // "follow" | "pov" | "free"
+    let camMode = "pov";
+    let shadowsOn = true;
 
-    const targetPose = { x: 0, y: 70, z: 0, yaw: 0, pitch: 0, dim: "overworld", ready: false };
-    const curPose = { x: 0, y: 70, z: 0, yaw: 0, pitch: 0 };
-    let lastMapId = "";
-    let switchingMap = false;
-
-    function dimToMapId(dim) {
-      if (dim === "the_nether") return "moo_the_nether";
-      if (dim === "the_end") return "moo_the_end";
-      return "moo";
-    }
-
-    function getBlueMap() {
-      try {
-        return $mapFrame.contentWindow && $mapFrame.contentWindow.bluemap;
-      } catch (_) {
-        return null;
-      }
-    }
+    const viewer = new MooWebGLViewer($camStage, {
+      onHud: (h) => {
+        $hudHp.textContent = `♥ ${Math.round(h.hp)}/20`;
+        $hudFood.textContent = `🍖 ${Math.round(h.food ?? 20)}/20`;
+        $hudPos.textContent = `${h.dim} · XYZ ${h.x}, ${h.y}, ${h.z}`;
+        $hudPerf.textContent = `${h.fps} FPS · ${h.chunks} chunks`;
+      },
+    });
 
     function selectTab(tab) {
       activeTab = tab;
@@ -351,119 +363,40 @@
       $logsPanel.classList.toggle("open", isLogs);
       $hudBottom.style.display = isLogs ? "none" : "flex";
       $crosshair.style.display = !isLogs && camMode === "pov" ? "block" : "none";
+      $camHint.style.display = !isLogs && camMode !== "pov" ? "block" : "none";
+      viewer.setPaused(isLogs);
     }
 
-    function selectMode(mode) {
-      camMode = mode;
-      $btnFollow.classList.toggle("active", mode === "follow");
-      $btnPov.classList.toggle("active", mode === "pov");
-      $btnFree.classList.toggle("active", mode === "free");
-      $crosshair.style.display = activeTab === "view" && mode === "pov" ? "block" : "none";
-
-      const bm = getBlueMap();
-      if (!bm) return;
-      try {
-        if (mode === "pov") {
-          bm.setFreeFlight(0);
-        } else if (mode === "follow") {
-          bm.setPerspectiveView(300, 14);
-          if (bm.mapViewer && bm.mapViewer.controlsManager) {
-            bm.mapViewer.controlsManager.angle = 0.52;
-          }
-        }
-      } catch (_) {}
+    function selectMode(m) {
+      camMode = m;
+      viewer.setMode(m);
+      $btnPov.classList.toggle("active", m === "pov");
+      $btnThird.classList.toggle("active", m === "third");
+      $btnFree.classList.toggle("active", m === "free");
+      $crosshair.style.display = activeTab === "view" && m === "pov" ? "block" : "none";
+      if (m === "third") {
+        $camHint.textContent = "拖拽绕 Moo 旋转 · 滚轮缩放";
+        $camHint.style.display = activeTab === "view" ? "block" : "none";
+      } else if (m === "free") {
+        $camHint.textContent = "拖拽转视角 · WASD 飞行 · Space/Q 升降 · Shift 加速";
+        $camHint.style.display = activeTab === "view" ? "block" : "none";
+      } else {
+        $camHint.style.display = "none";
+      }
     }
 
     $tabView.addEventListener("click", () => selectTab("view"));
     $tabLogs.addEventListener("click", () => selectTab("logs"));
-    $btnFollow.addEventListener("click", () => selectMode("follow"));
     $btnPov.addEventListener("click", () => selectMode("pov"));
+    $btnThird.addEventListener("click", () => selectMode("third"));
     $btnFree.addEventListener("click", () => selectMode("free"));
+    $btnShadow.addEventListener("click", () => {
+      shadowsOn = !shadowsOn;
+      viewer.setShadows(shadowsOn);
+      $btnShadow.textContent = shadowsOn ? "光影: 开" : "光影: 关";
+      $btnShadow.classList.toggle("active", shadowsOn);
+    });
 
-    // Connect 10Hz SSE stream for live Moo pose & dimension
-    const es = new EventSource("/api/world/stream");
-    es.onmessage = (ev) => {
-      try {
-        const s = JSON.parse(ev.data);
-        const first = !targetPose.ready;
-        targetPose.x = s.x;
-        targetPose.y = s.y;
-        targetPose.z = s.z;
-        targetPose.yaw = s.yaw;
-        targetPose.pitch = s.pitch;
-        targetPose.dim = s.dim || "overworld";
-        targetPose.ready = true;
-        if (first) {
-          Object.assign(curPose, targetPose);
-        }
-        $hudHp.textContent = `♥ ${Math.round(s.hp ?? 20)}/20`;
-        $hudFood.textContent = `🍖 ${Math.round(s.food ?? 20)}/20`;
-        $hudPos.textContent = `${targetPose.dim} · XYZ ${Math.floor(s.x)}, ${Math.floor(s.y)}, ${Math.floor(s.z)}`;
-      } catch (_) {}
-    };
-
-    // Smooth 60Hz camera sync with BlueMap WebGL instance
-    let lastFrameTime = performance.now();
-    function syncBlueMapCamera(now) {
-      requestAnimationFrame(syncBlueMapCamera);
-      const dt = Math.min(0.1, (now - lastFrameTime) / 1000);
-      lastFrameTime = now;
-
-      if (!targetPose.ready || activeTab !== "view" || camMode === "free") return;
-      const bm = getBlueMap();
-      if (!bm || !bm.mapViewer || !bm.mapViewer.controlsManager) return;
-
-      // Auto-switch map when Moo changes dimension
-      const wantMap = dimToMapId(targetPose.dim);
-      const currentMap = bm.mapViewer.data && bm.mapViewer.data.map ? bm.mapViewer.data.map.id : "";
-      if (wantMap && currentMap && currentMap !== wantMap && !switchingMap) {
-        switchingMap = true;
-        lastMapId = wantMap;
-        Promise.resolve(bm.switchMap(wantMap)).finally(() => {
-          switchingMap = false;
-          if (camMode === "pov") {
-            try { bm.setFreeFlight(0); } catch (_) {}
-          }
-        });
-        return;
-      }
-
-      // Interpolate pose smoothly
-      const alpha = Math.min(1, dt * 10);
-      const distSq =
-        (targetPose.x - curPose.x) ** 2 +
-        (targetPose.y - curPose.y) ** 2 +
-        (targetPose.z - curPose.z) ** 2;
-      if (distSq > 64) {
-        Object.assign(curPose, targetPose);
-      } else {
-        curPose.x += (targetPose.x - curPose.x) * alpha;
-        curPose.y += (targetPose.y - curPose.y) * alpha;
-        curPose.z += (targetPose.z - curPose.z) * alpha;
-        const dyaw = ((targetPose.yaw - curPose.yaw + 540) % 360) - 180;
-        curPose.yaw += dyaw * alpha;
-        curPose.pitch += (targetPose.pitch - curPose.pitch) * alpha;
-      }
-
-      const cm = bm.mapViewer.controlsManager;
-      if (camMode === "follow") {
-        cm.position.set(curPose.x, curPose.y + 1.4, curPose.z);
-        if (cm.distance < 3 || cm.distance > 120) {
-          cm.distance = 14;
-        }
-      } else if (camMode === "pov") {
-        if (bm.appState && bm.appState.controls && bm.appState.controls.state !== "free") {
-          try { bm.setFreeFlight(0); } catch (_) {}
-        }
-        cm.position.set(curPose.x, curPose.y + 1.62, curPose.z);
-        cm.distance = 0;
-        cm.rotation = (-curPose.yaw * Math.PI) / 180;
-        cm.angle = Math.PI / 2 - (curPose.pitch * Math.PI) / 180;
-      }
-    }
-    requestAnimationFrame(syncBlueMapCamera);
-
-    // Overview & logs polling
     const pad2 = (n) => String(n).padStart(2, "0");
     function formatLocalTime(ts) {
       const d = new Date(ts);
