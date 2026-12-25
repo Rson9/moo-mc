@@ -530,6 +530,7 @@ func (tb *Toolbox) ObserveBlock(x, y, z int) map[string]any {
 	st := tb.World.GetBlockState(x, y, z)
 	name := proto.BlockNameByState(st)
 	props := blockStateProps(proto.BlockFlagsByState(st))
+	proto.MergeExtraBlockProps(st, props)
 	col := make([]map[string]any, 0, 6)
 	for dy := 2; dy >= -3; dy-- {
 		col = append(col, map[string]any{
@@ -572,9 +573,10 @@ func (tb *Toolbox) ObserveSearch(cx, cy, cz, radius int, blockKW string) map[str
 	kw = strings.TrimPrefix(kw, "minecraft:")
 
 	type hit struct {
-		pos  [3]int
-		name string
-		dist float64
+		pos   [3]int
+		name  string
+		state int32
+		dist  float64
 	}
 	counts := map[string]int{}
 	var hits []hit
@@ -588,7 +590,8 @@ func (tb *Toolbox) ObserveSearch(cx, cy, cz, radius int, blockKW string) map[str
 				continue
 			}
 			for y := yMin; y <= yMax; y++ {
-				name := tb.World.GetBlockName(x, y, z)
+				st := tb.World.GetBlockState(x, y, z)
+				name := proto.BlockNameByState(st)
 				matched := false
 				if exactAir {
 					matched = name == "air" || name == "cave_air"
@@ -602,7 +605,7 @@ func (tb *Toolbox) ObserveSearch(cx, cy, cz, radius int, blockKW string) map[str
 				counts[name]++
 				if len(hits) < 256 {
 					d := math.Sqrt(float64((x-cx)*(x-cx) + (y-cy)*(y-cy) + (z-cz)*(z-cz)))
-					hits = append(hits, hit{pos: [3]int{x, y, z}, name: name, dist: d})
+					hits = append(hits, hit{pos: [3]int{x, y, z}, name: name, state: st, dist: d})
 				}
 			}
 		}
@@ -611,11 +614,16 @@ func (tb *Toolbox) ObserveSearch(cx, cy, cz, radius int, blockKW string) map[str
 	limit := min(40, len(hits))
 	matches := make([]map[string]any, 0, limit)
 	for i := 0; i < limit; i++ {
-		matches = append(matches, map[string]any{
+		m := map[string]any{
 			"pos":   hits[i].pos,
 			"block": hits[i].name,
 			"dist":  int(math.Round(hits[i].dist)),
-		})
+		}
+		if age, mature, ok := proto.LookupCropAge(hits[i].state); ok {
+			m["age"] = age
+			m["mature"] = mature
+		}
+		matches = append(matches, m)
 	}
 	return map[string]any{
 		"ok":      true,

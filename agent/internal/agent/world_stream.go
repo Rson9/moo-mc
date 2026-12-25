@@ -146,6 +146,15 @@ func (a *MooAgent) handleWorldStream(ctx context.Context, rw http.ResponseWriter
 	rw.Header().Set("Connection", "keep-alive")
 	rw.Header().Set("X-Accel-Buffering", "no")
 
+	// Track active web viewer count and wake Moo out of idle sleep immediately when someone watches.
+	if a.webViewers.Add(1) >= 1 {
+		select {
+		case a.triggerCh <- struct{}{}:
+		default:
+		}
+	}
+	defer a.webViewers.Add(-1)
+
 	reqCtx := r.Context()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()

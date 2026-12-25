@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	pk "github.com/Tnze/go-mc/net/packet"
@@ -77,6 +78,7 @@ type MooAgent struct {
 	viewMu        sync.Mutex
 	viewCache     map[string]cachedView
 	streams       *streamHub
+	webViewers    atomic.Int32
 }
 
 type cachedView struct {
@@ -100,8 +102,16 @@ func (a *MooAgent) enqueueInput(line string) {
 }
 
 func (a *MooAgent) enqueuePlayerChat(sender, body string) {
-	a.Log("CHAT", fmt.Sprintf("[游戏公屏] <%s> %s", sender, body))
-	a.enqueueInput(fmt.Sprintf("[游戏公屏] %s：%s", sender, body))
+	s := strings.TrimSpace(sender)
+	if s == "" ||
+		strings.EqualFold(s, a.cfg.Username) ||
+		strings.EqualFold(s, "Rcon") ||
+		strings.EqualFold(s, "Server") ||
+		strings.HasPrefix(s, "[") {
+		return
+	}
+	a.Log("CHAT", fmt.Sprintf("[游戏公屏] <%s> %s", s, body))
+	a.enqueueInput(fmt.Sprintf("[游戏公屏] %s：%s", s, body))
 }
 
 func (a *MooAgent) enqueueIMMessage(platform, userID, chatID, chatType, displayName, body string) {
@@ -602,15 +612,20 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 			continue
 		}
 		if !a.hasActivePresence(tb.World) {
-			minS, maxS := a.cfg.IdleMinSec, a.cfg.IdleMaxSec
-			if maxS < minS {
-				maxS = minS
-			}
-			if maxS > 0 {
-				waitSec := minS
-				if maxS > minS {
-					waitSec += rand.Intn(maxS - minS + 1)
+			if calledTools {
+				// Finish multi-step tasks fluidly even when unmonitored (brief 3-5s pacing, never 40s mid-action).
+				waitSec := 3 + rand.Intn(3)
+				a.sleepOrWake(ctx, tb.World, time.Duration(waitSec)*time.Second)
+			} else {
+				// Between tasks (after concluding reply), enter longer idle cruise sleep to conserve tokens.
+				minS, maxS := a.cfg.IdleMinSec, a.cfg.IdleMaxSec
+				if minS < 30 {
+					minS = 30
 				}
+				if maxS < minS {
+					maxS = minS + 30
+				}
+				waitSec := minS + rand.Intn(maxS-minS+1)
 				a.sleepOrWake(ctx, tb.World, time.Duration(waitSec)*time.Second)
 			}
 		} else if !calledTools && interval > 0 {
@@ -632,6 +647,9 @@ func (a *MooAgent) applyInvincibleBuffs() {
 }
 
 func (a *MooAgent) hasActivePresence(w *world.World) bool {
+	if a.webViewers.Load() > 0 {
+		return true
+	}
 	a.mu.RLock()
 	recentIM := !a.lastIMAt.IsZero() && time.Since(a.lastIMAt) <= 10*time.Minute
 	a.mu.RUnlock()
