@@ -125,7 +125,7 @@ type Brain struct {
 
 func New(cfg Config) *Brain {
 	if cfg.MaxContextTokens <= 0 {
-		cfg.MaxContextTokens = 250000
+		cfg.MaxContextTokens = 400000
 	}
 	if cfg.ReasoningEffort == "" {
 		cfg.ReasoningEffort = "low"
