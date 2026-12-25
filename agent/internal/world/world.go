@@ -73,6 +73,16 @@ type World struct {
 	// Active potion/mob effects on self (MC 26.4.1 registry ID -> level 1..N, i.e., amplifier+1)
 	Effects map[int32]int32
 
+	// Live player action telemetry for real-time 3D WebGL viewer
+	SwingSeq      uint32
+	DigActive     bool
+	DigX          int
+	DigY          int
+	DigZ          int
+	DigStartMs    int64
+	DigDurMs      int
+	EatingUntilMs int64
+
 	ChunkParseErrors int
 	ChunksLoaded     int
 	chunkRevSeq      uint32
@@ -118,6 +128,59 @@ func (w *World) EffectLevel(effectID int32) int {
 	lvl := int(w.Effects[effectID])
 	w.Mu.RUnlock()
 	return lvl
+}
+
+func (w *World) RecordSwing() {
+	w.Mu.Lock()
+	w.SwingSeq++
+	w.Mu.Unlock()
+}
+
+func (w *World) SetDigging(x, y, z, durMs int) {
+	w.Mu.Lock()
+	w.DigActive = true
+	w.DigX, w.DigY, w.DigZ = x, y, z
+	w.DigStartMs = time.Now().UnixMilli()
+	w.DigDurMs = durMs
+	w.Mu.Unlock()
+}
+
+func (w *World) ClearDigging() {
+	w.Mu.Lock()
+	w.DigActive = false
+	w.Mu.Unlock()
+}
+
+func (w *World) SetEating(durMs int) {
+	w.Mu.Lock()
+	w.EatingUntilMs = time.Now().UnixMilli() + int64(durMs)
+	w.Mu.Unlock()
+}
+
+func (w *World) ClearEating() {
+	w.Mu.Lock()
+	w.EatingUntilMs = 0
+	w.Mu.Unlock()
+}
+
+var effectNamesByID = map[int32]string{
+	0: "speed", 1: "slowness", 2: "haste", 3: "mining_fatigue", 4: "strength",
+	5: "instant_health", 6: "instant_damage", 7: "jump_boost", 8: "nausea",
+	9: "regeneration", 10: "resistance", 11: "fire_resistance", 12: "water_breathing",
+	13: "invisibility", 14: "blindness", 15: "night_vision", 16: "hunger",
+	17: "weakness", 18: "poison", 19: "wither", 20: "health_boost",
+	21: "absorption", 22: "saturation", 23: "glowing", 24: "levitation",
+	25: "luck", 26: "unluck", 27: "slow_falling", 28: "conduit_power",
+	29: "dolphins_grace", 30: "bad_omen", 31: "hero_of_the_village", 32: "darkness",
+	33: "trial_omen", 34: "raid_omen", 35: "wind_charged", 36: "weaving",
+	37: "oozing", 38: "infested", 39: "breath_of_the_nautilus",
+}
+
+func EffectNameByID(id int32) string {
+	if n, ok := effectNamesByID[id]; ok {
+		return n
+	}
+	return ""
 }
 
 func New() *World {

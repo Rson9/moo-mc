@@ -258,7 +258,95 @@ export function createFirstPersonHand(playerName = "moo") {
   // Classic Minecraft first-person right-hand pose
   holder.position.set(0.46, -0.44, -0.58);
   holder.rotation.set(-0.55, 0.35, 0.22);
+  holder.userData.armMeshes = [arm, sleeve];
+  holder.userData.itemSlot = new THREE.Group();
+  holder.userData.itemSlot.position.set(-0.08, 0.22, -0.1);
+  holder.add(holder.userData.itemSlot);
+  holder.userData.heldItemName = "";
   return holder;
+}
+
+// Updates a hand/arm holder (1st-person or 3rd-person) to render the exact held item sprite or mini 3D block.
+export function updateHeldItemMesh(holder, itemName, manifest, atlasTex, isFirstPerson = true) {
+  if (!holder || !holder.userData) return;
+  const clean = (itemName || "").replace(/^minecraft:/, "");
+  if (holder.userData.heldItemName === clean) return;
+  holder.userData.heldItemName = clean;
+
+  const slot = holder.userData.itemSlot;
+  if (!slot) return;
+  while (slot.children.length > 0) {
+    const ch = slot.children.pop();
+    if (ch.geometry) ch.geometry.dispose();
+    if (ch.material) {
+      if (Array.isArray(ch.material)) ch.material.forEach((m) => m.dispose());
+      else ch.material.dispose();
+    }
+  }
+
+  // Show bare arm when empty-handed in 1st-person; keep arm slightly tucked when holding an item
+  if (isFirstPerson && holder.userData.armMeshes) {
+    for (const am of holder.userData.armMeshes) {
+      am.visible = !clean;
+    }
+  }
+  if (!clean || !manifest) return;
+
+  const itemSet = manifest.itemSet;
+  if (itemSet && itemSet.has(clean)) {
+    const tex = loadPixelTexture(`/mc/item/${clean}.png`);
+    const mat = new THREE.MeshBasicMaterial({
+      map: tex,
+      transparent: true,
+      alphaTest: 0.2,
+      side: THREE.DoubleSide,
+    });
+    const sz = isFirstPerson ? 0.56 : 0.44;
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(sz, sz), mat);
+    if (isFirstPerson) {
+      mesh.position.set(0.02, 0.06, 0.02);
+      mesh.rotation.set(0.35, -0.55, -0.2);
+    } else {
+      mesh.position.set(0, -0.56, 0.22);
+      mesh.rotation.set(-0.35, Math.PI / 2, 0.2);
+    }
+    slot.add(mesh);
+    return;
+  }
+
+  // Block item: render a crisp textured mini 3D block cube from the vanilla atlas!
+  const tile = manifest.blockTiles ? manifest.blockTiles[clean] : -1;
+  if (tile >= 0 && atlasTex) {
+    const cols = manifest.atlasCols || 32;
+    const rows = manifest.atlasRows || 36;
+    const col = tile % cols;
+    const row = Math.floor(tile / cols);
+    const u0 = (col + 0.01) / cols;
+    const u1 = (col + 0.99) / cols;
+    const v0 = (row + 0.01) / rows;
+    const v1 = (row + 0.99) / rows;
+    const sz = isFirstPerson ? 0.34 : 0.28;
+    const geo = new THREE.BoxGeometry(sz, sz, sz);
+    const uv = geo.attributes.uv;
+    for (let f = 0; f < 6; f++) {
+      const o = f * 4;
+      uv.setXY(o + 0, u0, v0);
+      uv.setXY(o + 1, u1, v0);
+      uv.setXY(o + 2, u0, v1);
+      uv.setXY(o + 3, u1, v1);
+    }
+    uv.needsUpdate = true;
+    const mat = new THREE.MeshLambertMaterial({ map: atlasTex, alphaTest: 0.4 });
+    const mesh = new THREE.Mesh(geo, mat);
+    if (isFirstPerson) {
+      mesh.position.set(0.0, 0.02, 0.02);
+      mesh.rotation.set(0.35, -0.65, 0.15);
+    } else {
+      mesh.position.set(0, -0.54, 0.18);
+      mesh.rotation.set(0.2, 0.4, 0);
+    }
+    slot.add(mesh);
+  }
 }
 
 // Creates a full 64x64 Minecraft player or humanoid mob with articulated head, arms, legs, and outer skin layer.
@@ -313,7 +401,11 @@ export function createPlayerRig(skinUrl, label, texH = 64, hasOuterLayer = true)
     root.add(tag);
   }
 
-  root.userData.rig = { headPivot, rightArm, leftArm, rightLeg, leftLeg, walkPhase: 0 };
+  const rightArmItemSlot = new THREE.Group();
+  rightArm.add(rightArmItemSlot);
+  root.userData.itemSlot = rightArmItemSlot;
+  root.userData.heldItemName = "";
+  root.userData.rig = { headPivot, rightArm, leftArm, rightLeg, leftLeg, walkPhase: 0, swingProg: 0, bodyMats: [mat, matOuter] };
   return root;
 }
 
@@ -769,6 +861,45 @@ export function createVanillaEntity(type, name) {
     return root;
   }
 
+  // Dropped Item entity (gently bobbing & rotating mini block drop)
+  if (t === "item") {
+    const root = new THREE.Group();
+    const mat = new THREE.MeshLambertMaterial({ color: 0xf4d35e, emissive: 0x3b2f0b });
+    const cube = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.26, 0.26), mat);
+    cube.position.y = 0.22;
+    cube.castShadow = true;
+    root.add(cube);
+    root.userData.rig = { spinMesh: cube, walkPhase: Math.random() * 6.28 };
+    return root;
+  }
+
+  // Experience Orb entity (glowing green-yellow pulsing orb)
+  if (t === "experience_orb") {
+    const root = new THREE.Group();
+    const mat = new THREE.MeshBasicMaterial({ color: 0x9bff4d, transparent: true, opacity: 0.9 });
+    const orb = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.18, 0.18), mat);
+    orb.position.y = 0.2;
+    root.add(orb);
+    root.userData.rig = { spinMesh: orb, walkPhase: Math.random() * 6.28 };
+    return root;
+  }
+
+  // Arrow projectile
+  if (t === "arrow" || t === "spectral_arrow") {
+    const root = new THREE.Group();
+    const shaft = new THREE.Mesh(
+      new THREE.BoxGeometry(0.06, 0.06, 0.65),
+      new THREE.MeshLambertMaterial({ color: 0xb08a57 })
+    );
+    const tip = new THREE.Mesh(
+      new THREE.BoxGeometry(0.09, 0.09, 0.14),
+      new THREE.MeshLambertMaterial({ color: 0xcfd6de })
+    );
+    tip.position.z = 0.34;
+    root.add(shaft, tip);
+    return root;
+  }
+
   // Clean generic fallback with Steve-proportioned mob box if rare entity
   const tex = loadPixelTexture("/mc/entity/zombie/zombie.png");
   const mat = new THREE.MeshLambertMaterial({ map: tex });
@@ -777,9 +908,24 @@ export function createVanillaEntity(type, name) {
   return root;
 }
 
-export function animateEntityRig(group, movedSpeed, pitchDeg, dt) {
+export function setEntityDamageFlash(group, active) {
+  const rig = group && group.userData && group.userData.rig;
+  if (!rig || !rig.bodyMats) return;
+  for (const m of rig.bodyMats) {
+    if (m.emissive) m.emissive.setHex(active ? 0xaa1111 : 0x000000);
+  }
+}
+
+export function animateEntityRig(group, movedSpeed, pitchDeg, dt, swingT = 0) {
   const rig = group.userData && group.userData.rig;
   if (!rig) return;
+
+  if (rig.spinMesh) {
+    rig.walkPhase += dt * 2.6;
+    rig.spinMesh.rotation.y = rig.walkPhase;
+    rig.spinMesh.position.y = 0.22 + Math.sin(rig.walkPhase * 1.4) * 0.06;
+    return;
+  }
 
   if (rig.headPivot) {
     const targetPitch = ((pitchDeg || 0) * Math.PI) / 180;
@@ -809,5 +955,10 @@ export function animateEntityRig(group, movedSpeed, pitchDeg, dt) {
       if (rig.rightArm) rig.rightArm.rotation.x *= 1 - damp;
       if (rig.leftArm) rig.leftArm.rotation.x *= 1 - damp;
     }
+  }
+
+  // Overlay active right-arm swing (dig / attack / place) in 3rd-person!
+  if (swingT > 0 && rig.rightArm) {
+    rig.rightArm.rotation.x = -Math.sin(swingT * Math.PI) * 1.45 - 0.35;
   }
 }

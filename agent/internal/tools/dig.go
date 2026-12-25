@@ -101,9 +101,12 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 	}
 	tb.Ctrl.LookAt(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5)
 	packedPos := pk.Long(world.EncodeBlockPos(bx, by, bz))
+	tb.World.SetDigging(bx, by, bz, dur)
+	defer tb.World.ClearDigging()
 	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionStartDestroyBlock), packedPos, pk.Byte(1), pk.VarInt(tb.Ctrl.NextSeq())))
 	// Swing arm immediately (MC 26.4.1 ServerboundPunchPacket = 0-byte unit packet) and every 250ms while digging like mineflayer.
 	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+	tb.World.RecordSwing()
 	if dur > 0 {
 		totalWait := time.Duration(dur+120) * time.Millisecond
 		deadline := time.Now().Add(totalWait)
@@ -121,6 +124,7 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 				return "", "cancelled"
 			case <-swingTicker.C:
 				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+				tb.World.RecordSwing()
 				// Stop early if server already confirmed block broken
 				if tb.World.GetBlockName(bx, by, bz) != blk {
 					break digWait

@@ -49,6 +49,7 @@ func (tb *Toolbox) openBlockWindow(ctx context.Context, bx, by, bz int) (int32, 
 		pk.Boolean(false), pk.Boolean(false), pk.VarInt(tb.Ctrl.NextSeq()),
 	))
 	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+	tb.World.RecordSwing()
 
 	deadline := time.Now().Add(700 * time.Millisecond)
 	for time.Now().Before(deadline) {

@@ -159,8 +159,6 @@
       align-items: center;
       gap: 10px;
     }
-    .hp-bar { color: #ff5b5b; }
-    .food-bar { color: #f59e0b; }
     .cam-controls {
       pointer-events: auto;
       display: flex;
@@ -182,6 +180,224 @@
       background: rgba(47, 94, 36, 0.92);
       border-color: #80ff20;
       color: #fff;
+    }
+
+    /* Damage red screen vignette flash */
+    .damage-flash {
+      position: fixed;
+      inset: 0;
+      z-index: 18;
+      pointer-events: none;
+      opacity: 0;
+      background: radial-gradient(circle, transparent 48%, rgba(220, 20, 20, 0.55) 100%);
+      transition: opacity 0.24s ease-out;
+    }
+    .damage-flash.hit {
+      opacity: 1;
+      transition: opacity 0.04s ease-in;
+    }
+
+    /* Top-right active potion effects strip */
+    .effects-bar {
+      position: fixed;
+      top: 54px;
+      right: 12px;
+      z-index: 19;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      pointer-events: none;
+    }
+    .effect-chip {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      background: rgba(16, 20, 26, 0.82);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      border-radius: 4px;
+      padding: 4px 8px;
+      font-size: 11px;
+      color: #f5f5f4;
+    }
+    .effect-chip img {
+      width: 18px;
+      height: 18px;
+      image-rendering: pixelated;
+    }
+
+    /* Bottom-Center Authentic Vanilla Minecraft HUD (Hearts, Armor, Food, 9-slot Hotbar) */
+    .mc-hud {
+      position: fixed;
+      left: 50%;
+      bottom: 12px;
+      transform: translateX(-50%);
+      z-index: 21;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      pointer-events: none;
+    }
+    .held-label {
+      font-size: 12px;
+      color: #fff;
+      text-shadow: 1px 1px 0 #000, 0 0 6px rgba(0, 0, 0, 0.85);
+      min-height: 16px;
+      opacity: 0;
+      transition: opacity 0.35s;
+    }
+    .held-label.show { opacity: 0.96; }
+    .status-bars {
+      width: 364px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      padding: 0 2px;
+    }
+    .bar-col {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .icon-row {
+      display: flex;
+      gap: 1px;
+    }
+    .hud-icon {
+      position: relative;
+      width: 15px;
+      height: 15px;
+    }
+    .hud-icon img {
+      position: absolute;
+      inset: 0;
+      width: 15px;
+      height: 15px;
+      image-rendering: pixelated;
+    }
+    .hotbar-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      pointer-events: auto;
+    }
+    .hotbar {
+      display: grid;
+      grid-template-columns: repeat(9, 38px);
+      gap: 2px;
+      padding: 3px;
+      background: rgba(16, 18, 22, 0.86);
+      border: 2px solid #555961;
+      box-shadow: inset 0 0 0 1px #1e2026, 0 4px 16px rgba(0, 0, 0, 0.55);
+      border-radius: 3px;
+    }
+    .slot {
+      position: relative;
+      width: 38px;
+      height: 38px;
+      background: rgba(48, 52, 60, 0.72);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      user-select: none;
+    }
+    .slot.selected {
+      border: 2px solid #f5f5f4;
+      background: rgba(95, 102, 114, 0.85);
+      box-shadow: 0 0 0 1px #000, inset 0 0 6px rgba(255, 255, 255, 0.25);
+      z-index: 2;
+    }
+    .slot-icon {
+      width: 28px;
+      height: 28px;
+      image-rendering: pixelated;
+      background-repeat: no-repeat;
+    }
+    .slot-count {
+      position: absolute;
+      right: 2px;
+      bottom: 1px;
+      font-size: 11px;
+      font-weight: 700;
+      color: #fff;
+      text-shadow: 1px 1px 0 #000, -1px 0 0 #000;
+      line-height: 1;
+      pointer-events: none;
+    }
+    .slot-empty-tag {
+      font-size: 9px;
+      color: rgba(255, 255, 255, 0.25);
+    }
+
+    /* Full Inventory Modal (toggle via 背包 button or E key) */
+    .inv-modal {
+      position: fixed;
+      inset: 0;
+      z-index: 35;
+      background: rgba(8, 10, 14, 0.55);
+      backdrop-filter: blur(3px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+    }
+    .inv-modal.open { display: flex; }
+    .inv-card {
+      background: #c6c6c6;
+      color: #222;
+      border: 3px solid #2b2b2b;
+      box-shadow: inset 2px 2px 0 #ffffff, inset -2px -2px 0 #555555, 0 14px 40px rgba(0, 0, 0, 0.7);
+      padding: 14px 16px;
+      border-radius: 4px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .inv-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 13px;
+      font-weight: 700;
+      color: #3a3a3a;
+    }
+    .inv-close {
+      background: #8b8b8b;
+      border: 2px solid #373737;
+      color: #fff;
+      font-size: 11px;
+      padding: 2px 8px;
+      cursor: pointer;
+    }
+    .inv-equip-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .inv-grid-4 {
+      display: grid;
+      grid-template-columns: repeat(4, 38px);
+      gap: 2px;
+    }
+    .inv-grid-9 {
+      display: grid;
+      grid-template-columns: repeat(9, 38px);
+      gap: 2px;
+    }
+    .inv-card .slot {
+      background: #8b8b8b;
+      border-top: 2px solid #373737;
+      border-left: 2px solid #373737;
+      border-right: 2px solid #ffffff;
+      border-bottom: 2px solid #ffffff;
+    }
+    .inv-card .slot.selected {
+      outline: 2px solid #2f5e24;
+    }
+    .inv-sub {
+      font-size: 11px;
+      color: #444;
+      margin-bottom: -6px;
     }
 
     /* Fullscreen Logs Tab Panel */
@@ -241,15 +457,18 @@
       word-break: break-all;
     }
 
-    @media (max-width: 640px) {
+    @media (max-width: 720px) {
       .tps { display: none; }
       .action { max-width: 44vw; }
+      .mc-hud { transform: translateX(-50%) scale(0.8); transform-origin: bottom center; }
     }
   </style>
 </head>
 <body>
   <div id="camStage" class="stage"></div>
+  <div id="damageFlash" class="damage-flash"></div>
   <div id="crosshair" class="crosshair"></div>
+  <div id="effectsBar" class="effects-bar"></div>
 
   <header class="topbar">
     <div class="brand">
@@ -267,10 +486,25 @@
     </div>
   </header>
 
+  <div id="mcHud" class="mc-hud">
+    <div id="heldLabel" class="held-label"></div>
+    <div class="status-bars">
+      <div class="bar-col">
+        <div id="armorRow" class="icon-row" style="display:none;"></div>
+        <div id="heartRow" class="icon-row"></div>
+      </div>
+      <div class="bar-col">
+        <div id="foodRow" class="icon-row"></div>
+      </div>
+    </div>
+    <div class="hotbar-wrap">
+      <div id="hotbar" class="hotbar"></div>
+      <button id="btnInv" class="btn" type="button" title="打开背包 (E)">背包</button>
+    </div>
+  </div>
+
   <div id="hudBottom" class="hud-bottom">
     <div class="mc-font hud-box">
-      <span id="hudHp" class="hp-bar">♥ 20/20</span>
-      <span id="hudFood" class="food-bar">🍖 20/20</span>
       <span id="hudPos">XYZ --</span>
     </div>
     <div class="cam-controls">
@@ -279,12 +513,35 @@
     </div>
   </div>
 
+  <div id="invModal" class="inv-modal">
+    <div class="inv-card">
+      <div class="inv-head">
+        <span>Moo 物品栏与装备</span>
+        <button id="btnInvClose" class="inv-close" type="button">关闭 (E)</button>
+      </div>
+      <div class="inv-equip-row">
+        <div>
+          <div class="inv-sub" style="margin-bottom:4px;">护甲（头/胸/腿/脚）</div>
+          <div id="invArmor" class="inv-grid-4"></div>
+        </div>
+        <div>
+          <div class="inv-sub" style="margin-bottom:4px;">副手</div>
+          <div id="invOffhand"></div>
+        </div>
+      </div>
+      <div class="inv-sub">背包（27 格）</div>
+      <div id="invMain" class="inv-grid-9"></div>
+      <div class="inv-sub">快捷栏（9 格）</div>
+      <div id="invHotbar" class="inv-grid-9"></div>
+    </div>
+  </div>
+
   <section id="logsPanel" class="logs-panel">
     <main id="logs" class="logs"></main>
   </section>
 
   <script type="module">
-    import { MooWebGLViewer } from "/viewer.js?v=20261226f";
+    import { MooWebGLViewer } from "/viewer.js?v=20261226g";
 
     const $lamp = document.getElementById("lamp");
     const $action = document.getElementById("action");
@@ -292,9 +549,22 @@
     const $logs = document.getElementById("logs");
     const $logsPanel = document.getElementById("logsPanel");
     const $camStage = document.getElementById("camStage");
+    const $damageFlash = document.getElementById("damageFlash");
+    const $effectsBar = document.getElementById("effectsBar");
+    const $mcHud = document.getElementById("mcHud");
+    const $heldLabel = document.getElementById("heldLabel");
+    const $armorRow = document.getElementById("armorRow");
+    const $heartRow = document.getElementById("heartRow");
+    const $foodRow = document.getElementById("foodRow");
+    const $hotbar = document.getElementById("hotbar");
+    const $btnInv = document.getElementById("btnInv");
+    const $invModal = document.getElementById("invModal");
+    const $btnInvClose = document.getElementById("btnInvClose");
+    const $invArmor = document.getElementById("invArmor");
+    const $invOffhand = document.getElementById("invOffhand");
+    const $invMain = document.getElementById("invMain");
+    const $invHotbar = document.getElementById("invHotbar");
     const $hudBottom = document.getElementById("hudBottom");
-    const $hudHp = document.getElementById("hudHp");
-    const $hudFood = document.getElementById("hudFood");
     const $hudPos = document.getElementById("hudPos");
     const $crosshair = document.getElementById("crosshair");
     const $tabView = document.getElementById("tabView");
@@ -304,13 +574,195 @@
 
     let activeTab = "view";
     let camMode = "pov";
+    let invOpen = false;
+    let lastHeldToast = "";
+    let heldToastTimer = null;
+    let lastHudInvSig = "";
+    let lastBarsSig = "";
+    let lastEffectsSig = "";
+
+    const ROMAN = ["", "I", "II", "III", "IV", "V", "VI"];
+    function formatItemName(raw) {
+      if (!raw) return "";
+      return raw.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+    }
+
+    function makeSlotEl(slotData, selected, manifest, emptyTag = "") {
+      const el = document.createElement("div");
+      el.className = "slot" + (selected ? " selected" : "");
+      const name = slotData && slotData.n ? slotData.n : "";
+      const count = slotData && slotData.c ? slotData.c : 0;
+      if (name && count > 0) {
+        el.title = `${formatItemName(name)} ×${count}`;
+        if (manifest && manifest.itemSet && manifest.itemSet.has(name)) {
+          const img = document.createElement("img");
+          img.className = "slot-icon";
+          img.src = `/mc/item/${name}.png`;
+          img.alt = name;
+          el.appendChild(img);
+        } else if (manifest && manifest.blockTiles && manifest.blockTiles[name] >= 0) {
+          const tile = manifest.blockTiles[name];
+          const cols = manifest.atlasCols || 32;
+          const rows = manifest.atlasRows || 36;
+          const col = tile % cols;
+          const row = Math.floor(tile / cols);
+          const sp = document.createElement("div");
+          sp.className = "slot-icon";
+          sp.style.backgroundImage = 'url("/mc/vanilla_atlas.png?v=20261226e")';
+          sp.style.backgroundSize = `${cols * 28}px ${rows * 28}px`;
+          sp.style.backgroundPosition = `-${col * 28}px -${row * 28}px`;
+          el.appendChild(sp);
+        } else {
+          const fallback = document.createElement("span");
+          fallback.style.fontSize = "9px";
+          fallback.style.color = "#e7e5e4";
+          fallback.textContent = name.slice(0, 4);
+          el.appendChild(fallback);
+        }
+        if (count > 1) {
+          const cnt = document.createElement("span");
+          cnt.className = "slot-count";
+          cnt.textContent = String(count);
+          el.appendChild(cnt);
+        }
+      } else if (emptyTag) {
+        const tag = document.createElement("span");
+        tag.className = "slot-empty-tag";
+        tag.textContent = emptyTag;
+        el.appendChild(tag);
+      }
+      return el;
+    }
+
+    function renderIconBar(container, value, maxIcons, emptyUrl, halfUrl, fullUrl, reverse = false) {
+      container.innerHTML = "";
+      const pts = Math.max(0, Math.min(maxIcons * 2, Math.round(value)));
+      for (let i = 0; i < maxIcons; i++) {
+        const idx = reverse ? maxIcons - 1 - i : i;
+        const wrap = document.createElement("div");
+        wrap.className = "hud-icon";
+        const bg = document.createElement("img");
+        bg.src = emptyUrl;
+        wrap.appendChild(bg);
+        const rem = pts - idx * 2;
+        if (rem >= 2) {
+          const fg = document.createElement("img");
+          fg.src = fullUrl;
+          wrap.appendChild(fg);
+        } else if (rem === 1) {
+          const fg = document.createElement("img");
+          fg.src = halfUrl;
+          wrap.appendChild(fg);
+        }
+        container.appendChild(wrap);
+      }
+    }
+
+    function renderHud(h) {
+      $hudPos.textContent = `${h.dim} · XYZ ${h.x}, ${h.y}, ${h.z}`;
+
+      const hpVal = Math.round(h.hp ?? 20);
+      const foodVal = Math.round(h.food ?? 20);
+      const armorVal = (h.inv && h.inv.armorPts) || 0;
+      const barsSig = `${hpVal}:${foodVal}:${armorVal}`;
+      if (barsSig !== lastBarsSig) {
+        lastBarsSig = barsSig;
+        renderIconBar($heartRow, hpVal, 10, "/mc/hud/heart_container.png", "/mc/hud/heart_half.png", "/mc/hud/heart_full.png");
+        renderIconBar($foodRow, foodVal, 10, "/mc/hud/food_empty.png", "/mc/hud/food_half.png", "/mc/hud/food_full.png", true);
+        if (armorVal > 0) {
+          $armorRow.style.display = "flex";
+          renderIconBar($armorRow, armorVal, 10, "/mc/hud/armor_empty.png", "/mc/hud/armor_half.png", "/mc/hud/armor_full.png");
+        } else {
+          $armorRow.style.display = "none";
+        }
+      }
+
+      const effs = Array.isArray(h.effects) ? h.effects : [];
+      const effSig = effs.map((e) => `${e.n}:${e.l}`).join(",");
+      if (effSig !== lastEffectsSig) {
+        lastEffectsSig = effSig;
+        $effectsBar.innerHTML = "";
+        for (const e of effs) {
+          const chip = document.createElement("div");
+          chip.className = "effect-chip";
+          const img = document.createElement("img");
+          img.src = `/mc/mob_effect/${e.n}.png`;
+          img.alt = e.n;
+          const lbl = document.createElement("span");
+          lbl.textContent = `${formatItemName(e.n)} ${ROMAN[e.l] || e.l}`;
+          chip.appendChild(img);
+          chip.appendChild(lbl);
+          $effectsBar.appendChild(chip);
+        }
+      }
+
+      const heldName = h.heldItem || "";
+      if (heldName !== lastHeldToast) {
+        lastHeldToast = heldName;
+        if (heldToastTimer) clearTimeout(heldToastTimer);
+        if (heldName) {
+          $heldLabel.textContent = formatItemName(heldName);
+          $heldLabel.classList.add("show");
+          heldToastTimer = setTimeout(() => $heldLabel.classList.remove("show"), 2600);
+        } else {
+          $heldLabel.classList.remove("show");
+        }
+      }
+
+      const invSig = JSON.stringify({ s: h.heldSlot, inv: h.inv, m: !!h.manifest });
+      if (invSig !== lastHudInvSig) {
+        lastHudInvSig = invSig;
+        const hotbar = (h.inv && h.inv.hotbar) || Array(9).fill(null);
+        const main = (h.inv && h.inv.main) || Array(27).fill(null);
+        const armor = (h.inv && h.inv.armor) || Array(4).fill(null);
+        const offhand = (h.inv && h.inv.offhand) || null;
+
+        $hotbar.innerHTML = "";
+        $invHotbar.innerHTML = "";
+        for (let i = 0; i < 9; i++) {
+          const isSel = i === (h.heldSlot || 0);
+          $hotbar.appendChild(makeSlotEl(hotbar[i], isSel, h.manifest));
+          $invHotbar.appendChild(makeSlotEl(hotbar[i], isSel, h.manifest));
+        }
+
+        $invMain.innerHTML = "";
+        for (let i = 0; i < 27; i++) {
+          $invMain.appendChild(makeSlotEl(main[i], false, h.manifest));
+        }
+
+        const armorTags = ["头", "胸", "腿", "脚"];
+        $invArmor.innerHTML = "";
+        for (let i = 0; i < 4; i++) {
+          $invArmor.appendChild(makeSlotEl(armor[i], false, h.manifest, armorTags[i]));
+        }
+
+        $invOffhand.innerHTML = "";
+        $invOffhand.appendChild(makeSlotEl(offhand, false, h.manifest, "副"));
+      }
+    }
 
     const viewer = new MooWebGLViewer($camStage, {
-      onHud: (h) => {
-        $hudHp.textContent = `♥ ${Math.round(h.hp)}/20`;
-        $hudFood.textContent = `🍖 ${Math.round(h.food ?? 20)}/20`;
-        $hudPos.textContent = `${h.dim} · XYZ ${h.x}, ${h.y}, ${h.z}`;
+      onHud: renderHud,
+      onDamage: () => {
+        $damageFlash.classList.add("hit");
+        setTimeout(() => $damageFlash.classList.remove("hit"), 260);
       },
+    });
+
+    function toggleInv(forceState) {
+      invOpen = typeof forceState === "boolean" ? forceState : !invOpen;
+      $invModal.classList.toggle("open", invOpen);
+      $btnInv.classList.toggle("active", invOpen);
+    }
+    $btnInv.addEventListener("click", () => toggleInv());
+    $btnInvClose.addEventListener("click", () => toggleInv(false));
+    $invModal.addEventListener("click", (e) => {
+      if (e.target === $invModal) toggleInv(false);
+    });
+    window.addEventListener("keydown", (e) => {
+      if (activeTab !== "view") return;
+      if (e.key === "e" || e.key === "E") toggleInv();
+      else if (e.key === "Escape" && invOpen) toggleInv(false);
     });
 
     function selectTab(tab) {
@@ -320,6 +772,9 @@
       $tabLogs.classList.toggle("active", isLogs);
       $logsPanel.classList.toggle("open", isLogs);
       $hudBottom.style.display = isLogs ? "none" : "flex";
+      $mcHud.style.display = isLogs ? "none" : "flex";
+      $effectsBar.style.display = isLogs ? "none" : "flex";
+      if (isLogs) toggleInv(false);
       $crosshair.style.display = !isLogs && camMode === "pov" ? "block" : "none";
       viewer.setPaused(isLogs);
     }

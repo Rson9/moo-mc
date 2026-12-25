@@ -168,6 +168,7 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 		pk.VarInt(tb.Ctrl.NextSeq()),
 	))
 	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+	tb.World.RecordSwing()
 	for i := 0; i < 6; i++ {
 		time.Sleep(50 * time.Millisecond)
 		if cur := tb.World.GetBlockName(tx, ty, tz); cur != prevBlk {

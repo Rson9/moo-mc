@@ -75,6 +75,8 @@ func (tb *Toolbox) useEat(ctx context.Context) map[string]any {
 		maxWait = 1050 * time.Millisecond
 	}
 
+	tb.World.SetEating(int(maxWait.Milliseconds()))
+	defer tb.World.ClearEating()
 	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(yaw), pk.Float(pitch)))
 	deadline := time.Now().Add(maxWait)
 	for time.Now().Before(deadline) {
@@ -415,6 +417,7 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		tb.Ctrl.LookAt(ex, ey+1.0, ez)
 		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(target.ID)))
 		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+		tb.World.RecordSwing()
 		hits++
 		select {
 		case <-ctx.Done():

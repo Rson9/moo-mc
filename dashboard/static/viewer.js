@@ -1,13 +1,16 @@
 import * as THREE from "/vendor/three.module.min.js";
 import {
+  loadPixelTexture,
   loadCelestialTexture,
   createPlayerRig,
   createFirstPersonHand,
+  updateHeldItemMesh,
   createVanillaEntity,
   animateEntityRig,
+  setEntityDamageFlash,
   createSpeechBubble,
   updateSpeechBubble,
-} from "/entities.js?v=20261226f";
+} from "/entities.js?v=20261226g";
 
 // 6-face connectivity BFS helpers (matching mesher.worker.js PAIR_BIT)
 const BFS_DIRS = [
@@ -135,6 +138,7 @@ export class MooWebGLViewer {
   constructor(container, opts = {}) {
     this.container = container;
     this.onHud = opts.onHud || (() => {});
+    this.onDamage = opts.onDamage || (() => {});
     this.mode = "pov"; // "pov" | "third"
     this.paused = false;
 
@@ -151,7 +155,26 @@ export class MooWebGLViewer {
     this.poseBuffer = []; // [{ ts, x, y, z, yaw, pitch, entities }]
     this.clockOffset = null;
     this.curPose = { x: 0, y: 70, z: 0, yaw: 0, pitch: 0, ready: false };
-    this.worldMeta = { dim: "overworld", dayTime: 6000, hp: 20, food: 20, online: false };
+    this.worldMeta = {
+      dim: "overworld",
+      dayTime: 6000,
+      hp: 20,
+      food: 20,
+      online: false,
+      heldSlot: 0,
+      heldItem: "",
+      effects: [],
+      inv: null,
+    };
+    this.prevHp = 20;
+    this.damageFlashUntil = 0;
+    this.lastSwingSeq = 0;
+    this.swingStartMs = 0;
+    this.eating = false;
+    this.lastDigTarget = null;
+    this.itemManifest = null;
+    this.atlasTex = null;
+    this.breakParticles = [];
 
     // Third-person orbit camera with smooth spring-damped collision distance
     this.orbitYaw = 0;
@@ -296,6 +319,34 @@ export class MooWebGLViewer {
     this.mooAvatar.visible = false;
     this.scene.add(this.mooAvatar);
 
+    // Block breaking crack overlay (destroy_stage_0..9) + target block black wireframe outline
+    this.crackTextures = [];
+    for (let i = 0; i < 10; i++) {
+      this.crackTextures.push(loadPixelTexture(`/mc/crack/destroy_stage_${i}.png`));
+    }
+    this.digMat = new THREE.MeshBasicMaterial({
+      map: this.crackTextures[0],
+      transparent: true,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    this.digBox = new THREE.Mesh(new THREE.BoxGeometry(1.005, 1.005, 1.005), this.digMat);
+    this.digBox.visible = false;
+    this.digBox.renderOrder = 2;
+    this.scene.add(this.digBox);
+
+    this.digOutline = new THREE.LineSegments(
+      new THREE.EdgesGeometry(new THREE.BoxGeometry(1.007, 1.007, 1.007)),
+      new THREE.LineBasicMaterial({ color: 0x111111, transparent: true, opacity: 0.72 })
+    );
+    this.digOutline.visible = false;
+    this.scene.add(this.digOutline);
+
+    // Lightweight reusable geometry for block break debris particles
+    this.particleGeo = new THREE.BoxGeometry(0.11, 0.11, 0.11);
+
     this._ro = new ResizeObserver(() => {
       const cw = Math.max(1, this.container.clientWidth);
       const ch = Math.max(1, this.container.clientHeight);
@@ -351,6 +402,22 @@ export class MooWebGLViewer {
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.flipY = false;
     tex.needsUpdate = true;
+    this.atlasTex = tex;
+
+    // Load item & block icon manifest for 1st/3rd-person held items and HUD hotbar/inventory
+    fetch("/mc/item_manifest.json?v=20261226g", { credentials: "same-origin" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((m) => {
+        if (!m) return;
+        m.itemSet = new Set(m.items || []);
+        this.itemManifest = m;
+        if (this.worldMeta.heldItem) {
+          updateHeldItemMesh(this.fpHand, this.worldMeta.heldItem, m, this.atlasTex, true);
+          updateHeldItemMesh(this.mooAvatar, this.worldMeta.heldItem, m, this.atlasTex, false);
+        }
+        this._emitHud();
+      })
+      .catch(() => {});
 
     await workerReady;
 
@@ -504,9 +571,71 @@ export class MooWebGLViewer {
 
     this.worldMeta.dim = s.dim || "overworld";
     this.worldMeta.dayTime = s.dayTime ?? 6000;
-    this.worldMeta.hp = s.hp ?? 20;
+    const newHp = s.hp ?? 20;
+    if (this.curPose.ready && newHp < this.prevHp - 0.1) {
+      this.damageFlashUntil = now + 280;
+      this.onDamage();
+    }
+    this.prevHp = newHp;
+    this.worldMeta.hp = newHp;
     this.worldMeta.food = s.food ?? 20;
     this.worldMeta.online = !!s.online;
+    this.eating = !!s.eating;
+
+    let hudChanged = false;
+    if (typeof s.heldSlot === "number" && s.heldSlot !== this.worldMeta.heldSlot) {
+      this.worldMeta.heldSlot = s.heldSlot;
+      hudChanged = true;
+    }
+    const newHeld = s.heldItem || "";
+    if (newHeld !== this.worldMeta.heldItem) {
+      this.worldMeta.heldItem = newHeld;
+      if (this.itemManifest) {
+        updateHeldItemMesh(this.fpHand, newHeld, this.itemManifest, this.atlasTex, true);
+        updateHeldItemMesh(this.mooAvatar, newHeld, this.itemManifest, this.atlasTex, false);
+      }
+      hudChanged = true;
+    }
+    if (s.inv) {
+      this.worldMeta.inv = s.inv;
+      hudChanged = true;
+    }
+    if (Array.isArray(s.effects)) {
+      this.worldMeta.effects = s.effects;
+      hudChanged = true;
+    } else if (this.worldMeta.effects.length > 0) {
+      this.worldMeta.effects = [];
+      hudChanged = true;
+    }
+    if (typeof s.swingSeq === "number" && s.swingSeq !== this.lastSwingSeq) {
+      if (this.lastSwingSeq !== 0) {
+        this.swingStartMs = now;
+      }
+      this.lastSwingSeq = s.swingSeq;
+    }
+
+    // Update block breaking crack overlay (destroy_stage_0..9) + burst debris when broken
+    if (s.dig) {
+      const stage = Math.max(0, Math.min(9, Math.floor((s.dig.p || 0) * 9.99)));
+      this.digMat.map = this.crackTextures[stage];
+      this.digMat.needsUpdate = true;
+      this.digBox.position.set(s.dig.x + 0.5, s.dig.y + 0.5, s.dig.z + 0.5);
+      this.digOutline.position.set(s.dig.x + 0.5, s.dig.y + 0.5, s.dig.z + 0.5);
+      this.digBox.visible = true;
+      this.digOutline.visible = true;
+      this.lastDigTarget = { x: s.dig.x, y: s.dig.y, z: s.dig.z };
+    } else {
+      if (this.lastDigTarget) {
+        this._spawnBreakParticles(this.lastDigTarget.x, this.lastDigTarget.y, this.lastDigTarget.z);
+        this.lastDigTarget = null;
+      }
+      this.digBox.visible = false;
+      this.digOutline.visible = false;
+    }
+
+    if (hudChanged) {
+      this._emitHud();
+    }
     if (typeof s.action === "string") {
       updateSpeechBubble(this.mooBubble, s.action);
     }
@@ -857,26 +986,109 @@ export class MooWebGLViewer {
     return mooSpeed;
   }
 
+  _spawnBreakParticles(bx, by, bz) {
+    const palette = [0x8b7355, 0x7d7d7d, 0x6b8e23, 0xa08563, 0x5c5c5c];
+    for (let i = 0; i < 14; i++) {
+      const mat = new THREE.MeshLambertMaterial({
+        color: palette[i % palette.length],
+        transparent: true,
+        opacity: 1,
+      });
+      const m = new THREE.Mesh(this.particleGeo, mat);
+      m.position.set(
+        bx + 0.2 + Math.random() * 0.6,
+        by + 0.2 + Math.random() * 0.6,
+        bz + 0.2 + Math.random() * 0.6
+      );
+      this.scene.add(m);
+      this.breakParticles.push({
+        mesh: m,
+        vx: (Math.random() - 0.5) * 3.4,
+        vy: 1.5 + Math.random() * 2.6,
+        vz: (Math.random() - 0.5) * 3.4,
+        life: 0.45 + Math.random() * 0.25,
+        maxLife: 0.65,
+      });
+    }
+  }
+
+  _updateParticles(dt) {
+    for (let i = this.breakParticles.length - 1; i >= 0; i--) {
+      const p = this.breakParticles[i];
+      p.life -= dt;
+      if (p.life <= 0) {
+        this.scene.remove(p.mesh);
+        p.mesh.material.dispose();
+        this.breakParticles.splice(i, 1);
+        continue;
+      }
+      p.vy -= 11.5 * dt;
+      p.mesh.position.x += p.vx * dt;
+      p.mesh.position.y += p.vy * dt;
+      p.mesh.position.z += p.vz * dt;
+      p.mesh.rotation.x += dt * 7;
+      p.mesh.rotation.y += dt * 6;
+      p.mesh.material.opacity = Math.max(0, p.life / p.maxLife);
+    }
+  }
+
+  _emitHud() {
+    this.onHud({
+      dim: this.worldMeta.dim,
+      x: Math.floor(this.curPose.x),
+      y: Math.floor(this.curPose.y),
+      z: Math.floor(this.curPose.z),
+      hp: this.worldMeta.hp,
+      food: this.worldMeta.food,
+      dayTime: this.worldMeta.dayTime,
+      heldSlot: this.worldMeta.heldSlot,
+      heldItem: this.worldMeta.heldItem,
+      inv: this.worldMeta.inv,
+      effects: this.worldMeta.effects,
+      manifest: this.itemManifest,
+    });
+  }
+
   _updateCamera(now, dt) {
     const mooSpeed = this._samplePoseBuffer(now, dt);
 
+    const swingElapsed = now - this.swingStartMs;
+    const swingT = swingElapsed >= 0 && swingElapsed < 250 ? swingElapsed / 250 : 0;
+
     this.mooAvatar.position.set(this.curPose.x, this.curPose.y, this.curPose.z);
     this.mooAvatar.rotation.y = (-this.curPose.yaw * Math.PI) / 180;
-    animateEntityRig(this.mooAvatar, mooSpeed, this.curPose.pitch, dt);
+    animateEntityRig(this.mooAvatar, mooSpeed, this.curPose.pitch, dt, swingT);
+    setEntityDamageFlash(this.mooAvatar, now < this.damageFlashUntil);
 
     if (this.mode === "pov") {
+      let bx = 0.46;
+      let by = -0.44;
+      let bz = -0.58;
+      let rx = -0.55;
+      let ry = 0.35;
+      let rz = 0.22;
+
       if (mooSpeed > 0.2) {
         this.walkBobPhase += dt * 9;
-        this.fpHand.position.set(
-          0.46 + Math.sin(this.walkBobPhase) * 0.022,
-          -0.44 + Math.abs(Math.cos(this.walkBobPhase)) * 0.022,
-          -0.58
-        );
-      } else {
-        const d = Math.min(1, dt * 8);
-        this.fpHand.position.x += (0.46 - this.fpHand.position.x) * d;
-        this.fpHand.position.y += (-0.44 - this.fpHand.position.y) * d;
+        bx += Math.sin(this.walkBobPhase) * 0.022;
+        by += Math.abs(Math.cos(this.walkBobPhase)) * 0.022;
       }
+      if (this.eating) {
+        const eatBob = Math.sin(now * 0.032) * 0.055;
+        bx -= 0.14;
+        by += 0.12 + eatBob;
+        bz += 0.08;
+        rx += 0.35;
+      } else if (swingT > 0) {
+        const s = Math.sin(swingT * Math.PI);
+        bx -= s * 0.22;
+        by += s * 0.12;
+        bz -= s * 0.18;
+        rx -= s * 0.95;
+        rz += s * 0.42;
+      }
+      this.fpHand.position.set(bx, by, bz);
+      this.fpHand.rotation.set(rx, ry, rz);
 
       const yr = (this.curPose.yaw * Math.PI) / 180;
       const pr = (this.curPose.pitch * Math.PI) / 180;
@@ -934,6 +1146,7 @@ export class MooWebGLViewer {
 
       this._drainUploadQueue();
       this._updateCamera(now, dt);
+      this._updateParticles(dt);
       this._updateCaveOcclusion();
       this._updateAtmosphere(dt);
 
@@ -948,15 +1161,7 @@ export class MooWebGLViewer {
 
       if (now - lastHud >= 400) {
         lastHud = now;
-        this.onHud({
-          dim: this.worldMeta.dim,
-          x: Math.floor(this.curPose.x),
-          y: Math.floor(this.curPose.y),
-          z: Math.floor(this.curPose.z),
-          hp: this.worldMeta.hp,
-          food: this.worldMeta.food,
-          dayTime: this.worldMeta.dayTime,
-        });
+        this._emitHud();
       }
     };
     requestAnimationFrame(loop);

@@ -30,6 +30,31 @@ type worldEntityDTO struct {
 	Pitch float32 `json:"pitch,omitempty"`
 }
 
+type worldDigDTO struct {
+	X int     `json:"x"`
+	Y int     `json:"y"`
+	Z int     `json:"z"`
+	P float64 `json:"p"` // 0.0 .. 1.0
+}
+
+type worldSlotDTO struct {
+	Name  string `json:"n,omitempty"`
+	Count int32  `json:"c,omitempty"`
+}
+
+type worldInvDTO struct {
+	Hotbar      [9]worldSlotDTO  `json:"hotbar"`
+	Main        [27]worldSlotDTO `json:"main"`
+	Armor       [4]worldSlotDTO  `json:"armor"` // head, chest, legs, feet
+	Offhand     worldSlotDTO     `json:"offhand"`
+	ArmorPoints int              `json:"armorPts"`
+}
+
+type worldEffectDTO struct {
+	Name string `json:"n"`
+	Lvl  int32  `json:"l"`
+}
+
 type worldStateDTO struct {
 	TS       int64             `json:"ts"`
 	Online   bool              `json:"online"`
@@ -43,6 +68,13 @@ type worldStateDTO struct {
 	DayTime  int64             `json:"dayTime"`
 	HP       float32           `json:"hp"`
 	Food     int32             `json:"food"`
+	HeldSlot int               `json:"heldSlot"`
+	HeldItem string            `json:"heldItem,omitempty"`
+	SwingSeq uint32            `json:"swingSeq,omitempty"`
+	Dig      *worldDigDTO      `json:"dig,omitempty"`
+	Eating   bool              `json:"eating,omitempty"`
+	Effects  []worldEffectDTO  `json:"effects,omitempty"`
+	Inv      *worldInvDTO      `json:"inv,omitempty"`
 	Entities []worldEntityDTO  `json:"entities"`
 	Chunks   map[string]uint32 `json:"chunks,omitempty"`
 	Dirty    []string          `json:"dirty,omitempty"`
@@ -62,7 +94,28 @@ type chunkPayloadDTO struct {
 	Sections []chunkSectionDTO `json:"sections"`
 }
 
-func (a *MooAgent) buildWorldStateDTO(includeChunks bool, sinceDirtySeq uint64) (worldStateDTO, uint64, uint64) {
+func armorDefensePoints(name string) int {
+	switch name {
+	case "leather_helmet", "leather_boots", "golden_boots", "chainmail_boots":
+		return 1
+	case "leather_leggings", "golden_helmet", "chainmail_helmet", "iron_helmet", "iron_boots", "turtle_helmet":
+		return 2
+	case "leather_chestplate", "golden_leggings", "diamond_helmet", "diamond_boots", "netherite_helmet", "netherite_boots":
+		return 3
+	case "chainmail_leggings":
+		return 4
+	case "golden_chestplate", "chainmail_chestplate", "iron_leggings":
+		return 5
+	case "iron_chestplate", "diamond_leggings", "netherite_leggings":
+		return 6
+	case "diamond_chestplate", "netherite_chestplate":
+		return 8
+	default:
+		return 0
+	}
+}
+
+func (a *MooAgent) buildWorldStateDTO(includeChunks bool, includeInv bool, sinceDirtySeq uint64) (worldStateDTO, uint64, uint64, uint64) {
 	a.mu.RLock()
 	w := a.world
 	online := a.online
@@ -70,10 +123,87 @@ func (a *MooAgent) buildWorldStateDTO(includeChunks bool, sinceDirtySeq uint64) 
 	a.mu.RUnlock()
 	nowMs := time.Now().UnixMilli()
 	if w == nil {
-		return worldStateDTO{TS: nowMs, Online: false, Action: action, Dim: "overworld", Chunks: map[string]uint32{}}, 0, sinceDirtySeq
+		return worldStateDTO{TS: nowMs, Online: false, Action: action, Dim: "overworld", Chunks: map[string]uint32{}}, 0, 0, sinceDirtySeq
 	}
 	w.Mu.RLock()
 	defer w.Mu.RUnlock()
+
+	heldSlot := w.HeldSlot
+	if heldSlot < 0 || heldSlot > 8 {
+		heldSlot = 0
+	}
+	heldItem := ""
+	if s := w.Inv[36+heldSlot]; s.Count > 0 {
+		heldItem = s.Name
+	}
+
+	var digDTO *worldDigDTO
+	if w.DigActive {
+		p := 1.0
+		if w.DigDurMs > 0 {
+			p = float64(nowMs-w.DigStartMs) / float64(w.DigDurMs)
+			if p < 0 {
+				p = 0
+			} else if p > 1 {
+				p = 1
+			}
+		}
+		digDTO = &worldDigDTO{X: w.DigX, Y: w.DigY, Z: w.DigZ, P: math.Round(p*100) / 100}
+	}
+
+	var effectsDTO []worldEffectDTO
+	for effID, lvl := range w.Effects {
+		if lvl > 0 {
+			if name := world.EffectNameByID(effID); name != "" {
+				effectsDTO = append(effectsDTO, worldEffectDTO{Name: name, Lvl: lvl})
+			}
+		}
+	}
+
+	// Fast FNV hash of inventory + armor + offhand so we only serialize full inv when it actually changes
+	var invHash uint64 = 14695981039346656037
+	hashSlot := func(s world.Slot) {
+		for i := 0; i < len(s.Name); i++ {
+			invHash ^= uint64(s.Name[i])
+			invHash *= 1099511628211
+		}
+		invHash ^= uint64(s.Count)
+		invHash *= 1099511628211
+	}
+	for i := 5; i <= 8; i++ {
+		hashSlot(w.Inv[i])
+	}
+	for i := 9; i <= 45; i++ {
+		hashSlot(w.Inv[i])
+	}
+
+	var invDTO *worldInvDTO
+	if includeInv {
+		inv := &worldInvDTO{}
+		for i := 0; i < 9; i++ {
+			s := w.Inv[36+i]
+			if s.Count > 0 && s.Name != "" {
+				inv.Hotbar[i] = worldSlotDTO{Name: s.Name, Count: s.Count}
+			}
+		}
+		for i := 0; i < 27; i++ {
+			s := w.Inv[9+i]
+			if s.Count > 0 && s.Name != "" {
+				inv.Main[i] = worldSlotDTO{Name: s.Name, Count: s.Count}
+			}
+		}
+		for i := 0; i < 4; i++ {
+			s := w.Inv[5+i]
+			if s.Count > 0 && s.Name != "" {
+				inv.Armor[i] = worldSlotDTO{Name: s.Name, Count: s.Count}
+				inv.ArmorPoints += armorDefensePoints(s.Name)
+			}
+		}
+		if s := w.Inv[45]; s.Count > 0 && s.Name != "" {
+			inv.Offhand = worldSlotDTO{Name: s.Name, Count: s.Count}
+		}
+		invDTO = inv
+	}
 
 	dto := worldStateDTO{
 		TS:       nowMs,
@@ -88,10 +218,17 @@ func (a *MooAgent) buildWorldStateDTO(includeChunks bool, sinceDirtySeq uint64) 
 		DayTime:  w.DayTime,
 		HP:       w.Health,
 		Food:     w.Food,
+		HeldSlot: heldSlot,
+		HeldItem: heldItem,
+		SwingSeq: w.SwingSeq,
+		Dig:      digDTO,
+		Eating:   w.EatingUntilMs > nowMs,
+		Effects:  effectsDTO,
+		Inv:      invDTO,
 		Entities: make([]worldEntityDTO, 0, 16),
 	}
 
-	// Collect nearby entities within 64 blocks
+	// Collect nearby entities within 64 blocks (and dropped items / XP orbs / arrows within 28 blocks!)
 	for _, e := range w.Entities {
 		if e == nil || e.ID == w.EntityID {
 			continue
@@ -99,10 +236,12 @@ func (a *MooAgent) buildWorldStateDTO(includeChunks bool, sinceDirtySeq uint64) 
 		dx := e.X - w.X
 		dy := e.Y - w.Y
 		dz := e.Z - w.Z
-		if dx*dx+dy*dy+dz*dz > 64*64 {
-			continue
-		}
+		distSq := dx*dx + dy*dy + dz*dz
 		if e.TypeName == "item" || e.TypeName == "experience_orb" || e.TypeName == "arrow" {
+			if distSq > 28*28 {
+				continue
+			}
+		} else if distSq > 64*64 {
 			continue
 		}
 		dto.Entities = append(dto.Entities, worldEntityDTO{
@@ -167,7 +306,7 @@ func (a *MooAgent) buildWorldStateDTO(includeChunks bool, sinceDirtySeq uint64) 
 		}
 	}
 
-	return dto, chunkHash, latestSeq
+	return dto, chunkHash, invHash, latestSeq
 }
 
 // handleWorldStream streams lightweight timestamped pose & entities at 20 Hz (matching MC 20 TPS)
@@ -201,14 +340,16 @@ func (a *MooAgent) handleWorldStream(ctx context.Context, rw http.ResponseWriter
 
 	var lastCore string
 	var lastChunkHash uint64
+	var lastInvHash uint64
 	var lastDirtySeq uint64
 	var lastEmit time.Time
 
 	emit := func(force bool) bool {
-		dto, chunkHash, latestSeq := a.buildWorldStateDTO(force, lastDirtySeq)
+		dto, chunkHash, invHash, latestSeq := a.buildWorldStateDTO(force, force, lastDirtySeq)
 		chunksChanged := force || chunkHash != lastChunkHash
-		if chunksChanged && dto.Chunks == nil {
-			dto, chunkHash, latestSeq = a.buildWorldStateDTO(true, lastDirtySeq)
+		invChanged := force || invHash != lastInvHash
+		if (chunksChanged && dto.Chunks == nil) || (invChanged && dto.Inv == nil) {
+			dto, chunkHash, invHash, latestSeq = a.buildWorldStateDTO(chunksChanged, invChanged, lastDirtySeq)
 		}
 
 		// Compare pose/action/entities/chunks without timestamp to avoid redundant sends when idle
@@ -219,11 +360,12 @@ func (a *MooAgent) handleWorldStream(ctx context.Context, rw http.ResponseWriter
 			return true
 		}
 		coreStr := string(coreBytes)
-		if !force && !chunksChanged && len(dto.Dirty) == 0 && coreStr == lastCore && time.Since(lastEmit) < 1200*time.Millisecond {
+		if !force && !chunksChanged && !invChanged && len(dto.Dirty) == 0 && coreStr == lastCore && time.Since(lastEmit) < 1200*time.Millisecond {
 			return true
 		}
 		lastCore = coreStr
 		lastChunkHash = chunkHash
+		lastInvHash = invHash
 		lastDirtySeq = latestSeq
 		lastEmit = time.Now()
 
