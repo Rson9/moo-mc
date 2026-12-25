@@ -144,11 +144,16 @@ func TestNumArgParsesStringsAndNumbers(t *testing.T) {
 	}
 }
 
-func TestObserveSearchAndRegionSlice(t *testing.T) {
+func TestObserveSpatialModesAndValidation(t *testing.T) {
 	w := world.New()
 	key := world.ChunkKey{X: 0, Z: 0}
-	ch := &world.Chunk{X: 0, Z: 0, MinY: world.OverworldMinY, Sections: make([]*world.Section, world.OverworldSections)}
+	secs := make([]*world.Section, world.OverworldSections)
+	for i := range secs {
+		secs[i] = &world.Section{}
+	}
+	ch := &world.Chunk{X: 0, Z: 0, MinY: world.OverworldMinY, Sections: secs}
 	w.Chunks[key] = ch
+	w.X, w.Y, w.Z = 2.5, 66.0, 4.5
 
 	var glassState, oakState int32
 	for st, bi := range proto.BlockStateToBlock {
@@ -163,20 +168,41 @@ func TestObserveSearchAndRegionSlice(t *testing.T) {
 			}
 		}
 	}
+	// Floor + glass_pane strip + oak_planks
+	for x := 0; x <= 6; x++ {
+		for z := 0; z <= 6; z++ {
+			ch.SetBlockState(x, 65, z, oakState)
+		}
+	}
 	ch.SetBlockState(2, 66, 2, glassState)
 	ch.SetBlockState(3, 66, 2, glassState)
 	ch.SetBlockState(4, 66, 2, oakState)
 
 	tb := &Toolbox{World: w}
-	sr := tb.ObserveSearch(2, 66, 2, 6, "glass")
-	if sr["total"] != 2 {
-		t.Fatalf("ObserveSearch total = %v, want 2", sr["total"])
+
+	// 1. match mode finds both glass_pane blocks
+	mr := tb.ObserveDispatch(map[string]any{
+		"mode":   "match",
+		"box":    []any{float64(0), float64(66), float64(0), float64(6), float64(66), float64(6)},
+		"volume": "glass",
+	})
+	if mr["ok"] != true || mr["total"] != 2 {
+		t.Fatalf("match glass failed: %+v", mr)
 	}
-	rr := tb.ObserveRegion(1, 66, 1, 5, 66, 3, "glass")
-	if rr["matchTotal"] != 2 {
-		t.Fatalf("ObserveRegion matchTotal = %v, want 2", rr["matchTotal"])
+
+	// 2. read mode returns lossless boxes
+	rr := tb.ObserveDispatch(map[string]any{
+		"mode": "read",
+		"box":  []any{float64(1), float64(66), float64(1), float64(5), float64(66), float64(3)},
+		"repr": "boxes",
+	})
+	if rr["ok"] != true {
+		t.Fatalf("read boxes failed: %+v", rr)
 	}
-	if _, hasSlice := rr["slice"]; !hasSlice {
-		t.Fatalf("expected 2D slice for horizontal 1-block-thick region")
+
+	// 3. legacy z2 param is rejected with invalid_params (no silent fallback)
+	bad := tb.ObserveDispatch(map[string]any{"x": float64(2), "y": float64(66), "z": float64(2), "z2": float64(5)})
+	if bad["ok"] != false || bad["reason"] != "invalid_params" {
+		t.Fatalf("expected invalid_params for legacy z2, got %+v", bad)
 	}
 }

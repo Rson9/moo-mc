@@ -1,22 +1,16 @@
 package tools
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
-	"time"
 
-	"github.com/minorcell/moo-mc/agent/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/spatial"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
-
-var interestingBlockKeywords = []string{
-	"chest", "barrel", "bed", "crafting_table", "furnace", "blast_furnace",
-	"smoker", "enchanting_table", "anvil", "bell", "composter", "lectern",
-	"lever", "button", "cauldron", "sign",
-	"sugar_cane", "melon", "wheat", "carrots", "potatoes", "nether_portal",
-}
 
 // relativeDirection returns the 8-way direction of (dx, dz) relative to botYawDeg (Minecraft yaw in degrees).
 func relativeDirection(botYawDeg float32, dx, dz float64) string {
@@ -48,725 +42,915 @@ func relativeDirection(botYawDeg float32, dx, dz float64) string {
 	}
 }
 
-type terrainSample struct {
-	Dir     string `json:"dir"`
-	X       int    `json:"x"`
-	Z       int    `json:"z"`
-	Surface string `json:"surface,omitempty"`
-	Rise    int    `json:"rise,omitempty"`
-	By      string `json:"by,omitempty"`
+func (tb *Toolbox) spatialEngine() *spatial.Engine {
+	if tb.Spatial == nil {
+		tb.Spatial = spatial.NewEngine(tb.World)
+	}
+	return tb.Spatial
 }
 
-func (tb *Toolbox) sampleTerrain4(px, py, pz float64, yawDeg float32) []terrainSample {
-	baseY := int(math.Floor(py))
-	relDirs := []struct {
-		name      string
-		offsetDeg float64
-	}{
-		{"front", 0},
-		{"right", 90},
-		{"back", 180},
-		{"left", -90},
-	}
-	out := make([]terrainSample, 0, 4)
-	for _, d := range relDirs {
-		rad := (float64(yawDeg) + d.offsetDeg) * math.Pi / 180.0
-		sx := int(math.Floor(px - math.Sin(rad)*4.0))
-		sz := int(math.Floor(pz + math.Cos(rad)*4.0))
+// Observe is a convenience wrapper defaulting to mode="scan" for probe/debug callers.
+func (tb *Toolbox) Observe(radius int) map[string]any {
+	return tb.ObserveDispatch(map[string]any{"mode": "scan", "radius": float64(radius)})
+}
 
-		foundY := math.MinInt
-		surface := "air"
-		for y := baseY + 2; y >= baseY-3; y-- {
-			fl := tb.World.GetBlockName(sx, y-1, sz)
-			ft := tb.World.GetBlockName(sx, y, sz)
-			hd := tb.World.GetBlockName(sx, y+1, sz)
-			if fl == "water" {
-				foundY = y
-				surface = "water"
-				break
-			}
-			if world.IsSolid(fl) && world.IsPassable(ft) && world.IsPassable(hd) {
-				foundY = y
-				surface = fl
-				break
+// ObserveDispatch routes all observe queries strictly across the five orthogonal modes:
+// scan, read, match, relate, diff.
+func (tb *Toolbox) ObserveDispatch(args map[string]any) map[string]any {
+	mode := strings.ToLower(strings.TrimSpace(strArg(args, "mode")))
+
+	// Reject legacy stray coordinate keys so the LLM never silently falls back to wrong behavior.
+	for _, legacyKey := range []string{"x2", "y2", "z2"} {
+		if _, exists := args[legacyKey]; exists {
+			return map[string]any{
+				"ok":     false,
+				"reason": "invalid_params",
+				"hint":   "observe 已升级为空间查询引擎，请传 mode(scan/read/match/relate/diff) 并用 box:[x1,y1,z1,x2,y2,z2] 或 pos:[x,y,z] 指定范围，不再使用 x2/y2/z2。",
 			}
 		}
-		if foundY == math.MinInt {
-			wall := tb.World.GetBlockName(sx, baseY+1, sz)
-			if world.IsAir(wall) {
-				wall = "wall"
-			}
-			out = append(out, terrainSample{Dir: d.name, X: sx, Z: sz, By: wall})
-		} else {
-			rise := foundY - baseY
-			entry := terrainSample{Dir: d.name, X: sx, Z: sz, Surface: surface, Rise: rise}
-			if surface == "water" {
-				entry.By = "water"
-			} else if rise > 0 {
-				entry.By = "step_up"
-			} else if rise <= -2 {
-				entry.By = "drop"
-			}
-			out = append(out, entry)
+	}
+
+	if mode == "" {
+		// Unparameterized observe() defaults smoothly to mode="scan".
+		if _, hasBox := args["box"]; hasBox {
+			return map[string]any{"ok": false, "reason": "invalid_params", "hint": "传入 box 时请显式指定 mode（如 read / match / diff）。"}
+		}
+		if _, hasTo := args["to"]; hasTo {
+			return map[string]any{"ok": false, "reason": "invalid_params", "hint": "传入 to 时请显式指定 mode=\"relate\"。"}
+		}
+		mode = "scan"
+	}
+
+	switch mode {
+	case "scan":
+		return tb.observeScan(args)
+	case "read":
+		return tb.observeRead(args)
+	case "match":
+		return tb.observeMatch(args)
+	case "relate":
+		return tb.observeRelate(args)
+	case "diff":
+		return tb.observeDiff(args)
+	default:
+		return map[string]any{
+			"ok":     false,
+			"reason": "invalid_params",
+			"hint":   fmt.Sprintf("未知 mode=%q，仅支持 scan / read / match / relate / diff。", mode),
 		}
 	}
-	return out
 }
 
-type walkableWay struct {
-	Dir string `json:"dir"`
-	X   int    `json:"x"`
-	Y   int    `json:"y"`
-	Z   int    `json:"z"`
-}
-
-func (tb *Toolbox) findWalkableWays() []walkableWay {
-	tb.World.Mu.RLock()
-	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
-	yawDeg := tb.World.Yaw
-	tb.World.Mu.RUnlock()
-
-	baseY := int(math.Floor(py))
-	dirs := []struct {
-		name      string
-		offsetDeg float64
-	}{
-		{"front", 0},
-		{"front_right", 45},
-		{"right", 90},
-		{"back_right", 135},
-		{"back", 180},
-		{"back_left", -135},
-		{"left", -90},
-		{"front_left", -45},
+func parseInt3(v any) ([3]int, bool) {
+	arr, ok := v.([]any)
+	if !ok || len(arr) != 3 {
+		return [3]int{}, false
 	}
-	ways := make([]walkableWay, 0, 4)
-	for _, d := range dirs {
-		rad := (float64(yawDeg) + d.offsetDeg) * math.Pi / 180.0
-		for _, dist := range []float64{4.0, 2.5} {
-			sx := int(math.Floor(px - math.Sin(rad)*dist))
-			sz := int(math.Floor(pz + math.Cos(rad)*dist))
-			foundY := math.MinInt
-			for y := baseY + 1; y >= baseY-2; y-- {
-				fl := tb.World.GetBlockName(sx, y-1, sz)
-				ft := tb.World.GetBlockName(sx, y, sz)
-				hd := tb.World.GetBlockName(sx, y+1, sz)
-				if world.IsSolid(fl) && !world.IsLiquid(fl) && world.IsPassable(ft) && !world.IsLiquid(ft) && world.IsPassable(hd) {
-					foundY = y
-					break
+	var out [3]int
+	for i := 0; i < 3; i++ {
+		f, ok := toFloat(arr[i])
+		if !ok {
+			return [3]int{}, false
+		}
+		out[i] = int(math.Floor(f))
+	}
+	return out, true
+}
+
+func parseBox6(v any) (spatial.Box, bool) {
+	arr, ok := v.([]any)
+	if !ok || len(arr) != 6 {
+		return spatial.Box{}, false
+	}
+	var n [6]int
+	for i := 0; i < 6; i++ {
+		f, ok := toFloat(arr[i])
+		if !ok {
+			return spatial.Box{}, false
+		}
+		n[i] = int(math.Floor(f))
+	}
+	return (spatial.Box{
+		MinX: n[0], MinY: n[1], MinZ: n[2],
+		MaxX: n[3], MaxY: n[4], MaxZ: n[5],
+	}).Normalized(), true
+}
+
+func toFloat(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		return x, true
+	case int:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	case json.Number:
+		f, err := x.Float64()
+		return f, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func maxCharsArg(args map[string]any) int {
+	m := int(numArg(args, "max_chars", 3200))
+	if m < 800 {
+		m = 800
+	}
+	if m > 8000 {
+		m = 8000
+	}
+	return m
+}
+
+// resolveRef resolves "self", "region:x,y,z", "entity:<id>", or [x,y,z] into world coordinates and optional region box.
+func (tb *Toolbox) resolveTarget(v any) (pos [3]int, regionBox *spatial.Box, label string, ok bool) {
+	if v == nil {
+		return [3]int{}, nil, "", false
+	}
+	if p, isArr := parseInt3(v); isArr {
+		return p, nil, fmt.Sprintf("[%d,%d,%d]", p[0], p[1], p[2]), true
+	}
+	s, isStr := v.(string)
+	if !isStr {
+		return [3]int{}, nil, "", false
+	}
+	s = strings.TrimSpace(s)
+	if s == "" || s == "self" {
+		px, py, pz := tb.World.Pos()
+		return [3]int{int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))}, nil, "self", true
+	}
+	if anchor, isReg := spatial.ParseRegionRef(s); isReg {
+		// Look up live region around anchor to recover its current bounding box
+		win := spatial.Box{
+			MinX: anchor[0] - 16, MinY: anchor[1] - 6, MinZ: anchor[2] - 16,
+			MaxX: anchor[0] + 16, MaxY: anchor[1] + 8, MaxZ: anchor[2] + 16,
+		}
+		_, g := tb.spatialEngine().GetHeightfieldAndGraph(win)
+		if reg, exists := g.RegionByRef[s]; exists {
+			b := spatial.Box{
+				MinX: reg.Box[0], MinY: reg.Box[1], MinZ: reg.Box[2],
+				MaxX: reg.Box[3], MaxY: reg.Box[4], MaxZ: reg.Box[5],
+			}
+			return reg.Anchor, &b, s, true
+		}
+		if ref, exists := g.CellToRegion[anchor]; exists {
+			if reg := g.RegionByRef[ref]; reg != nil {
+				b := spatial.Box{
+					MinX: reg.Box[0], MinY: reg.Box[1], MinZ: reg.Box[2],
+					MaxX: reg.Box[3], MaxY: reg.Box[4], MaxZ: reg.Box[5],
 				}
-			}
-			if foundY != math.MinInt {
-				ways = append(ways, walkableWay{Dir: d.name, X: sx, Y: foundY, Z: sz})
-				break
+				return reg.Anchor, &b, ref, true
 			}
 		}
-		if len(ways) >= 4 {
-			break
+		return anchor, nil, s, true
+	}
+	if strings.HasPrefix(s, "entity:") {
+		idStr := strings.TrimPrefix(s, "entity:")
+		id, err := strconv.Atoi(idStr)
+		if err != nil {
+			return [3]int{}, nil, "", false
 		}
-	}
-	return ways
-}
-
-type nearbyBlock struct {
-	Name string `json:"name"`
-	Dist int    `json:"dist"`
-	Rise int    `json:"rise"`
-	Pos  [3]int `json:"pos"`
-}
-
-func isInterestingBlock(name string) bool {
-	if world.IsAir(name) {
-		return false
-	}
-	if strings.HasSuffix(name, "_ore") || strings.HasSuffix(name, "_log") {
-		return true
-	}
-	for _, kw := range interestingBlockKeywords {
-		if strings.Contains(name, kw) {
-			return true
+		tb.World.Mu.RLock()
+		ent, exists := tb.World.Entities[int32(id)]
+		tb.World.Mu.RUnlock()
+		if !exists {
+			return [3]int{}, nil, "", false
 		}
+		return [3]int{int(math.Floor(ent.X)), int(math.Floor(ent.Y)), int(math.Floor(ent.Z))}, nil, s, true
 	}
-	return false
+	return [3]int{}, nil, "", false
 }
 
-func (tb *Toolbox) scanNearbyBlocks(radius, maxOut int) []nearbyBlock {
+// -----------------------------------------------------------------------------
+// Mode 1: scan — Macro spatial topology, regions, portals, entities, and self
+// -----------------------------------------------------------------------------
+
+func (tb *Toolbox) observeScan(args map[string]any) map[string]any {
+	radius := int(numArg(args, "radius", 24))
 	if radius < 4 {
 		radius = 4
-	} else if radius > 16 {
-		radius = 16
 	}
-	px, py, pz := tb.World.Pos()
-	bx, by, bz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
+	if radius > 48 {
+		radius = 48
+	}
+	budget := maxCharsArg(args)
 
-	type cand struct {
-		name string
-		pos  [3]int
-		dist float64
-		rise int
-	}
-	var cands []cand
-	for dx := -radius; dx <= radius; dx++ {
-		for dy := -4; dy <= 6; dy++ {
-			for dz := -radius; dz <= radius; dz++ {
-				x, y, z := bx+dx, by+dy, bz+dz
-				name := tb.World.GetBlockName(x, y, z)
-				if !isInterestingBlock(name) {
-					continue
-				}
-				d := math.Sqrt(float64(dx*dx + dy*dy + dz*dz))
-				if d <= float64(radius) {
-					cands = append(cands, cand{
-						name: name,
-						pos:  [3]int{x, y, z},
-						dist: d,
-						rise: int(math.Round(float64(y) - py)),
-					})
-				}
-			}
-		}
-	}
-	sort.Slice(cands, func(i, j int) bool { return cands[i].dist < cands[j].dist })
-
-	picked := make([]nearbyBlock, 0, maxOut)
-	for _, c := range cands {
-		tooClose := false
-		for _, p := range picked {
-			if p.Name == c.name && math.Hypot(float64(p.Pos[0]-c.pos[0]), float64(p.Pos[2]-c.pos[2])) < 3.5 {
-				tooClose = true
-				break
-			}
-		}
-		if tooClose {
-			continue
-		}
-		picked = append(picked, nearbyBlock{
-			Name: c.name,
-			Dist: int(math.Round(c.dist)),
-			Rise: c.rise,
-			Pos:  c.pos,
-		})
-		if len(picked) >= maxOut {
-			break
-		}
-	}
-	return picked
-}
-
-func (tb *Toolbox) nearSummary() map[string]any {
-	tb.World.Mu.RLock()
-	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
-	type nearEnt struct {
-		Name string `json:"name"`
-		Dist int    `json:"dist"`
-		Pos  [3]int `json:"pos"`
-	}
-	var ents []nearEnt
-	var drops []nearEnt
-	for _, e := range tb.World.Entities {
-		if e.ID == tb.World.EntityID || e.TypeName == "experience_orb" {
-			continue
-		}
-		d := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
-		if e.TypeName == "item" {
-			if d <= 8 {
-				dropName := e.ItemName
-				if dropName == "" {
-					dropName = "item"
-				}
-				drops = append(drops, nearEnt{
-					Name: dropName,
-					Dist: int(math.Round(d)),
-					Pos:  [3]int{int(math.Round(e.X)), int(math.Round(e.Y)), int(math.Round(e.Z))},
-				})
-			}
-			continue
-		}
-		if d > 12 {
-			continue
-		}
-		name := e.TypeName
-		if e.TypeName == "player" && e.PlayerName != "" {
-			name = e.PlayerName
-		}
-		ents = append(ents, nearEnt{
-			Name: name,
-			Dist: int(math.Round(d)),
-			Pos:  [3]int{int(math.Round(e.X)), int(math.Round(e.Y)), int(math.Round(e.Z))},
-		})
-	}
-	tb.World.Mu.RUnlock()
-
-	sort.Slice(ents, func(i, j int) bool { return ents[i].Dist < ents[j].Dist })
-	if len(ents) > 3 {
-		ents = ents[:3]
-	}
-	sort.Slice(drops, func(i, j int) bool { return drops[i].Dist < drops[j].Dist })
-	if len(drops) > 4 {
-		drops = drops[:4]
-	}
-	blocks := tb.scanNearbyBlocks(12, 3)
-
-	out := map[string]any{}
-	if len(ents) > 0 {
-		out["entities"] = ents
-	}
-	if len(drops) > 0 {
-		out["drops"] = drops
-	}
-	if len(blocks) > 0 {
-		out["blocks"] = blocks
-	}
-	return out
-}
-
-func (tb *Toolbox) Observe(radius int) map[string]any {
-	if !tb.World.IsInvSynced() {
-		tb.syncInventoryNow()
-	}
-	if radius < 4 || radius > 24 {
-		radius = 16
-	}
 	tb.World.Mu.RLock()
 	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
 	yawDeg := tb.World.Yaw
-	rx, ry, rz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
-	hp, food := int(math.Round(float64(tb.World.Health))), tb.World.Food
-	gm := tb.World.GameMode
+	hp, food, gm := tb.World.Health, tb.World.Food, tb.World.GameMode
 	dim := strings.TrimPrefix(tb.World.Dimension, "minecraft:")
 	if dim == "" {
 		dim = "overworld"
 	}
-	dt := tb.World.DayTime
-	held := tb.World.Inv[36+tb.World.HeldSlot].Name
-	chunks := tb.World.ChunksLoaded
+	dayTime := tb.World.DayTime
+	invSynced := tb.World.InvSynced
+	held := tb.World.Inv[36+tb.World.HeldSlot]
+	tb.World.Mu.RUnlock()
 
-	usedSlots := 0
-	for i := 9; i <= 44; i++ {
-		if tb.World.Inv[i].Count > 0 && tb.World.Inv[i].Name != "" {
-			usedSlots++
+	selfCell := [3]int{int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))}
+	center := selfCell
+	isSelfCenter := true
+	if rawC, ok := args["center"]; ok && rawC != nil {
+		if c, ok2 := parseInt3(rawC); ok2 {
+			center = c
+			isSelfCenter = false
+		} else {
+			return map[string]any{"ok": false, "reason": "invalid_params", "hint": "center 必须为 [x,y,z] 整数数组。"}
 		}
 	}
-	slotName := func(idx int) any {
-		if tb.World.Inv[idx].Count > 0 && tb.World.Inv[idx].Name != "" {
-			return tb.World.Inv[idx].Name
+
+	yDown, yUp := 10, 14
+	if yr, ok := args["y_range"].([]any); ok && len(yr) == 2 {
+		if y0, ok0 := toFloat(yr[0]); ok0 {
+			if y1, ok1 := toFloat(yr[1]); ok1 {
+				winMinY, winMaxY := int(math.Floor(y0)), int(math.Floor(y1))
+				if winMinY > winMaxY {
+					winMinY, winMaxY = winMaxY, winMinY
+				}
+				yDown = center[1] - winMinY
+				yUp = winMaxY - center[1]
+				if yDown < 0 {
+					yDown = 0
+				}
+				if yUp < 0 {
+					yUp = 0
+				}
+				if yDown+yUp > 40 {
+					yUp = 40 - yDown
+				}
+			}
 		}
-		return nil
-	}
-	armor := map[string]any{
-		"head":    slotName(5),
-		"torso":   slotName(6),
-		"legs":    slotName(7),
-		"feet":    slotName(8),
-		"offHand": slotName(45),
 	}
 
+	win := spatial.Box{
+		MinX: center[0] - radius,
+		MinY: center[1] - yDown,
+		MinZ: center[2] - radius,
+		MaxX: center[0] + radius,
+		MaxY: center[1] + yUp,
+		MaxZ: center[2] + radius,
+	}
+
+	hf, graph := tb.spatialEngine().GetHeightfieldAndGraph(win)
+
+	// Find self region & sky exposure
+	selfRegion := graph.CellToRegion[selfCell]
+	if selfRegion == "" {
+		for _, dy := range []int{-1, 1} {
+			if r := graph.CellToRegion[[3]int{selfCell[0], selfCell[1] + dy, selfCell[2]}]; r != "" {
+				selfRegion = r
+				break
+			}
+		}
+	}
+	selfSky := true
+	for _, sp := range hf.SpansAt(selfCell[0], selfCell[2]) {
+		if sp.YFloor == selfCell[1] || sp.YFloor == selfCell[1]-1 {
+			selfSky = sp.SkyExposed
+			break
+		}
+	}
+
+	// Sort regions: self's region first, then enclosed regions and closest regions to center.
+	regs := make([]spatial.Region, len(graph.Regions))
+	copy(regs, graph.Regions)
+	distSq := func(a, b [3]int) int {
+		dx, dy, dz := a[0]-b[0], a[1]-b[1], a[2]-b[2]
+		return dx*dx + dy*dy + dz*dz
+	}
+	sort.Slice(regs, func(i, j int) bool {
+		if regs[i].Ref == selfRegion {
+			return true
+		}
+		if regs[j].Ref == selfRegion {
+			return false
+		}
+		di, dj := distSq(regs[i].Anchor, center), distSq(regs[j].Anchor, center)
+		return di < dj
+	})
+
+	// Collect nearby entities with their stable ref and region ref
 	type entView struct {
-		Name string `json:"name"`
-		Type string `json:"type"`
-		Dist int    `json:"dist"`
-		Rise int    `json:"rise"`
-		Dir  string `json:"dir"`
-		Pos  [3]int `json:"pos"`
+		Ref    string  `json:"ref"`
+		Type   string  `json:"type"`
+		Name   string  `json:"name,omitempty"`
+		Pos    [3]int  `json:"pos"`
+		Dist   float64 `json:"dist"`
+		Dir    string  `json:"dir"`
+		Region string  `json:"region,omitempty"`
 	}
-	var players, hostiles, others, loot []entView
+	var entities []entView
+	tb.World.Mu.RLock()
 	for _, e := range tb.World.Entities {
 		if e.ID == tb.World.EntityID {
 			continue
 		}
-		d := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
+		d := math.Sqrt((e.X-float64(center[0]))*(e.X-float64(center[0])) +
+			(e.Y-float64(center[1]))*(e.Y-float64(center[1])) +
+			(e.Z-float64(center[2]))*(e.Z-float64(center[2])))
 		if d > float64(radius) {
 			continue
 		}
+		ep := [3]int{int(math.Floor(e.X)), int(math.Floor(e.Y)), int(math.Floor(e.Z))}
+		regRef := graph.CellToRegion[ep]
 		ev := entView{
-			Name: e.TypeName,
-			Type: "mob",
-			Dist: int(math.Round(d)),
-			Rise: int(math.Round(e.Y - py)),
-			Dir:  relativeDirection(yawDeg, e.X-px, e.Z-pz),
-			Pos:  [3]int{int(math.Round(e.X)), int(math.Round(e.Y)), int(math.Round(e.Z))},
+			Ref:    fmt.Sprintf("entity:%d", e.ID),
+			Type:   e.TypeName,
+			Pos:    ep,
+			Dist:   math.Round(d*10) / 10,
+			Dir:    relativeDirection(yawDeg, e.X-px, e.Z-pz),
+			Region: regRef,
 		}
-		if e.TypeName == "player" {
-			if e.PlayerName != "" {
-				ev.Name = e.PlayerName
-			}
-			ev.Type = "player"
-			players = append(players, ev)
-		} else if world.HostileNames[e.TypeName] {
-			ev.Type = "hostile"
-			hostiles = append(hostiles, ev)
-		} else if e.TypeName == "item" {
-			if e.ItemName != "" {
-				ev.Name = e.ItemName
-			}
-			ev.Type = "item"
-			loot = append(loot, ev)
-		} else if e.TypeName != "experience_orb" {
-			others = append(others, ev)
+		if e.PlayerName != "" {
+			ev.Name = e.PlayerName
+		} else if e.ItemName != "" {
+			ev.Name = e.ItemName
 		}
-	}
-	onlinePlayers := make([]string, 0, len(tb.World.Players))
-	for _, pname := range tb.World.Players {
-		if pname != "" {
-			onlinePlayers = append(onlinePlayers, pname)
-		}
-	}
-	sort.Strings(onlinePlayers)
-	lastOverlay := ""
-	if tb.World.LastOverlayMsg != "" && time.Since(tb.World.LastOverlayAt) < 10*time.Second {
-		lastOverlay = tb.World.LastOverlayMsg
+		entities = append(entities, ev)
 	}
 	tb.World.Mu.RUnlock()
-
-	sort.Slice(players, func(i, j int) bool { return players[i].Dist < players[j].Dist })
-	sort.Slice(hostiles, func(i, j int) bool { return hostiles[i].Dist < hostiles[j].Dist })
-	if len(hostiles) > 8 {
-		hostiles = hostiles[:8]
-	}
-	sort.Slice(others, func(i, j int) bool { return others[i].Dist < others[j].Dist })
-	if len(others) > 8 {
-		others = others[:8]
-	}
-	sort.Slice(loot, func(i, j int) bool { return loot[i].Dist < loot[j].Dist })
-	if len(loot) > 6 {
-		loot = loot[:6]
+	sort.Slice(entities, func(i, j int) bool { return entities[i].Dist < entities[j].Dist })
+	if len(entities) > 16 {
+		entities = entities[:16]
 	}
 
-	standingOn := tb.World.GetBlockName(int(math.Floor(px)), int(math.Floor(py-0.5)), int(math.Floor(pz)))
-	ways := tb.findWalkableWays()
-	terrain := tb.sampleTerrain4(px, py, pz, yawDeg)
-	blocks := tb.scanNearbyBlocks(radius, 8)
-
-	timeStr, nextPhase := formatTimePhase(dt)
-	var heldVal any
-	if held != "" {
-		heldVal = held
+	timeStr, nextPhase := formatTimePhase(dayTime)
+	selfInfo := map[string]any{
+		"pos":       selfCell,
+		"yaw":       int(math.Round(float64(yawDeg))),
+		"dir":       yawCardinalName(yawDeg),
+		"region":    selfRegion,
+		"sky":       selfSky,
+		"hp":        math.Round(float64(hp)*10) / 10,
+		"food":      food,
+		"gamemode":  gm,
+		"dim":       dim,
+		"time":      timeStr,
+		"nextPhase": nextPhase,
+		"held":      held.Name,
 	}
 
 	out := map[string]any{
-		"ok": true,
-		"world": map[string]any{
-			"time":          timeStr,
-			"nextPhase":     nextPhase,
-			"timeOfDay":     dt,
-			"dimension":     dim,
-			"onlinePlayers": onlinePlayers,
-		},
-		"self": map[string]any{
-			"pos":          [3]int{rx, ry, rz},
-			"distFromHome": int(math.Round(math.Hypot(px-float64(HomePos[0]), pz-float64(HomePos[2])))),
-			"gameMode":     gm,
-			"hp":           hp,
-			"food":         food,
-			"standingOn":   standingOn,
-			"heldItem":     heldVal,
-			"armor":        armor,
-			"invSlots":     fmt.Sprintf("%d/36", usedSlots),
-			"time":         timeStr,
-			"chunks":       chunks,
-			"ways":         ways,
-		},
-		"terrain":  terrain,
-		"players":  players,
-		"hostiles": hostiles,
-		"mobs":     others,
-		"blocks":   blocks,
-		"inv":      tb.World.InvSummary(),
-		"marks":    tb.Marks.List(),
+		"ok":     true,
+		"mode":   "scan",
+		"window": win.Array(),
+		"self":   selfInfo,
 	}
-	if len(loot) > 0 {
-		if usedSlots >= 36 {
-			out["lootHint"] = "背包已满(36/36)，无法捡起新种类掉落物，请先去箱子存货或丢弃杂物。"
+	if isSelfCenter {
+		if !invSynced {
+			out["inv_syncing"] = true
 		} else {
-			out["loot"] = loot
+			out["inv"] = tb.World.InvSummary()
+		}
+		if tb.Marks != nil {
+			if ms := tb.Marks.List(); len(ms) > 0 {
+				out["marks"] = ms
+			}
 		}
 	}
-	if usedSlots >= 36 {
-		out["self"].(map[string]any)["invFull"] = true
+	if len(entities) > 0 {
+		out["entities"] = entities
 	}
-	if lastOverlay != "" {
-		out["serverNotice"] = lastOverlay
+
+	// Trim regions to fit deterministic character budget
+	kept := regs
+	truncated := false
+	omitted := 0
+	for len(kept) > 1 {
+		out["regions"] = kept
+		b, _ := json.Marshal(out)
+		if len(b) <= budget {
+			break
+		}
+		kept = kept[:len(kept)-1]
+		truncated = true
+		omitted++
+	}
+	out["regions"] = kept
+	if truncated {
+		out["truncated"] = true
+		out["omitted_regions"] = omitted
 	}
 	return out
 }
 
-func blockStateProps(flags uint16) map[string]any {
-	props := map[string]any{}
-	if flags&proto.BlockFlagOpen != 0 {
-		props["open"] = true
-	}
-	if flags&proto.BlockFlagHalfTop != 0 {
-		props["half"] = "top"
-	}
-	if flags&proto.BlockFlagSlabTop != 0 {
-		props["type"] = "top"
-	} else if flags&proto.BlockFlagSlabDouble != 0 {
-		props["type"] = "double"
-	}
-	if flags&proto.BlockFlagWaterlogged != 0 {
-		props["waterlogged"] = true
-	}
-	if flags&proto.BlockFlagOccupied != 0 {
-		props["occupied"] = true
-	}
-	if layers := (flags & proto.BlockFlagSnowMask) >> proto.BlockFlagSnowShift; layers > 0 {
-		props["layers"] = int(layers)
-	}
-	switch (flags & proto.BlockFlagFacingMask) >> proto.BlockFlagFacingShift {
-	case proto.FacingNorth:
-		props["facing"] = "north"
-	case proto.FacingSouth:
-		props["facing"] = "south"
-	case proto.FacingWest:
-		props["facing"] = "west"
-	case proto.FacingEast:
-		props["facing"] = "east"
-	}
-	return props
+func yawCardinalName(yawDeg float32) string {
+	dir, _, _ := yawToCardinal(yawDeg)
+	return dir
 }
 
-// ObserveBlock inspects a specific (x, y, z) block directly from loaded chunk memory
-// along with its block state properties, vertical column (y-3..y+2), and 4 horizontal neighbors.
-func (tb *Toolbox) ObserveBlock(x, y, z int) map[string]any {
-	if !tb.World.HasChunkAt(x, z) {
+// -----------------------------------------------------------------------------
+// Mode 2: read — Lossless 3D box decomposition, heightfield, or exact voxels
+// -----------------------------------------------------------------------------
+
+func (tb *Toolbox) observeRead(args map[string]any) map[string]any {
+	budget := maxCharsArg(args)
+	repr := strings.ToLower(strings.TrimSpace(strArg(args, "repr")))
+	if repr == "" {
+		repr = "boxes"
+	}
+	if repr != "boxes" && repr != "heightfield" && repr != "voxels" {
+		return map[string]any{"ok": false, "reason": "invalid_params", "hint": "read 模式的 repr 仅支持 boxes / heightfield / voxels。"}
+	}
+	includeAir := boolArg(args, "include_air", false)
+
+	var box spatial.Box
+	var hasBox bool
+	var resolvedRef string
+	var refStale bool
+
+	if rawBox, ok := args["box"]; ok && rawBox != nil {
+		b, ok2 := parseBox6(rawBox)
+		if !ok2 {
+			return map[string]any{"ok": false, "reason": "invalid_params", "hint": "box 必须为 6 元整数数组 [x1,y1,z1,x2,y2,z2]。"}
+		}
+		box = b
+		hasBox = true
+	} else if rawPos, ok := args["pos"]; ok && rawPos != nil {
+		p, ok2 := parseInt3(rawPos)
+		if !ok2 {
+			return map[string]any{"ok": false, "reason": "invalid_params", "hint": "pos 必须为 3 元整数数组 [x,y,z]。"}
+		}
+		// Single-point read returns exact block + 7-block vertical column + 4 horizontal neighbors
+		return tb.readSingleVoxel(p)
+	} else if rawRef, ok := args["ref"]; ok && rawRef != nil {
+		anchor, regBox, lbl, ok2 := tb.resolveTarget(rawRef)
+		if !ok2 {
+			return map[string]any{"ok": false, "reason": "invalid_params", "hint": "无法解析 ref，支持 self / region:x,y,z / entity:<id> / [x,y,z]。"}
+		}
+		resolvedRef = lbl
+		if regBox != nil {
+			// Expand by 1 block on each side so walls & floor bounding the region are included!
+			box = spatial.Box{
+				MinX: regBox.MinX - 1, MinY: regBox.MinY - 1, MinZ: regBox.MinZ - 1,
+				MaxX: regBox.MaxX + 1, MaxY: regBox.MaxY + 1, MaxZ: regBox.MaxZ + 1,
+			}
+		} else {
+			refStale = strings.HasPrefix(strArg(args, "ref"), "region:")
+			box = spatial.Box{
+				MinX: anchor[0] - 3, MinY: anchor[1] - 1, MinZ: anchor[2] - 3,
+				MaxX: anchor[0] + 3, MaxY: anchor[1] + 4, MaxZ: anchor[2] + 3,
+			}
+		}
+		hasBox = true
+	} else if hasXYZ(args) {
+		p := [3]int{
+			int(math.Floor(numArg(args, "x", 0))),
+			int(math.Floor(numArg(args, "y", 0))),
+			int(math.Floor(numArg(args, "z", 0))),
+		}
+		return tb.readSingleVoxel(p)
+	}
+
+	if !hasBox {
 		return map[string]any{
-			"ok":          false,
-			"pos":         [3]int{x, y, z},
-			"chunkLoaded": false,
-			"reason":      "chunk_not_loaded",
-			"hint":        "该坐标所在区块尚未加载，先靠近或传送到附近再观察。",
+			"ok":     false,
+			"reason": "invalid_params",
+			"hint":   "read 模式需要提供 pos([x,y,z])、box([x1,y1,z1,x2,y2,z2]) 或 ref。",
 		}
 	}
-	st := tb.World.GetBlockState(x, y, z)
-	name := proto.BlockNameByState(st)
-	props := blockStateProps(proto.BlockFlagsByState(st))
-	proto.MergeExtraBlockProps(st, props)
-	col := make([]map[string]any, 0, 6)
-	for dy := 2; dy >= -3; dy-- {
-		col = append(col, map[string]any{
-			"y":     y + dy,
-			"block": tb.World.GetBlockName(x, y+dy, z),
-		})
-	}
-	neighbors := map[string]string{
-		"north": tb.World.GetBlockName(x, y, z-1),
-		"south": tb.World.GetBlockName(x, y, z+1),
-		"west":  tb.World.GetBlockName(x-1, y, z),
-		"east":  tb.World.GetBlockName(x+1, y, z),
-	}
-	out := map[string]any{
-		"ok":          true,
-		"pos":         [3]int{x, y, z},
-		"chunkLoaded": true,
-		"block":       name,
-		"solid":       world.IsSolid(name),
-		"passable":    world.IsPassable(name),
-		"column":      col,
-		"neighbors":   neighbors,
-	}
-	if len(props) > 0 {
-		out["properties"] = props
-	}
-	return out
-}
 
-// ObserveSearch searches loaded chunks around (cx, cy, cz) for blocks matching keyword (read-only, 0ms).
-func (tb *Toolbox) ObserveSearch(cx, cy, cz, radius int, blockKW string) map[string]any {
-	if radius <= 0 {
-		radius = 16
-	}
-	if radius > 24 {
-		radius = 24
-	}
-	kw := strings.ToLower(strings.TrimSpace(blockKW))
-	exactAir := kw == "air" || kw == "minecraft:air"
-	kw = strings.TrimPrefix(kw, "minecraft:")
-
-	type hit struct {
-		pos   [3]int
-		name  string
-		state int32
-		dist  float64
-	}
-	counts := map[string]int{}
-	var hits []hit
-	total := 0
-	yMin := max(world.OverworldMinY, cy-8)
-	yMax := min(319, cy+12)
-
-	for x := cx - radius; x <= cx+radius; x++ {
-		for z := cz - radius; z <= cz+radius; z++ {
-			if !tb.World.HasChunkAt(x, z) {
-				continue
-			}
-			for y := yMin; y <= yMax; y++ {
-				st := tb.World.GetBlockState(x, y, z)
-				name := proto.BlockNameByState(st)
-				matched := false
-				if exactAir {
-					matched = name == "air" || name == "cave_air"
-				} else {
-					matched = strings.Contains(name, kw)
-				}
-				if !matched {
-					continue
-				}
-				total++
-				counts[name]++
-				if len(hits) < 256 {
-					d := math.Sqrt(float64((x-cx)*(x-cx) + (y-cy)*(y-cy) + (z-cz)*(z-cz)))
-					hits = append(hits, hit{pos: [3]int{x, y, z}, name: name, state: st, dist: d})
-				}
-			}
-		}
-	}
-	sort.Slice(hits, func(i, j int) bool { return hits[i].dist < hits[j].dist })
-	limit := min(40, len(hits))
-	matches := make([]map[string]any, 0, limit)
-	for i := 0; i < limit; i++ {
-		m := map[string]any{
-			"pos":   hits[i].pos,
-			"block": hits[i].name,
-			"dist":  int(math.Round(hits[i].dist)),
-		}
-		if age, mature, ok := proto.LookupCropAge(hits[i].state); ok {
-			m["age"] = age
-			m["mature"] = mature
-		}
-		matches = append(matches, m)
-	}
-	return map[string]any{
-		"ok":      true,
-		"mode":    "search",
-		"query":   blockKW,
-		"center":  [3]int{cx, cy, cz},
-		"radius":  radius,
-		"total":   total,
-		"counts":  counts,
-		"matches": matches,
-	}
-}
-
-// ObserveRegion inspects a 3D bounding box [x1..x2, y1..y2, z1..z2] directly from loaded chunk memory.
-// Returns block counts histogram, optional filtered coordinates, and a 2D ASCII slice if flat (1 block thick, <=20x20).
-func (tb *Toolbox) ObserveRegion(x1, y1, z1, x2, y2, z2 int, blockKW string) map[string]any {
-	if x1 > x2 {
-		x1, x2 = x2, x1
-	}
-	if y1 > y2 {
-		y1, y2 = y2, y1
-	}
-	if z1 > z2 {
-		z1, z2 = z2, z1
-	}
-	dx, dy, dz := x2-x1+1, y2-y1+1, z2-z1+1
-	vol := dx * dy * dz
+	vol := box.Volume()
 	if vol > 32768 {
 		return map[string]any{
 			"ok":     false,
 			"reason": "region_too_large",
 			"volume": vol,
-			"hint":   "单次区域扫描上限 32768 格（如 32x32x32），请缩小范围后分片查看。",
-		}
-	}
-
-	kw := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(blockKW)), "minecraft:")
-	exactAir := kw == "air"
-
-	counts := map[string]int{}
-	var matches [][3]int
-	matchTotal := 0
-	unloaded := 0
-
-	for x := x1; x <= x2; x++ {
-		for z := z1; z <= z2; z++ {
-			if !tb.World.HasChunkAt(x, z) {
-				unloaded += dy
-				continue
-			}
-			for y := y1; y <= y2; y++ {
-				name := tb.World.GetBlockName(x, y, z)
-				counts[name]++
-				if kw != "" {
-					ok := (exactAir && (name == "air" || name == "cave_air")) || (!exactAir && strings.Contains(name, kw))
-					if ok {
-						matchTotal++
-						if len(matches) < 60 {
-							matches = append(matches, [3]int{x, y, z})
-						}
-					}
-				}
-			}
+			"hint":   "read 单次上限 32,768 格（如 32×32×32），请缩小 box 后分片读取。",
 		}
 	}
 
 	out := map[string]any{
 		"ok":     true,
-		"mode":   "region",
-		"from":   [3]int{x1, y1, z1},
-		"to":     [3]int{x2, y2, z2},
+		"mode":   "read",
+		"repr":   repr,
+		"box":    box.Array(),
 		"volume": vol,
-		"counts": counts,
 	}
-	if unloaded > 0 {
-		out["unloadedBlocks"] = unloaded
+	if resolvedRef != "" {
+		out["ref"] = resolvedRef
 	}
-	if kw != "" {
-		out["query"] = blockKW
-		out["matchTotal"] = matchTotal
-		out["matches"] = matches
+	if refStale {
+		out["ref_stale"] = true
 	}
 
-	// For 1-block-thick slices <= 20x20, emit a compact 2D ASCII floorplan / cross-section!
-	if (dy == 1 && dx <= 20 && dz <= 20) || (dx == 1 && dy <= 20 && dz <= 20) || (dz == 1 && dx <= 20 && dy <= 20) {
-		const symbols = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#@$%&*"
-		symMap := map[string]byte{"air": '.', "cave_air": '.'}
-		legend := map[string]string{".": "air"}
-		nextSym := 0
-		symFor := func(name string) byte {
-			if b, ok := symMap[name]; ok {
-				return b
-			}
-			if nextSym < len(symbols) {
-				b := symbols[nextSym]
-				nextSym++
-				symMap[name] = b
-				legend[string(b)] = name
-				return b
-			}
-			return '?'
+	switch repr {
+	case "boxes":
+		boxes, unloaded := spatial.DecomposeBoxes(tb.World, box, includeAir)
+		if unloaded > 0 {
+			out["unloaded_voxels"] = unloaded
 		}
-		var rows []string
-		if dy == 1 {
-			for z := z1; z <= z2; z++ {
-				var sb strings.Builder
-				for x := x1; x <= x2; x++ {
-					sb.WriteByte(symFor(tb.World.GetBlockName(x, y1, z)))
-				}
-				rows = append(rows, fmt.Sprintf("z=%d: %s", z, sb.String()))
+		kept := boxes
+		truncated := false
+		omitted := 0
+		for len(kept) > 1 {
+			out["boxes"] = kept
+			b, _ := json.Marshal(out)
+			if len(b) <= budget {
+				break
 			}
-			out["sliceAxis"] = fmt.Sprintf("horizontal y=%d (cols x=%d..%d)", y1, x1, x2)
-		} else if dz == 1 {
-			for y := y2; y >= y1; y-- {
-				var sb strings.Builder
-				for x := x1; x <= x2; x++ {
-					sb.WriteByte(symFor(tb.World.GetBlockName(x, y, z1)))
-				}
-				rows = append(rows, fmt.Sprintf("y=%d: %s", y, sb.String()))
+			// Drop 20% at a time for fast convergence when many tiny boxes exist
+			cut := len(kept) / 5
+			if cut < 1 {
+				cut = 1
 			}
-			out["sliceAxis"] = fmt.Sprintf("vertical z=%d (cols x=%d..%d)", z1, x1, x2)
-		} else {
-			for y := y2; y >= y1; y-- {
-				var sb strings.Builder
-				for z := z1; z <= z2; z++ {
-					sb.WriteByte(symFor(tb.World.GetBlockName(x1, y, z)))
-				}
-				rows = append(rows, fmt.Sprintf("y=%d: %s", y, sb.String()))
-			}
-			out["sliceAxis"] = fmt.Sprintf("vertical x=%d (cols z=%d..%d)", x1, z1, z2)
+			kept = kept[:len(kept)-cut]
+			truncated = true
+			omitted += cut
 		}
-		out["slice"] = rows
-		out["legend"] = legend
+		out["boxes"] = kept
+		if truncated {
+			out["truncated"] = true
+			out["omitted_boxes"] = omitted
+		}
+		return out
+
+	case "heightfield":
+		hf, _ := tb.spatialEngine().GetHeightfieldAndGraph(box)
+		type colEntry struct {
+			XZ    [2]int         `json:"xz"`
+			Spans []spatial.Span `json:"spans"`
+		}
+		var cols []colEntry
+		for z := box.MinZ; z <= box.MaxZ; z++ {
+			for x := box.MinX; x <= box.MaxX; x++ {
+				if sp := hf.SpansAt(x, z); len(sp) > 0 {
+					cols = append(cols, colEntry{XZ: [2]int{x, z}, Spans: sp})
+				}
+			}
+		}
+		kept := cols
+		truncated := false
+		omitted := 0
+		for len(kept) > 1 {
+			out["columns"] = kept
+			b, _ := json.Marshal(out)
+			if len(b) <= budget {
+				break
+			}
+			cut := len(kept) / 5
+			if cut < 1 {
+				cut = 1
+			}
+			kept = kept[:len(kept)-cut]
+			truncated = true
+			omitted += cut
+		}
+		out["columns"] = kept
+		if truncated {
+			out["truncated"] = true
+			out["omitted_columns"] = omitted
+		}
+		return out
+
+	case "voxels":
+		if vol > 512 {
+			return map[string]any{
+				"ok":     false,
+				"reason": "region_too_large",
+				"volume": vol,
+				"hint":   "repr=\"voxels\" 逐格输出上限 512 格；更大区域请用 repr=\"boxes\"（无损压缩）。",
+			}
+		}
+		flat, unloaded := spatial.ReadFlatVoxels(tb.World, box)
+		if unloaded > 0 {
+			out["unloaded_voxels"] = unloaded
+		}
+		type vox struct {
+			Pos [3]int `json:"pos"`
+			B   string `json:"b"`
+		}
+		var list []vox
+		idx := 0
+		for y := box.MinY; y <= box.MaxY; y++ {
+			for z := box.MinZ; z <= box.MaxZ; z++ {
+				for x := box.MinX; x <= box.MaxX; x++ {
+					name := flat[idx]
+					idx++
+					if !includeAir && world.IsAir(name) {
+						continue
+					}
+					list = append(list, vox{Pos: [3]int{x, y, z}, B: name})
+				}
+			}
+		}
+		out["voxels"] = list
+		return out
 	}
 	return out
+}
+
+func (tb *Toolbox) readSingleVoxel(p [3]int) map[string]any {
+	if !tb.World.HasChunkAt(p[0], p[2]) {
+		return map[string]any{"ok": false, "reason": "chunk_unloaded", "pos": p, "hint": "该坐标所在区块尚未加载。"}
+	}
+	blk := tb.World.GetBlockName(p[0], p[1], p[2])
+	var col []map[string]any
+	for y := p[1] + 2; y >= p[1]-3; y-- {
+		col = append(col, map[string]any{"y": y, "b": tb.World.GetBlockName(p[0], y, p[2])})
+	}
+	return map[string]any{
+		"ok":        true,
+		"mode":      "read",
+		"pos":       p,
+		"block":     blk,
+		"solid":     world.IsSolid(blk),
+		"passable":  world.IsPassable(blk),
+		"portal":    spatial.IsPortalBlock(blk),
+		"column":    col,
+		"neighbors": map[string]string{
+			"north": tb.World.GetBlockName(p[0], p[1], p[2]-1),
+			"south": tb.World.GetBlockName(p[0], p[1], p[2]+1),
+			"east":  tb.World.GetBlockName(p[0]+1, p[1], p[2]),
+			"west":  tb.World.GetBlockName(p[0]-1, p[1], p[2]),
+		},
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Mode 3: match — Composable geometric & physical spatial query
+// -----------------------------------------------------------------------------
+
+func (tb *Toolbox) observeMatch(args map[string]any) map[string]any {
+	px, py, pz := tb.World.Pos()
+	origin := [3]int{int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))}
+
+	var scope spatial.Box
+	if rawBox, ok := args["box"]; ok && rawBox != nil {
+		b, ok2 := parseBox6(rawBox)
+		if !ok2 {
+			return map[string]any{"ok": false, "reason": "invalid_params", "hint": "box 必须为 6 元整数数组 [x1,y1,z1,x2,y2,z2]。"}
+		}
+		scope = b
+	} else if rawRef, ok := args["ref"]; ok && rawRef != nil {
+		anchor, regBox, _, ok2 := tb.resolveTarget(rawRef)
+		if !ok2 {
+			return map[string]any{"ok": false, "reason": "invalid_params", "hint": "无法解析 ref。"}
+		}
+		if regBox != nil {
+			scope = *regBox
+		} else {
+			scope = spatial.Box{
+				MinX: anchor[0] - 8, MinY: anchor[1] - 4, MinZ: anchor[2] - 8,
+				MaxX: anchor[0] + 8, MaxY: anchor[1] + 6, MaxZ: anchor[2] + 8,
+			}
+		}
+	} else {
+		r := int(numArg(args, "radius", 20))
+		if r < 2 {
+			r = 2
+		}
+		if r > 32 {
+			r = 32
+		}
+		scope = spatial.Box{
+			MinX: origin[0] - r, MinY: origin[1] - 8, MinZ: origin[2] - r,
+			MaxX: origin[0] + r, MaxY: origin[1] + 10, MaxZ: origin[2] + r,
+		}
+	}
+
+	if scope.Volume() > 131072 {
+		return map[string]any{"ok": false, "reason": "region_too_large", "volume": scope.Volume(), "hint": "match 搜索范围过大，请缩小 radius 或 box。"}
+	}
+
+	fp := [3]int{1, 2, 1}
+	if rawFP, ok := args["footprint"]; ok && rawFP != nil {
+		p, ok2 := parseInt3(rawFP)
+		if !ok2 || p[0] <= 0 || p[1] <= 0 || p[2] <= 0 || p[0] > 12 || p[1] > 12 || p[2] > 12 {
+			return map[string]any{"ok": false, "reason": "invalid_params", "hint": "footprint 必须为 [dx,dy,dz] 正整数数组（每维 1..12）。"}
+		}
+		fp = p
+	} else if strArg(args, "volume") != "" && strArg(args, "floor") == "" {
+		// When searching for a specific block type without a floor constraint, default footprint to 1x1x1.
+		fp = [3]int{1, 1, 1}
+	}
+
+	var skyPtr *bool
+	if rawSky, ok := args["sky"]; ok && rawSky != nil {
+		if b, isBool := rawSky.(bool); isBool {
+			skyPtr = &b
+		} else {
+			return map[string]any{"ok": false, "reason": "invalid_params", "hint": "sky 必须为布尔值 true 或 false。"}
+		}
+	}
+
+	req := spatial.MatchRequest{
+		Scope:       scope,
+		Origin:      origin,
+		Footprint:   fp,
+		Floor:       strArg(args, "floor"),
+		Volume:      strArg(args, "volume"),
+		Sky:         skyPtr,
+		Reachable:   boolArg(args, "reachable", false),
+		NearBlock:   strArg(args, "near"),
+		NearDist:    int(numArg(args, "near_dist", 4)),
+		NotNearBlk:  strArg(args, "not_near"),
+		NotNearDist: int(numArg(args, "not_near_dist", 4)),
+		Limit:       int(numArg(args, "limit", 8)),
+	}
+
+	cands, total := tb.spatialEngine().Match(req)
+	return map[string]any{
+		"ok":         true,
+		"mode":       "match",
+		"scope":      scope.Array(),
+		"footprint":  fp,
+		"total":      total,
+		"candidates": cands,
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Mode 4: relate — Deterministic distance, reach, 3D LOS, and A* path/portals
+// -----------------------------------------------------------------------------
+
+func (tb *Toolbox) observeRelate(args map[string]any) map[string]any {
+	rawTo, hasTo := args["to"]
+	if !hasTo || rawTo == nil {
+		return map[string]any{"ok": false, "reason": "invalid_params", "hint": "relate 模式必须传入 to（[x,y,z] / region:x,y,z / entity:<id>）。"}
+	}
+	toPos, _, toLabel, ok := tb.resolveTarget(rawTo)
+	if !ok {
+		return map[string]any{"ok": false, "reason": "invalid_params", "hint": "无法解析 to，支持 [x,y,z] / region:x,y,z / entity:<id>。"}
+	}
+
+	rawFrom := args["from"]
+	if rawFrom == nil {
+		rawFrom = "self"
+	}
+	fromPos, _, fromLabel, ok := tb.resolveTarget(rawFrom)
+	if !ok {
+		return map[string]any{"ok": false, "reason": "invalid_params", "hint": "无法解析 from，支持 self / [x,y,z] / region:x,y,z / entity:<id>。"}
+	}
+
+	tb.World.Mu.RLock()
+	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+	yawDeg := tb.World.Yaw
+	tb.World.Mu.RUnlock()
+
+	eyeX, eyeY, eyeZ := float64(fromPos[0])+0.5, float64(fromPos[1])+1.62, float64(fromPos[2])+0.5
+	if fromLabel == "self" {
+		eyeX, eyeY, eyeZ = px, py+1.62, pz
+	}
+
+	dx := float64(toPos[0]) + 0.5 - eyeX
+	dyEye := float64(toPos[1]) + 0.5 - eyeY
+	dz := float64(toPos[2]) + 0.5 - eyeZ
+	dist := math.Sqrt(dx*dx + dyEye*dyEye + dz*dz)
+	manh := int(math.Abs(float64(toPos[0]-fromPos[0])) + math.Abs(float64(toPos[1]-fromPos[1])) + math.Abs(float64(toPos[2]-fromPos[2])))
+
+	eng := tb.spatialEngine()
+	los := eng.RaycastLOS(eyeX, eyeY, eyeZ, toPos[0], toPos[1], toPos[2])
+	path := eng.FindPath(fromPos, toPos, 4000)
+
+	// Check topological region containment within a local window covering both points
+	minX := minInt(fromPos[0], toPos[0]) - 6
+	maxX := maxInt(fromPos[0], toPos[0]) + 6
+	minY := minInt(fromPos[1], toPos[1]) - 4
+	maxY := maxInt(fromPos[1], toPos[1]) + 6
+	minZ := minInt(fromPos[2], toPos[2]) - 6
+	maxZ := maxInt(fromPos[2], toPos[2]) + 6
+	var fromReg, toReg string
+	if (maxX-minX+1)*(maxZ-minZ+1) <= 2500 {
+		_, g := eng.GetHeightfieldAndGraph(spatial.Box{MinX: minX, MinY: minY, MinZ: minZ, MaxX: maxX, MaxY: maxY, MaxZ: maxZ})
+		fromReg = g.CellToRegion[fromPos]
+		toReg = g.CellToRegion[toPos]
+	}
+
+	out := map[string]any{
+		"ok":        true,
+		"mode":      "relate",
+		"from":      fromLabel,
+		"from_pos":  fromPos,
+		"to":        toLabel,
+		"to_pos":    toPos,
+		"dist":      math.Round(dist*10) / 10,
+		"manhattan": manh,
+		"dy":        toPos[1] - fromPos[1],
+		"dir":       relativeDirection(yawDeg, float64(toPos[0]-fromPos[0]), float64(toPos[2]-fromPos[2])),
+		"reach":     dist <= 4.5,
+		"los":       los,
+		"path":      path,
+	}
+	if fromReg != "" || toReg != "" {
+		out["from_region"] = fromReg
+		out["to_region"] = toReg
+		out["same_region"] = fromReg != "" && fromReg == toReg
+	}
+	return out
+}
+
+// -----------------------------------------------------------------------------
+// Mode 5: diff — Temporal snapshot diff & spatial box comparison
+// -----------------------------------------------------------------------------
+
+func (tb *Toolbox) observeDiff(args map[string]any) map[string]any {
+	action := strings.ToLower(strings.TrimSpace(strArg(args, "action")))
+	since := strings.TrimSpace(strArg(args, "since"))
+	eng := tb.spatialEngine()
+
+	// 1. Save temporal snapshot
+	if action == "snapshot" {
+		rawBox, ok := args["box"]
+		if !ok || rawBox == nil {
+			return map[string]any{"ok": false, "reason": "invalid_params", "hint": "diff action=\"snapshot\" 需要传入 box:[x1,y1,z1,x2,y2,z2]。"}
+		}
+		box, ok2 := parseBox6(rawBox)
+		if !ok2 {
+			return map[string]any{"ok": false, "reason": "invalid_params", "hint": "box 必须为 6 元整数数组。"}
+		}
+		if box.Volume() > 32768 {
+			return map[string]any{"ok": false, "reason": "region_too_large", "volume": box.Volume(), "hint": "单次快照上限 32,768 格。"}
+		}
+		id, vol, unloaded := eng.SaveSnapshot(box)
+		out := map[string]any{"ok": true, "mode": "diff", "action": "snapshot", "snapshot_id": id, "box": box.Array(), "volume": vol}
+		if unloaded > 0 {
+			out["unloaded_voxels"] = unloaded
+		}
+		return out
+	}
+
+	// 2. Compare live world against a saved snapshot
+	if since != "" {
+		res, box, ok := eng.DiffSince(since)
+		if !ok {
+			return map[string]any{"ok": false, "reason": "snapshot_not_found", "hint": fmt.Sprintf("未找到快照 %s（内存中保留最近 16 个快照）。", since)}
+		}
+		return map[string]any{
+			"ok":          true,
+			"mode":        "diff",
+			"since":       since,
+			"box":         box.Array(),
+			"total_diff":  res.Total,
+			"added":       res.Added,
+			"removed":     res.Removed,
+			"changed":     res.Changed,
+		}
+	}
+
+	// 3. Spatial comparison between box_a and box_b
+	rawA, okA := args["box_a"]
+	rawB, okB := args["box_b"]
+	if okA && okB && rawA != nil && rawB != nil {
+		boxA, validA := parseBox6(rawA)
+		boxB, validB := parseBox6(rawB)
+		if !validA || !validB {
+			return map[string]any{"ok": false, "reason": "invalid_params", "hint": "box_a 和 box_b 必须为 6 元整数数组。"}
+		}
+		if boxA.Volume() > 32768 {
+			return map[string]any{"ok": false, "reason": "region_too_large", "volume": boxA.Volume(), "hint": "单次空间对比上限 32,768 格。"}
+		}
+		mirror := strings.ToLower(strings.TrimSpace(strArg(args, "mirror")))
+		if mirror != "" && mirror != "x" && mirror != "z" {
+			return map[string]any{"ok": false, "reason": "invalid_params", "hint": "mirror 仅支持 x 或 z。"}
+		}
+		res, err := eng.DiffBoxes(boxA, boxB, mirror)
+		if err != nil {
+			return map[string]any{"ok": false, "reason": "invalid_params", "hint": err.Error()}
+		}
+		return map[string]any{
+			"ok":         true,
+			"mode":       "diff",
+			"box_a":      boxA.Array(),
+			"box_b":      boxB.Array(),
+			"mirror":     mirror,
+			"total_diff": res.Total,
+			"added":      res.Added,
+			"removed":    res.Removed,
+			"changed":    res.Changed,
+		}
+	}
+
+	return map[string]any{
+		"ok":     false,
+		"reason": "invalid_params",
+		"hint":   "diff 模式请传 action=\"snapshot\"+box、since=\"snap_id\"，或 box_a+box_b。",
+	}
+}
+
+func boolArg(args map[string]any, key string, def bool) bool {
+	v, ok := args[key]
+	if !ok || v == nil {
+		return def
+	}
+	if b, ok := v.(bool); ok {
+		return b
+	}
+	return def
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }

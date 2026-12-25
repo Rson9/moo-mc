@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"sort"
 	"strings"
 	"time"
 
 	pk "github.com/Tnze/go-mc/net/packet"
 	"github.com/minorcell/moo-mc/agent/internal/motion"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/spatial"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -323,4 +325,155 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 		res := tb.Ctrl.Goto(ctx, tx, ty, tz, 0.45, 15*time.Second)
 		return tb.moveResult("point", res)
 	}
+}
+
+type walkableWay struct {
+	Dir string `json:"dir"`
+	X   int    `json:"x"`
+	Y   int    `json:"y"`
+	Z   int    `json:"z"`
+}
+
+func (tb *Toolbox) findWalkableWays() []walkableWay {
+	tb.World.Mu.RLock()
+	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+	yawDeg := tb.World.Yaw
+	tb.World.Mu.RUnlock()
+
+	baseY := int(math.Floor(py))
+	dirs := []struct {
+		name      string
+		offsetDeg float64
+	}{
+		{"front", 0}, {"front_right", 45}, {"right", 90}, {"back_right", 135},
+		{"back", 180}, {"back_left", -135}, {"left", -90}, {"front_left", -45},
+	}
+	ways := make([]walkableWay, 0, 4)
+	for _, d := range dirs {
+		rad := (float64(yawDeg) + d.offsetDeg) * math.Pi / 180.0
+		for _, dist := range []float64{4.0, 2.5} {
+			sx := int(math.Floor(px - math.Sin(rad)*dist))
+			sz := int(math.Floor(pz + math.Cos(rad)*dist))
+			foundY := math.MinInt
+			for y := baseY + 1; y >= baseY-2; y-- {
+				fl := tb.World.GetBlockName(sx, y-1, sz)
+				ft := tb.World.GetBlockName(sx, y, sz)
+				hd := tb.World.GetBlockName(sx, y+1, sz)
+				if world.IsSolid(fl) && !world.IsLiquid(fl) && world.IsPassable(ft) && !world.IsLiquid(ft) && world.IsPassable(hd) {
+					foundY = y
+					break
+				}
+			}
+			if foundY != math.MinInt {
+				ways = append(ways, walkableWay{Dir: d.name, X: sx, Y: foundY, Z: sz})
+				break
+			}
+		}
+		if len(ways) >= 4 {
+			break
+		}
+	}
+	return ways
+}
+
+func (tb *Toolbox) nearSummary() map[string]any {
+	tb.World.Mu.RLock()
+	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+	type nearEnt struct {
+		Name string `json:"name"`
+		Dist int    `json:"dist"`
+		Pos  [3]int `json:"pos"`
+	}
+	var ents []nearEnt
+	var drops []nearEnt
+	for _, e := range tb.World.Entities {
+		if e.ID == tb.World.EntityID || e.TypeName == "experience_orb" {
+			continue
+		}
+		d := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
+		if e.TypeName == "item" {
+			if d <= 8 {
+				dropName := e.ItemName
+				if dropName == "" {
+					dropName = "item"
+				}
+				drops = append(drops, nearEnt{
+					Name: dropName,
+					Dist: int(math.Round(d)),
+					Pos:  [3]int{int(math.Round(e.X)), int(math.Round(e.Y)), int(math.Round(e.Z))},
+				})
+			}
+			continue
+		}
+		if d > 12 {
+			continue
+		}
+		name := e.TypeName
+		if e.TypeName == "player" && e.PlayerName != "" {
+			name = e.PlayerName
+		}
+		ents = append(ents, nearEnt{
+			Name: name,
+			Dist: int(math.Round(d)),
+			Pos:  [3]int{int(math.Round(e.X)), int(math.Round(e.Y)), int(math.Round(e.Z))},
+		})
+	}
+	tb.World.Mu.RUnlock()
+
+	sort.Slice(ents, func(i, j int) bool { return ents[i].Dist < ents[j].Dist })
+	if len(ents) > 3 {
+		ents = ents[:3]
+	}
+	sort.Slice(drops, func(i, j int) bool { return drops[i].Dist < drops[j].Dist })
+	if len(drops) > 4 {
+		drops = drops[:4]
+	}
+
+	type nearBlk struct {
+		Name string `json:"name"`
+		Dist int    `json:"dist"`
+		Pos  [3]int `json:"pos"`
+	}
+	bx, by, bz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
+	var blocks []nearBlk
+	seenKind := map[string]int{}
+	for dx := -8; dx <= 8; dx++ {
+		for dy := -3; dy <= 4; dy++ {
+			for dz := -8; dz <= 8; dz++ {
+				x, y, z := bx+dx, by+dy, bz+dz
+				b := tb.World.GetBlockName(x, y, z)
+				if !spatial.IsNotableFunctionalBlock(b) {
+					continue
+				}
+				d := int(math.Round(math.Sqrt(float64(dx*dx + dy*dy + dz*dz))))
+				if d <= 8 {
+					blocks = append(blocks, nearBlk{Name: b, Dist: d, Pos: [3]int{x, y, z}})
+				}
+			}
+		}
+	}
+	sort.Slice(blocks, func(i, j int) bool { return blocks[i].Dist < blocks[j].Dist })
+	var picked []nearBlk
+	for _, b := range blocks {
+		if seenKind[b.Name] >= 2 {
+			continue
+		}
+		seenKind[b.Name]++
+		picked = append(picked, b)
+		if len(picked) >= 4 {
+			break
+		}
+	}
+
+	out := map[string]any{}
+	if len(ents) > 0 {
+		out["entities"] = ents
+	}
+	if len(drops) > 0 {
+		out["drops"] = drops
+	}
+	if len(picked) > 0 {
+		out["blocks"] = picked
+	}
+	return out
 }

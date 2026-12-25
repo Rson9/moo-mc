@@ -14,6 +14,7 @@ import (
 	"github.com/minorcell/moo-mc/agent/internal/motion"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/rcon"
+	"github.com/minorcell/moo-mc/agent/internal/spatial"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -36,6 +37,7 @@ type Toolbox struct {
 	Client    *proto.Client
 	World     *world.World
 	Ctrl      *motion.Controller
+	Spatial   *spatial.Engine
 	RCON      *rcon.Client
 	Marks     *MarkStore
 	Contacts  *ContactStore
@@ -51,19 +53,34 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "observe",
-				Description: "全能只读世界观测（零破坏、0ms 内存读取）：①默认扫描四周地形/生物/背包/书签；②传 x,y,z 精确查看单格方块属性与上下柱体；③传 block(+radius) 搜索附近指定方块坐标（如 glass / oak_planks / air）；④传 x,y,z 与 x2,y2,z2 扫描 3D 区域方块统计（单层切片附带 2D 平面/立面图，可加 block 过滤）。",
+				Description: "三维空间查询引擎（只读、0ms 本地体素计算）。支持五种正交模式：scan=周围空间区域拓扑/通道/实体/背包；read=无损3D盒分解或高度场/单格详情；match=按几何与物理条件检索位置；relate=两点距离/触及/3D视线/A*可达性与途经通道；diff=时间快照或两片空间对比。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"description": desc,
-						"radius":      map[string]any{"type": "number", "description": "扫描或搜索半径，默认16（最大24）"},
-						"block":       map[string]any{"type": "string", "description": "可选：按方块名关键词只读搜索坐标（如 glass / oak_planks / chest / air）"},
-						"x":           map[string]any{"type": "number", "description": "可选：起点或单点 X"},
-						"y":           map[string]any{"type": "number", "description": "可选：起点或单点 Y"},
-						"z":           map[string]any{"type": "number", "description": "可选：起点或单点 Z"},
-						"x2":          map[string]any{"type": "number", "description": "可选：区域扫描终点 X2"},
-						"y2":          map[string]any{"type": "number", "description": "可选：区域扫描终点 Y2"},
-						"z2":          map[string]any{"type": "number", "description": "可选：区域扫描终点 Z2"},
+						"mode":        map[string]any{"type": "string", "enum": []string{"scan", "read", "match", "relate", "diff"}, "description": "查询模式，不传默认 scan"},
+						"radius":      map[string]any{"type": "number", "description": "scan(默认24,最大48) 或 match(默认20,最大32) 搜索半径"},
+						"center":      map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "scan 可选中心 [x,y,z]，默认自身"},
+						"pos":         map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "read 单格坐标 [x,y,z]"},
+						"box":         map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "read/match/diff 立方体范围 [x1,y1,z1,x2,y2,z2]"},
+						"ref":         map[string]any{"type": "string", "description": "read/match 对象引用（self / region:x,y,z / entity:<id>）"},
+						"repr":        map[string]any{"type": "string", "enum": []string{"boxes", "heightfield", "voxels"}, "description": "read 输出表示，默认 boxes（无损3D盒压缩）"},
+						"include_air": map[string]any{"type": "boolean", "description": "read 是否包含空气盒，默认 false"},
+						"footprint":   map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "match 所需尺寸 [dx,dy,dz]，默认 [1,2,1]"},
+						"floor":       map[string]any{"type": "string", "description": "match 地面条件（solid/liquid/any 或方块名）"},
+						"volume":      map[string]any{"type": "string", "description": "match 空间体积条件（air/passable/liquid/hazard/any 或方块名）"},
+						"sky":         map[string]any{"type": "boolean", "description": "match 露天条件（true=露天, false=有顶遮蔽）"},
+						"reachable":   map[string]any{"type": "boolean", "description": "match 是否仅返回从当前位置可步行到达的候选"},
+						"near":        map[string]any{"type": "string", "description": "match 要求附近4格内存在该方块/谓词"},
+						"not_near":    map[string]any{"type": "string", "description": "match 要求附近4格内不存在该方块/谓词"},
+						"limit":       map[string]any{"type": "integer", "description": "match 返回上限，默认 8"},
+						"from":        map[string]any{"description": "relate 起点（默认 self，可传 [x,y,z] 或 ref）"},
+						"to":          map[string]any{"description": "relate 终点（[x,y,z] / region:x,y,z / entity:<id>）"},
+						"action":      map[string]any{"type": "string", "enum": []string{"snapshot"}, "description": "diff 保存时间快照时传 snapshot"},
+						"since":       map[string]any{"type": "string", "description": "diff 对比指定 snapshot_id 至今的变化"},
+						"box_a":       map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "diff 空间对比区域 A [x1,y1,z1,x2,y2,z2]"},
+						"box_b":       map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "diff 空间对比区域 B [x1,y1,z1,x2,y2,z2]"},
+						"mirror":      map[string]any{"type": "string", "enum": []string{"x", "z"}, "description": "diff 空间对比可选镜像轴"},
 					},
 					"required": []string{"description"},
 				},
@@ -335,38 +352,7 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 	var res any
 	switch name {
 	case "observe":
-		blockKW := strArg(args, "block")
-		_, hx2 := args["x2"]
-		_, hy2 := args["y2"]
-		_, hz2 := args["z2"]
-		if hasXYZ(args) && hx2 && hy2 && hz2 {
-			res = tb.ObserveRegion(
-				int(math.Floor(numArg(args, "x", 0))),
-				int(math.Floor(numArg(args, "y", 0))),
-				int(math.Floor(numArg(args, "z", 0))),
-				int(math.Floor(numArg(args, "x2", 0))),
-				int(math.Floor(numArg(args, "y2", 0))),
-				int(math.Floor(numArg(args, "z2", 0))),
-				blockKW,
-			)
-		} else if blockKW != "" {
-			px, py, pz := tb.World.Pos()
-			cx, cy, cz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
-			if hasXYZ(args) {
-				cx = int(math.Floor(numArg(args, "x", px)))
-				cy = int(math.Floor(numArg(args, "y", py)))
-				cz = int(math.Floor(numArg(args, "z", pz)))
-			}
-			res = tb.ObserveSearch(cx, cy, cz, int(numArg(args, "radius", 16)), blockKW)
-		} else if hasXYZ(args) {
-			res = tb.ObserveBlock(
-				int(math.Floor(numArg(args, "x", 0))),
-				int(math.Floor(numArg(args, "y", 0))),
-				int(math.Floor(numArg(args, "z", 0))),
-			)
-		} else {
-			res = tb.Observe(int(numArg(args, "radius", 16)))
-		}
+		res = tb.ObserveDispatch(args)
 	case "go":
 		res = tb.Go(ctx, args)
 	case "dig":
