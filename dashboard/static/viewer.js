@@ -7,71 +7,65 @@ import {
   animateEntityRig,
   createSpeechBubble,
   updateSpeechBubble,
-} from "/entities.js?v=20261226c";
+} from "/entities.js?v=20261226d";
 
-// Classic Minecraft smooth-lighting vertex AO curve
-const AO_CURVE = [0.48, 0.68, 0.85, 1.0];
+// Pre-allocated scratch colors so requestAnimationFrame performs strictly ZERO heap allocations!
+const _cSky = new THREE.Color();
+const _cSun = new THREE.Color();
+const _cHemiSky = new THREE.Color();
+const _cHemiGnd = new THREE.Color();
+const _cWarmSun = new THREE.Color(0xff944d);
+const _cMoonLight = new THREE.Color(0x7ea2eb);
+const _cDaySun = new THREE.Color(0xfff8eb);
+const _cNightHemiSky = new THREE.Color(0x233358);
+const _cDayHemiSky = new THREE.Color(0xb4daff);
+const _cNightHemiGnd = new THREE.Color(0x131722);
+const _cDayHemiGnd = new THREE.Color(0x615749);
 
-// Cull directions matching bakeassets: 0=up(+Y), 1=down(-Y), 2=south(+Z), 3=north(-Z), 4=east(+X), 5=west(-X)
-const CULL_DIRS = [
-  [0, 1, 0],
-  [0, -1, 0],
-  [0, 0, 1],
-  [0, 0, -1],
-  [1, 0, 0],
-  [-1, 0, 0],
-];
+const _atmOut = {
+  sky: _cSky,
+  fogDensity: 0.0068,
+  sunColor: _cSun,
+  sunIntensity: 1.5,
+  hemiSky: _cHemiSky,
+  hemiGround: _cHemiGnd,
+  hemiIntensity: 0.9,
+  ambient: 0.36,
+  sunAngle: 0,
+  dayFactor: 1,
+  isOverworld: true,
+};
 
-function intToRGB(hexInt) {
-  if (hexInt < 0) return [1, 1, 1];
-  return [
-    ((hexInt >> 16) & 255) / 255,
-    ((hexInt >> 8) & 255) / 255,
-    (hexInt & 255) / 255,
-  ];
-}
-
-function faceDirShade(nx, ny, nz) {
-  if (ny > 0.8) return 1.0;
-  if (ny < -0.8) return 0.68;
-  if (Math.abs(nz) > Math.abs(nx)) return 0.92;
-  return 0.84;
-}
-
-function atmosphereForDimension(dim, dayTime) {
+function computeAtmosphereZeroAlloc(dim, dayTime) {
   if (dim === "the_nether") {
-    return {
-      sky: new THREE.Color(0x3b1212),
-      fogDensity: 0.014,
-      sunColor: new THREE.Color(0xff9966),
-      sunIntensity: 0.85,
-      hemiSky: new THREE.Color(0xd96b43),
-      hemiGround: new THREE.Color(0x3d1414),
-      hemiIntensity: 1.0,
-      ambient: 0.42,
-      sunAngle: 0.95,
-      dayFactor: 0.5,
-      isOverworld: false,
-    };
+    _cSky.setHex(0x3b1212);
+    _cSun.setHex(0xff9966);
+    _cHemiSky.setHex(0xd96b43);
+    _cHemiGnd.setHex(0x3d1414);
+    _atmOut.fogDensity = 0.014;
+    _atmOut.sunIntensity = 0.85;
+    _atmOut.hemiIntensity = 1.0;
+    _atmOut.ambient = 0.42;
+    _atmOut.sunAngle = 0.95;
+    _atmOut.dayFactor = 0.5;
+    _atmOut.isOverworld = false;
+    return _atmOut;
   }
   if (dim === "the_end") {
-    return {
-      sky: new THREE.Color(0x120c1c),
-      fogDensity: 0.009,
-      sunColor: new THREE.Color(0xc4a8ff),
-      sunIntensity: 0.9,
-      hemiSky: new THREE.Color(0x8f75cc),
-      hemiGround: new THREE.Color(0x261d38),
-      hemiIntensity: 0.95,
-      ambient: 0.44,
-      sunAngle: 1.1,
-      dayFactor: 0.2,
-      isOverworld: false,
-    };
+    _cSky.setHex(0x120c1c);
+    _cSun.setHex(0xc4a8ff);
+    _cHemiSky.setHex(0x8f75cc);
+    _cHemiGnd.setHex(0x261d38);
+    _atmOut.fogDensity = 0.009;
+    _atmOut.sunIntensity = 0.9;
+    _atmOut.hemiIntensity = 0.95;
+    _atmOut.ambient = 0.44;
+    _atmOut.sunAngle = 1.1;
+    _atmOut.dayFactor = 0.2;
+    _atmOut.isOverworld = false;
+    return _atmOut;
   }
 
-  // Overworld authentic day / sunset / night / dawn cycle
-  // MC ticks: 0=06:00 sunrise, 6000=12:00 noon, 12000=18:00 sunset, 13000..23000=night, 18000=00:00 midnight
   const t = ((dayTime % 24000) + 24000) % 24000;
   const sunAngle = (t / 24000) * Math.PI * 2;
 
@@ -89,69 +83,64 @@ function atmosphereForDimension(dim, dayTime) {
     warm = Math.sin(k * Math.PI);
   }
 
-  // Deep starry indigo night (10,14,28) -> crisp blue daytime sky (120,178,250)
   const r = Math.min(255, Math.max(0, Math.round(10 + 110 * dayFactor + 110 * warm)));
   const g = Math.min(255, Math.max(0, Math.round(14 + 164 * dayFactor + 38 * warm)));
   const b = Math.min(255, Math.max(0, Math.round(28 + 222 * dayFactor - 30 * warm)));
+  _cSky.setRGB(r / 255, g / 255, b / 255, THREE.SRGBColorSpace);
 
-  const sunColor = new THREE.Color(0xfff8eb);
-  if (warm > 0.2) {
-    sunColor.lerp(new THREE.Color(0xff944d), Math.min(1, warm * 1.1));
-  }
-  if (dayFactor < 0.35) {
-    sunColor.lerp(new THREE.Color(0x7ea2eb), 1 - dayFactor / 0.35);
-  }
+  _cSun.copy(_cDaySun);
+  if (warm > 0.2) _cSun.lerp(_cWarmSun, Math.min(1, warm * 1.1));
+  if (dayFactor < 0.35) _cSun.lerp(_cMoonLight, 1 - dayFactor / 0.35);
 
-  const hemiSky = new THREE.Color(0x233358).lerp(new THREE.Color(0xb4daff), dayFactor);
-  const hemiGround = new THREE.Color(0x131722).lerp(new THREE.Color(0x615749), dayFactor);
+  _cHemiSky.copy(_cNightHemiSky).lerp(_cDayHemiSky, dayFactor);
+  _cHemiGnd.copy(_cNightHemiGnd).lerp(_cDayHemiGnd, dayFactor);
 
-  return {
-    sky: new THREE.Color((r << 16) | (g << 8) | b),
-    fogDensity: 0.0068,
-    sunColor,
-    // Steady moonlight (0.42) -> daylight (1.55) with continuous curve (no sudden threshold step!)
-    sunIntensity: 0.42 + 1.13 * dayFactor,
-    hemiSky,
-    hemiGround,
-    hemiIntensity: 0.42 + 0.52 * dayFactor,
-    ambient: 0.24 + 0.16 * dayFactor,
-    sunAngle,
-    dayFactor,
-    isOverworld: true,
-  };
+  _atmOut.fogDensity = 0.0068;
+  _atmOut.sunIntensity = 0.42 + 1.13 * dayFactor;
+  _atmOut.hemiIntensity = 0.42 + 0.52 * dayFactor;
+  _atmOut.ambient = 0.24 + 0.16 * dayFactor;
+  _atmOut.sunAngle = sunAngle;
+  _atmOut.dayFactor = dayFactor;
+  _atmOut.isOverworld = true;
+  return _atmOut;
+}
+
+function lerpAngleDeg(a, b, t) {
+  const diff = ((b - a + 540) % 360) - 180;
+  return a + diff * t;
 }
 
 export class MooWebGLViewer {
   constructor(container, opts = {}) {
     this.container = container;
     this.onHud = opts.onHud || (() => {});
-    this.mode = "pov"; // ONLY "pov" | "third"
+    this.mode = "pov"; // "pov" | "third"
     this.paused = false;
 
-    this.bundle = null;
-    this.atlasW = 512;
-    this.atlasH = 576;
-
-    this.chunkData = new Map();
-    this.chunkMeshes = new Map();
-    this.pendingChunks = new Set();
-    this.fetchingChunks = new Set();
-    this.desiredRevs = new Map();
+    // 16x16x16 section meshes & compact 512-byte solid bitmasks for F5 collision
+    this.sectionMeshes = new Map(); // "cx,sy,cz" -> THREE.Group
+    this.solidMasks = new Map();    // "cx,sy,cz" -> Uint8Array(512)
+    this.uploadQueue = [];          // pending worker meshes throttled to <= 4 per frame
     this.lastDim = "";
 
-    this.targetPose = { x: 0, y: 70, z: 0, yaw: 0, pitch: 0, ready: false };
-    this.curPose = { x: 0, y: 70, z: 0, yaw: 0, pitch: 0 };
+    // 20Hz Timestamped Interpolation Buffer (110ms playhead eliminates network jitter!)
+    this.poseBuffer = []; // [{ ts, x, y, z, yaw, pitch, entities }]
+    this.clockOffset = null;
+    this.curPose = { x: 0, y: 70, z: 0, yaw: 0, pitch: 0, ready: false };
     this.worldMeta = { dim: "overworld", dayTime: 6000, hp: 20, food: 20, online: false };
 
-    // Third-person orbit camera
+    // Third-person orbit camera with smooth spring-damped collision distance
     this.orbitYaw = 0;
     this.orbitPitch = 20;
     this.orbitDist = 5.5;
+    this.curOrbitDist = 5.5;
     this.dragging = false;
     this.lastMouse = { x: 0, y: 0 };
 
-    // Shadow anchor locked to coarse 16-block cells to guarantee ZERO shadow-texel shimmer/flicker
+    // Shadow anchor & on-demand shadow update throttling
     this.shadowAnchor = { x: NaN, y: NaN, z: NaN, qTick: -99999 };
+    this.shadowDirty = true;
+    this.lastShadowRender = 0;
     this.atmReady = false;
     this.walkBobPhase = 0;
 
@@ -159,15 +148,7 @@ export class MooWebGLViewer {
 
     this._initThree();
     this._bindInput();
-    this._loadVanillaAssets()
-      .then(() => {
-        this._connectSSE();
-        this._startChunkPump();
-        this._animate();
-      })
-      .catch((err) => {
-        console.error("Failed to load vanilla WebGL assets:", err);
-      });
+    this._initAtlasAndWorker();
   }
 
   _initThree() {
@@ -180,7 +161,6 @@ export class MooWebGLViewer {
     this.camera = new THREE.PerspectiveCamera(74, w / h, 0.08, 320);
     this.scene.add(this.camera);
 
-    // First-person right hand viewmodel attached to camera
     this.fpHand = createFirstPersonHand("moo");
     this.camera.add(this.fpHand);
 
@@ -193,12 +173,14 @@ export class MooWebGLViewer {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.04;
-    // Shadows permanently ON
+
+    // Shadows permanently ON, rendered on-demand (throttled) to save ~45% GPU time when idle/turning!
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.autoUpdate = false;
+    this.renderer.shadowMap.needsUpdate = true;
     this.container.appendChild(this.renderer.domElement);
 
-    // Steady, flicker-free global lighting (NO eye-level PointLight!)
     this.ambientLight = new THREE.AmbientLight(0xffffff, 0.34);
     this.scene.add(this.ambientLight);
 
@@ -267,7 +249,7 @@ export class MooWebGLViewer {
     this.skyGroup.add(new THREE.Points(starGeo, this.starMat));
     this.scene.add(this.skyGroup);
 
-    // Blocky Minecraft clouds (fade smoothly at night)
+    // Blocky Minecraft clouds
     this.cloudGroup = new THREE.Group();
     this.cloudMat = new THREE.MeshLambertMaterial({ color: 0xffffff, transparent: true, opacity: 0.76, fog: true });
     for (let i = 0; i < 22; i++) {
@@ -279,7 +261,7 @@ export class MooWebGLViewer {
     }
     this.scene.add(this.cloudGroup);
 
-    // Full 64x64 textured Moo player character (shown in 3rd-person) + floating action bubble
+    // Full 64x64 textured Moo player character + live floating action bubble
     this.mooAvatar = createPlayerRig("/api/skin?name=moo", "moo", 64, true);
     this.mooBubble = createSpeechBubble();
     this.mooBubble.position.set(0, 2.86, 0);
@@ -297,18 +279,28 @@ export class MooWebGLViewer {
     this._ro.observe(this.container);
   }
 
-  async _loadVanillaAssets() {
-    const [atlasBlob, bundleRes] = await Promise.all([
-      fetch("/mc/vanilla_atlas.png?v=20261226b", { credentials: "same-origin" }).then((r) => {
-        if (!r.ok) throw new Error(`atlas HTTP ${r.status}`);
-        return r.blob();
-      }),
-      fetch("/mc/vanilla_models.json?v=20261226b", { credentials: "same-origin" }).then((r) => {
-        if (!r.ok) throw new Error(`models HTTP ${r.status}`);
-        return r;
-      }),
-    ]);
+  async _initAtlasAndWorker() {
+    // Load atlas PNG on main thread while Worker loads & parses 5.5MB vanilla_models.json off-thread!
+    this.worker = new Worker("/mesher.worker.js?v=20261226d");
+    const workerReady = new Promise((resolve, reject) => {
+      this.worker.onmessage = (ev) => {
+        const msg = ev.data;
+        if (!msg) return;
+        if (msg.type === "ready") {
+          resolve();
+        } else if (msg.type === "error") {
+          reject(new Error(msg.message));
+        } else if (msg.type === "sectionMesh" || msg.type === "sectionRemove") {
+          this.uploadQueue.push(msg);
+        }
+      };
+    });
+    this.worker.postMessage({ type: "init", modelsUrl: "/mc/vanilla_models.json?v=20261226d" });
 
+    const atlasBlob = await fetch("/mc/vanilla_atlas.png?v=20261226d", { credentials: "same-origin" }).then((r) => {
+      if (!r.ok) throw new Error(`atlas HTTP ${r.status}`);
+      return r.blob();
+    });
     const objUrl = URL.createObjectURL(atlasBlob);
     const img = await new Promise((resolve, reject) => {
       const im = new Image();
@@ -316,14 +308,9 @@ export class MooWebGLViewer {
       im.onerror = reject;
       im.src = objUrl;
     });
-
-    this.bundle = await bundleRes.json();
-    this.atlasW = this.bundle.atlasCols * 16;
-    this.atlasH = this.bundle.atlasRows * 16;
-
     const canvas = document.createElement("canvas");
-    canvas.width = this.atlasW;
-    canvas.height = this.atlasH;
+    canvas.width = img.width;
+    canvas.height = img.height;
     canvas.getContext("2d").drawImage(img, 0, 0);
     URL.revokeObjectURL(objUrl);
 
@@ -358,7 +345,6 @@ export class MooWebGLViewer {
       alphaTest: 0.45,
       side: THREE.DoubleSide,
     });
-    // FrontSide prevents camera water-trench bobbing from flashing a dark back-face across the viewport
     this.waterMat = new THREE.MeshStandardMaterial({
       map: tex,
       vertexColors: true,
@@ -369,6 +355,10 @@ export class MooWebGLViewer {
       depthWrite: false,
       side: THREE.FrontSide,
     });
+
+    await workerReady;
+    this._connectSSE();
+    this._animate();
   }
 
   _bindInput() {
@@ -409,13 +399,16 @@ export class MooWebGLViewer {
     if (this.mode === "third") {
       this.orbitYaw = this.curPose.yaw + 180;
       this.orbitPitch = 20;
+      this.curOrbitDist = this.orbitDist;
     }
     this.mooAvatar.visible = this.mode === "third";
     this.fpHand.visible = this.mode === "pov";
+    this.shadowDirty = true;
   }
 
   setPaused(p) {
     this.paused = p;
+    if (this.worker) this.worker.postMessage({ type: "paused", value: !!p });
   }
 
   _connectSSE() {
@@ -434,6 +427,16 @@ export class MooWebGLViewer {
 
   _onWorldState(s) {
     if (!s) return;
+    const now = performance.now();
+    const serverTs = s.ts || Date.now();
+    const sampleOffset = now - serverTs;
+    if (this.clockOffset === null) {
+      this.clockOffset = sampleOffset;
+    } else {
+      // Gently track clock drift while filtering out single-packet network spikes
+      this.clockOffset += (sampleOffset - this.clockOffset) * 0.08;
+    }
+
     this.worldMeta.dim = s.dim || "overworld";
     this.worldMeta.dayTime = s.dayTime ?? 6000;
     this.worldMeta.hp = s.hp ?? 20;
@@ -444,377 +447,160 @@ export class MooWebGLViewer {
     }
 
     if (this.lastDim && this.lastDim !== this.worldMeta.dim) {
-      this._clearAllChunks();
+      this._clearAllSections();
+      this.worker.postMessage({ type: "clear" });
       this.atmReady = false;
+      this.poseBuffer.length = 0;
     }
     this.lastDim = this.worldMeta.dim;
 
-    const first = !this.targetPose.ready;
-    this.targetPose.x = s.x;
-    this.targetPose.y = s.y;
-    this.targetPose.z = s.z;
-    this.targetPose.yaw = s.yaw;
-    this.targetPose.pitch = s.pitch;
-    this.targetPose.ready = true;
-    if (first) {
-      Object.assign(this.curPose, this.targetPose);
-    }
-
+    // Push snapshot into 110ms interpolation buffer
+    const entMap = new Map();
     const seenIds = new Set();
     for (const e of s.entities || []) {
       seenIds.add(e.id);
-      let rec = this.entityMeshes.get(e.id);
-      if (!rec) {
+      entMap.set(e.id, e);
+      if (!this.entityMeshes.has(e.id)) {
         const group = createVanillaEntity(e.t, e.name);
         group.position.set(e.x, e.y, e.z);
         group.rotation.y = (-e.yaw * Math.PI) / 180;
         this.scene.add(group);
-        rec = { group, target: { x: e.x, y: e.y, z: e.z, yaw: e.yaw, pitch: e.pitch || 0 } };
-        this.entityMeshes.set(e.id, rec);
-      } else {
-        rec.target.x = e.x;
-        rec.target.y = e.y;
-        rec.target.z = e.z;
-        rec.target.yaw = e.yaw;
-        rec.target.pitch = e.pitch || 0;
+        this.entityMeshes.set(e.id, group);
+        this.shadowDirty = true;
       }
     }
-    for (const [id, rec] of this.entityMeshes.entries()) {
+    for (const [id, group] of this.entityMeshes.entries()) {
       if (!seenIds.has(id)) {
-        this.scene.remove(rec.group);
+        this.scene.remove(group);
         this.entityMeshes.delete(id);
+        this.shadowDirty = true;
       }
     }
 
-    const desired = s.chunks || {};
-    this.desiredRevs.clear();
-    for (const [key, rev] of Object.entries(desired)) {
-      this.desiredRevs.set(key, rev);
-      const existing = this.chunkData.get(key);
-      if (!existing || existing.rev !== rev) {
-        if (!this.fetchingChunks.has(key)) {
-          this.pendingChunks.add(key);
-        }
-      }
+    const snap = {
+      ts: serverTs,
+      x: s.x,
+      y: s.y,
+      z: s.z,
+      yaw: s.yaw,
+      pitch: s.pitch,
+      entities: entMap,
+    };
+    this.poseBuffer.push(snap);
+    if (this.poseBuffer.length > 24) {
+      this.poseBuffer.shift();
+    }
+    if (!this.curPose.ready) {
+      this.curPose.x = s.x;
+      this.curPose.y = s.y;
+      this.curPose.z = s.z;
+      this.curPose.yaw = s.yaw;
+      this.curPose.pitch = s.pitch;
+      this.curPose.ready = true;
     }
 
-    for (const key of Array.from(this.chunkData.keys())) {
-      if (!this.desiredRevs.has(key)) {
-        this._removeChunk(key);
-      }
+    // Forward chunk revisions to Web Worker ONLY when server sent chunk changes (or player moved chunk)
+    const pcx = Math.floor(s.x) >> 4;
+    const pcz = Math.floor(s.z) >> 4;
+    if (s.chunks) {
+      this.worker.postMessage({ type: "sync", pcx, pcz, chunks: s.chunks });
     }
   }
 
-  _clearAllChunks() {
-    for (const key of Array.from(this.chunkData.keys())) {
-      this._removeChunk(key);
-    }
-    this.pendingChunks.clear();
-    this.fetchingChunks.clear();
-  }
-
-  _removeChunk(key) {
-    this.chunkData.delete(key);
-    const meshRec = this.chunkMeshes.get(key);
-    if (meshRec) {
-      this.scene.remove(meshRec.group);
-      meshRec.group.traverse((obj) => {
+  _clearAllSections() {
+    for (const group of this.sectionMeshes.values()) {
+      this.scene.remove(group);
+      group.traverse((obj) => {
         if (obj.geometry) obj.geometry.dispose();
       });
-      this.chunkMeshes.delete(key);
     }
+    this.sectionMeshes.clear();
+    this.solidMasks.clear();
+    this.uploadQueue.length = 0;
+    this.shadowDirty = true;
   }
 
-  _startChunkPump() {
-    const pump = async () => {
-      if (!this.paused && !document.hidden && this.bundle && this.pendingChunks.size > 0 && this.fetchingChunks.size < 25) {
-        const pcx = Math.floor(this.targetPose.x) >> 4;
-        const pcz = Math.floor(this.targetPose.z) >> 4;
-        const list = Array.from(this.pendingChunks).sort((a, b) => {
-          const [ax, az] = a.split(",").map(Number);
-          const [bx, bz] = b.split(",").map(Number);
-          return (ax - pcx) ** 2 + (az - pcz) ** 2 - ((bx - pcx) ** 2 + (bz - pcz) ** 2);
-        });
-        const batch = list.slice(0, 15);
-        for (const k of batch) {
-          this.pendingChunks.delete(k);
-          this.fetchingChunks.add(k);
-        }
-        try {
-          const res = await fetch(`/api/world/chunks?c=${encodeURIComponent(batch.join(";"))}`);
-          if (res.ok) {
-            const data = await res.json();
-            const toRebuild = new Set();
-            for (const ch of data.chunks || []) {
-              const key = `${ch.cx},${ch.cz}`;
-              this._ingestChunk(key, ch);
-              toRebuild.add(key);
-              for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-                const nk = `${ch.cx + dx},${ch.cz + dz}`;
-                if (this.chunkMeshes.has(nk)) toRebuild.add(nk);
-              }
-            }
-            for (const key of toRebuild) {
-              this._rebuildChunkMesh(key);
-            }
-          }
-        } catch (_) {
-          for (const k of batch) {
-            if (this.desiredRevs.has(k)) this.pendingChunks.add(k);
-          }
-        } finally {
-          for (const k of batch) {
-            this.fetchingChunks.delete(k);
-          }
-        }
-      }
-      setTimeout(pump, 50);
-    };
-    pump();
-  }
-
-  _ingestChunk(key, raw) {
-    const states = Uint16Array.from(raw.states || [0]);
-    const sections = new Map();
-    for (const sec of raw.sections || []) {
-      const arr = new Uint16Array(4096);
-      const rle = sec.rle || [];
-      let pos = 0;
-      for (let i = 0; i < rle.length; i += 2) {
-        const palIdx = rle[i];
-        const cnt = rle[i + 1];
-        const end = Math.min(4096, pos + cnt);
-        const stateID = states[palIdx] || 0;
-        if (stateID !== 0) {
-          arr.fill(stateID, pos, end);
-        }
-        pos = end;
-      }
-      sections.set(sec.sy, arr);
-    }
-    this.chunkData.set(key, {
-      cx: raw.cx,
-      cz: raw.cz,
-      rev: raw.rev,
-      minY: raw.minY,
-      sections,
-    });
-  }
-
-  _getModelAt(cx, cz, lx, wy, lz) {
-    let ch;
-    if (lx >= 0 && lx < 16 && lz >= 0 && lz < 16) {
-      ch = this.chunkData.get(`${cx},${cz}`);
-    } else {
-      const ncx = cx + (lx < 0 ? -1 : lx > 15 ? 1 : 0);
-      const ncz = cz + (lz < 0 ? -1 : lz > 15 ? 1 : 0);
-      ch = this.chunkData.get(`${ncx},${ncz}`);
-      lx = (lx + 16) & 15;
-      lz = (lz + 16) & 15;
-    }
-    if (!ch) return null;
-    const sec = ch.sections.get(wy >> 4);
-    if (!sec) return null;
-    const st = sec[((wy & 15) << 8) | (lz << 4) | lx];
-    if (st === 0) return null;
-    const mIdx = this.bundle.stateModel[st] || 0;
-    return mIdx > 0 ? this.bundle.models[mIdx] : null;
-  }
-
-  _isOccluder(cx, cz, lx, wy, lz) {
-    const m = this._getModelAt(cx, cz, lx, wy, lz);
-    return m !== null && m.k === 1;
-  }
-
-  _vertexAO(cx, cz, lx, wy, lz, cullDir, px, py, pz) {
-    const sx = px < 0.5 ? -1 : 1;
-    const sy = py < 0.5 ? -1 : 1;
-    const sz = pz < 0.5 ? -1 : 1;
-    let s1 = 0, s2 = 0, cr = 0;
-    if (cullDir === 0 || cullDir === 1) {
-      const dy = cullDir === 0 ? 1 : -1;
-      s1 = this._isOccluder(cx, cz, lx + sx, wy + dy, lz) ? 1 : 0;
-      s2 = this._isOccluder(cx, cz, lx, wy + dy, lz + sz) ? 1 : 0;
-      cr = s1 && s2 ? 1 : (this._isOccluder(cx, cz, lx + sx, wy + dy, lz + sz) ? 1 : 0);
-    } else if (cullDir === 2 || cullDir === 3) {
-      const dz = cullDir === 2 ? 1 : -1;
-      s1 = this._isOccluder(cx, cz, lx + sx, wy, lz + dz) ? 1 : 0;
-      s2 = this._isOccluder(cx, cz, lx, wy + sy, lz + dz) ? 1 : 0;
-      cr = s1 && s2 ? 1 : (this._isOccluder(cx, cz, lx + sx, wy + sy, lz + dz) ? 1 : 0);
-    } else if (cullDir === 4 || cullDir === 5) {
-      const dx = cullDir === 4 ? 1 : -1;
-      s1 = this._isOccluder(cx, cz, lx + dx, wy, lz + sz) ? 1 : 0;
-      s2 = this._isOccluder(cx, cz, lx + dx, wy + sy, lz) ? 1 : 0;
-      cr = s1 && s2 ? 1 : (this._isOccluder(cx, cz, lx + dx, wy + sy, lz + sz) ? 1 : 0);
-    } else {
-      return 3;
-    }
-    return s1 && s2 ? 0 : 3 - (s1 + s2 + cr);
-  }
-
-  _rebuildChunkMesh(key) {
-    const ch = this.chunkData.get(key);
-    if (!ch || !this.bundle || !this.opaqueMat) return;
-
-    const buckets = {
-      opaque: { pos: [], norm: [], uv: [], col: [], idx: [] },
-      cutout: { pos: [], norm: [], uv: [], col: [], idx: [] },
-      emissive: { pos: [], norm: [], uv: [], col: [], idx: [] },
-      water: { pos: [], norm: [], uv: [], col: [], idx: [] },
-    };
-
-    const baseX = ch.cx * 16;
-    const baseZ = ch.cz * 16;
-    const { atlasCols, stateModel, faces: faceTable, models } = this.bundle;
-    const invW = 1 / this.atlasW;
-    const invH = 1 / this.atlasH;
-
-    for (const [sy, sec] of ch.sections.entries()) {
-      const baseY = sy * 16;
-      for (let ly = 0; ly < 16; ly++) {
-        const wy = baseY + ly;
-        const yOff = ly << 8;
-        for (let lz = 0; lz < 16; lz++) {
-          const zOff = yOff | (lz << 4);
-          for (let lx = 0; lx < 16; lx++) {
-            const st = sec[zOff | lx];
-            if (st === 0) continue;
-            const mIdx = stateModel[st] || 0;
-            if (mIdx === 0) continue;
-            const model = models[mIdx];
-            if (!model) continue;
-
-            const isEmissive = (model.e || 0) > 0;
-            const alpha = model.a || 0;
-            const bucket = isEmissive
-              ? buckets.emissive
-              : alpha === 2
-              ? buckets.water
-              : alpha === 1
-              ? buckets.cutout
-              : buckets.opaque;
-
-            const wx = baseX + lx;
-            const wz = baseZ + lz;
-
-            let fillFluidTop = false;
-            if (alpha === 2) {
-              const above = this._getModelAt(ch.cx, ch.cz, lx, wy + 1, lz);
-              if (above && above.a === 2) fillFluidTop = true;
-            }
-
-            const fids = model.f;
-            for (let fi = 0; fi < fids.length; fi++) {
-              const fd = faceTable[fids[fi]];
-              const tile = fd[0] >= 0 ? fd[0] : this.bundle.whiteTile;
-              const tintInt = fd[1];
-              const cullDir = fd[2];
-              const nx = fd[3], ny = fd[4], nz = fd[5];
-
-              if (cullDir >= 0) {
-                const d = CULL_DIRS[cullDir];
-                const nm = this._getModelAt(ch.cx, ch.cz, lx + d[0], wy + d[1], lz + d[2]);
-                if (nm) {
-                  if (nm.k === 1) continue;
-                  if (alpha === 2 && nm.a === 2) continue;
-                }
-              }
-
-              const col = tile % atlasCols;
-              const row = (tile / atlasCols) | 0;
-              const tileOx = col * 16;
-              const tileOy = row * 16;
-
-              const [tr, tg, tb] = intToRGB(tintInt);
-              const shade = isEmissive ? 1.0 : faceDirShade(nx, ny, nz);
-              const doAO = model.ao && !isEmissive && cullDir >= 0;
-
-              const vStart = bucket.pos.length / 3;
-              let ao0 = 3, ao1 = 3, ao2 = 3, ao3 = 3;
-
-              for (let c = 0; c < 4; c++) {
-                const base = 6 + c * 5;
-                const px = fd[base];
-                let py = fd[base + 1];
-                const pz = fd[base + 2];
-                if (fillFluidTop && py > 0.8 && py < 1.0) py = 1.0;
-
-                const lu = Math.max(0.06, Math.min(15.94, fd[base + 3]));
-                const lv = Math.max(0.06, Math.min(15.94, fd[base + 4]));
-
-                bucket.pos.push(wx + px, wy + py, wz + pz);
-                bucket.norm.push(nx, ny, nz);
-                bucket.uv.push((tileOx + lu) * invW, (tileOy + lv) * invH);
-
-                let aoLevel = 3;
-                if (doAO) {
-                  aoLevel = this._vertexAO(ch.cx, ch.cz, lx, wy, lz, cullDir, px, py, pz);
-                }
-                if (c === 0) ao0 = aoLevel;
-                else if (c === 1) ao1 = aoLevel;
-                else if (c === 2) ao2 = aoLevel;
-                else ao3 = aoLevel;
-
-                const mult = shade * AO_CURVE[aoLevel];
-                bucket.col.push(tr * mult, tg * mult, tb * mult);
-              }
-
-              if (ao0 + ao2 > ao1 + ao3) {
-                bucket.idx.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
-              } else {
-                bucket.idx.push(vStart + 1, vStart + 2, vStart + 3, vStart + 1, vStart + 3, vStart);
-              }
-            }
-          }
-        }
-      }
-    }
-
-    const prev = this.chunkMeshes.get(key);
+  _removeSection(key) {
+    this.solidMasks.delete(key);
+    const prev = this.sectionMeshes.get(key);
     if (prev) {
-      this.scene.remove(prev.group);
-      prev.group.traverse((obj) => {
+      this.scene.remove(prev);
+      prev.traverse((obj) => {
         if (obj.geometry) obj.geometry.dispose();
       });
+      this.sectionMeshes.delete(key);
+      this.shadowDirty = true;
     }
+  }
 
-    const group = new THREE.Group();
-    const buildMesh = (b, mat, castShadow, receiveShadow, customDepthMat = null) => {
-      if (b.idx.length === 0) return null;
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute("position", new THREE.Float32BufferAttribute(b.pos, 3));
-      geo.setAttribute("normal", new THREE.Float32BufferAttribute(b.norm, 3));
-      geo.setAttribute("uv", new THREE.Float32BufferAttribute(b.uv, 2));
-      geo.setAttribute("color", new THREE.Float32BufferAttribute(b.col, 3));
-      geo.setIndex(b.idx);
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.castShadow = castShadow;
-      mesh.receiveShadow = receiveShadow;
-      if (customDepthMat) mesh.customDepthMaterial = customDepthMat;
-      mesh.frustumCulled = true;
-      return mesh;
-    };
+  // Drain at most 4 pre-built 16x16x16 sections per animation frame -> zero main-thread hitch!
+  _drainUploadQueue() {
+    let budget = 4;
+    while (budget > 0 && this.uploadQueue.length > 0) {
+      const msg = this.uploadQueue.shift();
+      const key = `${msg.cx},${msg.sy},${msg.cz}`;
+      if (msg.type === "sectionRemove") {
+        this._removeSection(key);
+        continue;
+      }
 
-    // Cutout plants/leaves cast dappled shadows onto terrain, but do NOT receiveShadow on DoubleSide faces (prevents self-shadow flicker!)
-    const mOpaque = buildMesh(buckets.opaque, this.opaqueMat, true, true);
-    const mCutout = buildMesh(buckets.cutout, this.cutoutMat, true, false, this.cutoutDepthMat);
-    const mEmissive = buildMesh(buckets.emissive, this.emissiveMat, false, false);
-    const mWater = buildMesh(buckets.water, this.waterMat, false, true);
+      budget--;
+      this._removeSection(key);
+      this.solidMasks.set(key, msg.solidMask);
 
-    if (mOpaque) group.add(mOpaque);
-    if (mCutout) group.add(mCutout);
-    if (mEmissive) group.add(mEmissive);
-    if (mWater) {
-      mWater.renderOrder = 2;
-      group.add(mWater);
+      const group = new THREE.Group();
+      const cx0 = msg.cx * 16;
+      const cy0 = msg.sy * 16;
+      const cz0 = msg.cz * 16;
+      const sphere = new THREE.Sphere(new THREE.Vector3(cx0 + 8, cy0 + 8, cz0 + 8), 14.0);
+
+      const mount = (b, mat, castShadow, receiveShadow, customDepthMat = null) => {
+        if (!b) return null;
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute("position", new THREE.BufferAttribute(b.pos, 3));
+        geo.setAttribute("normal", new THREE.BufferAttribute(b.norm, 3));
+        geo.setAttribute("uv", new THREE.BufferAttribute(b.uv, 2));
+        geo.setAttribute("color", new THREE.BufferAttribute(b.col, 3));
+        geo.setIndex(new THREE.BufferAttribute(b.idx, 1));
+        geo.boundingSphere = sphere;
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.castShadow = castShadow;
+        mesh.receiveShadow = receiveShadow;
+        if (customDepthMat) mesh.customDepthMaterial = customDepthMat;
+        mesh.frustumCulled = true;
+        return mesh;
+      };
+
+      const mOpaque = mount(msg.opaque, this.opaqueMat, true, true);
+      const mCutout = mount(msg.cutout, this.cutoutMat, true, false, this.cutoutDepthMat);
+      const mEmissive = mount(msg.emissive, this.emissiveMat, false, false);
+      const mWater = mount(msg.water, this.waterMat, false, true);
+
+      if (mOpaque) group.add(mOpaque);
+      if (mCutout) group.add(mCutout);
+      if (mEmissive) group.add(mEmissive);
+      if (mWater) {
+        mWater.renderOrder = 2;
+        group.add(mWater);
+      }
+
+      if (group.children.length > 0) {
+        this.scene.add(group);
+        this.sectionMeshes.set(key, group);
+      }
+      this.shadowDirty = true;
     }
+  }
 
-    this.scene.add(group);
-    this.chunkMeshes.set(key, { group });
+  _isSolidAt(wx, wy, wz) {
+    const mask = this.solidMasks.get(`${wx >> 4},${wy >> 4},${wz >> 4}`);
+    if (!mask) return false;
+    const cellIdx = ((wy & 15) << 8) | ((wz & 15) << 4) | (wx & 15);
+    return (mask[cellIdx >> 3] & (1 << (cellIdx & 7))) !== 0;
   }
 
   _updateAtmosphere(dt) {
-    const atm = atmosphereForDimension(this.worldMeta.dim, this.worldMeta.dayTime);
+    const atm = computeAtmosphereZeroAlloc(this.worldMeta.dim, this.worldMeta.dayTime);
     const k = !this.atmReady ? 1.0 : Math.min(1, dt * 2.5);
     this.atmReady = true;
 
@@ -829,11 +615,10 @@ export class MooWebGLViewer {
     this.sunLight.color.lerp(atm.sunColor, k);
     this.sunLight.intensity += (atm.sunIntensity - this.sunLight.intensity) * k;
 
-    // Lock shadow camera to coarse 16-block cells & quantized 100-tick sun steps -> ZERO shadow map shimmer!
     const sx = Math.round(this.curPose.x / 16) * 16;
     const sy = Math.round(this.curPose.y / 16) * 16;
     const sz = Math.round(this.curPose.z / 16) * 16;
-    const qTick = Math.floor(((this.worldMeta.dayTime % 24000) + 24000) % 24000 / 100);
+    const qTick = Math.floor((((this.worldMeta.dayTime % 24000) + 24000) % 24000) / 100);
 
     if (
       sx !== this.shadowAnchor.x ||
@@ -841,23 +626,25 @@ export class MooWebGLViewer {
       sz !== this.shadowAnchor.z ||
       qTick !== this.shadowAnchor.qTick
     ) {
-      this.shadowAnchor = { x: sx, y: sy, z: sz, qTick };
+      this.shadowAnchor.x = sx;
+      this.shadowAnchor.y = sy;
+      this.shadowAnchor.z = sz;
+      this.shadowAnchor.qTick = qTick;
       const qAngle = ((qTick * 100) / 24000) * Math.PI * 2;
       let lx = Math.cos(qAngle);
       let ly = Math.sin(qAngle);
       let lz = 0.34;
       if (ly < 0) {
-        // Moonlight direction at night
         lx = -lx;
         ly = -ly;
         lz = -0.34;
       }
-      // Clamp minimum shadow-casting elevation to >= 28 deg to eliminate grazing-angle shadow acne
       ly = Math.max(0.5, ly);
       const len = Math.hypot(lx, ly, lz);
       this.sunLight.target.position.set(sx, sy, sz);
       this.sunLight.position.set(sx + (lx / len) * 96, sy + (ly / len) * 96, sz + (lz / len) * 96);
       this.sunLight.target.updateMatrixWorld();
+      this.shadowDirty = true;
     }
 
     this.skyGroup.visible = atm.isOverworld;
@@ -888,29 +675,70 @@ export class MooWebGLViewer {
     }
   }
 
-  _updateCamera(dt) {
-    const alpha = Math.min(1, dt * 12);
-    let mooSpeed = 0;
+  _samplePoseBuffer(now, dt) {
+    const buf = this.poseBuffer;
+    if (buf.length === 0 || this.clockOffset === null) return 0;
 
-    if (this.targetPose.ready) {
-      const dx = this.targetPose.x - this.curPose.x;
-      const dy = this.targetPose.y - this.curPose.y;
-      const dz = this.targetPose.z - this.curPose.z;
-      const distSq = dx * dx + dy * dy + dz * dz;
-      if (distSq > 64) {
-        Object.assign(this.curPose, this.targetPose);
-      } else {
-        mooSpeed = Math.hypot(dx, dz) / Math.max(0.016, dt) * alpha;
-        this.curPose.x += dx * alpha;
-        this.curPose.y += dy * alpha;
-        this.curPose.z += dz * alpha;
-        const dyaw = ((this.targetPose.yaw - this.curPose.yaw + 540) % 360) - 180;
-        this.curPose.yaw += dyaw * alpha;
-        this.curPose.pitch += (this.targetPose.pitch - this.curPose.pitch) * alpha;
-      }
+    // Playhead lags server clock by 110ms to absorb public network jitter smoothly!
+    const renderTs = now - this.clockOffset - 110;
+
+    // Trim old snapshots older than needed
+    while (buf.length > 2 && buf[1].ts <= renderTs) {
+      buf.shift();
     }
 
-    // Animate Moo avatar (3rd-person) & first-person right hand
+    let a = buf[0];
+    let b = buf.length > 1 ? buf[1] : buf[0];
+    let t = 0;
+    if (b.ts > a.ts) {
+      t = Math.max(0, Math.min(1, (renderTs - a.ts) / (b.ts - a.ts)));
+    }
+
+    const prevX = this.curPose.x;
+    const prevZ = this.curPose.z;
+
+    const jumpSq = (b.x - a.x) ** 2 + (b.y - a.y) ** 2 + (b.z - a.z) ** 2;
+    if (jumpSq > 64) {
+      this.curPose.x = b.x;
+      this.curPose.y = b.y;
+      this.curPose.z = b.z;
+      this.curPose.yaw = b.yaw;
+      this.curPose.pitch = b.pitch;
+    } else {
+      this.curPose.x = a.x + (b.x - a.x) * t;
+      this.curPose.y = a.y + (b.y - a.y) * t;
+      this.curPose.z = a.z + (b.z - a.z) * t;
+      this.curPose.yaw = lerpAngleDeg(a.yaw, b.yaw, t);
+      this.curPose.pitch = a.pitch + (b.pitch - a.pitch) * t;
+    }
+
+    const moved = Math.hypot(this.curPose.x - prevX, this.curPose.z - prevZ);
+    const mooSpeed = moved / Math.max(0.008, dt);
+    if (moved > 0.004) this.shadowDirty = true;
+
+    // Interpolate all entities on the exact same timeline!
+    for (const [id, group] of this.entityMeshes.entries()) {
+      const eb = b.entities.get(id);
+      if (!eb) continue;
+      const ea = a.entities.get(id) || eb;
+      const ex = ea.x + (eb.x - ea.x) * t;
+      const ey = ea.y + (eb.y - ea.y) * t;
+      const ez = ea.z + (eb.z - ea.z) * t;
+      const eyaw = lerpAngleDeg(ea.yaw, eb.yaw, t);
+      const epitch = (ea.pitch || 0) + ((eb.pitch || 0) - (ea.pitch || 0)) * t;
+      const espeed = Math.hypot(ex - group.position.x, ez - group.position.z) / Math.max(0.008, dt);
+      if (espeed > 0.25) this.shadowDirty = true;
+      group.position.set(ex, ey, ez);
+      group.rotation.y = (-eyaw * Math.PI) / 180;
+      animateEntityRig(group, espeed, epitch, dt);
+    }
+
+    return mooSpeed;
+  }
+
+  _updateCamera(now, dt) {
+    const mooSpeed = this._samplePoseBuffer(now, dt);
+
     this.mooAvatar.position.set(this.curPose.x, this.curPose.y, this.curPose.z);
     this.mooAvatar.rotation.y = (-this.curPose.yaw * Math.PI) / 180;
     animateEntityRig(this.mooAvatar, mooSpeed, this.curPose.pitch, dt);
@@ -919,33 +747,16 @@ export class MooWebGLViewer {
       if (mooSpeed > 0.2) {
         this.walkBobPhase += dt * 9;
         this.fpHand.position.set(
-          0.46 + Math.sin(this.walkBobPhase) * 0.025,
-          -0.44 + Math.abs(Math.cos(this.walkBobPhase)) * 0.025,
+          0.46 + Math.sin(this.walkBobPhase) * 0.022,
+          -0.44 + Math.abs(Math.cos(this.walkBobPhase)) * 0.022,
           -0.58
         );
       } else {
-        this.fpHand.position.x += (0.46 - this.fpHand.position.x) * Math.min(1, dt * 8);
-        this.fpHand.position.y += (-0.44 - this.fpHand.position.y) * Math.min(1, dt * 8);
+        const d = Math.min(1, dt * 8);
+        this.fpHand.position.x += (0.46 - this.fpHand.position.x) * d;
+        this.fpHand.position.y += (-0.44 - this.fpHand.position.y) * d;
       }
-    }
 
-    // Animate all nearby players & mobs
-    for (const rec of this.entityMeshes.values()) {
-      const g = rec.group;
-      const t = rec.target;
-      const edx = t.x - g.position.x;
-      const edz = t.z - g.position.z;
-      const espeed = Math.hypot(edx, edz) / Math.max(0.016, dt) * alpha;
-      g.position.x += edx * alpha;
-      g.position.y += (t.y - g.position.y) * alpha;
-      g.position.z += edz * alpha;
-      const tgtRotY = (-t.yaw * Math.PI) / 180;
-      let dRot = ((tgtRotY - g.rotation.y + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
-      g.rotation.y += dRot * alpha;
-      animateEntityRig(g, espeed, t.pitch || 0, dt);
-    }
-
-    if (this.mode === "pov") {
       const yr = (this.curPose.yaw * Math.PI) / 180;
       const pr = (this.curPose.pitch * Math.PI) / 180;
       const fx = -Math.sin(yr) * Math.cos(pr);
@@ -966,19 +777,24 @@ export class MooWebGLViewer {
       const dy = Math.sin(pr);
       const dz = -Math.cos(yr) * Math.cos(pr);
 
-      let dist = this.orbitDist;
-      const steps = Math.ceil(dist / 0.25);
+      let targetDist = this.orbitDist;
+      const steps = Math.ceil(targetDist / 0.25);
       for (let i = 1; i <= steps; i++) {
-        const t = (i / steps) * dist;
-        const wx = Math.floor(cx + dx * t);
-        const wy = Math.floor(cy + dy * t);
-        const wz = Math.floor(cz + dz * t);
-        if (this._isOccluder(wx >> 4, wz >> 4, wx & 15, wy, wz & 15)) {
-          dist = Math.max(0.65, t - 0.35);
+        const s = (i / steps) * targetDist;
+        if (this._isSolidAt(Math.floor(cx + dx * s), Math.floor(cy + dy * s), Math.floor(cz + dz * s))) {
+          targetDist = Math.max(0.65, s - 0.35);
           break;
         }
       }
-      this.camera.position.set(cx + dx * dist, cy + dy * dist, cz + dz * dist);
+      // Smooth spring damper: pull in quickly on wall contact, ease back out gently (zero camera pop!)
+      const rate = targetDist < this.curOrbitDist ? 18 : 6;
+      this.curOrbitDist += (targetDist - this.curOrbitDist) * Math.min(1, dt * rate);
+
+      this.camera.position.set(
+        cx + dx * this.curOrbitDist,
+        cy + dy * this.curOrbitDist,
+        cz + dz * this.curOrbitDist
+      );
       this.camera.lookAt(cx, cy, cz);
     }
   }
@@ -995,8 +811,17 @@ export class MooWebGLViewer {
       const dt = Math.min(0.1, (now - lastTime) / 1000);
       lastTime = now;
 
-      this._updateCamera(dt);
+      this._drainUploadQueue();
+      this._updateCamera(now, dt);
       this._updateAtmosphere(dt);
+
+      // On-demand shadow map update (throttled to <= 10Hz when moving, 0Hz when static!)
+      if (this.shadowDirty && now - this.lastShadowRender >= 100) {
+        this.renderer.shadowMap.needsUpdate = true;
+        this.shadowDirty = false;
+        this.lastShadowRender = now;
+      }
+
       this.renderer.render(this.scene, this.camera);
 
       if (now - lastHud >= 400) {

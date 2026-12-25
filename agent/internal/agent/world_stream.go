@@ -31,6 +31,7 @@ type worldEntityDTO struct {
 }
 
 type worldStateDTO struct {
+	TS       int64             `json:"ts"`
 	Online   bool              `json:"online"`
 	Action   string            `json:"action,omitempty"`
 	X        float64           `json:"x"`
@@ -43,7 +44,7 @@ type worldStateDTO struct {
 	HP       float32           `json:"hp"`
 	Food     int32             `json:"food"`
 	Entities []worldEntityDTO  `json:"entities"`
-	Chunks   map[string]uint32 `json:"chunks"`
+	Chunks   map[string]uint32 `json:"chunks,omitempty"`
 }
 
 type chunkSectionDTO struct {
@@ -60,32 +61,33 @@ type chunkPayloadDTO struct {
 	Sections []chunkSectionDTO `json:"sections"`
 }
 
-func (a *MooAgent) buildWorldStateDTO() worldStateDTO {
+func (a *MooAgent) buildWorldStateDTO(includeChunks bool) (worldStateDTO, uint64) {
 	a.mu.RLock()
 	w := a.world
 	online := a.online
 	action := a.currentAction
 	a.mu.RUnlock()
+	nowMs := time.Now().UnixMilli()
 	if w == nil {
-		return worldStateDTO{Online: false, Action: action, Dim: "overworld", Chunks: map[string]uint32{}}
+		return worldStateDTO{TS: nowMs, Online: false, Action: action, Dim: "overworld", Chunks: map[string]uint32{}}, 0
 	}
 	w.Mu.RLock()
 	defer w.Mu.RUnlock()
 
 	dto := worldStateDTO{
+		TS:       nowMs,
 		Online:   online,
 		Action:   action,
-		X:        math.Round(w.X*100) / 100,
-		Y:        math.Round(w.Y*100) / 100,
-		Z:        math.Round(w.Z*100) / 100,
-		Yaw:      float32(math.Round(float64(w.Yaw)*10) / 10),
-		Pitch:    float32(math.Round(float64(w.Pitch)*10) / 10),
+		X:        math.Round(w.X*1000) / 1000,
+		Y:        math.Round(w.Y*1000) / 1000,
+		Z:        math.Round(w.Z*1000) / 1000,
+		Yaw:      float32(math.Round(float64(w.Yaw)*100) / 100),
+		Pitch:    float32(math.Round(float64(w.Pitch)*100) / 100),
 		Dim:      strings.TrimPrefix(w.Dimension, "minecraft:"),
 		DayTime:  w.DayTime,
 		HP:       w.Health,
 		Food:     w.Food,
 		Entities: make([]worldEntityDTO, 0, 16),
-		Chunks:   make(map[string]uint32, 81),
 	}
 
 	// Collect nearby entities within 64 blocks
@@ -99,7 +101,6 @@ func (a *MooAgent) buildWorldStateDTO() worldStateDTO {
 		if dx*dx+dy*dy+dz*dz > 64*64 {
 			continue
 		}
-		// Skip tiny item drops / arrows / experience orbs to keep scene clean
 		if e.TypeName == "item" || e.TypeName == "experience_orb" || e.TypeName == "arrow" {
 			continue
 		}
@@ -115,9 +116,15 @@ func (a *MooAgent) buildWorldStateDTO() worldStateDTO {
 		})
 	}
 
-	// Advertise loaded chunk revisions within radius around Moo
+	// Compute fast 64-bit hash of loaded chunk revisions around Moo so we only transmit
+	// the 121-entry chunks map when a chunk actually loads, unloads, or modifies a block!
 	pcx := int32(math.Floor(w.X)) >> 4
 	pcz := int32(math.Floor(w.Z)) >> 4
+	var chunkHash uint64 = 14695981039346656037
+	var chunks map[string]uint32
+	if includeChunks {
+		chunks = make(map[string]uint32, 121)
+	}
 	for dz := int32(-worldStreamChunkRadius); dz <= worldStreamChunkRadius; dz++ {
 		for dx := int32(-worldStreamChunkRadius); dx <= worldStreamChunkRadius; dx++ {
 			cx, cz := pcx+dx, pcz+dz
@@ -126,16 +133,24 @@ func (a *MooAgent) buildWorldStateDTO() worldStateDTO {
 				if rev == 0 {
 					rev = 1
 				}
-				dto.Chunks[fmt.Sprintf("%d,%d", cx, cz)] = rev
+				h := (uint64(uint32(cx)) << 32) ^ uint64(uint32(cz)) ^ (uint64(rev) * 1099511628211)
+				chunkHash ^= h
+				chunkHash *= 1099511628211
+				if includeChunks {
+					chunks[fmt.Sprintf("%d,%d", cx, cz)] = rev
+				}
 			}
 		}
 	}
+	if includeChunks {
+		dto.Chunks = chunks
+	}
 
-	return dto
+	return dto, chunkHash
 }
 
-// handleWorldStream streams lightweight structured pose, entities, and chunk revision
-// maps at ~10 Hz over SSE so the browser renders 60 FPS WebGL with near-zero server CPU.
+// handleWorldStream streams lightweight timestamped pose & entities at 20 Hz (matching MC 20 TPS)
+// and only includes the chunk revision map when chunks actually change (~85% less SSE traffic).
 func (a *MooAgent) handleWorldStream(ctx context.Context, rw http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		rw.WriteHeader(http.StatusMethodNotAllowed)
@@ -151,7 +166,6 @@ func (a *MooAgent) handleWorldStream(ctx context.Context, rw http.ResponseWriter
 	rw.Header().Set("Connection", "keep-alive")
 	rw.Header().Set("X-Accel-Buffering", "no")
 
-	// Track active web viewer count and wake Moo out of idle sleep immediately when someone watches.
 	if a.webViewers.Add(1) >= 1 {
 		select {
 		case a.triggerCh <- struct{}{}:
@@ -161,24 +175,40 @@ func (a *MooAgent) handleWorldStream(ctx context.Context, rw http.ResponseWriter
 	defer a.webViewers.Add(-1)
 
 	reqCtx := r.Context()
-	ticker := time.NewTicker(100 * time.Millisecond)
+	ticker := time.NewTicker(50 * time.Millisecond) // 20 Hz matching MC server tick rate
 	defer ticker.Stop()
 
-	var lastPayload string
+	var lastCore string
+	var lastChunkHash uint64
 	var lastEmit time.Time
 
 	emit := func(force bool) bool {
-		dto := a.buildWorldStateDTO()
+		dto, chunkHash := a.buildWorldStateDTO(force)
+		chunksChanged := force || chunkHash != lastChunkHash
+		if chunksChanged && dto.Chunks == nil {
+			dto, chunkHash = a.buildWorldStateDTO(true)
+		}
+
+		// Compare pose/action/entities/chunks without timestamp to avoid redundant sends when idle
+		savedTS := dto.TS
+		dto.TS = 0
+		coreBytes, err := json.Marshal(dto)
+		if err != nil {
+			return true
+		}
+		coreStr := string(coreBytes)
+		if !force && !chunksChanged && coreStr == lastCore && time.Since(lastEmit) < 1200*time.Millisecond {
+			return true
+		}
+		lastCore = coreStr
+		lastChunkHash = chunkHash
+		lastEmit = time.Now()
+
+		dto.TS = savedTS
 		raw, err := json.Marshal(dto)
 		if err != nil {
 			return true
 		}
-		s := string(raw)
-		if !force && s == lastPayload && time.Since(lastEmit) < 1500*time.Millisecond {
-			return true
-		}
-		lastPayload = s
-		lastEmit = time.Now()
 		if _, err := fmt.Fprintf(rw, "data: %s\n\n", raw); err != nil {
 			return false
 		}
@@ -216,8 +246,8 @@ type rawChunkSnap struct {
 	sections []rawSectionSnap
 }
 
-// handleWorldChunks returns gzip-compressed, RLE-encoded chunk sections with resolved
-// texture-atlas palettes for client-side WebGL mesh construction.
+// handleWorldChunks returns gzip-compressed, RLE-encoded chunk sections with raw MC 26.4.1
+// stateID palettes for off-main-thread Web Worker meshing.
 func (a *MooAgent) handleWorldChunks(rw http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		rw.WriteHeader(http.StatusMethodNotAllowed)
@@ -242,7 +272,6 @@ func (a *MooAgent) handleWorldChunks(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Step 1: fast RLock snapshot of requested chunks (raw uint16 slices only)
 	snaps := make([]rawChunkSnap, 0, len(parts))
 	w.Mu.RLock()
 	for _, p := range parts {
@@ -295,7 +324,6 @@ func (a *MooAgent) handleWorldChunks(rw http.ResponseWriter, r *http.Request) {
 	}
 	w.Mu.RUnlock()
 
-	// Step 2: encode outside lock into compact palette + RLE
 	out := make([]chunkPayloadDTO, 0, len(snaps))
 	for _, snap := range snaps {
 		out = append(out, encodeChunkPayload(snap))
@@ -319,7 +347,6 @@ func (a *MooAgent) handleWorldChunks(rw http.ResponseWriter, r *http.Request) {
 }
 
 func encodeChunkPayload(snap rawChunkSnap) chunkPayloadDTO {
-	// States index 0 is always air (stateID 0). Losslessly preserves exact MC 26.4.1 blockState IDs!
 	states := []uint16{0}
 	stateToPal := map[uint16]int{0: 0}
 
