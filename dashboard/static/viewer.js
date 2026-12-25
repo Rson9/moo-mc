@@ -425,8 +425,13 @@ export class MooWebGLViewer {
     const canvas = document.createElement("canvas");
     canvas.width = img.width;
     canvas.height = img.height;
-    canvas.getContext("2d").drawImage(img, 0, 0);
+    const atlasCtx = canvas.getContext("2d");
+    atlasCtx.drawImage(img, 0, 0);
     URL.revokeObjectURL(objUrl);
+    this.atlasCtx = atlasCtx;
+    this.animSprites = [];
+    this.animAtlasImg = null;
+    this.animLastTickMs = 0;
 
     const tex = new THREE.CanvasTexture(canvas);
     tex.magFilter = THREE.NearestFilter;
@@ -436,6 +441,42 @@ export class MooWebGLViewer {
     tex.flipY = false;
     tex.needsUpdate = true;
     this.atlasTex = tex;
+
+    // Load official MC 26.4.1 animated block sprite sheet + per-texture mcmeta timings (fire, lava, water, portal, campfire, magma, lantern, seagrass, kelp, etc.)
+    Promise.all([
+      fetch("/mc/anim_manifest.json?v=20261226m", { credentials: "same-origin" }).then((r) => (r.ok ? r.json() : null)),
+      fetch("/mc/anim_atlas.png?v=20261226m", { credentials: "same-origin" })
+        .then((r) => (r.ok ? r.blob() : null))
+        .then((blob) => {
+          if (!blob) return null;
+          const u = URL.createObjectURL(blob);
+          return new Promise((res) => {
+            const im = new Image();
+            im.onload = () => {
+              URL.revokeObjectURL(u);
+              res(im);
+            };
+            im.onerror = () => {
+              URL.revokeObjectURL(u);
+              res(null);
+            };
+            im.src = u;
+          });
+        }),
+    ])
+      .then(([manifest, animImg]) => {
+        if (!manifest || !manifest.sprites || !animImg) return;
+        this.animAtlasImg = animImg;
+        this.animSprites = manifest.sprites.map((s) => ({
+          row: s.row,
+          targets: s.targets,
+          frames: s.frames,
+          interp: !!s.interp,
+          seqIdx: 0,
+          subTick: 0,
+        }));
+      })
+      .catch(() => {});
 
     // Load item & block icon manifest for 1st/3rd-person held items and HUD hotbar/inventory
     fetch("/mc/item_manifest.json?v=20261226i", { credentials: "same-origin" })
@@ -1259,7 +1300,69 @@ export class MooWebGLViewer {
     });
   }
 
+  _tickAnimations(now) {
+    if (!this.animAtlasImg || !this.animSprites || this.animSprites.length === 0 || !this.atlasCtx) return;
+    if (!this.animLastTickMs) {
+      this.animLastTickMs = now;
+      return;
+    }
+    const elapsed = now - this.animLastTickMs;
+    if (elapsed < 50) return;
+    const ticks = Math.min(4, Math.floor(elapsed / 50));
+    this.animLastTickMs += ticks * 50;
+    if (now - this.animLastTickMs > 250) this.animLastTickMs = now;
+
+    const ctx = this.atlasCtx;
+    const src = this.animAtlasImg;
+    let dirty = false;
+
+    for (let i = 0; i < this.animSprites.length; i++) {
+      const sp = this.animSprites[i];
+      const frames = sp.frames;
+      if (!frames || frames.length <= 1) continue;
+      let changed = false;
+      for (let t = 0; t < ticks; t++) {
+        sp.subTick++;
+        const curDur = frames[sp.seqIdx][1] || 1;
+        if (sp.subTick >= curDur) {
+          sp.subTick = 0;
+          sp.seqIdx = (sp.seqIdx + 1) % frames.length;
+          changed = true;
+        } else if (sp.interp && curDur > 1) {
+          changed = true;
+        }
+      }
+      if (!changed) continue;
+      dirty = true;
+      const curPair = frames[sp.seqIdx];
+      const curFrame = curPair[0];
+      const curDur = curPair[1] || 1;
+      const sy = sp.row * 16;
+      const sx = curFrame * 16;
+      const doInterp = sp.interp && curDur > 1 && sp.subTick > 0;
+      const nextFrame = doInterp ? frames[(sp.seqIdx + 1) % frames.length][0] : 0;
+      const alpha = doInterp ? sp.subTick / curDur : 0;
+
+      for (let j = 0; j < sp.targets.length; j++) {
+        const dx = sp.targets[j][0];
+        const dy = sp.targets[j][1];
+        ctx.clearRect(dx, dy, 16, 16);
+        ctx.globalAlpha = 1;
+        ctx.drawImage(src, sx, sy, 16, 16, dx, dy, 16, 16);
+        if (doInterp) {
+          ctx.globalAlpha = alpha;
+          ctx.drawImage(src, nextFrame * 16, sy, 16, 16, dx, dy, 16, 16);
+          ctx.globalAlpha = 1;
+        }
+      }
+    }
+    if (dirty && this.atlasTex) {
+      this.atlasTex.needsUpdate = true;
+    }
+  }
+
   _updateCamera(now, dt) {
+    this._tickAnimations(now);
     const mooSpeed = this._samplePoseBuffer(now, dt);
 
     const swingElapsed = now - this.swingStartMs;
