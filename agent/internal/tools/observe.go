@@ -430,6 +430,9 @@ func (tb *Toolbox) observeScan(args map[string]any) map[string]any {
 	if len(entities) > 0 {
 		out["entities"] = entities
 	}
+	if visSurfaces := spatial.SummarizeVisibleSurfaces(tb.World, win, vis, selfCell, 12); len(visSurfaces) > 0 {
+		out["visible_surfaces"] = visSurfaces
+	}
 
 	// Trim regions to fit deterministic character budget
 	kept := regs

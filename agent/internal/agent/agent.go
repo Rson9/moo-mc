@@ -41,6 +41,7 @@ type Config struct {
 	IdleMaxSec       int
 	MaxContextTokens int
 	InvincibleBuffs  bool
+	RespawnInPlace   bool
 	Goal             string
 	DataDir          string
 	DiscordToken     string
@@ -248,8 +249,20 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 		lastRespawnAt = time.Now()
 		authMu.Unlock()
 		a.Log("WARN", reason)
+		w.Mu.RLock()
+		deathX, deathY, deathZ := w.X, w.Y, w.Z
+		deathDim := w.Dimension
+		deathBlk := w.GetBlockNameLocked(int(math.Floor(deathX)), int(math.Floor(deathY)), int(math.Floor(deathZ)))
+		deathBelow := w.GetBlockNameLocked(int(math.Floor(deathX)), int(math.Floor(deathY))-1, int(math.Floor(deathZ)))
+		w.Mu.RUnlock()
+		if deathDim == "" {
+			deathDim = "minecraft:overworld"
+		} else if !strings.Contains(deathDim, ":") {
+			deathDim = "minecraft:" + deathDim
+		}
 		a.mu.RLock()
 		ctl := a.ctrl
+		inPlace := a.cfg.RespawnInPlace
 		a.mu.RUnlock()
 		if ctl != nil {
 			ctl.Stop()
@@ -259,7 +272,19 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			if c != nil {
 				_ = c.SendRespawn()
 			}
-			time.Sleep(800 * time.Millisecond)
+			time.Sleep(600 * time.Millisecond)
+			if inPlace && a.rcon != nil && a.rcon.Password != "" {
+				unsafe := deathY < -60 || deathBlk == "lava" || deathBelow == "lava" || deathBlk == "fire" || deathBlk == "soul_fire"
+				if !unsafe {
+					cmd := fmt.Sprintf("execute in %s run tp %s %.2f %.2f %.2f", deathDim, a.cfg.Username, deathX, deathY, deathZ)
+					if _, err := a.rcon.ExecOne(cmd); err == nil {
+						a.Log("SYS", fmt.Sprintf("已自动原地重生于 %s (%.1f, %.1f, %.1f)", deathDim, deathX, deathY, deathZ))
+					}
+				} else {
+					a.Log("WARN", "死亡位置为岩浆/虚空，跳过原地重生以防死循环，已回出生点/床边。")
+				}
+			}
+			time.Sleep(300 * time.Millisecond)
 			a.applyInvincibleBuffs()
 		}(client)
 	}

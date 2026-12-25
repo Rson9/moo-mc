@@ -23,6 +23,7 @@ type RuntimeConfig struct {
 	IdleMinSec       int    `json:"idle_min_sec"`
 	IdleMaxSec       int    `json:"idle_max_sec"`
 	InvincibleBuffs  bool   `json:"invincible_buffs"`
+	RespawnInPlace   bool   `json:"respawn_in_place"`
 	Goal             string `json:"goal,omitempty"`
 }
 
@@ -45,6 +46,7 @@ func (a *MooAgent) ensureAndLoadRuntimeConfig() {
 			IdleMinSec:       a.cfg.IdleMinSec,
 			IdleMaxSec:       a.cfg.IdleMaxSec,
 			InvincibleBuffs:  a.cfg.InvincibleBuffs,
+			RespawnInPlace:   a.cfg.RespawnInPlace,
 			Goal:             a.cfg.Goal,
 		}
 		if raw, err := json.MarshalIndent(initial, "", "  "); err == nil {
@@ -104,6 +106,7 @@ func (a *MooAgent) reloadRuntimeConfigIfChanged() {
 		a.cfg.IdleMaxSec = rc.IdleMaxSec
 	}
 	a.cfg.InvincibleBuffs = rc.InvincibleBuffs
+	a.cfg.RespawnInPlace = rc.RespawnInPlace
 	a.cfg.Goal = strings.TrimSpace(rc.Goal)
 	model, effort, maxCtx, goal := a.cfg.Model, a.cfg.ReasoningEffort, a.cfg.MaxContextTokens, a.cfg.Goal
 	idleMin, idleMax := a.cfg.IdleMinSec, a.cfg.IdleMaxSec

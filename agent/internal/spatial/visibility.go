@@ -1,6 +1,8 @@
 package spatial
 
 import (
+	"math"
+	"sort"
 	"strings"
 
 	"github.com/minorcell/moo-mc/agent/internal/proto"
@@ -76,6 +78,13 @@ func (b Box) UnionPoint(p [3]int) Box {
 // Uses a flat chunk-pointer grid and uint8 mask for ~1ms performance with zero Go map lookups in the BFS loop.
 func BuildVisibilityMask(w *world.World, box Box, eye [3]int) *VisibilityMask {
 	win := box.Normalized().UnionPoint(eye)
+	// Always keep at least ±2 Y clearance around eye so thin horizontal slices can see over 1-block steps.
+	if win.MinY > eye[1]-2 {
+		win.MinY = max(-64, eye[1]-2)
+	}
+	if win.MaxY < eye[1]+2 {
+		win.MaxY = min(319, eye[1]+2)
+	}
 	// Clamp excessive union volumes to a bounded region around eye + requested box
 	if win.Volume() > 262144 {
 		win = box.Normalized()
@@ -233,4 +242,114 @@ func BuildVisibilityMask(w *world.World, box Box, eye [3]int) *VisibilityMask {
 	}
 
 	return vm
+}
+
+// VisibleSurfaceSummary aggregates all visible non-filler blocks of a type within a scan window.
+type VisibleSurfaceSummary struct {
+	Block   string  `json:"b"`
+	Count   int     `json:"count"`
+	Nearest [3]int  `json:"nearest"`
+	Dist    float64 `json:"dist"`
+}
+
+func isBulkFillerBlock(name string) bool {
+	if world.IsAir(name) || IsCanopyBlock(name) {
+		return true
+	}
+	switch name {
+	case "stone", "cobblestone", "dirt", "coarse_dirt", "rooted_dirt", "grass_block", "dirt_path",
+		"podzol", "mycelium", "deepslate", "cobbled_deepslate", "granite", "diorite", "andesite",
+		"tuff", "calcite", "gravel", "sand", "red_sand", "sandstone", "red_sandstone", "terracotta",
+		"netherrack", "basalt", "blackstone", "soul_sand", "soul_soil", "end_stone", "bedrock",
+		"snow", "snow_block", "ice", "packed_ice", "short_grass", "tall_grass", "fern", "large_fern",
+		"bush", "leaf_litter", "dead_bush", "seagrass", "tall_seagrass", "kelp", "kelp_plant",
+		"dandelion", "poppy", "azure_bluet", "oxeye_daisy", "cornflower", "pink_petals", "wildflowers":
+		return true
+	}
+	return false
+}
+
+// SummarizeVisibleSurfaces scans box for all visible non-filler blocks (ores, logs, water, lava, crops,
+// workstations, containers, etc.) and returns a compact per-type summary sorted by nearest distance.
+func SummarizeVisibleSurfaces(w *world.World, box Box, vis *VisibilityMask, origin [3]int, limit int) []VisibleSurfaceSummary {
+	if vis == nil {
+		return nil
+	}
+	box = box.Normalized()
+	if limit <= 0 {
+		limit = 12
+	}
+
+	w.Mu.RLock()
+	defer w.Mu.RUnlock()
+
+	type agg struct {
+		count   int
+		nearest [3]int
+		distSq  int
+	}
+	byBlock := make(map[string]*agg, 16)
+
+	for z := box.MinZ; z <= box.MaxZ; z++ {
+		cz := int32(z >> 4)
+		lz := z & 15
+		var cachedCX int32 = math.MinInt32
+		var ch *world.Chunk
+		for x := box.MinX; x <= box.MaxX; x++ {
+			cx := int32(x >> 4)
+			if cx != cachedCX {
+				cachedCX = cx
+				ch = w.Chunks[world.ChunkKey{X: cx, Z: cz}]
+			}
+			if ch == nil {
+				continue
+			}
+			lx := x & 15
+			for y := box.MinY; y <= box.MaxY; y++ {
+				if !vis.IsVisible(x, y, z) {
+					continue
+				}
+				st := ch.GetBlockState(lx, y, lz)
+				if st == 0 {
+					continue
+				}
+				name := proto.BlockNameByState(st)
+				if isBulkFillerBlock(name) {
+					continue
+				}
+				dx, dy, dz := x-origin[0], y-origin[1], z-origin[2]
+				dSq := dx*dx + dy*dy + dz*dz
+				a, exists := byBlock[name]
+				if !exists {
+					byBlock[name] = &agg{count: 1, nearest: [3]int{x, y, z}, distSq: dSq}
+				} else {
+					a.count++
+					if dSq < a.distSq {
+						a.distSq = dSq
+						a.nearest = [3]int{x, y, z}
+					}
+				}
+			}
+		}
+	}
+
+	out := make([]VisibleSurfaceSummary, 0, len(byBlock))
+	for name, a := range byBlock {
+		out = append(out, VisibleSurfaceSummary{
+			Block:   name,
+			Count:   a.count,
+			Nearest: a.nearest,
+			Dist:    math.Round(math.Sqrt(float64(a.distSq))*10) / 10,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Dist != out[j].Dist {
+			return out[i].Dist < out[j].Dist
+		}
+		return out[i].Block < out[j].Block
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
 }
