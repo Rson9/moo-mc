@@ -200,6 +200,15 @@ func TestObserveSpatialModesAndValidation(t *testing.T) {
 		t.Fatalf("read boxes failed: %+v", rr)
 	}
 
+	// 2b. read mode without box/pos/ref defaults to compact local window around self
+	hfRes := tb.ObserveDispatch(map[string]any{
+		"mode": "read",
+		"repr": "heightfield",
+	})
+	if hfRes["ok"] != true || hfRes["ref"] != "self" {
+		t.Fatalf("read default self heightfield failed: %+v", hfRes)
+	}
+
 	// 3. legacy z2 param is rejected with invalid_params (no silent fallback)
 	bad := tb.ObserveDispatch(map[string]any{"x": float64(2), "y": float64(66), "z": float64(2), "z2": float64(5)})
 	if bad["ok"] != false || bad["reason"] != "invalid_params" {

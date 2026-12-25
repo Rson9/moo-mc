@@ -505,11 +505,28 @@ func (tb *Toolbox) observeRead(args map[string]any) map[string]any {
 	}
 
 	if !hasBox {
-		return map[string]any{
-			"ok":     false,
-			"reason": "invalid_params",
-			"hint":   "read 模式需要提供 pos([x,y,z])、box([x1,y1,z1,x2,y2,z2]) 或 ref。",
+		// Default to a compact local window around self (or center if given) when box/pos/ref are omitted.
+		px, py, pz := tb.World.Pos()
+		c := [3]int{int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))}
+		if rawC, ok := args["center"]; ok && rawC != nil {
+			if cp, ok2 := parseInt3(rawC); ok2 {
+				c = cp
+			} else {
+				return map[string]any{"ok": false, "reason": "invalid_params", "hint": "center 必须为 [x,y,z] 整数数组。"}
+			}
 		}
+		r := int(numArg(args, "radius", 5))
+		if r < 1 {
+			r = 1
+		}
+		if r > 12 {
+			r = 12
+		}
+		box = spatial.Box{
+			MinX: c[0] - r, MinY: c[1] - 4, MinZ: c[2] - r,
+			MaxX: c[0] + r, MaxY: c[1] + 4, MaxZ: c[2] + r,
+		}
+		resolvedRef = "self"
 	}
 
 	vol := box.Volume()
