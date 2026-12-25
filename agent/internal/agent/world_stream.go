@@ -32,6 +32,7 @@ type worldEntityDTO struct {
 
 type worldStateDTO struct {
 	Online   bool              `json:"online"`
+	Action   string            `json:"action,omitempty"`
 	X        float64           `json:"x"`
 	Y        float64           `json:"y"`
 	Z        float64           `json:"z"`
@@ -63,15 +64,17 @@ func (a *MooAgent) buildWorldStateDTO() worldStateDTO {
 	a.mu.RLock()
 	w := a.world
 	online := a.online
+	action := a.currentAction
 	a.mu.RUnlock()
 	if w == nil {
-		return worldStateDTO{Online: false, Dim: "overworld", Chunks: map[string]uint32{}}
+		return worldStateDTO{Online: false, Action: action, Dim: "overworld", Chunks: map[string]uint32{}}
 	}
 	w.Mu.RLock()
 	defer w.Mu.RUnlock()
 
 	dto := worldStateDTO{
 		Online:   online,
+		Action:   action,
 		X:        math.Round(w.X*100) / 100,
 		Y:        math.Round(w.Y*100) / 100,
 		Z:        math.Round(w.Z*100) / 100,

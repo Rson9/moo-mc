@@ -102,6 +102,80 @@ function makeNameTag(text) {
   return sprite;
 }
 
+// Floating speech/action bubble above Moo's head in 3rd-person view
+export function createSpeechBubble() {
+  const canvas = document.createElement("canvas");
+  canvas.width = 512;
+  canvas.height = 112;
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
+  const sprite = new THREE.Sprite(mat);
+  sprite.scale.set(3.2, 0.7, 1);
+  sprite.visible = false;
+  sprite.userData.bubble = { canvas, tex, lastText: "" };
+  return sprite;
+}
+
+export function updateSpeechBubble(sprite, text) {
+  if (!sprite || !sprite.userData.bubble) return;
+  const clean = (text || "").trim();
+  const b = sprite.userData.bubble;
+  if (clean === b.lastText) return;
+  b.lastText = clean;
+
+  if (!clean || clean === "初始化中" || clean === "运行中") {
+    sprite.visible = false;
+    return;
+  }
+
+  const { canvas, tex } = b;
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  const label = clean.length > 22 ? clean.slice(0, 21) + "…" : clean;
+  ctx.font = '600 28px "PingFang SC", "Microsoft YaHei", sans-serif';
+  const textW = ctx.measureText(label).width;
+  const padX = 24;
+  const boxW = Math.min(canvas.width - 16, Math.max(120, textW + padX * 2));
+  const boxH = 56;
+  const x = (canvas.width - boxW) / 2;
+  const y = 16;
+  const r = 14;
+
+  // Rounded speech bubble background
+  ctx.fillStyle = "rgba(18, 22, 30, 0.84)";
+  ctx.strokeStyle = "rgba(185, 255, 153, 0.55)";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + boxW - r, y);
+  ctx.quadraticCurveTo(x + boxW, y, x + boxW, y + r);
+  ctx.lineTo(x + boxW, y + boxH - r);
+  ctx.quadraticCurveTo(x + boxW, y + boxH, x + boxW - r, y + boxH);
+  // Downward pointer triangle
+  const cx = canvas.width / 2;
+  ctx.lineTo(cx + 12, y + boxH);
+  ctx.lineTo(cx, y + boxH + 14);
+  ctx.lineTo(cx - 12, y + boxH);
+  ctx.lineTo(x + r, y + boxH);
+  ctx.quadraticCurveTo(x, y + boxH, x, y + boxH - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Crisp text
+  ctx.fillStyle = "#eaffdf";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(label, cx, y + boxH / 2 + 1);
+
+  tex.needsUpdate = true;
+  sprite.visible = true;
+}
+
 function addPart(parent, geo, mat, px, py, pz, castShadow = true) {
   const m = new THREE.Mesh(geo, mat);
   m.position.set(px * SCALE, py * SCALE, pz * SCALE);

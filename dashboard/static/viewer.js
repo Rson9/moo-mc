@@ -5,7 +5,9 @@ import {
   createFirstPersonHand,
   createVanillaEntity,
   animateEntityRig,
-} from "/entities.js?v=20261226b";
+  createSpeechBubble,
+  updateSpeechBubble,
+} from "/entities.js?v=20261226c";
 
 // Classic Minecraft smooth-lighting vertex AO curve
 const AO_CURVE = [0.48, 0.68, 0.85, 1.0];
@@ -277,8 +279,11 @@ export class MooWebGLViewer {
     }
     this.scene.add(this.cloudGroup);
 
-    // Full 64x64 textured Moo player character (shown in 3rd-person)
+    // Full 64x64 textured Moo player character (shown in 3rd-person) + floating action bubble
     this.mooAvatar = createPlayerRig("/api/skin?name=moo", "moo", 64, true);
+    this.mooBubble = createSpeechBubble();
+    this.mooBubble.position.set(0, 2.86, 0);
+    this.mooAvatar.add(this.mooBubble);
     this.mooAvatar.visible = false;
     this.scene.add(this.mooAvatar);
 
@@ -434,6 +439,9 @@ export class MooWebGLViewer {
     this.worldMeta.hp = s.hp ?? 20;
     this.worldMeta.food = s.food ?? 20;
     this.worldMeta.online = !!s.online;
+    if (typeof s.action === "string") {
+      updateSpeechBubble(this.mooBubble, s.action);
+    }
 
     if (this.lastDim && this.lastDim !== this.worldMeta.dim) {
       this._clearAllChunks();
