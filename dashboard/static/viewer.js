@@ -7,7 +7,28 @@ import {
   animateEntityRig,
   createSpeechBubble,
   updateSpeechBubble,
-} from "/entities.js?v=20261226d";
+} from "/entities.js?v=20261226e";
+
+// 6-face connectivity BFS helpers (matching mesher.worker.js PAIR_BIT)
+const BFS_DIRS = [
+  [0, 1, 0, 1],  // 0: +Y -> enters neighbor from -Y (1)
+  [0, -1, 0, 0], // 1: -Y -> enters neighbor from +Y (0)
+  [0, 0, 1, 3],  // 2: +Z -> enters neighbor from -Z (3)
+  [0, 0, -1, 2], // 3: -Z -> enters neighbor from +Z (2)
+  [1, 0, 0, 5],  // 4: +X -> enters neighbor from -X (5)
+  [-1, 0, 0, 4], // 5: -X -> enters neighbor from +X (4)
+];
+const PAIR_BIT = new Int8Array(36).fill(-1);
+{
+  let bit = 0;
+  for (let a = 0; a < 6; a++) {
+    for (let b = a + 1; b < 6; b++) {
+      PAIR_BIT[a * 6 + b] = bit;
+      PAIR_BIT[b * 6 + a] = bit;
+      bit++;
+    }
+  }
+}
 
 // Pre-allocated scratch colors so requestAnimationFrame performs strictly ZERO heap allocations!
 const _cSky = new THREE.Color();
@@ -117,11 +138,14 @@ export class MooWebGLViewer {
     this.mode = "pov"; // "pov" | "third"
     this.paused = false;
 
-    // 16x16x16 section meshes & compact 512-byte solid bitmasks for F5 collision
+    // 16x16x16 section meshes, 15-bit visibility masks & compact 512-byte solid bitmasks
     this.sectionMeshes = new Map(); // "cx,sy,cz" -> THREE.Group
+    this.sectionVis = new Map();    // "cx,sy,cz" -> 15-bit connectivity mask
     this.solidMasks = new Map();    // "cx,sy,cz" -> Uint8Array(512)
-    this.uploadQueue = [];          // pending worker meshes throttled to <= 4 per frame
+    this.uploadQueue = [];
     this.lastDim = "";
+    this.lastCamSecKey = "";
+    this.occlusionDirty = true;
 
     // 20Hz Timestamped Interpolation Buffer (110ms playhead eliminates network jitter!)
     this.poseBuffer = []; // [{ ts, x, y, z, yaw, pitch, entities }]
@@ -280,13 +304,16 @@ export class MooWebGLViewer {
   }
 
   async _initAtlasAndWorker() {
-    // Load atlas PNG on main thread while Worker loads & parses 5.5MB vanilla_models.json off-thread!
-    this.worker = new Worker("/mesher.worker.js?v=20261226d");
+    this.worker = new Worker("/mesher.worker.js?v=20261226e");
+    let atlasCols = 32;
+    let atlasRows = 36;
     const workerReady = new Promise((resolve, reject) => {
       this.worker.onmessage = (ev) => {
         const msg = ev.data;
         if (!msg) return;
         if (msg.type === "ready") {
+          atlasCols = msg.atlasCols;
+          atlasRows = msg.atlasRows;
           resolve();
         } else if (msg.type === "error") {
           reject(new Error(msg.message));
@@ -295,9 +322,9 @@ export class MooWebGLViewer {
         }
       };
     });
-    this.worker.postMessage({ type: "init", modelsUrl: "/mc/vanilla_models.json?v=20261226d" });
+    this.worker.postMessage({ type: "init", modelsUrl: "/mc/vanilla_models.json?v=20261226e" });
 
-    const atlasBlob = await fetch("/mc/vanilla_atlas.png?v=20261226d", { credentials: "same-origin" }).then((r) => {
+    const atlasBlob = await fetch("/mc/vanilla_atlas.png?v=20261226e", { credentials: "same-origin" }).then((r) => {
       if (!r.ok) throw new Error(`atlas HTTP ${r.status}`);
       return r.blob();
     });
@@ -322,12 +349,48 @@ export class MooWebGLViewer {
     tex.flipY = false;
     tex.needsUpdate = true;
 
+    await workerReady;
+
+    // Greedy-meshed opaque material: tiles fract(vMapUv) inside each 16x16 atlas tile when aTileOrigin.x >= 0
+    const tileW = (1 / atlasCols).toFixed(8);
+    const tileH = (1 / atlasRows).toFixed(8);
+    const padU = (0.06 / (atlasCols * 16)).toFixed(8);
+    const padV = (0.06 / (atlasRows * 16)).toFixed(8);
+
     this.opaqueMat = new THREE.MeshLambertMaterial({
       map: tex,
       vertexColors: true,
       alphaTest: 0.45,
       side: THREE.FrontSide,
     });
+    this.opaqueMat.onBeforeCompile = (shader) => {
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          "#include <common>",
+          "#include <common>\nattribute vec2 aTileOrigin;\nvarying vec2 vTileOrigin;"
+        )
+        .replace(
+          "#include <begin_vertex>",
+          "#include <begin_vertex>\nvTileOrigin = aTileOrigin;"
+        );
+      shader.fragmentShader = shader.fragmentShader
+        .replace("#include <common>", "#include <common>\nvarying vec2 vTileOrigin;")
+        .replace(
+          "#include <map_fragment>",
+          `#ifdef USE_MAP
+            vec2 mUv = vMapUv;
+            if (vTileOrigin.x >= 0.0) {
+              vec2 tSize = vec2(${tileW}, ${tileH});
+              vec2 tPad = vec2(${padU}, ${padV});
+              mUv = vTileOrigin + tPad + fract(vMapUv) * (tSize - 2.0 * tPad);
+            }
+            vec4 sampledDiffuseColor = texture2D( map, mUv );
+            diffuseColor *= sampledDiffuseColor;
+          #endif`
+        );
+    };
+    this.opaqueMat.customProgramCacheKey = () => `moo-greedy-${atlasCols}x${atlasRows}`;
+
     this.cutoutMat = new THREE.MeshLambertMaterial({
       map: tex,
       vertexColors: true,
@@ -356,7 +419,6 @@ export class MooWebGLViewer {
       side: THREE.FrontSide,
     });
 
-    await workerReady;
     this._connectSSE();
     this._animate();
   }
@@ -499,11 +561,11 @@ export class MooWebGLViewer {
       this.curPose.ready = true;
     }
 
-    // Forward chunk revisions to Web Worker ONLY when server sent chunk changes (or player moved chunk)
+    // Forward chunk presence OR fine-grained dirty section keys to Web Worker
     const pcx = Math.floor(s.x) >> 4;
     const pcz = Math.floor(s.z) >> 4;
-    if (s.chunks) {
-      this.worker.postMessage({ type: "sync", pcx, pcz, chunks: s.chunks });
+    if (s.chunks || (s.dirty && s.dirty.length > 0)) {
+      this.worker.postMessage({ type: "sync", pcx, pcz, chunks: s.chunks, dirty: s.dirty });
     }
   }
 
@@ -515,13 +577,16 @@ export class MooWebGLViewer {
       });
     }
     this.sectionMeshes.clear();
+    this.sectionVis.clear();
     this.solidMasks.clear();
     this.uploadQueue.length = 0;
+    this.occlusionDirty = true;
     this.shadowDirty = true;
   }
 
   _removeSection(key) {
     this.solidMasks.delete(key);
+    this.sectionVis.delete(key);
     const prev = this.sectionMeshes.get(key);
     if (prev) {
       this.scene.remove(prev);
@@ -529,6 +594,7 @@ export class MooWebGLViewer {
         if (obj.geometry) obj.geometry.dispose();
       });
       this.sectionMeshes.delete(key);
+      this.occlusionDirty = true;
       this.shadowDirty = true;
     }
   }
@@ -547,6 +613,7 @@ export class MooWebGLViewer {
       budget--;
       this._removeSection(key);
       this.solidMasks.set(key, msg.solidMask);
+      this.sectionVis.set(key, msg.visMask ?? 0x7fff);
 
       const group = new THREE.Group();
       const cx0 = msg.cx * 16;
@@ -558,9 +625,12 @@ export class MooWebGLViewer {
         if (!b) return null;
         const geo = new THREE.BufferGeometry();
         geo.setAttribute("position", new THREE.BufferAttribute(b.pos, 3));
-        geo.setAttribute("normal", new THREE.BufferAttribute(b.norm, 3));
+        geo.setAttribute("normal", new THREE.BufferAttribute(b.norm, 3, true));
         geo.setAttribute("uv", new THREE.BufferAttribute(b.uv, 2));
-        geo.setAttribute("color", new THREE.BufferAttribute(b.col, 3));
+        geo.setAttribute("color", new THREE.BufferAttribute(b.col, 3, true));
+        if (b.tileOrigin) {
+          geo.setAttribute("aTileOrigin", new THREE.BufferAttribute(b.tileOrigin, 2));
+        }
         geo.setIndex(new THREE.BufferAttribute(b.idx, 1));
         geo.boundingSphere = sphere;
         const mesh = new THREE.Mesh(geo, mat);
@@ -588,7 +658,55 @@ export class MooWebGLViewer {
         this.scene.add(group);
         this.sectionMeshes.set(key, group);
       }
+      this.occlusionDirty = true;
       this.shadowDirty = true;
+    }
+  }
+
+  // Classic Minecraft ChunkOcclusionGraph BFS: hides sealed underground cave sections unreachable from camera!
+  _updateCaveOcclusion() {
+    const camCX = Math.floor(this.camera.position.x) >> 4;
+    const camSY = Math.floor(this.camera.position.y) >> 4;
+    const camCZ = Math.floor(this.camera.position.z) >> 4;
+    const camKey = `${camCX},${camSY},${camCZ}`;
+    if (!this.occlusionDirty && camKey === this.lastCamSecKey) return;
+    this.occlusionDirty = false;
+    this.lastCamSecKey = camKey;
+
+    if (this.sectionMeshes.size === 0) return;
+
+    // BFS over loaded 16x16x16 grid bounded within [-6..+6] chunks and [-4..+20] sections
+    const reachable = new Set([camKey]);
+    const queue = [{ cx: camCX, sy: camSY, cz: camCZ, fromFace: -1, dirsUsed: 0 }];
+    let qHead = 0;
+
+    while (qHead < queue.length) {
+      const node = queue[qHead++];
+      const nk = `${node.cx},${node.sy},${node.cz}`;
+      // Empty sky/air section (not in sectionVis) is completely transparent (0x7fff)
+      const vis = this.sectionVis.has(nk) ? this.sectionVis.get(nk) : 0x7fff;
+
+      for (let d = 0; d < 6; d++) {
+        // Disallow backtracking along any axis opposite to already-taken travel direction
+        const opp = BFS_DIRS[d][3];
+        if ((node.dirsUsed & (1 << opp)) !== 0) continue;
+        // Check 15-bit connectivity between entry face and exit face d
+        if (node.fromFace >= 0 && (vis & (1 << PAIR_BIT[node.fromFace * 6 + d])) === 0) continue;
+
+        const ncx = node.cx + BFS_DIRS[d][0];
+        const nsy = node.sy + BFS_DIRS[d][1];
+        const ncz = node.cz + BFS_DIRS[d][2];
+        if (Math.abs(ncx - camCX) > 6 || Math.abs(ncz - camCZ) > 6 || nsy < -4 || nsy > 20) continue;
+
+        const nextKey = `${ncx},${nsy},${ncz}`;
+        if (reachable.has(nextKey)) continue;
+        reachable.add(nextKey);
+        queue.push({ cx: ncx, sy: nsy, cz: ncz, fromFace: opp, dirsUsed: node.dirsUsed | (1 << d) });
+      }
+    }
+
+    for (const [key, group] of this.sectionMeshes.entries()) {
+      group.visible = reachable.has(key);
     }
   }
 
@@ -813,6 +931,7 @@ export class MooWebGLViewer {
 
       this._drainUploadQueue();
       this._updateCamera(now, dt);
+      this._updateCaveOcclusion();
       this._updateAtmosphere(dt);
 
       // On-demand shadow map update (throttled to <= 10Hz when moving, 0Hz when static!)

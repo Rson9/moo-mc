@@ -72,9 +72,28 @@ type World struct {
 	ChunkParseErrors int
 	ChunksLoaded     int
 	chunkRevSeq      uint32
+	DirtySeq         uint64
+	DirtySections    []DirtySectionEntry
 
 	LastOverlayMsg string
 	LastOverlayAt  time.Time
+}
+
+type DirtySectionEntry struct {
+	Seq uint64
+	CX  int32
+	SY  int
+	CZ  int32
+}
+
+func (w *World) recordDirtySectionLocked(cx int32, sy int, cz int32) {
+	w.DirtySeq++
+	w.DirtySections = append(w.DirtySections, DirtySectionEntry{
+		Seq: w.DirtySeq, CX: cx, SY: sy, CZ: cz,
+	})
+	if len(w.DirtySections) > 128 {
+		w.DirtySections = w.DirtySections[len(w.DirtySections)-128:]
+	}
 }
 
 func New() *World {
@@ -221,9 +240,11 @@ func (w *World) HandlePacket(p pk.Packet) {
 		var state pk.VarInt
 		if err := p.Scan(&pos, &state); err == nil {
 			x, y, z := DecodeBlockPos(int64(pos))
+			cx, cz := int32(x>>4), int32(z>>4)
 			w.Mu.Lock()
-			if ch, ok := w.Chunks[ChunkKey{X: int32(x >> 4), Z: int32(z >> 4)}]; ok {
+			if ch, ok := w.Chunks[ChunkKey{X: cx, Z: cz}]; ok {
 				ch.SetBlockState(x&15, y, z&15, int32(state))
+				w.recordDirtySectionLocked(cx, y>>4, cz)
 			}
 			w.Mu.Unlock()
 		}
@@ -254,6 +275,7 @@ func (w *World) HandlePacket(p pk.Packet) {
 				ly := int(entry & 0xF)
 				ch.SetBlockState(lx, sy*16+ly, lz, state)
 			}
+			w.recordDirtySectionLocked(int32(sx), sy, int32(sz))
 		}
 		w.Mu.Unlock()
 

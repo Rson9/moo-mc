@@ -25,6 +25,7 @@ type ChunkKey struct {
 
 type Section struct {
 	SingleState uint16   // used when Blocks == nil
+	Rev         uint32   // increments on any block change in this 16x16x16 section
 	Blocks      []uint16 // 4096 entries indexed by (y<<8)|(z<<4)|x (26.4.1 max state ID = 37839 <= 65535)
 }
 
@@ -50,8 +51,11 @@ func (s *Section) Set(lx, ly, lz int, state int32) {
 				s.Blocks[i] = s.SingleState
 			}
 		}
+	} else if s.Blocks[(ly<<8)|(lz<<4)|lx] == st {
+		return
 	}
 	s.Blocks[(ly<<8)|(lz<<4)|lx] = st
+	s.Rev++
 }
 
 type Chunk struct {

@@ -45,6 +45,7 @@ type worldStateDTO struct {
 	Food     int32             `json:"food"`
 	Entities []worldEntityDTO  `json:"entities"`
 	Chunks   map[string]uint32 `json:"chunks,omitempty"`
+	Dirty    []string          `json:"dirty,omitempty"`
 }
 
 type chunkSectionDTO struct {
@@ -61,7 +62,7 @@ type chunkPayloadDTO struct {
 	Sections []chunkSectionDTO `json:"sections"`
 }
 
-func (a *MooAgent) buildWorldStateDTO(includeChunks bool) (worldStateDTO, uint64) {
+func (a *MooAgent) buildWorldStateDTO(includeChunks bool, sinceDirtySeq uint64) (worldStateDTO, uint64, uint64) {
 	a.mu.RLock()
 	w := a.world
 	online := a.online
@@ -69,7 +70,7 @@ func (a *MooAgent) buildWorldStateDTO(includeChunks bool) (worldStateDTO, uint64
 	a.mu.RUnlock()
 	nowMs := time.Now().UnixMilli()
 	if w == nil {
-		return worldStateDTO{TS: nowMs, Online: false, Action: action, Dim: "overworld", Chunks: map[string]uint32{}}, 0
+		return worldStateDTO{TS: nowMs, Online: false, Action: action, Dim: "overworld", Chunks: map[string]uint32{}}, 0, sinceDirtySeq
 	}
 	w.Mu.RLock()
 	defer w.Mu.RUnlock()
@@ -116,8 +117,8 @@ func (a *MooAgent) buildWorldStateDTO(includeChunks bool) (worldStateDTO, uint64
 		})
 	}
 
-	// Compute fast 64-bit hash of loaded chunk revisions around Moo so we only transmit
-	// the 121-entry chunks map when a chunk actually loads, unloads, or modifies a block!
+	// Hash ONLY chunk presence (cx, cz) so single-block edits emit lightweight "dirty" section keys
+	// instead of forcing a full 121-chunk map resend and full-column re-fetch!
 	pcx := int32(math.Floor(w.X)) >> 4
 	pcz := int32(math.Floor(w.Z)) >> 4
 	var chunkHash uint64 = 14695981039346656037
@@ -129,14 +130,14 @@ func (a *MooAgent) buildWorldStateDTO(includeChunks bool) (worldStateDTO, uint64
 		for dx := int32(-worldStreamChunkRadius); dx <= worldStreamChunkRadius; dx++ {
 			cx, cz := pcx+dx, pcz+dz
 			if ch, ok := w.Chunks[world.ChunkKey{X: cx, Z: cz}]; ok && ch != nil {
-				rev := ch.Rev
-				if rev == 0 {
-					rev = 1
-				}
-				h := (uint64(uint32(cx)) << 32) ^ uint64(uint32(cz)) ^ (uint64(rev) * 1099511628211)
+				h := (uint64(uint32(cx)) << 32) ^ uint64(uint32(cz))
 				chunkHash ^= h
 				chunkHash *= 1099511628211
 				if includeChunks {
+					rev := ch.Rev
+					if rev == 0 {
+						rev = 1
+					}
 					chunks[fmt.Sprintf("%d,%d", cx, cz)] = rev
 				}
 			}
@@ -146,7 +147,27 @@ func (a *MooAgent) buildWorldStateDTO(includeChunks bool) (worldStateDTO, uint64
 		dto.Chunks = chunks
 	}
 
-	return dto, chunkHash
+	// Collect fine-grained 16x16x16 dirty sections since sinceDirtySeq
+	latestSeq := w.DirtySeq
+	if sinceDirtySeq > 0 && latestSeq > sinceDirtySeq {
+		seen := map[string]struct{}{}
+		for _, ds := range w.DirtySections {
+			if ds.Seq <= sinceDirtySeq {
+				continue
+			}
+			if ds.CX < pcx-worldStreamChunkRadius || ds.CX > pcx+worldStreamChunkRadius ||
+				ds.CZ < pcz-worldStreamChunkRadius || ds.CZ > pcz+worldStreamChunkRadius {
+				continue
+			}
+			k := fmt.Sprintf("%d,%d,%d", ds.CX, ds.SY, ds.CZ)
+			if _, ok := seen[k]; !ok {
+				seen[k] = struct{}{}
+				dto.Dirty = append(dto.Dirty, k)
+			}
+		}
+	}
+
+	return dto, chunkHash, latestSeq
 }
 
 // handleWorldStream streams lightweight timestamped pose & entities at 20 Hz (matching MC 20 TPS)
@@ -180,13 +201,14 @@ func (a *MooAgent) handleWorldStream(ctx context.Context, rw http.ResponseWriter
 
 	var lastCore string
 	var lastChunkHash uint64
+	var lastDirtySeq uint64
 	var lastEmit time.Time
 
 	emit := func(force bool) bool {
-		dto, chunkHash := a.buildWorldStateDTO(force)
+		dto, chunkHash, latestSeq := a.buildWorldStateDTO(force, lastDirtySeq)
 		chunksChanged := force || chunkHash != lastChunkHash
 		if chunksChanged && dto.Chunks == nil {
-			dto, chunkHash = a.buildWorldStateDTO(true)
+			dto, chunkHash, latestSeq = a.buildWorldStateDTO(true, lastDirtySeq)
 		}
 
 		// Compare pose/action/entities/chunks without timestamp to avoid redundant sends when idle
@@ -197,11 +219,12 @@ func (a *MooAgent) handleWorldStream(ctx context.Context, rw http.ResponseWriter
 			return true
 		}
 		coreStr := string(coreBytes)
-		if !force && !chunksChanged && coreStr == lastCore && time.Since(lastEmit) < 1200*time.Millisecond {
+		if !force && !chunksChanged && len(dto.Dirty) == 0 && coreStr == lastCore && time.Since(lastEmit) < 1200*time.Millisecond {
 			return true
 		}
 		lastCore = coreStr
 		lastChunkHash = chunkHash
+		lastDirtySeq = latestSeq
 		lastEmit = time.Now()
 
 		dto.TS = savedTS
@@ -247,20 +270,17 @@ type rawChunkSnap struct {
 }
 
 // handleWorldChunks returns gzip-compressed, RLE-encoded chunk sections with raw MC 26.4.1
-// stateID palettes for off-main-thread Web Worker meshing.
+// stateID palettes. Supports full chunks (?c=cx,cz;...) OR fine-grained single sections (?s=cx,sy,cz;...).
 func (a *MooAgent) handleWorldChunks(rw http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		rw.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
 	keysParam := strings.TrimSpace(r.URL.Query().Get("c"))
-	if keysParam == "" {
-		http.Error(rw, "missing c param", http.StatusBadRequest)
+	secParam := strings.TrimSpace(r.URL.Query().Get("s"))
+	if keysParam == "" && secParam == "" {
+		http.Error(rw, "missing c or s param", http.StatusBadRequest)
 		return
-	}
-	parts := strings.Split(keysParam, ";")
-	if len(parts) > worldMaxChunksPerReq {
-		parts = parts[:worldMaxChunksPerReq]
 	}
 
 	a.mu.RLock()
@@ -270,6 +290,77 @@ func (a *MooAgent) handleWorldChunks(rw http.ResponseWriter, r *http.Request) {
 		rw.Header().Set("Content-Type", "application/json")
 		_, _ = rw.Write([]byte(`{"chunks":[]}`))
 		return
+	}
+
+	// Fast single-section mode: ?s=cx,sy,cz;... (95% smaller payload on block edits!)
+	if secParam != "" {
+		parts := strings.Split(secParam, ";")
+		if len(parts) > 32 {
+			parts = parts[:32]
+		}
+		snaps := make([]rawChunkSnap, 0, len(parts))
+		w.Mu.RLock()
+		for _, p := range parts {
+			xyz := strings.Split(strings.TrimSpace(p), ",")
+			if len(xyz) != 3 {
+				continue
+			}
+			cx, err1 := strconv.Atoi(xyz[0])
+			sy, err2 := strconv.Atoi(xyz[1])
+			cz, err3 := strconv.Atoi(xyz[2])
+			if err1 != nil || err2 != nil || err3 != nil {
+				continue
+			}
+			ch, ok := w.Chunks[world.ChunkKey{X: int32(cx), Z: int32(cz)}]
+			if !ok || ch == nil {
+				continue
+			}
+			secIdx := sy - (ch.MinY >> 4)
+			if secIdx < 0 || secIdx >= len(ch.Sections) {
+				continue
+			}
+			sec := ch.Sections[secIdx]
+			rev := ch.Rev
+			if rev == 0 {
+				rev = 1
+			}
+			snap := rawChunkSnap{cx: ch.X, cz: ch.Z, rev: rev, minY: ch.MinY}
+			if sec != nil {
+				if sec.Blocks == nil {
+					snap.sections = []rawSectionSnap{{sy: sy, singleState: sec.SingleState}}
+				} else {
+					cp := make([]uint16, len(sec.Blocks))
+					copy(cp, sec.Blocks)
+					snap.sections = []rawSectionSnap{{sy: sy, blocks: cp}}
+				}
+			}
+			snaps = append(snaps, snap)
+		}
+		w.Mu.RUnlock()
+
+		out := make([]chunkPayloadDTO, 0, len(snaps))
+		for _, snap := range snaps {
+			out = append(out, encodeChunkPayload(snap))
+		}
+		rw.Header().Set("Content-Type", "application/json")
+		rw.Header().Set("Cache-Control", "no-store")
+		resp := struct {
+			Chunks []chunkPayloadDTO `json:"chunks"`
+		}{Chunks: out}
+		if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			rw.Header().Set("Content-Encoding", "gzip")
+			gz := gzip.NewWriter(rw)
+			_ = json.NewEncoder(gz).Encode(resp)
+			_ = gz.Close()
+			return
+		}
+		_ = json.NewEncoder(rw).Encode(resp)
+		return
+	}
+
+	parts := strings.Split(keysParam, ";")
+	if len(parts) > worldMaxChunksPerReq {
+		parts = parts[:worldMaxChunksPerReq]
 	}
 
 	snaps := make([]rawChunkSnap, 0, len(parts))
