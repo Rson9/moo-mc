@@ -5,6 +5,7 @@ import (
 	"math"
 	"sort"
 
+	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -103,15 +104,40 @@ func (e *Engine) Match(req MatchRequest) ([]MatchCandidate, int) {
 		for z := box.MinZ; z <= maxZ; z++ {
 			rowBase := ((y-box.MinY)*bDZ + (z - box.MinZ)) * bDX
 			for x := box.MinX; x <= maxX; x++ {
-				if nearMask != nil && !nearMask[rowBase+(x-box.MinX)] {
+				if nearMask != nil {
+					hasNear := false
+					for fz := 0; fz < dz && !hasNear; fz++ {
+						rOff := ((y-box.MinY)*bDZ + (z + fz - box.MinZ)) * bDX
+						for fx := 0; fx < dx; fx++ {
+							if nearMask[rOff+(x+fx-box.MinX)] {
+								hasNear = true
+								break
+							}
+						}
+					}
+					if !hasNear {
+						continue
+					}
+				}
+				if notNearMask != nil {
+					hitForbidden := false
+					for fz := 0; fz < dz && !hitForbidden; fz++ {
+						rOff := ((y-box.MinY)*bDZ + (z + fz - box.MinZ)) * bDX
+						for fx := 0; fx < dx; fx++ {
+							if notNearMask[rOff+(x+fx-box.MinX)] {
+								hitForbidden = true
+								break
+							}
+						}
+					}
+					if hitForbidden {
+						continue
+					}
+				}
+				if !e.World.HasChunkAtLocked(x, z) || !e.World.HasChunkAtLocked(x+dx-1, z+dz-1) {
 					continue
 				}
-				if notNearMask != nil && notNearMask[rowBase+(x-box.MinX)] {
-					continue
-				}
-				if !e.World.HasChunkAtLocked(x, z) {
-					continue
-				}
+				_ = rowBase
 
 				// 1. Check Floor predicate across dx x dz footprint at y-1
 				floorName := ""
@@ -290,7 +316,7 @@ func buildNearMaskLocked(w *world.World, box Box, r int, pred string) ([]bool, b
 				if st == 0 && pred != "air" && pred != "any" && pred != "passable" && pred != "replaceable" {
 					continue
 				}
-				if !MatchesPredicate(w.GetBlockNameLocked(x, y, z), pred) {
+				if !MatchesPredicate(proto.BlockNameByState(st), pred) {
 					continue
 				}
 				anyHit = true

@@ -156,30 +156,41 @@ func NewEngine(w *world.World) *Engine {
 	return &Engine{World: w}
 }
 
-// sectionRevHash computes a fast FNV-64a hash of all Section.Rev values overlapping box.
+// sectionRevHash computes a fast FNV-64a hash of dimension, chunk revs, and Section.Rev values overlapping box.
 func (e *Engine) sectionRevHash(box Box) uint64 {
 	h := fnv.New64a()
 	e.World.Mu.RLock()
 	defer e.World.Mu.RUnlock()
 
+	_, _ = h.Write([]byte(e.World.Dimension))
+	_, _ = h.Write([]byte{0})
+
 	minCX := int32(box.MinX >> 4)
 	maxCX := int32(box.MaxX >> 4)
 	minCZ := int32(box.MinZ >> 4)
 	maxCZ := int32(box.MaxZ >> 4)
-	var buf [8]byte
+	var buf [12]byte
 	for cx := minCX; cx <= maxCX; cx++ {
 		for cz := minCZ; cz <= maxCZ; cz++ {
 			ch, ok := e.World.Chunks[world.ChunkKey{X: cx, Z: cz}]
 			if !ok {
 				continue
 			}
+			chRev := ch.Rev
+			buf[0] = byte(cx)
+			buf[1] = byte(cz)
+			buf[2] = byte(chRev)
+			buf[3] = byte(chRev >> 8)
+			buf[4] = byte(chRev >> 16)
+			buf[5] = byte(chRev >> 24)
+			_, _ = h.Write(buf[:6])
 			for si, sec := range ch.Sections {
 				if sec == nil {
 					continue
 				}
 				secMinY := ch.MinY + si*16
 				secMaxY := secMinY + 15
-				if secMaxY < box.MinY-1 || secMinY > box.MaxY+32 {
+				if secMaxY < box.MinY-8 || secMinY > box.MaxY+32 {
 					continue
 				}
 				rev := sec.Rev
@@ -191,7 +202,7 @@ func (e *Engine) sectionRevHash(box Box) uint64 {
 				buf[5] = byte(rev >> 16)
 				buf[6] = byte(rev >> 24)
 				buf[7] = 1
-				_, _ = h.Write(buf[:])
+				_, _ = h.Write(buf[:8])
 			}
 		}
 	}

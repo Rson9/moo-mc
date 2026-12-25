@@ -187,7 +187,7 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 	chestPosList := tb.chestPositions(bx, by, bz)
 	readCmds := make([]string, len(chestPosList))
 	for i, p := range chestPosList {
-		readCmds[i] = fmt.Sprintf("data get block %d %d %d Items", p[0], p[1], p[2])
+		readCmds[i] = tb.dimCmd(fmt.Sprintf("data get block %d %d %d Items", p[0], p[1], p[2]))
 	}
 	rawList, err := tb.RCON.ExecBatch(readCmds)
 	if err != nil {
@@ -257,11 +257,17 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 				continue
 			}
 			need := want - taken
+			maxSt := maxStackSize(s.Name)
 			if winID != 0 && len(chestPosList) == 1 && !s.HasComps && need >= s.Count && tb.findEmptyPlayerSlot() >= 0 {
-				// Pure MC 26.4.1 protocol shift-click transfer (QUICK_MOVE) — server-authoritative, zero RCON needed.
+				// Pure MC 26.4.1 protocol shift-click transfer (QUICK_MOVE) — sync inv immediately so later iterations never collide.
+				beforeCnt := tb.World.InvSummary()[s.Name]
 				tb.clickContainerSlot(winID, int16(s.Slot), 0, clickModeQuickMove)
-				taken += s.Count
-				takenName = s.Name
+				tb.syncInventoryNow()
+				got := tb.World.InvSummary()[s.Name] - beforeCnt
+				if got > 0 {
+					taken += got
+					takenName = s.Name
+				}
 			} else if need >= s.Count || s.HasComps {
 				emptyP := tb.findEmptyPlayerSlot()
 				if emptyP < 0 {
@@ -269,8 +275,8 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 				}
 				pSlotName := playerInvSlotName(emptyP)
 				batch = append(batch,
-					fmt.Sprintf("item replace entity %s %s from block %d %d %d container.%d", tb.Username, pSlotName, s.Pos[0], s.Pos[1], s.Pos[2], s.Slot),
-					fmt.Sprintf("item replace block %d %d %d container.%d with air", s.Pos[0], s.Pos[1], s.Pos[2], s.Slot),
+					tb.dimCmd(fmt.Sprintf("item replace entity %s %s from block %d %d %d container.%d", tb.Username, pSlotName, s.Pos[0], s.Pos[1], s.Pos[2], s.Slot)),
+					tb.dimCmd(fmt.Sprintf("item replace block %d %d %d container.%d with air", s.Pos[0], s.Pos[1], s.Pos[2], s.Slot)),
 				)
 				tb.World.Mu.Lock()
 				tb.World.Inv[emptyP] = world.Slot{Name: s.Name, Count: int32(s.Count), HasComps: s.HasComps}
@@ -283,7 +289,7 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 				if !hasSpace {
 					tb.World.Mu.RLock()
 					for i := 9; i <= 44; i++ {
-						if tb.World.Inv[i].Name == s.Name && !tb.World.Inv[i].HasComps && int(tb.World.Inv[i].Count)+need <= 64 {
+						if tb.World.Inv[i].Name == s.Name && !tb.World.Inv[i].HasComps && int(tb.World.Inv[i].Count)+need <= maxSt {
 							hasSpace = true
 							break
 						}
@@ -296,7 +302,7 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 				rem := s.Count - need
 				batch = append(batch,
 					fmt.Sprintf("give %s minecraft:%s %d", tb.Username, s.Name, need),
-					fmt.Sprintf("item replace block %d %d %d container.%d with minecraft:%s %d", s.Pos[0], s.Pos[1], s.Pos[2], s.Slot, s.Name, rem),
+					tb.dimCmd(fmt.Sprintf("item replace block %d %d %d container.%d with minecraft:%s %d", s.Pos[0], s.Pos[1], s.Pos[2], s.Slot, s.Name, rem)),
 				)
 				taken += need
 				takenName = s.Name
@@ -402,14 +408,15 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 			need := want - put
 
 			// First, if plain stackable item, try merging into existing partial chest stacks.
-			if !sl.HasComps {
+			maxSt := maxStackSize(sl.Name)
+			if !sl.HasComps && maxSt > 1 {
 				for i := range slots {
 					if need <= 0 || remInPlayer <= 0 {
 						break
 					}
 					cs := &slots[i]
-					if cs.Name == sl.Name && !cs.HasComps && cs.Count < 64 {
-						add := min(64-cs.Count, min(need, remInPlayer))
+					if cs.Name == sl.Name && !cs.HasComps && cs.Count < maxSt {
+						add := min(maxSt-cs.Count, min(need, remInPlayer))
 						if add <= 0 {
 							continue
 						}
@@ -418,7 +425,7 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 						need -= add
 						put += add
 						putName = sl.Name
-						batch = append(batch, fmt.Sprintf("item replace block %d %d %d container.%d with minecraft:%s %d", cs.Pos[0], cs.Pos[1], cs.Pos[2], cs.Slot, sl.Name, cs.Count))
+						batch = append(batch, tb.dimCmd(fmt.Sprintf("item replace block %d %d %d container.%d with minecraft:%s %d", cs.Pos[0], cs.Pos[1], cs.Pos[2], cs.Slot, sl.Name, cs.Count)))
 					}
 				}
 			}
@@ -430,7 +437,7 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 					if need >= remInPlayer || sl.HasComps {
 						// Move whole slot atomically preserving enchantments & data components.
 						batch = append(batch,
-							fmt.Sprintf("item replace block %d %d %d container.%d from entity %s %s", cPos[0], cPos[1], cPos[2], cSlot, tb.Username, pSlotName),
+							tb.dimCmd(fmt.Sprintf("item replace block %d %d %d container.%d from entity %s %s", cPos[0], cPos[1], cPos[2], cSlot, tb.Username, pSlotName)),
 							fmt.Sprintf("item replace entity %s %s with air", tb.Username, pSlotName),
 						)
 						put += remInPlayer
@@ -438,7 +445,7 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 						remInPlayer = 0
 					} else {
 						batch = append(batch,
-							fmt.Sprintf("item replace block %d %d %d container.%d with minecraft:%s %d", cPos[0], cPos[1], cPos[2], cSlot, sl.Name, need),
+							tb.dimCmd(fmt.Sprintf("item replace block %d %d %d container.%d with minecraft:%s %d", cPos[0], cPos[1], cPos[2], cSlot, sl.Name, need)),
 						)
 						remInPlayer -= need
 						put += need
@@ -468,17 +475,55 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 	}
 }
 
+func maxStackSize(name string) int {
+	switch name {
+	case "ender_pearl", "egg", "snowball", "bucket", "honey_bottle", "armor_stand", "writable_book", "written_book":
+		return 16
+	case "saddle", "shears", "flint_and_steel", "fishing_rod", "bow", "crossbow", "trident", "shield",
+		"elytra", "totem_of_undying", "spyglass", "brush", "mace", "carrot_on_a_stick", "warped_fungus_on_a_stick",
+		"enchanted_book", "potion", "splash_potion", "lingering_potion", "milk_bucket", "water_bucket", "lava_bucket",
+		"powder_snow_bucket", "mushroom_stew", "rabbit_stew", "beetroot_soup", "suspicious_stew", "cake":
+		return 1
+	}
+	if strings.HasSuffix(name, "_sign") || strings.HasSuffix(name, "_hanging_sign") || strings.HasSuffix(name, "_banner") {
+		return 16
+	}
+	for _, suf := range []string{
+		"_sword", "_pickaxe", "_axe", "_shovel", "_hoe",
+		"_helmet", "_chestplate", "_leggings", "_boots", "_horse_armor",
+		"_bed", "_boat", "_raft", "_minecart", "_bucket", "_shulker_box",
+	} {
+		if strings.HasSuffix(name, suf) || name == "minecart" || name == "shulker_box" {
+			return 1
+		}
+	}
+	return 64
+}
+
+func isWoodenBlock(name string) bool {
+	for _, pre := range []string{"oak_", "spruce_", "birch_", "jungle_", "acacia_", "dark_oak_", "mangrove_", "cherry_", "pale_oak_", "bamboo_"} {
+		if strings.HasPrefix(name, pre) {
+			return true
+		}
+	}
+	return false
+}
+
 func isFuelItem(name string) bool {
 	if world.FuelNames[name] {
 		return true
 	}
-	if name == "crimson_planks" || name == "warped_planks" || strings.HasPrefix(name, "crimson_") || strings.HasPrefix(name, "warped_") {
+	if strings.HasPrefix(name, "crimson_") || strings.HasPrefix(name, "warped_") {
 		return false
 	}
-	return strings.HasSuffix(name, "_planks") || strings.HasSuffix(name, "_log") ||
-		strings.HasSuffix(name, "_wood") || strings.HasSuffix(name, "_slab") ||
-		strings.HasSuffix(name, "_fence") || strings.HasSuffix(name, "_stairs") ||
-		name == "dried_kelp_block" || name == "bamboo" || name == "scaffolding"
+	if strings.HasSuffix(name, "_planks") || strings.HasSuffix(name, "_log") || strings.HasSuffix(name, "_wood") ||
+		name == "dried_kelp_block" || name == "bamboo" || name == "scaffolding" {
+		return true
+	}
+	if isWoodenBlock(name) && (strings.HasSuffix(name, "_slab") || strings.HasSuffix(name, "_fence") || strings.HasSuffix(name, "_stairs") || strings.HasSuffix(name, "_fence_gate") || strings.HasSuffix(name, "_trapdoor") || strings.HasSuffix(name, "_door")) {
+		return true
+	}
+	return false
 }
 
 func parseFurnaceSNBT(raw string) (input, fuel, output any) {
@@ -533,7 +578,7 @@ func (tb *Toolbox) useSmelt(ctx context.Context, args map[string]any) map[string
 	winID, _ := tb.openBlockWindow(ctx, bx, by, bz)
 	defer tb.closeWindow(winID)
 
-	raw, err := tb.RCON.ExecOne(fmt.Sprintf("data get block %d %d %d Items", bx, by, bz))
+	raw, err := tb.RCON.ExecOne(tb.dimCmd(fmt.Sprintf("data get block %d %d %d Items", bx, by, bz)))
 	if err != nil {
 		return map[string]any{"ok": false, "op": op, "reason": "rcon_error", "error": err.Error()}
 	}
@@ -581,10 +626,7 @@ func (tb *Toolbox) useSmelt(ctx context.Context, args map[string]any) map[string
 			return map[string]any{"ok": false, "op": "put", "reason": "slot_occupied", "hint": fmt.Sprintf("熔炉该槽位已有 %s。", existing.Name)}
 		}
 
-		maxStack := 64
-		if sl.Name == "lava_bucket" || strings.HasSuffix(sl.Name, "_bucket") {
-			maxStack = 1
-		}
+		maxStack := maxStackSize(sl.Name)
 		want := int(numArg(args, "count", float64(sl.Count)))
 		if want < 1 {
 			want = 1
@@ -607,12 +649,12 @@ func (tb *Toolbox) useSmelt(ctx context.Context, args map[string]any) map[string
 		var batch []string
 		if existing == nil && want == int(sl.Count) {
 			batch = []string{
-				fmt.Sprintf("item replace block %d %d %d container.%d from entity %s %s", bx, by, bz, fSlot, tb.Username, pSlotName),
+				tb.dimCmd(fmt.Sprintf("item replace block %d %d %d container.%d from entity %s %s", bx, by, bz, fSlot, tb.Username, pSlotName)),
 				fmt.Sprintf("item replace entity %s %s with air", tb.Username, pSlotName),
 			}
 		} else {
 			rem := int(sl.Count) - want
-			batch = append(batch, fmt.Sprintf("item replace block %d %d %d container.%d with minecraft:%s %d", bx, by, bz, fSlot, sl.Name, existingCnt+want))
+			batch = append(batch, tb.dimCmd(fmt.Sprintf("item replace block %d %d %d container.%d with minecraft:%s %d", bx, by, bz, fSlot, sl.Name, existingCnt+want)))
 			if rem == 0 {
 				batch = append(batch, fmt.Sprintf("item replace entity %s %s with air", tb.Username, pSlotName))
 			} else {
@@ -647,8 +689,8 @@ func (tb *Toolbox) useSmelt(ctx context.Context, args map[string]any) map[string
 		}
 		pSlotName := playerInvSlotName(emptyP)
 		if _, err := tb.RCON.ExecBatch([]string{
-			fmt.Sprintf("item replace entity %s %s from block %d %d %d container.2", tb.Username, pSlotName, bx, by, bz),
-			fmt.Sprintf("item replace block %d %d %d container.2 with air", bx, by, bz),
+			tb.dimCmd(fmt.Sprintf("item replace entity %s %s from block %d %d %d container.2", tb.Username, pSlotName, bx, by, bz)),
+			tb.dimCmd(fmt.Sprintf("item replace block %d %d %d container.2 with air", bx, by, bz)),
 		}); err != nil {
 			return map[string]any{"ok": false, "op": "take", "reason": "rcon_error", "error": err.Error()}
 		}

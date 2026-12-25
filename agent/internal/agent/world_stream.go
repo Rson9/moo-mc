@@ -181,6 +181,10 @@ func (a *MooAgent) buildWorldStateDTO(includeChunks bool, includeInv bool, since
 		invHash *= 1099511628211
 		invHash ^= uint64(s.Damage)
 		invHash *= 1099511628211
+		if s.Enchanted {
+			invHash ^= 1
+			invHash *= 1099511628211
+		}
 	}
 	for i := 5; i <= 8; i++ {
 		hashSlot(w.Inv[i])
@@ -293,6 +297,10 @@ func (a *MooAgent) buildWorldStateDTO(includeChunks bool, includeInv bool, since
 	pcx := int32(math.Floor(w.X)) >> 4
 	pcz := int32(math.Floor(w.Z)) >> 4
 	var chunkHash uint64 = 14695981039346656037
+	for i := 0; i < len(w.Dimension); i++ {
+		chunkHash ^= uint64(w.Dimension[i])
+		chunkHash *= 1099511628211
+	}
 	var chunks map[string]uint32
 	if includeChunks {
 		chunks = make(map[string]uint32, 121)

@@ -43,16 +43,28 @@ func resolveCraftPlan(inv map[string]int, rec craftRecipe, times int) (map[strin
 	}
 	sort.Strings(invKeys)
 
-	for key, per := range rec.Ingredients {
-		need := per * times
+	// Process exact item keys first (sorted), then #tag/| keys (sorted) so tag matching never steals an exact item.
+	var exactKeys, tagKeys []string
+	for key := range rec.Ingredients {
 		if !strings.HasPrefix(key, "#") && !strings.Contains(key, "|") {
-			if rem[key] < need {
-				return nil, fmt.Sprintf("缺少材料 %s（需要 %d，当前 %d）", key, need, rem[key])
-			}
-			rem[key] -= need
-			consume[key] += need
-			continue
+			exactKeys = append(exactKeys, key)
+		} else {
+			tagKeys = append(tagKeys, key)
 		}
+	}
+	sort.Strings(exactKeys)
+	sort.Strings(tagKeys)
+
+	for _, key := range exactKeys {
+		need := rec.Ingredients[key] * times
+		if rem[key] < need {
+			return nil, fmt.Sprintf("缺少材料 %s（需要 %d，当前 %d）", key, need, rem[key])
+		}
+		rem[key] -= need
+		consume[key] += need
+	}
+	for _, key := range tagKeys {
+		need := rec.Ingredients[key] * times
 		got := 0
 		for _, itemName := range invKeys {
 			avail := rem[itemName]

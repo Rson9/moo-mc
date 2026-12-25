@@ -168,6 +168,9 @@ func (a *MooAgent) handlePlayerSkin(rw http.ResponseWriter, r *http.Request) {
 			if resp.StatusCode == http.StatusOK {
 				if data, err := io.ReadAll(io.LimitReader(resp.Body, 128*1024)); err == nil && len(data) > 64 {
 					skinCacheMu.Lock()
+					if len(skinCacheData) >= 256 {
+						clear(skinCacheData)
+					}
 					skinCacheData[key] = data
 					skinCacheMu.Unlock()
 					rw.Header().Set("Content-Type", "image/png")
@@ -193,7 +196,23 @@ func (a *MooAgent) handlePlayerSkin(rw http.ResponseWriter, r *http.Request) {
 	http.Redirect(rw, r, "/mc/entity/player/wide/"+pick+".png", http.StatusFound)
 }
 
+func isValidMCUsername(s string) bool {
+	if len(s) == 0 || len(s) > 16 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
 func lookupMojangSkinByUsername(username string) string {
+	if !isValidMCUsername(username) {
+		return ""
+	}
 	resp, err := skinHTTP.Get("https://api.mojang.com/users/profiles/minecraft/" + username)
 	if err != nil {
 		return ""

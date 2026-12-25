@@ -2,8 +2,10 @@ package spatial
 
 import (
 	"fmt"
+	"math"
 	"sort"
 
+	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -16,17 +18,28 @@ func ReadFlatVoxels(w *world.World, box Box) (blocks []string, unloaded int) {
 	w.Mu.RLock()
 	defer w.Mu.RUnlock()
 
-	idx := 0
-	for y := box.MinY; y <= box.MaxY; y++ {
-		for z := box.MinZ; z <= box.MaxZ; z++ {
-			for x := box.MinX; x <= box.MaxX; x++ {
-				if !w.HasChunkAtLocked(x, z) {
-					blocks[idx] = "air"
-					unloaded++
-				} else {
-					blocks[idx] = w.GetBlockNameLocked(x, y, z)
+	for z := box.MinZ; z <= box.MaxZ; z++ {
+		cz := int32(z >> 4)
+		lz := z & 15
+		var cachedCX int32 = math.MinInt32
+		var ch *world.Chunk
+		for x := box.MinX; x <= box.MaxX; x++ {
+			cx := int32(x >> 4)
+			if cx != cachedCX {
+				cachedCX = cx
+				ch = w.Chunks[world.ChunkKey{X: cx, Z: cz}]
+			}
+			lx := x & 15
+			colBase := (z-box.MinZ)*dx + (x - box.MinX)
+			if ch == nil {
+				for ly := 0; ly < dy; ly++ {
+					blocks[ly*dz*dx+colBase] = "air"
 				}
-				idx++
+				unloaded += dy
+				continue
+			}
+			for ly := 0; ly < dy; ly++ {
+				blocks[ly*dz*dx+colBase] = proto.BlockNameByState(ch.GetBlockState(lx, box.MinY+ly, lz))
 			}
 		}
 	}
@@ -209,9 +222,10 @@ func (e *Engine) DiffBoxes(boxA, boxB Box, mirror string) (*DiffResult, error) {
 	}
 	a, _ := ReadFlatVoxels(e.World, boxA)
 	b, _ := ReadFlatVoxels(e.World, boxB)
+	// Mirror a into b's coordinate frame so diffFlat reports real world coordinates in boxB.
 	if mirror == "x" || mirror == "z" {
-		dx, dy, dz := boxB.DX(), boxB.DY(), boxB.DZ()
-		mir := make([]string, len(b))
+		dx, dy, dz := boxA.DX(), boxA.DY(), boxA.DZ()
+		mirA := make([]string, len(a))
 		for ly := 0; ly < dy; ly++ {
 			for lz := 0; lz < dz; lz++ {
 				for lx := 0; lx < dx; lx++ {
@@ -221,11 +235,11 @@ func (e *Engine) DiffBoxes(boxA, boxB Box, mirror string) (*DiffResult, error) {
 					} else if mirror == "z" {
 						sz = dz - 1 - lz
 					}
-					mir[(ly*dz+lz)*dx+lx] = b[(ly*dz+sz)*dx+sx]
+					mirA[(ly*dz+lz)*dx+lx] = a[(ly*dz+sz)*dx+sx]
 				}
 			}
 		}
-		b = mir
+		a = mirA
 	}
 	return diffFlat(a, b, boxB), nil
 }

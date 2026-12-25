@@ -1,6 +1,11 @@
 package spatial
 
-import "github.com/minorcell/moo-mc/agent/internal/world"
+import (
+	"math"
+
+	"github.com/minorcell/moo-mc/agent/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/world"
+)
 
 // BuildHeightfield extracts all standable and liquid surface spans within box.
 func BuildHeightfield(w *world.World, box Box) *Heightfield {
@@ -25,16 +30,29 @@ func BuildHeightfield(w *world.World, box Box) *Heightfield {
 	}
 
 	for z := box.MinZ; z <= box.MaxZ; z++ {
+		cz := int32(z >> 4)
+		lz := z & 15
+		var cachedCX int32 = math.MinInt32
+		var ch *world.Chunk
 		for x := box.MinX; x <= box.MaxX; x++ {
-			if !w.HasChunkAtLocked(x, z) {
+			cx := int32(x >> 4)
+			if cx != cachedCX {
+				cachedCX = cx
+				ch = w.Chunks[world.ChunkKey{X: cx, Z: cz}]
+			}
+			if ch == nil {
 				continue
 			}
+			lx := x & 15
 
 			// Find highest structural (non-canopy) solid block above or inside the column
-			// so SkyExposed accurately reflects true overhead cover without misclassifying tree leaves.
 			topRoofY := box.MinY - 100
 			for y := skyScanTop; y >= box.MinY; y-- {
-				b := w.GetBlockNameLocked(x, y, z)
+				st := ch.GetBlockState(lx, y, lz)
+				if st == 0 {
+					continue
+				}
+				b := proto.BlockNameByState(st)
 				if world.IsSolid(b) && !IsCanopyBlock(b) {
 					topRoofY = y
 					break
@@ -42,34 +60,36 @@ func BuildHeightfield(w *world.World, box Box) *Heightfield {
 			}
 
 			var spans []Span
+			below := proto.BlockNameByState(ch.GetBlockState(lx, box.MinY-1, lz))
 			for y := box.MinY; y <= box.MaxY; y++ {
-				below := w.GetBlockNameLocked(x, y-1, z)
-				cur := w.GetBlockNameLocked(x, y, z)
+				cur := proto.BlockNameByState(ch.GetBlockState(lx, y, lz))
 
 				// Liquid surface span
 				if world.IsLiquid(below) && world.IsAir(cur) {
 					depth := 1
 					for d := 2; d <= 8 && y-d >= -64; d++ {
-						if world.IsLiquid(w.GetBlockNameLocked(x, y-d, z)) {
+						if world.IsLiquid(proto.BlockNameByState(ch.GetBlockState(lx, y-d, lz))) {
 							depth = d
 						} else {
 							break
 						}
 					}
+					hr, _ := measureHeadroomChunk(ch, lx, y, lz, skyScanTop)
 					spans = append(spans, Span{
 						YFloor:      y,
 						FloorBlock:  below,
-						Headroom:    measureHeadroomLocked(w, x, y, z, skyScanTop),
+						Headroom:    hr,
 						SkyExposed:  y > topRoofY,
 						Hazard:      IsHazardBlock(below),
 						LiquidDepth: depth,
 					})
+					below = cur
 					continue
 				}
 
 				// Standable solid surface span (including portal blocks sitting on a solid floor)
 				if world.IsSolid(below) && ((world.IsPassable(cur) && !world.IsLiquid(cur)) || IsPortalBlock(cur)) {
-					hr, ceilY := measureHeadroomAndCeilingLocked(w, x, y, z, skyScanTop)
+					hr, ceilY := measureHeadroomChunk(ch, lx, y, lz, skyScanTop)
 					spans = append(spans, Span{
 						YFloor:     y,
 						FloorBlock: below,
@@ -79,6 +99,7 @@ func BuildHeightfield(w *world.World, box Box) *Heightfield {
 						Hazard:     IsHazardBlock(below) || IsHazardBlock(cur),
 					})
 				}
+				below = cur
 			}
 			hf.Cols[(z-box.MinZ)*dx+(x-box.MinX)] = spans
 		}
@@ -87,18 +108,18 @@ func BuildHeightfield(w *world.World, box Box) *Heightfield {
 	return hf
 }
 
-func measureHeadroomLocked(w *world.World, x, y, z, maxY int) int {
-	hr, _ := measureHeadroomAndCeilingLocked(w, x, y, z, maxY)
-	return hr
-}
-
-func measureHeadroomAndCeilingLocked(w *world.World, x, y, z, maxY int) (headroom int, ceilingY int) {
+func measureHeadroomChunk(ch *world.Chunk, lx, y, lz, maxY int) (headroom int, ceilingY int) {
 	limit := y + 16
 	if limit > maxY {
 		limit = maxY
 	}
 	for cy := y; cy <= limit; cy++ {
-		b := w.GetBlockNameLocked(x, cy, z)
+		st := ch.GetBlockState(lx, cy, lz)
+		if st == 0 {
+			headroom++
+			continue
+		}
+		b := proto.BlockNameByState(st)
 		if (world.IsPassable(b) && !world.IsLiquid(b)) || IsPortalBlock(b) {
 			headroom++
 		} else {

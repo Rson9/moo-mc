@@ -83,7 +83,7 @@ func (tb *Toolbox) equipBestToolFor(blockName string) {
 	default:
 		return
 	}
-	tiers := []string{"netherite_", "diamond_", "iron_", "stone_", "golden_", "wooden_", ""}
+	tiers := []string{"netherite_", "diamond_", "iron_", "copper_", "stone_", "golden_", "wooden_", ""}
 	// Fast check hotbar first without RCON
 	for _, tier := range tiers {
 		slot := tb.World.FindHotbarSlot(func(n string) bool {
@@ -349,6 +349,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 	beforeInv := tb.World.InvSummary()
 	dug := 0
 	summary := map[string]int{}
+	lastReason := ""
 	for _, pos := range cands {
 		if dug >= maxCount {
 			break
@@ -357,30 +358,36 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 		if world.IsAir(blk) || world.IsLiquid(blk) {
 			continue
 		}
-		if blk == "sugar_cane" && tb.World.GetBlockName(pos[0], pos[1]-1, pos[2]) != "sugar_cane" {
-			continue
-		}
 		px, py, pz := tb.World.Pos()
 		if dist3(float64(pos[0])+0.5, float64(pos[1])+0.5, float64(pos[2])+0.5, px, py+1.62, pz) > 4.4 {
 			res := tb.Ctrl.Goto(ctx, float64(pos[0])+0.5, float64(pos[1]), float64(pos[2])+0.5, 2.8, 7*time.Second)
 			if !res.OK {
+				lastReason = res.Reason
 				continue
 			}
 		}
 		if tb.isAdventure() {
+			lastReason = "adventure_mode"
 			break
 		}
 		dugName, reason := tb.digBlockAt(ctx, pos[0], pos[1], pos[2])
 		if reason == "cancelled" {
+			lastReason = reason
 			break
 		}
 		if reason == "" {
 			dug++
 			summary[dugName]++
+		} else {
+			lastReason = reason
 		}
 	}
 	if dug == 0 {
-		return map[string]any{"ok": false, "reason": "none_dug", "hint": fmt.Sprintf("附近没找到可采集的 %s。", kw)}
+		hint := fmt.Sprintf("附近找到 %d 个 %s 但未能成功采集（最后原因: %s）。", len(cands), kw, lastReason)
+		if lastReason == "" {
+			hint = fmt.Sprintf("附近没找到可采集的 %s。", kw)
+		}
+		return map[string]any{"ok": false, "reason": "none_dug", "last_reason": lastReason, "hint": hint}
 	}
 	time.Sleep(200 * time.Millisecond)
 	tb.syncInventoryNow()

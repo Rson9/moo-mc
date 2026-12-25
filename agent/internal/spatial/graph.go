@@ -28,8 +28,9 @@ func BuildGraph(w *world.World, hf *Heightfield) *SpatialGraph {
 	w.Mu.RLock()
 	defer w.Mu.RUnlock()
 
-	// 1. Collect all walkable cells (headroom >= 2, non-liquid surface) and portal cells.
+	// 1. Collect all walkable cells (headroom >= 2, non-liquid surface) and portal cells in deterministic (z,x,y) order.
 	cells := make(map[[3]int]*cellNode, hf.DX*hf.DZ)
+	var orderedCells []*cellNode
 	var portalCells []*cellNode
 	for z := hf.Window.MinZ; z <= hf.Window.MaxZ; z++ {
 		for x := hf.Window.MinX; x <= hf.Window.MaxX; x++ {
@@ -47,6 +48,7 @@ func BuildGraph(w *world.World, hf *Heightfield) *SpatialGraph {
 					shelted:  !sp.SkyExposed,
 				}
 				cells[pos] = node
+				orderedCells = append(orderedCells, node)
 				if node.isPortal {
 					portalCells = append(portalCells, node)
 				}
@@ -77,7 +79,8 @@ func BuildGraph(w *world.World, hf *Heightfield) *SpatialGraph {
 	}
 	var rawComps []*rawComp
 
-	for pos, start := range cells {
+	for _, start := range orderedCells {
+		pos := start.pos
 		if start.isPortal {
 			continue
 		}
@@ -157,7 +160,8 @@ func BuildGraph(w *world.World, hf *Heightfield) *SpatialGraph {
 	}
 	var finals []*finalRegion
 
-	for pos, start := range cells {
+	for _, start := range orderedCells {
+		pos := start.pos
 		if start.isPortal {
 			continue
 		}
@@ -279,7 +283,13 @@ func BuildGraph(w *world.World, hf *Heightfield) *SpatialGraph {
 			if reg.Notable[a].Block != reg.Notable[b].Block {
 				return reg.Notable[a].Block < reg.Notable[b].Block
 			}
-			return reg.Notable[a].Pos[0] < reg.Notable[b].Pos[0]
+			if reg.Notable[a].Pos[0] != reg.Notable[b].Pos[0] {
+				return reg.Notable[a].Pos[0] < reg.Notable[b].Pos[0]
+			}
+			if reg.Notable[a].Pos[1] != reg.Notable[b].Pos[1] {
+				return reg.Notable[a].Pos[1] < reg.Notable[b].Pos[1]
+			}
+			return reg.Notable[a].Pos[2] < reg.Notable[b].Pos[2]
 		})
 		if len(reg.Notable) > 12 {
 			reg.Notable = reg.Notable[:12]
@@ -287,17 +297,36 @@ func BuildGraph(w *world.World, hf *Heightfield) *SpatialGraph {
 		regions[i] = reg
 	}
 
-	// 6. Discover explicit physical Portals (doors, fence gates, trapdoors, ladders) connecting regions.
+	// 6. Discover explicit physical Portals (including multi-cell portal passages like door+trapdoor/ladder).
 	type edgeKey struct {
 		from, to int
 		typ      string
 	}
 	seenEdges := map[edgeKey]bool{}
+	visitedPortal := map[[3]int]bool{}
 
 	for _, pc := range portalCells {
+		if visitedPortal[pc.pos] {
+			continue
+		}
+		pq := []*cellNode{pc}
+		visitedPortal[pc.pos] = true
 		touchedSet := map[int]bool{}
-		for _, d := range dirs4 {
-			if nb := findNeighbor(pc.pos, d[0], d[1]); nb != nil && !nb.isPortal {
+		for len(pq) > 0 {
+			cur := pq[0]
+			pq = pq[1:]
+			for _, d := range dirs4 {
+				nb := findNeighbor(cur.pos, d[0], d[1])
+				if nb == nil {
+					continue
+				}
+				if nb.isPortal {
+					if !visitedPortal[nb.pos] {
+						visitedPortal[nb.pos] = true
+						pq = append(pq, nb)
+					}
+					continue
+				}
 				if fid, ok := finalComp[nb.pos]; ok {
 					touchedSet[fid] = true
 				}

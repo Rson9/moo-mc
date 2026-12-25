@@ -273,7 +273,7 @@ func (tb *Toolbox) useTrade(ctx context.Context, args map[string]any) map[string
 	tb.Ctrl.LookAt(v.X, v.Y+1.4, v.Z)
 
 	sel := fmt.Sprintf("@e[type=minecraft:%s,x=%.1f,y=%.1f,z=%.1f,sort=nearest,limit=1,distance=..6]", v.TypeName, v.X, v.Y, v.Z)
-	raw, err := tb.RCON.ExecOne("data get entity " + sel + " Offers.Recipes")
+	raw, err := tb.RCON.ExecOne(tb.dimCmd("data get entity " + sel + " Offers.Recipes"))
 	if err != nil {
 		return map[string]any{"ok": false, "op": op, "reason": "rcon_error", "error": err.Error()}
 	}
@@ -345,7 +345,7 @@ func (tb *Toolbox) useTrade(ctx context.Context, args map[string]any) map[string
 	gotCnt := tr.SellCnt * times
 	compSpec := snbtComponentsToGiveSpec(tr.SellCompsRaw)
 	giveCmd := fmt.Sprintf("give %s minecraft:%s%s %d", tb.Username, tr.SellItem, compSpec, gotCnt)
-	updateUsesCmd := fmt.Sprintf("data modify entity %s Offers.Recipes[%d].uses set value %d", sel, tIdx, tr.Uses+times)
+	updateUsesCmd := tb.dimCmd(fmt.Sprintf("data modify entity %s Offers.Recipes[%d].uses set value %d", sel, tIdx, tr.Uses+times))
 	if _, err := tb.RCON.ExecBatch([]string{giveCmd, updateUsesCmd}); err != nil {
 		return map[string]any{"ok": false, "op": "buy", "reason": "rcon_error", "error": err.Error()}
 	}

@@ -302,7 +302,7 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 	}
 
 	prevBlk := tb.World.GetBlockName(tx, ty, tz)
-	if !world.IsReplaceable(prevBlk) && !world.IsPassable(prevBlk) {
+	if !world.IsReplaceable(prevBlk) {
 		return map[string]any{"ok": false, "reason": "occupied", "pos": [3]int{tx, ty, tz}, "hint": fmt.Sprintf("目标位置已有 %s，无法覆盖放置。", prevBlk)}
 	}
 	// If placing a solid block right inside our own feet cell (pillar-up), jump first so it places beneath our feet!
@@ -351,7 +351,14 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 
 	supName := tb.World.GetBlockName(sup.refX, sup.refY, sup.refZ)
 	needSneak := world.IsContainer(supName) || world.IsFurnace(supName) || world.IsDoor(supName) ||
-		world.IsBed(supName) || supName == "crafting_table" || supName == "anvil" || supName == "enchanting_table" || supName == "lectern"
+		world.IsBed(supName) || world.IsFenceGate(supName) || strings.HasSuffix(supName, "_trapdoor") ||
+		strings.HasSuffix(supName, "_button") || supName == "lever" || supName == "bell" ||
+		supName == "crafting_table" || supName == "anvil" || supName == "chipped_anvil" || supName == "damaged_anvil" ||
+		supName == "enchanting_table" || supName == "lectern" || supName == "hopper" ||
+		supName == "dispenser" || supName == "dropper" || supName == "brewing_stand" ||
+		supName == "stonecutter" || supName == "grindstone" || supName == "smithing_table" ||
+		supName == "loom" || supName == "cartography_table" || supName == "repeater" ||
+		supName == "comparator" || supName == "note_block"
 	if needSneak {
 		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerInput, pk.UnsignedByte(0x20)))
 		time.Sleep(60 * time.Millisecond)

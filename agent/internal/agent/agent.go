@@ -150,6 +150,7 @@ func New(cfg Config) *MooAgent {
 	if err := os.MkdirAll(dataDir, 0755); err != nil {
 		dataDir = "/tmp"
 	}
+	cfg.DataDir = dataDir
 	a := &MooAgent{
 		cfg:           cfg,
 		rcon:          rcon.NewFromEnv(),
@@ -233,10 +234,35 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 	w := world.New()
 
 	var (
-		client     *proto.Client
-		authMu     sync.Mutex
-		lastAuthAt time.Time
+		client        *proto.Client
+		authMu        sync.Mutex
+		lastAuthAt    time.Time
+		lastRespawnAt time.Time
 	)
+	triggerRespawn := func(reason string) {
+		authMu.Lock()
+		if !lastRespawnAt.IsZero() && time.Since(lastRespawnAt) < 3*time.Second {
+			authMu.Unlock()
+			return
+		}
+		lastRespawnAt = time.Now()
+		authMu.Unlock()
+		a.Log("WARN", reason)
+		a.mu.RLock()
+		ctl := a.ctrl
+		a.mu.RUnlock()
+		if ctl != nil {
+			ctl.Stop()
+		}
+		go func(c *proto.Client) {
+			time.Sleep(250 * time.Millisecond)
+			if c != nil {
+				_ = c.SendRespawn()
+			}
+			time.Sleep(800 * time.Millisecond)
+			a.applyInvincibleBuffs()
+		}(client)
+	}
 
 	handlers := proto.Handlers{
 		OnLogin: func(entityID int32) {
@@ -285,30 +311,12 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 				}
 			}
 			if h.Health <= 0 && prevHP > 0 && client != nil {
-				a.Log("WARN", "生命值归零，250ms 后自动重生...")
-				a.mu.RLock()
-				ctl := a.ctrl
-				a.mu.RUnlock()
-				if ctl != nil {
-					ctl.Stop()
-				}
-				go func(c *proto.Client) {
-					time.Sleep(250 * time.Millisecond)
-					_ = c.SendRespawn()
-					time.Sleep(1200 * time.Millisecond)
-					a.applyInvincibleBuffs()
-				}(client)
+				triggerRespawn("生命值归零，250ms 后自动重生...")
 			}
 		},
 		OnCombatKill: func() {
 			if client != nil {
-				a.Log("WARN", "收到死亡通知，自动重生...")
-				go func(c *proto.Client) {
-					time.Sleep(250 * time.Millisecond)
-					_ = c.SendRespawn()
-					time.Sleep(1200 * time.Millisecond)
-					a.applyInvincibleBuffs()
-				}(client)
+				triggerRespawn("收到死亡通知，自动重生...")
 			}
 		},
 		OnWinGame: func() {

@@ -39,16 +39,17 @@ func (tb *Toolbox) moveResult(mode string, res motion.GotoResult, target ...[3]i
 	}
 	if res.Reason == "no_path" && len(target) > 0 {
 		tgt := target[0]
+		hDist := math.Hypot(float64(tgt[0]-res.Pos[0]), float64(tgt[2]-res.Pos[2]))
 		dy := tgt[1] - res.Pos[1]
 		tgtHead := tb.World.GetBlockName(tgt[0], tgt[1]+1, tgt[2])
 		switch {
 		case !world.IsPassable(tgtHead) && !spatial.IsPortalBlock(tgtHead):
 			blockedReason = "low_ceiling"
 			hint = fmt.Sprintf("目标位置 [%d,%d,%d] 上方有 %s（净空不足 2 格，人进不去），需先挖开上方方块。", tgt[0], tgt[1], tgt[2], tgtHead)
-		case dy < -3:
+		case hDist <= 4 && dy < -3:
 			blockedReason = "drop_too_deep"
 			hint = fmt.Sprintf("目标比你低 %d 格（安全下落上限 3 格），请先挖台阶或绕路下去。", -dy)
-		case dy >= 2:
+		case hDist <= 4 && dy >= 2:
 			blockedReason = "vertical_step_too_high"
 			hint = fmt.Sprintf("目标比你高 %d 格（单步最多跳 1 格），需垫脚、挖阶梯或找坡道上去。", dy)
 		default:
@@ -342,20 +343,38 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 	default: // point
 		_, hasX := args["x"]
 		_, hasZ := args["z"]
-		if !hasX || !hasZ {
-			return map[string]any{"ok": false, "reason": "invalid_coords", "hint": "请提供有效 x、z 坐标"}
-		}
-		tx := math.Floor(numArg(args, "x", px)) + 0.5
-		tz := math.Floor(numArg(args, "z", pz)) + 0.5
-		var ty float64
-		if _, hasY := args["y"]; hasY {
-			ty = math.Floor(numArg(args, "y", py))
+		var tx, ty, tz float64
+		if (!hasX || !hasZ) && strArg(args, "mark") != "" && tb.Marks != nil {
+			mName := strArg(args, "mark")
+			m, found := tb.Marks.Find(mName)
+			if !found {
+				return map[string]any{"ok": false, "reason": "mark_not_found", "mark": mName, "marks": tb.Marks.List(), "hint": fmt.Sprintf("未找到名为 %s 的地点书签。", mName)}
+			}
+			tx, ty, tz = float64(m.Pos[0])+0.5, float64(m.Pos[1]), float64(m.Pos[2])+0.5
 		} else {
-			ty = float64(tb.surfaceY(int(math.Floor(tx)), int(math.Floor(py)), int(math.Floor(tz))))
+			if !hasX || !hasZ {
+				return map[string]any{"ok": false, "reason": "invalid_coords", "hint": "请提供有效 x、z 坐标或已保存的 mark 名称"}
+			}
+			tx = math.Floor(numArg(args, "x", px)) + 0.5
+			tz = math.Floor(numArg(args, "z", pz)) + 0.5
+			if _, hasY := args["y"]; hasY {
+				ty = math.Floor(numArg(args, "y", py))
+			} else {
+				ty = float64(tb.surfaceY(int(math.Floor(tx)), int(math.Floor(py)), int(math.Floor(tz))))
+			}
 		}
 		res := tb.Ctrl.Goto(ctx, tx, ty, tz, 0.45, 15*time.Second)
 		return tb.moveResult("point", res, [3]int{int(math.Floor(tx)), int(math.Floor(ty)), int(math.Floor(tz))})
 	}
+}
+
+// dimCmd wraps a positional/block RCON command with `execute in <dim> run` when outside the Overworld.
+func (tb *Toolbox) dimCmd(cmd string) string {
+	dim := tb.currentDimension()
+	if dim == "" || dim == "minecraft:overworld" {
+		return cmd
+	}
+	return fmt.Sprintf("execute in %s run %s", dim, cmd)
 }
 
 type walkableWay struct {

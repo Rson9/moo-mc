@@ -213,11 +213,15 @@ func (tb *Toolbox) resolveTarget(v any) (pos [3]int, regionBox *spatial.Box, lab
 		}
 		tb.World.Mu.RLock()
 		ent, exists := tb.World.Entities[int32(id)]
+		var ex, ey, ez float64
+		if exists {
+			ex, ey, ez = ent.X, ent.Y, ent.Z
+		}
 		tb.World.Mu.RUnlock()
 		if !exists {
 			return [3]int{}, nil, "", false
 		}
-		return [3]int{int(math.Floor(ent.X)), int(math.Floor(ent.Y)), int(math.Floor(ent.Z))}, nil, s, true
+		return [3]int{int(math.Floor(ex)), int(math.Floor(ey)), int(math.Floor(ez))}, nil, s, true
 	}
 	return [3]int{}, nil, "", false
 }

@@ -93,7 +93,7 @@ func isRepeatableActionTool(fn, rawArgs string) bool {
 		}
 		if json.Unmarshal([]byte(rawArgs), &a) == nil {
 			switch strings.ToLower(a.Action) {
-			case "attack", "eat", "craft", "chest", "smelt", "trade", "drop":
+			case "attack", "eat", "craft", "chest", "smelt", "trade", "drop", "interact":
 				return true
 			}
 		}
@@ -287,11 +287,15 @@ func (b *Brain) chat(ctx context.Context, messages []Message, toolDefs []tools.T
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	b.mu.Lock()
+	model := b.cfg.Model
+	effort := b.cfg.ReasoningEffort
+	b.mu.Unlock()
 	bodyMap := map[string]any{
-		"model":            b.cfg.Model,
+		"model":            model,
 		"temperature":      0.4,
 		"max_tokens":       maxTokens,
-		"reasoning_effort": b.cfg.ReasoningEffort,
+		"reasoning_effort": effort,
 		"messages":         messages,
 	}
 	if len(toolDefs) > 0 {
@@ -465,13 +469,22 @@ func buildCompactedMessage(realUserMsgs []string, summary string) Message {
 // flattenMessagesForSummary converts structured tool_calls/tool history into plain text
 // so the summarization call with tools=nil never violates OpenAI-compatible message schemas.
 func flattenMessagesForSummary(msgs []Message, maxRunes int) string {
+	var priorCheckpoint string
 	var sb strings.Builder
-	for _, m := range msgs {
+	for i, m := range msgs {
 		switch m.Role {
 		case "user":
 			if s, ok := m.Content.(string); ok && s != "" {
+				if i == 0 && strings.HasPrefix(s, summaryPrefix) {
+					priorCheckpoint = truncateRunes(s, 3200)
+					continue
+				}
+				limit := 400
+				if strings.HasPrefix(s, summaryPrefix) {
+					limit = 3200
+				}
 				sb.WriteString("User: ")
-				sb.WriteString(truncateRunes(s, 400))
+				sb.WriteString(truncateRunes(s, limit))
 				sb.WriteByte('\n')
 			}
 		case "assistant":
@@ -497,13 +510,26 @@ func flattenMessagesForSummary(msgs []Message, maxRunes int) string {
 			}
 		}
 	}
-	full := sb.String()
-	rs := []rune(full)
-	if maxRunes > 0 && len(rs) > maxRunes {
-		// Keep the most recent portion while preserving any leading prior summary block.
-		return "...(earlier truncated)...\n" + string(rs[len(rs)-maxRunes:])
+	body := sb.String()
+	bodyRunes := []rune(body)
+	if priorCheckpoint != "" {
+		header := "PriorCheckpoint:\n" + priorCheckpoint + "\n\n"
+		headerRunes := []rune(header)
+		if maxRunes > 0 && len(headerRunes)+len(bodyRunes) > maxRunes {
+			tailBudget := maxRunes - len(headerRunes)
+			if tailBudget < 1000 {
+				tailBudget = 1000
+			}
+			if len(bodyRunes) > tailBudget {
+				return header + "...(earlier truncated)...\n" + string(bodyRunes[len(bodyRunes)-tailBudget:])
+			}
+		}
+		return header + body
 	}
-	return full
+	if maxRunes > 0 && len(bodyRunes) > maxRunes {
+		return "...(earlier truncated)...\n" + string(bodyRunes[len(bodyRunes)-maxRunes:])
+	}
+	return body
 }
 
 // compactIfNeeded performs Codex-style full-history checkpoint compaction when prompt tokens
@@ -535,21 +561,8 @@ func (b *Brain) compactIfNeeded(ctx context.Context, _ int) {
 		if ctx.Err() != nil {
 			return
 		}
-		// Never wipe history on transient summarizer error: keep prior summary + recent real user messages.
-		var fallbackSummary string
-		if len(snapshot) > 0 && snapshot[0].Role == "user" {
-			if s, ok := snapshot[0].Content.(string); ok && strings.HasPrefix(s, summaryPrefix) {
-				fallbackSummary = s
-			}
-		}
-		b.mu.Lock()
-		b.lastPromptTokens = 0
-		if fallbackSummary != "" || len(realUserMsgs) > 0 {
-			b.history = []Message{buildCompactedMessage(realUserMsgs, fallbackSummary)}
-			b.saveMemoryLocked()
-		}
-		b.mu.Unlock()
-		b.log("WARN", fmt.Sprintf("上下文压缩摘要请求失败，已保留近期玩家目标与旧摘要: %v", err))
+		// Never overwrite or double-wrap history on transient summarizer error; keep current history intact.
+		b.log("WARN", fmt.Sprintf("上下文压缩摘要请求失败（保留现有历史待后续重试）: %v", err))
 		return
 	}
 	b.recordUsage(res.Usage, res.LatencyMs, "compact", "context_summary")
@@ -689,7 +702,9 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 			if prev.Sig != sig {
 				continue
 			}
-			if math.Abs(float64(prev.Pos[0]-posBucket[0])) > 2 || math.Abs(float64(prev.Pos[2]-posBucket[2])) > 2 {
+			if math.Abs(float64(prev.Pos[0]-posBucket[0])) > 2 ||
+				math.Abs(float64(prev.Pos[1]-posBucket[1])) > 2 ||
+				math.Abs(float64(prev.Pos[2]-posBucket[2])) > 2 {
 				continue
 			}
 			if !prev.OK {
@@ -709,12 +724,27 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 		} else {
 			out = tb.Execute(ctx, fn, raw)
 			outHash := hashOutput(out)
-			outOK := !strings.Contains(out, `"ok":false`)
+			outOK := true
+			var parsedOK struct {
+				OK *bool `json:"ok"`
+			}
+			if json.Unmarshal([]byte(out), &parsedOK) == nil && parsedOK.OK != nil {
+				outOK = *parsedOK.OK
+			}
 			npx, npy, npz := tb.World.Pos()
 			newPos := [3]int{int(math.Round(npx)), int(math.Round(npy)), int(math.Round(npz))}
 			b.mu.Lock()
-			if outOK && (fn == "dig" || fn == "place") {
-				// Terrain changed: invalidate stale failed go/place duplicate-call history immediately!
+			worldChanged := fn == "dig" || fn == "place" || fn == "cmd"
+			if !worldChanged && fn == "use" {
+				var ua struct {
+					Action string `json:"action"`
+				}
+				if json.Unmarshal([]byte(raw), &ua) == nil && strings.EqualFold(ua.Action, "interact") {
+					worldChanged = true
+				}
+			}
+			if outOK && worldChanged {
+				// World state changed: invalidate stale failed go/place duplicate-call history immediately!
 				b.recentOutcomes = nil
 			}
 			b.recentOutcomes = append(b.recentOutcomes, toolOutcome{Sig: sig, Pos: newPos, OutHash: outHash, OK: outOK})

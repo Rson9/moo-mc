@@ -634,7 +634,8 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 			held = tb.World.HeldItem().Name
 		}
 		isBlockSwitch := world.IsDoor(fresh) || world.IsFenceGate(fresh) || strings.HasSuffix(fresh, "_trapdoor") ||
-			strings.HasSuffix(fresh, "_button") || fresh == "lever" || fresh == "bell" || fresh == "cauldron" || fresh == "note_block"
+			strings.HasSuffix(fresh, "_button") || fresh == "lever" || fresh == "bell" ||
+			strings.HasSuffix(fresh, "cauldron") || fresh == "note_block"
 		if tb.isAdventure() && !isBlockSwitch && (held == "bucket" || held == "water_bucket" || held == "lava_bucket") {
 			return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式，不能用桶打水或倒水。"}
 		}
