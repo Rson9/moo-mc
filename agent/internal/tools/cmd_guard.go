@@ -143,14 +143,20 @@ func (tb *Toolbox) RunMayorCmd(args map[string]any) map[string]any {
 		if err != nil {
 			return map[string]any{"ok": false, "reason": "rcon_error", "command": cmds[0], "error": err.Error()}
 		}
-		if tb.afterMayorCmdCheck(cmds[0]) {
+		needInv, unstuckPos := tb.afterMayorCmdCheck(cmds[0])
+		if needInv {
 			tb.syncInventoryNow()
 		}
-		return map[string]any{
+		out := map[string]any{
 			"ok":      true,
 			"command": cmds[0],
 			"output":  truncateRunes(strings.TrimSpace(resp), 1200),
 		}
+		if unstuckPos != nil {
+			out["unstuckTo"] = *unstuckPos
+			out["hint"] = "目标坐标卡在实心方块内，已自动微调到附近最近安全空位。"
+		}
+		return out
 	}
 
 	// Batch execution over one RCON connection in exact order
@@ -162,13 +168,18 @@ func (tb *Toolbox) RunMayorCmd(args map[string]any) map[string]any {
 	needInvSync := false
 	for i, c := range cmds {
 		out := strings.TrimSpace(resList[i])
-		if tb.afterMayorCmdCheck(c) {
+		invSync, unstuckPos := tb.afterMayorCmdCheck(c)
+		if invSync {
 			needInvSync = true
 		}
-		results = append(results, map[string]any{
+		entry := map[string]any{
 			"command": c,
 			"output":  truncateRunes(out, 240),
-		})
+		}
+		if unstuckPos != nil {
+			entry["unstuckTo"] = *unstuckPos
+		}
+		results = append(results, entry)
 	}
 	if needInvSync {
 		tb.syncInventoryNow()
@@ -180,18 +191,21 @@ func (tb *Toolbox) RunMayorCmd(args map[string]any) map[string]any {
 	}
 }
 
-func (tb *Toolbox) afterMayorCmdCheck(rawCmd string) bool {
+func (tb *Toolbox) afterMayorCmdCheck(rawCmd string) (bool, *[3]int) {
 	lowerCmd := strings.ToLower(rawCmd)
 	lowerUser := strings.ToLower(tb.Username)
+	var unstuckPos *[3]int
 	if (strings.HasPrefix(lowerCmd, "tp ") || strings.HasPrefix(lowerCmd, "teleport ")) &&
 		strings.Contains(lowerCmd, lowerUser) {
-		tb.ensureUnstuckAfterTP()
+		if adjusted, pos := tb.ensureUnstuckAfterTP(); adjusted {
+			unstuckPos = &pos
+		}
 	}
 	if (strings.HasPrefix(lowerCmd, "give ") || strings.HasPrefix(lowerCmd, "clear ") || strings.HasPrefix(lowerCmd, "item ")) &&
 		strings.Contains(lowerCmd, lowerUser) {
-		return true
+		return true, unstuckPos
 	}
-	return false
+	return false, unstuckPos
 }
 
 // previewFillCommand parses a `fill x1 y1 z1 x2 y2 z2 <block> [replace <filter>]` command

@@ -90,7 +90,11 @@ func (tb *Toolbox) safeTeleportY(ix, iz int, reqY float64, hasY bool) float64 {
 		}
 	}
 
-	for d := 0; d <= 24; d++ {
+	maxD := 24
+	if hasY {
+		maxD = 16
+	}
+	for d := 0; d <= maxD; d++ {
 		if tb.isSafeStand(ix, refY+d, iz) {
 			return float64(refY + d)
 		}
@@ -98,25 +102,23 @@ func (tb *Toolbox) safeTeleportY(ix, iz int, reqY float64, hasY bool) float64 {
 			return float64(refY - d)
 		}
 	}
-	hi := min(318, refY+80)
-	lo := max(-60, refY-60)
-	for y := hi; y >= lo; y-- {
+	if hasY {
+		return math.Floor(reqY)
+	}
+	for y := min(318, refY+80); y >= max(-60, refY-60); y-- {
 		if tb.isSafeStand(ix, y, iz) {
 			return float64(y)
 		}
-	}
-	if hasY {
-		return math.Floor(reqY)
 	}
 	return float64(HomePos[1])
 }
 
 // ensureUnstuckAfterTP waits briefly for the destination chunk to stream in after a teleport,
-// and ONLY if the bot is actually suffocating inside solid blocks, nudges it to the nearest safe spot.
-// Intentional mid-air teleports (e.g. Elytra gliding at y=250) are never pulled down.
-func (tb *Toolbox) ensureUnstuckAfterTP() {
+// and ONLY if the bot is actually suffocating inside solid blocks, nudges it to the nearest 3D safe spot.
+// Returns (true, newPos) when a nudge was performed so callers can report it transparently.
+func (tb *Toolbox) ensureUnstuckAfterTP() (bool, [3]int) {
 	if tb.RCON == nil || tb.RCON.Password == "" {
-		return
+		return false, [3]int{}
 	}
 	var ix, iy, iz int
 	for i := 0; i < 8; i++ {
@@ -128,33 +130,64 @@ func (tb *Toolbox) ensureUnstuckAfterTP() {
 		}
 	}
 	if !tb.World.HasChunkAt(ix, iz) {
-		return
+		return false, [3]int{}
 	}
 	feet := tb.World.GetBlockName(ix, iy, iz)
 	head := tb.World.GetBlockName(ix, iy+1, iz)
 	// Only rescue if feet or head is actually embedded in a solid block (not open air!).
 	if world.IsPassable(feet) && world.IsPassable(head) {
-		return
+		return false, [3]int{}
 	}
-	for r := 0; r <= 3; r++ {
-		for dx := -r; dx <= r; dx++ {
-			for dz := -r; dz <= r; dz++ {
-				if r > 0 && dx != r && dx != -r && dz != r && dz != -r {
+
+	// Search local 3D neighborhood first (dx,dz in [-3,3], dy in [-4,4]) by nearest 3D distance,
+	// so adjacent dug chambers are always preferred over jumping dozens of blocks vertically.
+	bestFound := false
+	bestDist2 := 1 << 30
+	var bx, by, bz int
+	for dx := -3; dx <= 3; dx++ {
+		for dz := -3; dz <= 3; dz++ {
+			cx, cz := ix+dx, iz+dz
+			if !tb.World.HasChunkAt(cx, cz) {
+				continue
+			}
+			for dy := -4; dy <= 4; dy++ {
+				cy := iy + dy
+				if cy < -60 || cy > 318 {
 					continue
 				}
-				cx, cz := ix+dx, iz+dz
-				if !tb.World.HasChunkAt(cx, cz) {
+				d2 := dx*dx + dy*dy + dz*dz
+				if d2 >= bestDist2 {
 					continue
 				}
-				sy := int(tb.safeTeleportY(cx, cz, float64(iy), true))
-				if tb.isSafeStand(cx, sy, cz) {
-					_, _ = tb.RCON.ExecOne(fmt.Sprintf("tp %s %.1f %d %.1f", tb.Username, float64(cx)+0.5, sy, float64(cz)+0.5))
-					time.Sleep(250 * time.Millisecond)
-					return
+				if tb.isSafeStand(cx, cy, cz) {
+					bestFound = true
+					bestDist2 = d2
+					bx, by, bz = cx, cy, cz
 				}
 			}
 		}
 	}
+
+	// Fallback: search vertically outward (nearest |dy| first, max ±16) in the same column.
+	if !bestFound {
+		for d := 5; d <= 16; d++ {
+			if tb.isSafeStand(ix, iy+d, iz) {
+				bestFound, bx, by, bz = true, ix, iy+d, iz
+				break
+			}
+			if tb.isSafeStand(ix, iy-d, iz) {
+				bestFound, bx, by, bz = true, ix, iy-d, iz
+				break
+			}
+		}
+	}
+	if !bestFound {
+		return false, [3]int{}
+	}
+
+	_, _ = tb.RCON.ExecOne(fmt.Sprintf("tp %s %.1f %d %.1f", tb.Username, float64(bx)+0.5, by, float64(bz)+0.5))
+	time.Sleep(250 * time.Millisecond)
+	return true, [3]int{bx, by, bz}
 }
 
 func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
@@ -233,15 +266,20 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 		if strings.Contains(strings.ToLower(trimmed), "no entity was found") {
 			return map[string]any{"ok": false, "mode": "tp", "reason": "target_not_found", "rcon": trimmed, "hint": "未找到该传送目标。"}
 		}
-		tb.ensureUnstuckAfterTP()
+		adjusted, unstuckPos := tb.ensureUnstuckAfterTP()
 		nx, ny, nz := tb.World.Pos()
-		return map[string]any{
+		out := map[string]any{
 			"ok":   true,
 			"mode": "tp",
 			"pos":  [3]int{int(math.Floor(nx)), int(math.Floor(ny)), int(math.Floor(nz))},
 			"rcon": trimmed,
 			"near": tb.nearSummary(),
 		}
+		if adjusted {
+			out["unstuckTo"] = unstuckPos
+			out["hint"] = "目标坐标卡在实心方块内，已自动微调到附近最近安全空位。"
+		}
+		return out
 
 	case "target":
 		wanted := strArg(args, "target")
