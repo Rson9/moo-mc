@@ -41,6 +41,7 @@ type Config struct {
 	IdleMaxSec       int
 	MaxContextTokens int
 	InvincibleBuffs  bool
+	Goal             string
 	DataDir          string
 	DiscordToken     string
 	DiscordChannelID string
@@ -533,26 +534,8 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 		}
 
 		pulse := tb.Heartbeat()
-		distHome, _ := pulse["distFromHome"].(int)
-		timeStr, _ := pulse["time"].(string)
-		dimStr, _ := pulse["dimension"].(string)
-		tb.World.Mu.RLock()
-		posReady := tb.World.PositionReady
-		tb.World.Mu.RUnlock()
-
-		if posReady && dimStr == "overworld" && distHome > 55 {
-			a.awayTurns++
-		} else {
-			a.awayTurns = 0
-		}
 		homeNudge := ""
-		if posReady && dimStr == "overworld" {
-			if a.awayTurns >= 16 {
-				homeNudge = "\n提示：你已经在野外离家 Moo 镇较久了，请尽快回 Moo 镇（304, 66, -468）存货、休息或巡视家园。"
-			} else if distHome > 55 && timeStr == "night" {
-				homeNudge = "\n提示：天黑了且你还在城外，记得回 Moo 镇（304, 66, -468）睡床过夜。"
-			}
-		}
+		_ = pulse
 
 		// Single flat step loop: drain any new messages every step, no artificial turn modes or preemption.
 		a.mu.Lock()

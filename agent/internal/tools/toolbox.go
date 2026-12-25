@@ -18,8 +18,6 @@ import (
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
-var HomePos = [3]int{304, 66, -468}
-
 var reNonIdent = regexp.MustCompile(`[^a-zA-Z0-9_]`)
 
 type ToolDef struct {
@@ -303,18 +301,16 @@ func (tb *Toolbox) Heartbeat() map[string]any {
 	}
 	tb.World.Mu.RUnlock()
 
-	distHome := int(math.Round(math.Hypot(px-float64(HomePos[0]), pz-float64(HomePos[2]))))
 	timeStr, nextPhase := formatTimePhase(dt)
 	out := map[string]any{
-		"pos":          [3]int{x, y, z},
-		"dimension":    dim,
-		"distFromHome": distHome,
-		"gameMode":     gm,
-		"hp":           hp,
-		"food":         food,
-		"held":         held,
-		"time":         timeStr,
-		"nextPhase":    nextPhase,
+		"pos":       [3]int{x, y, z},
+		"dimension": dim,
+		"gameMode":  gm,
+		"hp":        hp,
+		"food":      food,
+		"held":      held,
+		"time":      timeStr,
+		"nextPhase": nextPhase,
 	}
 	if usedSlots >= 36 {
 		out["invFull"] = true

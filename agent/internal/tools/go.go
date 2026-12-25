@@ -72,14 +72,19 @@ func (tb *Toolbox) isSafeStand(x, y, z int) bool {
 // safeTeleportY guarantees we never teleport the bot into mid-air or inside a solid block
 // whenever the target chunk is loaded.
 func (tb *Toolbox) safeTeleportY(ix, iz int, reqY float64, hasY bool) float64 {
+	_, curY, _ := tb.World.Pos()
+	defaultY := int(math.Floor(curY))
+	if defaultY < -60 || defaultY > 318 {
+		defaultY = 64
+	}
 	if !tb.World.HasChunkAt(ix, iz) {
 		if hasY {
 			return math.Floor(reqY)
 		}
-		return float64(HomePos[1])
+		return float64(defaultY)
 	}
 
-	refY := HomePos[1]
+	refY := defaultY
 	if hasY {
 		refY = int(math.Floor(reqY))
 		if tb.isSafeStand(ix, refY, iz) {
@@ -112,7 +117,7 @@ func (tb *Toolbox) safeTeleportY(ix, iz int, reqY float64, hasY bool) float64 {
 			return float64(y)
 		}
 	}
-	return float64(HomePos[1])
+	return float64(defaultY)
 }
 
 // ensureUnstuckAfterTP waits briefly for the destination chunk to stream in after a teleport,

@@ -73,6 +73,20 @@ func (e *Engine) Match(req MatchRequest) ([]MatchCandidate, int) {
 	e.World.Mu.RLock()
 	defer e.World.Mu.RUnlock()
 
+	// Precompute O(V) dilated masks for Near / NotNear instead of O(V * r^3) nested scans.
+	var nearMask, notNearMask []bool
+	bDX, bDZ := box.DX(), box.DZ()
+	if req.NearBlock != "" {
+		var anyHit bool
+		nearMask, anyHit = buildNearMaskLocked(e.World, box, req.NearDist, req.NearBlock)
+		if !anyHit {
+			return []MatchCandidate{}, 0
+		}
+	}
+	if req.NotNearBlk != "" {
+		notNearMask, _ = buildNearMaskLocked(e.World, box, req.NotNearDist, req.NotNearBlk)
+	}
+
 	type rawHit struct {
 		x, y, z int
 		dist    float64
@@ -87,7 +101,14 @@ func (e *Engine) Match(req MatchRequest) ([]MatchCandidate, int) {
 
 	for y := box.MinY; y <= maxY; y++ {
 		for z := box.MinZ; z <= maxZ; z++ {
+			rowBase := ((y-box.MinY)*bDZ + (z - box.MinZ)) * bDX
 			for x := box.MinX; x <= maxX; x++ {
+				if nearMask != nil && !nearMask[rowBase+(x-box.MinX)] {
+					continue
+				}
+				if notNearMask != nil && notNearMask[rowBase+(x-box.MinX)] {
+					continue
+				}
 				if !e.World.HasChunkAtLocked(x, z) {
 					continue
 				}
@@ -171,14 +192,6 @@ func (e *Engine) Match(req MatchRequest) ([]MatchCandidate, int) {
 					}
 				}
 
-				// 5. Optional Near / NotNear constraints
-				if req.NearBlock != "" && !hasBlockNearbyLocked(e.World, x, y, z, req.NearDist, req.NearBlock) {
-					continue
-				}
-				if req.NotNearBlk != "" && hasBlockNearbyLocked(e.World, x, y, z, req.NotNearDist, req.NotNearBlk) {
-					continue
-				}
-
 				d := math.Sqrt(
 					float64((x-req.Origin[0])*(x-req.Origin[0]) +
 						(y-req.Origin[1])*(y-req.Origin[1]) +
@@ -241,23 +254,65 @@ func columnSkyExposedLocked(w *world.World, hf *Heightfield, x, y, z int) bool {
 	return true
 }
 
-func hasBlockNearbyLocked(w *world.World, cx, cy, cz, r int, pred string) bool {
+// buildNearMaskLocked performs a single O(V) scan over the expanded box for blocks matching pred,
+// then marks every cell in box within (±r, ±2, ±r) of a hit. Returns (mask, anyHit).
+func buildNearMaskLocked(w *world.World, box Box, r int, pred string) ([]bool, bool) {
+	if r < 1 {
+		r = 1
+	}
 	if r > 8 {
 		r = 8
 	}
-	for y := cy - 2; y <= cy+2; y++ {
-		for z := cz - r; z <= cz+r; z++ {
-			for x := cx - r; x <= cx+r; x++ {
-				if !w.HasChunkAtLocked(x, z) {
+	dx, dy, dz := box.DX(), box.DY(), box.DZ()
+	mask := make([]bool, dx*dy*dz)
+	anyHit := false
+
+	minX, maxX := box.MinX-r, box.MaxX+r
+	minY, maxY := box.MinY-2, box.MaxY+2
+	minZ, maxZ := box.MinZ-r, box.MaxZ+r
+
+	for z := minZ; z <= maxZ; z++ {
+		cz := int32(z >> 4)
+		var cachedCX int32 = math.MinInt32
+		var cachedCh *world.Chunk
+		for x := minX; x <= maxX; x++ {
+			cx := int32(x >> 4)
+			if cx != cachedCX {
+				cachedCX = cx
+				cachedCh = w.Chunks[world.ChunkKey{X: cx, Z: cz}]
+			}
+			if cachedCh == nil {
+				continue
+			}
+			lx, lz := x&15, z&15
+			for y := minY; y <= maxY; y++ {
+				st := cachedCh.GetBlockState(lx, y, lz)
+				if st == 0 && pred != "air" && pred != "any" && pred != "passable" && pred != "replaceable" {
 					continue
 				}
-				if MatchesPredicate(w.GetBlockNameLocked(x, y, z), pred) {
-					return true
+				if !MatchesPredicate(w.GetBlockNameLocked(x, y, z), pred) {
+					continue
+				}
+				anyHit = true
+				y0 := max(box.MinY, y-2)
+				y1 := min(box.MaxY, y+2)
+				z0 := max(box.MinZ, z-r)
+				z1 := min(box.MaxZ, z+r)
+				x0 := max(box.MinX, x-r)
+				x1 := min(box.MaxX, x+r)
+				for my := y0; my <= y1; my++ {
+					yOff := (my - box.MinY) * dz
+					for mz := z0; mz <= z1; mz++ {
+						row := (yOff + (mz - box.MinZ)) * dx
+						for mx := x0; mx <= x1; mx++ {
+							mask[row+(mx-box.MinX)] = true
+						}
+					}
 				}
 			}
 		}
 	}
-	return false
+	return mask, anyHit
 }
 
 // LOSResult holds the output of a 3D DDA line-of-sight raycast.

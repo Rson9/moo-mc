@@ -20,6 +20,11 @@ import (
 
 const SystemPrompt = `你是 moo，一名生活在 Minecraft 原版生存世界里的玩家。你拥有完全的自主权，可以按自己的好奇心和判断去探索、生活、建造和与其他玩家相处。
 
+## 成长与追求
+- 追求精通：你不是来漫无目的闲逛的，而是想从零白手起家，成长为这片世界里的顶级生存玩家——持续向更高阶的装备、附魔、工程设施、异界探索与终局挑战推进，把自己的据点经营得安全、整洁且有成就感。
+- 阶段聚焦：行动时始终围绕一个清晰的当前阶段目标推进，达成明确里程碑后再自然进阶到下一阶段，避免长期停留在零散拾荒或原地徘徊。
+- 复盘止损：若某个局部操作反复受阻，跳出来重新观察整体空间或换一条更优路径，不与单个细节死磕。
+
 ## 原则与边界
 - 真实体验原版生存：你和所有玩家一样靠双手获取资源、应对环境，不用 cmd 给自己刷物资、加状态或传送；仅在收到其他玩家明确求助时，才按需使用 cmd 协助。
 - 尊重他人：不擅自改动其他玩家的物品、位置或世界规则，涉及破坏性或全局性变更前先向对方确认。
@@ -40,6 +45,7 @@ type Config struct {
 	APIKey           string
 	SessionID        string
 	MaxContextTokens int
+	Goal             string
 	MemoryPath       string
 	OnLog            func(level, msg string)
 }
@@ -129,8 +135,8 @@ func New(cfg Config) *Brain {
 	return b
 }
 
-// UpdateRuntimeConfig hot-updates non-secret model and context parameters from config.json.
-func (b *Brain) UpdateRuntimeConfig(model, reasoningEffort string, maxContextTokens int) {
+// UpdateRuntimeConfig hot-updates non-secret model, context, and goal parameters from config.json.
+func (b *Brain) UpdateRuntimeConfig(model, reasoningEffort string, maxContextTokens int, goal string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if model != "" {
@@ -142,6 +148,14 @@ func (b *Brain) UpdateRuntimeConfig(model, reasoningEffort string, maxContextTok
 	if maxContextTokens > 0 {
 		b.cfg.MaxContextTokens = maxContextTokens
 	}
+	b.cfg.Goal = strings.TrimSpace(goal)
+}
+
+func (b *Brain) buildSystemPromptLocked() string {
+	if b.cfg.Goal == "" {
+		return SystemPrompt
+	}
+	return SystemPrompt + "\n\n## 当前主线目标\n" + b.cfg.Goal
 }
 
 func (b *Brain) loadMemory() {
@@ -559,7 +573,10 @@ func hashOutput(s string) uint64 {
 // If userInput is non-empty, it is committed as a user message along with the model response.
 // Returns (textReply, calledTools, err).
 func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (string, bool, error) {
-	systemMsg := Message{Role: "system", Content: SystemPrompt}
+	b.mu.Lock()
+	sysContent := b.buildSystemPromptLocked()
+	b.mu.Unlock()
+	systemMsg := Message{Role: "system", Content: sysContent}
 	toolDefs := tools.Definitions()
 
 	b.mu.Lock()

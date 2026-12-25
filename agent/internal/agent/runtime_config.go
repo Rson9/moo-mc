@@ -23,6 +23,7 @@ type RuntimeConfig struct {
 	IdleMinSec       int    `json:"idle_min_sec"`
 	IdleMaxSec       int    `json:"idle_max_sec"`
 	InvincibleBuffs  bool   `json:"invincible_buffs"`
+	Goal             string `json:"goal,omitempty"`
 }
 
 func (a *MooAgent) configFilePath() string {
@@ -44,6 +45,7 @@ func (a *MooAgent) ensureAndLoadRuntimeConfig() {
 			IdleMinSec:       a.cfg.IdleMinSec,
 			IdleMaxSec:       a.cfg.IdleMaxSec,
 			InvincibleBuffs:  a.cfg.InvincibleBuffs,
+			Goal:             a.cfg.Goal,
 		}
 		if raw, err := json.MarshalIndent(initial, "", "  "); err == nil {
 			_ = os.WriteFile(p, append(raw, '\n'), 0644)
@@ -102,16 +104,17 @@ func (a *MooAgent) reloadRuntimeConfigIfChanged() {
 		a.cfg.IdleMaxSec = rc.IdleMaxSec
 	}
 	a.cfg.InvincibleBuffs = rc.InvincibleBuffs
-	model, effort, maxCtx := a.cfg.Model, a.cfg.ReasoningEffort, a.cfg.MaxContextTokens
+	a.cfg.Goal = strings.TrimSpace(rc.Goal)
+	model, effort, maxCtx, goal := a.cfg.Model, a.cfg.ReasoningEffort, a.cfg.MaxContextTokens, a.cfg.Goal
 	idleMin, idleMax := a.cfg.IdleMinSec, a.cfg.IdleMaxSec
 	a.mu.Unlock()
 
 	if a.brain != nil {
-		a.brain.UpdateRuntimeConfig(model, effort, maxCtx)
+		a.brain.UpdateRuntimeConfig(model, effort, maxCtx, goal)
 	}
 	if !wasFirst {
-		a.Log("SYS", fmt.Sprintf("已热加载 config.json: model=%s reasoning=%s maxCtx=%d idle=%d..%ds",
-			model, effort, maxCtx, idleMin, idleMax))
+		a.Log("SYS", fmt.Sprintf("已热加载 config.json: model=%s reasoning=%s maxCtx=%d idle=%d..%ds goal=%q",
+			model, effort, maxCtx, idleMin, idleMax, goal))
 	}
 }
 
