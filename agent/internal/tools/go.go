@@ -185,9 +185,35 @@ func (tb *Toolbox) ensureUnstuckAfterTP() (bool, [3]int) {
 		return false, [3]int{}
 	}
 
-	_, _ = tb.RCON.ExecOne(fmt.Sprintf("tp %s %.1f %d %.1f", tb.Username, float64(bx)+0.5, by, float64(bz)+0.5))
+	_, _ = tb.RCON.ExecOne(tb.tpCoordsCmd(float64(bx)+0.5, float64(by), float64(bz)+0.5))
 	time.Sleep(250 * time.Millisecond)
 	return true, [3]int{bx, by, bz}
+}
+
+func (tb *Toolbox) currentDimension() string {
+	if tb.World == nil {
+		return "minecraft:overworld"
+	}
+	tb.World.Mu.RLock()
+	dim := strings.TrimSpace(tb.World.Dimension)
+	tb.World.Mu.RUnlock()
+	if dim == "" || dim == "overworld" {
+		return "minecraft:overworld"
+	}
+	if !strings.Contains(dim, ":") {
+		return "minecraft:" + dim
+	}
+	return dim
+}
+
+// tpCoordsCmd builds an RCON teleport command in the bot's current dimension
+// so teleporting inside the Nether or the End never warps the bot back to the Overworld.
+func (tb *Toolbox) tpCoordsCmd(x, y, z float64) string {
+	dim := tb.currentDimension()
+	if dim != "minecraft:overworld" {
+		return fmt.Sprintf("execute in %s run tp %s %.1f %.1f %.1f", dim, tb.Username, x, y, z)
+	}
+	return fmt.Sprintf("tp %s %.1f %.1f %.1f", tb.Username, x, y, z)
 }
 
 func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
@@ -234,7 +260,7 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 			if e := tb.findEntityByName(tgt, 256); e != nil {
 				ix, iz := int(math.Floor(e.X)), int(math.Floor(e.Z))
 				sy := tb.safeTeleportY(ix, iz, e.Y, true)
-				cmd = fmt.Sprintf("tp %s %.1f %.1f %.1f", tb.Username, float64(ix)+0.5, sy, float64(iz)+0.5)
+				cmd = tb.tpCoordsCmd(float64(ix)+0.5, sy, float64(iz)+0.5)
 			} else {
 				clean := reNonIdent.ReplaceAllString(tgt, "")
 				if clean == "" {
@@ -252,7 +278,7 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 			reqY := numArg(args, "y", float64(HomePos[1]))
 			ix, iz := int(math.Floor(tx)), int(math.Floor(tz))
 			sy := tb.safeTeleportY(ix, iz, reqY, hasY)
-			cmd = fmt.Sprintf("tp %s %.1f %.1f %.1f", tb.Username, float64(ix)+0.5, sy, float64(iz)+0.5)
+			cmd = tb.tpCoordsCmd(float64(ix)+0.5, sy, float64(iz)+0.5)
 		} else {
 			ix, iz := HomePos[0], HomePos[2]
 			sy := tb.safeTeleportY(ix, iz, float64(HomePos[1]), true)
