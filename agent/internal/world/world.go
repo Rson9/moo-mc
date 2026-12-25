@@ -2,7 +2,9 @@ package world
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"io"
 	"math"
 	"regexp"
@@ -54,9 +56,10 @@ type World struct {
 	DayTime    int64
 
 	// World & Entities
-	Chunks   map[ChunkKey]*Chunk
-	Entities map[int32]*Entity
-	Players  map[uuid.UUID]string
+	Chunks      map[ChunkKey]*Chunk
+	Entities    map[int32]*Entity
+	Players     map[uuid.UUID]string
+	PlayerSkins map[uuid.UUID]string
 
 	// Inventory (player window 0: 0..45)
 	Inv [46]Slot
@@ -76,13 +79,14 @@ type World struct {
 
 func New() *World {
 	return &World{
-		GameMode:  "survival",
-		Dimension: "overworld",
-		Health:    20,
-		Food:      20,
-		Chunks:    make(map[ChunkKey]*Chunk),
-		Entities:  make(map[int32]*Entity),
-		Players:   make(map[uuid.UUID]string),
+		GameMode:    "survival",
+		Dimension:   "overworld",
+		Health:      20,
+		Food:        20,
+		Chunks:      make(map[ChunkKey]*Chunk),
+		Entities:    make(map[int32]*Entity),
+		Players:     make(map[uuid.UUID]string),
+		PlayerSkins: make(map[uuid.UUID]string),
 	}
 }
 
@@ -656,8 +660,9 @@ func (w *World) handlePlayerInfoUpdate(data []byte) {
 		return
 	}
 	type playerUpdate struct {
-		id   uuid.UUID
-		name string
+		id      uuid.UUID
+		name    string
+		skinURL string
 	}
 	var updates []playerUpdate
 
@@ -674,9 +679,7 @@ func (w *World) handlePlayerInfoUpdate(data []byte) {
 			if _, err := name.ReadFrom(r); err != nil {
 				break
 			}
-			if name != "" {
-				updates = append(updates, playerUpdate{id: uid, name: string(name)})
-			}
+			upd := playerUpdate{id: uid, name: string(name)}
 			var propCount pk.VarInt
 			if _, err := propCount.ReadFrom(r); err != nil {
 				break
@@ -704,6 +707,23 @@ func (w *World) handlePlayerInfoUpdate(data []byte) {
 						break
 					}
 				}
+				if string(pn) == "textures" && pv != "" {
+					if raw, err := base64.StdEncoding.DecodeString(string(pv)); err == nil {
+						var td struct {
+							Textures struct {
+								Skin struct {
+									URL string `json:"url"`
+								} `json:"SKIN"`
+							} `json:"textures"`
+						}
+						if json.Unmarshal(raw, &td) == nil && strings.HasPrefix(td.Textures.Skin.URL, "http") {
+							upd.skinURL = strings.Replace(td.Textures.Skin.URL, "http://", "https://", 1)
+						}
+					}
+				}
+			}
+			if upd.name != "" || upd.skinURL != "" {
+				updates = append(updates, upd)
 			}
 			if !ok {
 				break
@@ -802,7 +822,12 @@ func (w *World) handlePlayerInfoUpdate(data []byte) {
 	}
 	w.Mu.Lock()
 	for _, u := range updates {
-		w.Players[u.id] = u.name
+		if u.name != "" {
+			w.Players[u.id] = u.name
+		}
+		if u.skinURL != "" {
+			w.PlayerSkins[u.id] = u.skinURL
+		}
 	}
 	for _, e := range w.Entities {
 		if e.PlayerName == "" {
@@ -811,6 +836,30 @@ func (w *World) handlePlayerInfoUpdate(data []byte) {
 			}
 		}
 	}
+	w.Mu.Unlock()
+}
+
+func (w *World) SkinURLByPlayerName(name string) string {
+	if name == "" {
+		return ""
+	}
+	w.Mu.RLock()
+	defer w.Mu.RUnlock()
+	for uid, pName := range w.Players {
+		if strings.EqualFold(pName, name) {
+			return w.PlayerSkins[uid]
+		}
+	}
+	return ""
+}
+
+func (w *World) SyncDayTime(dayTick int64) {
+	if dayTick < 0 {
+		return
+	}
+	t := dayTick % 24000
+	w.Mu.Lock()
+	w.DayTime = t
 	w.Mu.Unlock()
 }
 
@@ -974,10 +1023,10 @@ func (w *World) handleSetTime(data []byte) {
 	if _, err := gameTime.ReadFrom(r); err != nil {
 		return
 	}
-	dayTime := int64(gameTime) % 24000
+	var dayTime int64
+	foundClock := false
 	var clockCount pk.VarInt
 	if _, err := clockCount.ReadFrom(r); err == nil && clockCount > 0 && clockCount < 64 {
-		foundClock := false
 		for i := 0; i < int(clockCount); i++ {
 			var clockID pk.VarInt
 			var totalTicks pk.VarLong
@@ -994,7 +1043,6 @@ func (w *World) handleSetTime(data []byte) {
 			if _, err := rate.ReadFrom(r); err != nil {
 				break
 			}
-			// Prefer clock 0 (overworld) or first entry.
 			if !foundClock || clockID == 0 {
 				t := int64(totalTicks) % 24000
 				if t < 0 {
@@ -1006,8 +1054,20 @@ func (w *World) handleSetTime(data []byte) {
 		}
 	}
 	w.Mu.Lock()
-	w.GameTime = int64(gameTime)
-	w.DayTime = dayTime
+	prevGT := w.GameTime
+	newGT := int64(gameTime)
+	w.GameTime = newGT
+	if foundClock {
+		w.DayTime = dayTime
+	} else if prevGT > 0 && newGT >= prevGT && newGT-prevGT < 1200 {
+		w.DayTime = (w.DayTime + (newGT - prevGT)) % 24000
+	} else if prevGT == 0 && w.DayTime == 0 {
+		t := newGT % 24000
+		if t < 0 {
+			t += 24000
+		}
+		w.DayTime = t
+	}
 	w.Mu.Unlock()
 }
 

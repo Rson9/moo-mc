@@ -202,6 +202,67 @@ func resolveTexVar(texMap map[string]string, ref string) string {
 	return cleanRef(ref)
 }
 
+// Bake official 16x16 chest top, side, and front-with-latch tiles from textures/entity/chest/{normal,trapped,ender}.png
+func getChestTiles(kind string) (topTile, sideTile, frontTile int) {
+	prefix := "__chest_" + kind + "_"
+	if t, ok := texTiles[prefix+"top"]; ok {
+		return t, texTiles[prefix+"side"], texTiles[prefix+"front"]
+	}
+	p := filepath.Join(assetsDir, "minecraft", "textures", "entity", "chest", kind+".png")
+	f, err := os.Open(p)
+	if err != nil {
+		fb := getOrAddTexture("oak_planks")
+		return fb, fb, fb
+	}
+	defer f.Close()
+	img, err := png.Decode(f)
+	if err != nil {
+		fb := getOrAddTexture("oak_planks")
+		return fb, fb, fb
+	}
+	px := func(sx, sy int) color.NRGBA {
+		r, g, bl, a := img.At(sx, sy).RGBA()
+		return color.NRGBA{uint8(r >> 8), uint8(g >> 8), uint8(bl >> 8), uint8(a >> 8)}
+	}
+
+	topImg := image.NewNRGBA(image.Rect(0, 0, 16, 16))
+	sideImg := image.NewNRGBA(image.Rect(0, 0, 16, 16))
+	frontImg := image.NewNRGBA(image.Rect(0, 0, 16, 16))
+
+	for y := 0; y < 14; y++ {
+		for x := 0; x < 14; x++ {
+			// Chest lid top in 64x64 chest sheet: (28..41, 0..13)
+			topImg.SetNRGBA(x+1, y+1, px(28+x, y))
+			// Side & Front: top 5 rows from lid (y=14..18, flipped in 1.15+), bottom 9 rows from base (y=33..41)
+			var sc, fc color.NRGBA
+			if y < 5 {
+				sc = px(14+x, 18-y)
+				fc = px(42+x, 18-y)
+			} else {
+				by := y - 5
+				sc = px(14+x, 33+by)
+				fc = px(42+x, 33+by)
+			}
+			sideImg.SetNRGBA(x+1, y+1, sc)
+			frontImg.SetNRGBA(x+1, y+1, fc)
+		}
+	}
+	// Overlay iconic silver latch (2x4 at (1..2, 1..4) in sheet) onto center of frontImg
+	for ly := 0; ly < 4; ly++ {
+		for lx := 0; lx < 2; lx++ {
+			frontImg.SetNRGBA(7+lx, 3+ly, px(1+lx, 1+ly))
+		}
+	}
+
+	add := func(k string, im *image.NRGBA) int {
+		id := len(texImages)
+		texImages = append(texImages, im)
+		texTiles[k] = id
+		return id
+	}
+	return add(prefix+"top", topImg), add(prefix+"side", sideImg), add(prefix+"front", frontImg)
+}
+
 func getCompositedGrassSideTile() int {
 	const key = "__grass_block_side_tinted"
 	if idx, ok := texTiles[key]; ok {
@@ -741,15 +802,35 @@ func buildSpecialBlock(block string, props map[string]string) *bakedModel {
 		}
 
 	case block == "chest" || block == "trapped_chest" || block == "ender_chest":
-		tint := 0xb57d32
-		tile := getOrAddTexture("oak_planks")
+		kind := "normal"
 		emissive := 0
-		if block == "ender_chest" {
-			tile = getOrAddTexture("obsidian")
-			tint = -1
+		if block == "trapped_chest" {
+			kind = "trapped"
+		} else if block == "ender_chest" {
+			kind = "ender"
 			emissive = 7
 		}
-		faces := emitCuboidFaces([3]float64{1, 0, 1}, [3]float64{15, 14, 15}, tile, tint, false)
+		topT, sideT, frontT := getChestTiles(kind)
+		ry := 0
+		switch props["facing"] {
+		case "south":
+			ry = 0
+		case "west":
+			ry = 90
+		case "north":
+			ry = 180
+		case "east":
+			ry = 270
+		}
+		from, to := [3]float64{1, 0, 1}, [3]float64{15, 14, 15}
+		uv := [4]float64{1, 1, 15, 15}
+		var faces [][]float64
+		faces = append(faces, buildRawQuad("up", from, to, uv, 0, nil, 0, ry, false, topT, -1, -1, 0))
+		faces = append(faces, buildRawQuad("down", from, to, uv, 0, nil, 0, ry, false, topT, -1, -1, 0))
+		faces = append(faces, buildRawQuad("south", from, to, uv, 0, nil, 0, ry, false, frontT, -1, -1, 0))
+		faces = append(faces, buildRawQuad("north", from, to, uv, 0, nil, 0, ry, false, sideT, -1, -1, 0))
+		faces = append(faces, buildRawQuad("east", from, to, uv, 0, nil, 0, ry, false, sideT, -1, -1, 0))
+		faces = append(faces, buildRawQuad("west", from, to, uv, 0, nil, 0, ry, false, sideT, -1, -1, 0))
 		return &bakedModel{Kind: 2, Alpha: 0, Emissive: emissive, AO: true, rawFaces: faces}
 
 	case strings.HasSuffix(block, "_bed"):

@@ -41,7 +41,7 @@
       height: 100%;
     }
 
-    /* Minecraft center crosshair */
+    /* Minecraft center crosshair (first-person only) */
     .crosshair {
       position: fixed;
       left: 50%;
@@ -62,7 +62,7 @@
     .crosshair::before { left: 7px; top: 0; width: 2px; height: 16px; }
     .crosshair::after  { left: 0; top: 7px; width: 16px; height: 2px; }
 
-    /* Floating top bar */
+    /* Minimal Top Bar */
     .topbar {
       position: fixed;
       top: 0;
@@ -70,11 +70,10 @@
       right: 0;
       z-index: 30;
       padding: 8px 14px;
-      background: rgba(16, 18, 24, 0.72);
+      background: rgba(14, 16, 22, 0.68);
       border-bottom: 1px solid rgba(255, 255, 255, 0.08);
       backdrop-filter: blur(8px);
       display: flex;
-      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 10px;
@@ -97,17 +96,22 @@
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      max-width: 38vw;
+      max-width: 46vw;
     }
     .topbar-right {
       display: flex;
       align-items: center;
       gap: 12px;
-      flex-wrap: wrap;
+      flex-shrink: 0;
+    }
+    .tps {
+      font-size: 10px;
+      color: #80ff20;
+      font-variant-numeric: tabular-nums;
     }
     .tabs {
       display: flex;
-      background: rgba(0, 0, 0, 0.35);
+      background: rgba(0, 0, 0, 0.36);
       border: 1px solid rgba(255, 255, 255, 0.12);
       border-radius: 4px;
       padding: 2px;
@@ -128,18 +132,8 @@
       background: #2f5e24;
       color: #fff;
     }
-    .stats {
-      font-size: 10px;
-      color: #d6d3d1;
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      font-variant-numeric: tabular-nums;
-    }
-    .tps { color: #80ff20; }
-    .ctx { color: #fcd34d; }
 
-    /* Bottom game HUD overlays */
+    /* Minimal Bottom HUD: Vital status on left, ONLY 1st/3rd person toggle on right */
     .hud-bottom {
       position: fixed;
       left: 14px;
@@ -151,11 +145,10 @@
       justify-content: space-between;
       gap: 12px;
       pointer-events: none;
-      flex-wrap: wrap;
     }
     .hud-box {
       pointer-events: auto;
-      background: rgba(14, 16, 22, 0.72);
+      background: rgba(14, 16, 22, 0.7);
       border: 1px solid rgba(255, 255, 255, 0.12);
       backdrop-filter: blur(6px);
       border-radius: 4px;
@@ -165,7 +158,6 @@
       display: flex;
       align-items: center;
       gap: 10px;
-      flex-wrap: wrap;
     }
     .hp-bar { color: #ff5b5b; }
     .food-bar { color: #f59e0b; }
@@ -173,46 +165,30 @@
       pointer-events: auto;
       display: flex;
       gap: 6px;
-      flex-wrap: wrap;
     }
     .btn {
-      background: rgba(24, 28, 36, 0.82);
+      background: rgba(20, 24, 32, 0.82);
       color: #d6d3d1;
       border: 1px solid rgba(255, 255, 255, 0.16);
       backdrop-filter: blur(6px);
-      padding: 5px 10px;
+      padding: 5px 12px;
       font-size: 11px;
       cursor: pointer;
       border-radius: 4px;
       transition: background 0.15s, border-color 0.15s;
     }
-    .btn:hover { background: rgba(42, 48, 60, 0.9); }
+    .btn:hover { background: rgba(40, 46, 58, 0.9); }
     .btn.active {
-      background: rgba(47, 94, 36, 0.9);
+      background: rgba(47, 94, 36, 0.92);
       border-color: #80ff20;
       color: #fff;
-    }
-    .cam-hint {
-      position: fixed;
-      left: 50%;
-      bottom: 58px;
-      transform: translateX(-50%);
-      z-index: 20;
-      background: rgba(14, 16, 22, 0.72);
-      border: 1px solid rgba(255, 255, 255, 0.12);
-      padding: 4px 10px;
-      border-radius: 4px;
-      font-size: 11px;
-      color: #d6d3d1;
-      pointer-events: none;
-      display: none;
     }
 
     /* Fullscreen Logs Tab Panel */
     .logs-panel {
       position: fixed;
       inset: 0;
-      padding-top: 52px;
+      padding-top: 50px;
       z-index: 25;
       background-color: #121418;
       background-image:
@@ -265,19 +241,16 @@
       word-break: break-all;
     }
 
-    @media (max-width: 720px) {
-      .stats { display: none; }
-      .action { max-width: 48vw; }
+    @media (max-width: 640px) {
+      .tps { display: none; }
+      .action { max-width: 44vw; }
     }
   </style>
 </head>
 <body>
-  <!-- Fullscreen 3D WebGL Viewport -->
   <div id="camStage" class="stage"></div>
   <div id="crosshair" class="crosshair"></div>
-  <div id="camHint" class="cam-hint"></div>
 
-  <!-- Floating Top Navigation Bar -->
   <header class="topbar">
     <div class="brand">
       <img src="/mc/block/grass_block_side.png" alt="" width="16" height="16" class="mc-pixel" />
@@ -286,10 +259,7 @@
       <span id="action" class="action">▶ 连接中...</span>
     </div>
     <div class="topbar-right">
-      <div class="mc-font stats">
-        <span id="tps" class="tps">-- TPS</span>
-        <span id="ctx" class="ctx">脑容量 --</span>
-      </div>
+      <span id="tps" class="mc-font tps">-- TPS</span>
       <div class="tabs">
         <button id="tabView" class="tab-btn active" type="button">实时视角</button>
         <button id="tabLogs" class="tab-btn" type="button">运行日志</button>
@@ -297,34 +267,28 @@
     </div>
   </header>
 
-  <!-- Floating Bottom Game HUD -->
   <div id="hudBottom" class="hud-bottom">
     <div class="mc-font hud-box">
       <span id="hudHp" class="hp-bar">♥ 20/20</span>
       <span id="hudFood" class="food-bar">🍖 20/20</span>
       <span id="hudPos">XYZ --</span>
-      <span id="hudPerf">-- FPS</span>
     </div>
     <div class="cam-controls">
       <button id="btnPov" class="btn active" type="button">第一人称</button>
       <button id="btnThird" class="btn" type="button">第三人称</button>
-      <button id="btnFree" class="btn" type="button">自由漫游</button>
-      <button id="btnShadow" class="btn active" type="button">光影: 开</button>
     </div>
   </div>
 
-  <!-- Dedicated Logs Tab -->
   <section id="logsPanel" class="logs-panel">
     <main id="logs" class="logs"></main>
   </section>
 
   <script type="module">
-    import { MooWebGLViewer } from "/viewer.js?v=20261226a";
+    import { MooWebGLViewer } from "/viewer.js?v=20261226b";
 
     const $lamp = document.getElementById("lamp");
     const $action = document.getElementById("action");
     const $tps = document.getElementById("tps");
-    const $ctx = document.getElementById("ctx");
     const $logs = document.getElementById("logs");
     const $logsPanel = document.getElementById("logsPanel");
     const $camStage = document.getElementById("camStage");
@@ -332,26 +296,20 @@
     const $hudHp = document.getElementById("hudHp");
     const $hudFood = document.getElementById("hudFood");
     const $hudPos = document.getElementById("hudPos");
-    const $hudPerf = document.getElementById("hudPerf");
-    const $camHint = document.getElementById("camHint");
     const $crosshair = document.getElementById("crosshair");
     const $tabView = document.getElementById("tabView");
     const $tabLogs = document.getElementById("tabLogs");
     const $btnPov = document.getElementById("btnPov");
     const $btnThird = document.getElementById("btnThird");
-    const $btnFree = document.getElementById("btnFree");
-    const $btnShadow = document.getElementById("btnShadow");
 
     let activeTab = "view";
     let camMode = "pov";
-    let shadowsOn = true;
 
     const viewer = new MooWebGLViewer($camStage, {
       onHud: (h) => {
         $hudHp.textContent = `♥ ${Math.round(h.hp)}/20`;
         $hudFood.textContent = `🍖 ${Math.round(h.food ?? 20)}/20`;
         $hudPos.textContent = `${h.dim} · XYZ ${h.x}, ${h.y}, ${h.z}`;
-        $hudPerf.textContent = `${h.fps} FPS · ${h.chunks} chunks`;
       },
     });
 
@@ -363,7 +321,6 @@
       $logsPanel.classList.toggle("open", isLogs);
       $hudBottom.style.display = isLogs ? "none" : "flex";
       $crosshair.style.display = !isLogs && camMode === "pov" ? "block" : "none";
-      $camHint.style.display = !isLogs && camMode !== "pov" ? "block" : "none";
       viewer.setPaused(isLogs);
     }
 
@@ -372,30 +329,13 @@
       viewer.setMode(m);
       $btnPov.classList.toggle("active", m === "pov");
       $btnThird.classList.toggle("active", m === "third");
-      $btnFree.classList.toggle("active", m === "free");
       $crosshair.style.display = activeTab === "view" && m === "pov" ? "block" : "none";
-      if (m === "third") {
-        $camHint.textContent = "拖拽绕 Moo 旋转 · 滚轮缩放";
-        $camHint.style.display = activeTab === "view" ? "block" : "none";
-      } else if (m === "free") {
-        $camHint.textContent = "拖拽转视角 · WASD 飞行 · Space/Q 升降 · Shift 加速";
-        $camHint.style.display = activeTab === "view" ? "block" : "none";
-      } else {
-        $camHint.style.display = "none";
-      }
     }
 
     $tabView.addEventListener("click", () => selectTab("view"));
     $tabLogs.addEventListener("click", () => selectTab("logs"));
     $btnPov.addEventListener("click", () => selectMode("pov"));
     $btnThird.addEventListener("click", () => selectMode("third"));
-    $btnFree.addEventListener("click", () => selectMode("free"));
-    $btnShadow.addEventListener("click", () => {
-      shadowsOn = !shadowsOn;
-      viewer.setShadows(shadowsOn);
-      $btnShadow.textContent = shadowsOn ? "光影: 开" : "光影: 关";
-      $btnShadow.classList.toggle("active", shadowsOn);
-    });
 
     const pad2 = (n) => String(n).padStart(2, "0");
     function formatLocalTime(ts) {
@@ -410,17 +350,11 @@
     let lastLogKey = "";
     function renderOverview(data) {
       const agent = data.agent || {};
-      const brain = data.brain || {};
       const srv = data.server || {};
 
       $lamp.src = agent.online ? "/mc/block/redstone_lamp_on.png" : "/mc/block/redstone_lamp.png";
       $action.textContent = "▶ " + (agent.currentAction || (agent.online ? "运行中" : "连接中..."));
       $tps.textContent = srv.tps != null ? Number(srv.tps).toFixed(1) + " TPS" : "-- TPS";
-
-      const ctxMax = brain.maxContextTokens || 400000;
-      const ctxUsed = brain.lastPromptTokens || 0;
-      const ctxPct = Math.min(100, (ctxUsed / Math.max(1, ctxMax)) * 100);
-      $ctx.textContent = `脑容量 ${ctxUsed.toLocaleString()} / ${ctxMax.toLocaleString()} (${ctxPct.toFixed(1)}%)`;
 
       const logs = Array.isArray(data.logs) ? data.logs : [];
       const key = logs.length ? `${logs.length}:${logs[logs.length - 1].ts}:${logs[logs.length - 1].msg}` : "0";

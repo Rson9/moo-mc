@@ -11,30 +11,15 @@ services:
       TYPE: "FABRIC"
       VERSION: "${MC_VERSION:-26.4.1}"
       MODRINTH_PROJECTS: "carpet,fabric-api,easyauth"
-      LEVEL: "moo"
-      MOTD: "moo - Minorcell Living Town"
-      DIFFICULTY: "${MC_DIFFICULTY:-hard}"
-      MODE: "survival"
-      FORCE_GAMEMODE: "FALSE"
-      MEMORY: "${MC_MEMORY:-5500M}"
+      MEMORY: "${MC_MEMORY:-4352M}"
       USE_AIKAR_FLAGS: "true"
-      ONLINE_MODE: "TRUE"
-      ENFORCE_SECURE_PROFILE: "FALSE"
-      ENABLE_WHITELIST: "FALSE"
-      ENFORCE_WHITELIST: "FALSE"
+      # Never overwrite /data/server.properties from container env vars; edit server.properties directly.
+      OVERRIDE_SERVER_PROPERTIES: "FALSE"
       OVERRIDE_WHITELIST: "FALSE"
-      OPS: "${MC_OPS:-minorcell}"
-      MAX_PLAYERS: "12"
-      VIEW_DISTANCE: "${MC_VIEW_DISTANCE:-12}"
-      SIMULATION_DISTANCE: "${MC_SIM_DISTANCE:-10}"
-      SPAWN_PROTECTION: "0"
-      RESOURCE_PACK: "${MC_RESOURCE_PACK}"
-      RESOURCE_PACK_SHA1: "${MC_RESOURCE_PACK_SHA1}"
-      RESOURCE_PACK_ENFORCE: "FALSE"
       TZ: "Asia/Shanghai"
     volumes:
       - "${MC_DATA_DIR:-./data}:/data"
-    mem_limit: 6300m
+    mem_limit: 5120m
 
   agent:
     build: ./agent
@@ -51,14 +36,9 @@ services:
       RCON_PORT: "25575"
       SERVER_PROPERTIES_PATH: "/mc-data/server.properties"
       OPENAI_BASE_URL: "${OPENAI_BASE_URL}"
-      OPENAI_MODEL: "${OPENAI_MODEL}"
-      REASONING_EFFORT: "${REASONING_EFFORT:-none}"
       OPENAI_API_KEY: "${OPENAI_API_KEY}"
       OPENCODE_SESSION: "${OPENCODE_SESSION:-moo-agent-session-1}"
-      THINK_INTERVAL_SEC: "${THINK_INTERVAL_SEC:-0}"
-      IDLE_MIN_SEC: "${IDLE_MIN_SEC:-20}"
-      IDLE_MAX_SEC: "${IDLE_MAX_SEC:-60}"
-      MAX_CONTEXT_TOKENS: "${MAX_CONTEXT_TOKENS:-400000}"
+      # Runtime tuning (model, reasoning_effort, max_context_tokens, idle_min/max_sec) lives in /agent-data/config.json (hot-reloaded).
       AGENT_DATA_DIR: "/agent-data"
       DISCORD_BOT_TOKEN: "${DISCORD_BOT_TOKEN:-}"
       DISCORD_CHANNEL_ID: "${DISCORD_CHANNEL_ID:-}"

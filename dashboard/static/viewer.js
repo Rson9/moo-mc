@@ -1,7 +1,14 @@
 import * as THREE from "/vendor/three.module.min.js";
+import {
+  loadPixelTexture,
+  createPlayerRig,
+  createFirstPersonHand,
+  createVanillaEntity,
+  animateEntityRig,
+} from "/entities.js?v=20261226b";
 
-// Classic Minecraft smooth-lighting vertex AO curve (0 = 3 occluders, 3 = 0 occluders)
-const AO_CURVE = [0.46, 0.68, 0.85, 1.0];
+// Classic Minecraft smooth-lighting vertex AO curve
+const AO_CURVE = [0.48, 0.68, 0.85, 1.0];
 
 // Cull directions matching bakeassets: 0=up(+Y), 1=down(-Y), 2=south(+Z), 3=north(-Z), 4=east(+X), 5=west(-X)
 const CULL_DIRS = [
@@ -32,188 +39,99 @@ function faceDirShade(nx, ny, nz) {
 function atmosphereForDimension(dim, dayTime) {
   if (dim === "the_nether") {
     return {
-      sky: 0x3b1212,
-      fog: 0x3b1212,
+      sky: new THREE.Color(0x3b1212),
       fogDensity: 0.014,
-      sunColor: 0xff9966,
-      sunIntensity: 0.9,
-      hemiSky: 0xd96b43,
-      hemiGround: 0x3d1414,
-      hemiIntensity: 1.05,
-      ambient: 0.38,
-      sunAngle: 0.9,
+      sunColor: new THREE.Color(0xff9966),
+      sunIntensity: 0.85,
+      hemiSky: new THREE.Color(0xd96b43),
+      hemiGround: new THREE.Color(0x3d1414),
+      hemiIntensity: 1.0,
+      ambient: 0.42,
+      sunAngle: 0.95,
+      dayFactor: 0.5,
       isOverworld: false,
-      torchIntensity: 1.4,
     };
   }
   if (dim === "the_end") {
     return {
-      sky: 0x140d20,
-      fog: 0x1a112b,
+      sky: new THREE.Color(0x120c1c),
       fogDensity: 0.009,
-      sunColor: 0xc4a8ff,
-      sunIntensity: 0.95,
-      hemiSky: 0x8f75cc,
-      hemiGround: 0x261d38,
-      hemiIntensity: 1.0,
-      ambient: 0.42,
+      sunColor: new THREE.Color(0xc4a8ff),
+      sunIntensity: 0.9,
+      hemiSky: new THREE.Color(0x8f75cc),
+      hemiGround: new THREE.Color(0x261d38),
+      hemiIntensity: 0.95,
+      ambient: 0.44,
       sunAngle: 1.1,
+      dayFactor: 0.2,
       isOverworld: false,
-      torchIntensity: 1.2,
     };
   }
 
+  // Overworld authentic day / sunset / night / dawn cycle
+  // MC ticks: 0=06:00 sunrise, 6000=12:00 noon, 12000=18:00 sunset, 13000..23000=night, 18000=00:00 midnight
   const t = ((dayTime % 24000) + 24000) % 24000;
   const sunAngle = (t / 24000) * Math.PI * 2;
-  const sunElev = Math.sin(sunAngle);
 
   let dayFactor = 1.0;
   let warm = 0.0;
-  if (t >= 11500 && t < 13500) {
-    const k = (t - 11500) / 2000;
-    dayFactor = 1 - k * 0.88;
+  if (t >= 11500 && t < 13600) {
+    const k = (t - 11500) / 2100;
+    dayFactor = 1 - k;
     warm = Math.sin(k * Math.PI);
-  } else if (t >= 13500 && t < 22500) {
-    dayFactor = 0.14;
-  } else if (t >= 22500) {
-    const k = (t - 22500) / 1500;
-    dayFactor = 0.14 + k * 0.86;
+  } else if (t >= 13600 && t < 22400) {
+    dayFactor = 0.0;
+  } else if (t >= 22400) {
+    const k = (t - 22400) / 1600;
+    dayFactor = k;
     warm = Math.sin(k * Math.PI);
   }
 
-  const r = Math.min(255, Math.max(0, Math.round(16 + 106 * dayFactor + 115 * warm)));
-  const g = Math.min(255, Math.max(0, Math.round(22 + 160 * dayFactor + 42 * warm)));
-  const b = Math.min(255, Math.max(0, Math.round(44 + 206 * dayFactor - 35 * warm)));
-  const skyHex = (r << 16) | (g << 8) | b;
+  // Deep starry indigo night (10,14,28) -> crisp blue daytime sky (120,178,250)
+  const r = Math.min(255, Math.max(0, Math.round(10 + 110 * dayFactor + 110 * warm)));
+  const g = Math.min(255, Math.max(0, Math.round(14 + 164 * dayFactor + 38 * warm)));
+  const b = Math.min(255, Math.max(0, Math.round(28 + 222 * dayFactor - 30 * warm)));
 
-  let sunColor = 0xfff8eb;
-  let sunIntensity = 1.65;
-  if (warm > 0.25) {
-    sunColor = 0xff9b54;
-    sunIntensity = 1.3;
-  } else if (sunElev < 0) {
-    sunColor = 0x8fb2ff;
-    sunIntensity = 0.6;
+  const sunColor = new THREE.Color(0xfff8eb);
+  if (warm > 0.2) {
+    sunColor.lerp(new THREE.Color(0xff944d), Math.min(1, warm * 1.1));
   }
+  if (dayFactor < 0.35) {
+    sunColor.lerp(new THREE.Color(0x7ea2eb), 1 - dayFactor / 0.35);
+  }
+
+  const hemiSky = new THREE.Color(0x233358).lerp(new THREE.Color(0xb4daff), dayFactor);
+  const hemiGround = new THREE.Color(0x131722).lerp(new THREE.Color(0x615749), dayFactor);
 
   return {
-    sky: skyHex,
-    fog: skyHex,
-    fogDensity: 0.0072,
+    sky: new THREE.Color((r << 16) | (g << 8) | b),
+    fogDensity: 0.0068,
     sunColor,
-    sunIntensity,
-    hemiSky: dayFactor > 0.35 ? 0xb4daff : 0x324675,
-    hemiGround: dayFactor > 0.35 ? 0x615749 : 0x181c28,
-    hemiIntensity: 0.55 + 0.5 * dayFactor,
-    ambient: 0.22 + 0.14 * dayFactor,
+    // Steady moonlight (0.42) -> daylight (1.55) with continuous curve (no sudden threshold step!)
+    sunIntensity: 0.42 + 1.13 * dayFactor,
+    hemiSky,
+    hemiGround,
+    hemiIntensity: 0.42 + 0.52 * dayFactor,
+    ambient: 0.24 + 0.16 * dayFactor,
     sunAngle,
-    sunElev,
     dayFactor,
     isOverworld: true,
-    torchIntensity: dayFactor < 0.35 ? 1.15 : 0.25,
   };
-}
-
-function makeNameTag(text, bg = "rgba(12,14,18,0.72)", fg = "#ffffff") {
-  const canvas = document.createElement("canvas");
-  canvas.width = 256;
-  canvas.height = 64;
-  const ctx = canvas.getContext("2d");
-  ctx.font = "bold 26px monospace";
-  const w = Math.min(240, ctx.measureText(text).width + 24);
-  ctx.fillStyle = bg;
-  ctx.fillRect((256 - w) / 2, 12, w, 40);
-  ctx.fillStyle = fg;
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.fillText(text, 128, 32);
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
-  const sprite = new THREE.Sprite(mat);
-  sprite.scale.set(1.75, 0.44, 1);
-  return sprite;
-}
-
-function createEntityModel(type, label) {
-  const group = new THREE.Group();
-  const t = (type || "").replace(/^minecraft:/, "");
-
-  if (t === "cow" || t === "pig" || t === "sheep" || t === "horse" || t === "donkey" || t === "wolf" || t === "fox") {
-    const colMap = { cow: 0x5c3e26, pig: 0xf2a6a6, sheep: 0xf3f4f6, horse: 0x7c4f2b, wolf: 0xd1d5db, fox: 0xe07a2b };
-    const mat = new THREE.MeshLambertMaterial({ color: colMap[t] || 0xd6d3d1 });
-    const body = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.62, 1.15), mat);
-    body.position.set(0, 0.72, 0);
-    body.castShadow = true;
-    group.add(body);
-    const head = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.48, 0.5), mat);
-    head.position.set(0, 0.98, 0.72);
-    head.castShadow = true;
-    group.add(head);
-    for (const [lx, lz] of [[-0.22, -0.4], [0.22, -0.4], [-0.22, 0.4], [0.22, 0.4]]) {
-      const leg = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.45, 0.22), mat);
-      leg.position.set(lx, 0.225, lz);
-      leg.castShadow = true;
-      group.add(leg);
-    }
-    if (label) {
-      const tag = makeNameTag(label);
-      tag.position.y = 1.65;
-      group.add(tag);
-    }
-    return group;
-  }
-
-  const isPlayer = t === "player";
-  const bodyColors = {
-    zombie: 0x2f7d6d, skeleton: 0xd6d3d1, creeper: 0x45a834, enderman: 0x18181b,
-    villager: 0x6e472b, blaze: 0xf59e0b, piglin: 0xd99b66, zombified_piglin: 0x7da364,
-  };
-  const headColors = {
-    zombie: 0x4d8a45, skeleton: 0xe5e7eb, creeper: 0x52bd3e, enderman: 0x111113,
-    villager: 0xc4956c, blaze: 0xfbbf24,
-  };
-  const bodyMat = new THREE.MeshLambertMaterial({ color: isPlayer ? 0x38bdf8 : (bodyColors[t] || 0x9ca3af) });
-  const headMat = new THREE.MeshLambertMaterial({ color: isPlayer ? 0xf5d0a9 : (headColors[t] || 0xd1d5db) });
-  const legMat = new THREE.MeshLambertMaterial({ color: 0x2a2f3a });
-
-  const legs = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.72, 0.26), legMat);
-  legs.position.y = 0.36;
-  legs.castShadow = true;
-  group.add(legs);
-
-  const torso = new THREE.Mesh(new THREE.BoxGeometry(0.54, 0.68, 0.28), bodyMat);
-  torso.position.y = 1.06;
-  torso.castShadow = true;
-  group.add(torso);
-
-  const head = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.48, 0.48), headMat);
-  head.position.y = 1.64;
-  head.castShadow = true;
-  group.add(head);
-
-  if (label) {
-    const tag = makeNameTag(label);
-    tag.position.y = 2.25;
-    group.add(tag);
-  }
-  return group;
 }
 
 export class MooWebGLViewer {
   constructor(container, opts = {}) {
     this.container = container;
     this.onHud = opts.onHud || (() => {});
-    this.mode = "pov"; // "pov" | "third" | "free"
+    this.mode = "pov"; // ONLY "pov" | "third"
     this.paused = false;
-    this.shadowsEnabled = true;
 
-    this.bundle = null; // { atlasCols, atlasRows, whiteTile, stateModel, faces, models }
+    this.bundle = null;
     this.atlasW = 512;
     this.atlasH = 576;
 
-    this.chunkData = new Map();   // key -> { cx, cz, rev, minY, states: Uint16Array, sections: Map<sy, Uint16Array> }
-    this.chunkMeshes = new Map(); // key -> { group }
+    this.chunkData = new Map();
+    this.chunkMeshes = new Map();
     this.pendingChunks = new Set();
     this.fetchingChunks = new Set();
     this.desiredRevs = new Map();
@@ -223,21 +141,19 @@ export class MooWebGLViewer {
     this.curPose = { x: 0, y: 70, z: 0, yaw: 0, pitch: 0 };
     this.worldMeta = { dim: "overworld", dayTime: 6000, hp: 20, food: 20, online: false };
 
+    // Third-person orbit camera
     this.orbitYaw = 0;
-    this.orbitPitch = 22;
-    this.orbitDist = 7.5;
-    this.freePos = new THREE.Vector3(0, 75, 0);
-    this.freeYaw = 0;
-    this.freePitch = 15;
-    this.keys = new Set();
+    this.orbitPitch = 20;
+    this.orbitDist = 5.5;
     this.dragging = false;
     this.lastMouse = { x: 0, y: 0 };
 
-    this.entityMeshes = new Map();
+    // Shadow anchor locked to coarse 16-block cells to guarantee ZERO shadow-texel shimmer/flicker
+    this.shadowAnchor = { x: NaN, y: NaN, z: NaN, qTick: -99999 };
+    this.atmReady = false;
+    this.walkBobPhase = 0;
 
-    this.fpsFrames = 0;
-    this.fpsLast = performance.now();
-    this.fpsValue = 60;
+    this.entityMeshes = new Map();
 
     this._initThree();
     this._bindInput();
@@ -249,27 +165,22 @@ export class MooWebGLViewer {
       })
       .catch((err) => {
         console.error("Failed to load vanilla WebGL assets:", err);
-        this.onHud({
-          fps: 0,
-          chunks: 0,
-          dim: "资源加载失败(请刷新)",
-          x: 0,
-          y: 0,
-          z: 0,
-          hp: 20,
-          food: 20,
-        });
       });
   }
 
   _initThree() {
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x7ab4f5);
-    this.scene.fog = new THREE.FogExp2(0x7ab4f5, 0.0072);
+    this.scene.background = new THREE.Color(0x0a0e1c);
+    this.scene.fog = new THREE.FogExp2(0x0a0e1c, 0.0068);
 
     const w = Math.max(1, this.container.clientWidth);
     const h = Math.max(1, this.container.clientHeight);
-    this.camera = new THREE.PerspectiveCamera(74, w / h, 0.1, 320);
+    this.camera = new THREE.PerspectiveCamera(74, w / h, 0.08, 320);
+    this.scene.add(this.camera);
+
+    // First-person right hand viewmodel attached to camera
+    this.fpHand = createFirstPersonHand("moo");
+    this.camera.add(this.fpHand);
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
@@ -279,80 +190,95 @@ export class MooWebGLViewer {
     this.renderer.setSize(w, h);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.06;
-    this.renderer.shadowMap.enabled = this.shadowsEnabled;
+    this.renderer.toneMappingExposure = 1.04;
+    // Shadows permanently ON
+    this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.container.appendChild(this.renderer.domElement);
 
+    // Steady, flicker-free global lighting (NO eye-level PointLight!)
     this.ambientLight = new THREE.AmbientLight(0xffffff, 0.34);
     this.scene.add(this.ambientLight);
 
-    this.hemiLight = new THREE.HemisphereLight(0xb4daff, 0x615749, 0.95);
+    this.hemiLight = new THREE.HemisphereLight(0xb4daff, 0x615749, 0.85);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xfff8eb, 1.65);
+    this.sunLight = new THREE.DirectionalLight(0xfff8eb, 1.4);
     this.sunLight.castShadow = true;
     this.sunLight.shadow.mapSize.width = 2048;
     this.sunLight.shadow.mapSize.height = 2048;
-    const d = 60;
+    const d = 64;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
     this.sunLight.shadow.camera.bottom = -d;
     this.sunLight.shadow.camera.near = 1;
-    this.sunLight.shadow.camera.far = 230;
-    this.sunLight.shadow.bias = -0.0007;
-    this.sunLight.shadow.normalBias = 0.04;
+    this.sunLight.shadow.camera.far = 240;
+    this.sunLight.shadow.bias = -0.0008;
+    this.sunLight.shadow.normalBias = 0.045;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
-    this.torchLight = new THREE.PointLight(0xffb86c, 0.4, 24, 1.5);
-    this.scene.add(this.torchLight);
-
-    // Sun, Moon, Stars
+    // Official MC 26.4.1 Sun, Full Moon & Starfield
     this.skyGroup = new THREE.Group();
+    const sunTex = loadPixelTexture("/mc/environment/celestial/sun.png");
     this.sunMesh = new THREE.Mesh(
-      new THREE.PlaneGeometry(18, 18),
-      new THREE.MeshBasicMaterial({ color: 0xfff4c2, fog: false, side: THREE.DoubleSide })
+      new THREE.PlaneGeometry(24, 24),
+      new THREE.MeshBasicMaterial({
+        map: sunTex,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        fog: false,
+        side: THREE.DoubleSide,
+      })
     );
     this.skyGroup.add(this.sunMesh);
 
+    const moonTex = loadPixelTexture("/mc/environment/celestial/moon/full_moon.png");
     this.moonMesh = new THREE.Mesh(
-      new THREE.PlaneGeometry(13, 13),
-      new THREE.MeshBasicMaterial({ color: 0xdbeafe, fog: false, side: THREE.DoubleSide })
+      new THREE.PlaneGeometry(18, 18),
+      new THREE.MeshBasicMaterial({
+        map: moonTex,
+        transparent: true,
+        depthWrite: false,
+        fog: false,
+        side: THREE.DoubleSide,
+      })
     );
     this.skyGroup.add(this.moonMesh);
 
     const starPos = [];
-    for (let i = 0; i < 420; i++) {
+    for (let i = 0; i < 480; i++) {
       const theta = Math.random() * Math.PI * 2;
       const phi = Math.acos(2 * Math.random() - 1);
       const r = 210;
       starPos.push(
         r * Math.sin(phi) * Math.cos(theta),
-        Math.abs(r * Math.cos(phi)) + 8,
+        Math.abs(r * Math.cos(phi)) + 6,
         r * Math.sin(phi) * Math.sin(theta)
       );
     }
     const starGeo = new THREE.BufferGeometry();
     starGeo.setAttribute("position", new THREE.Float32BufferAttribute(starPos, 3));
-    this.starMat = new THREE.PointsMaterial({ color: 0xffffff, size: 1.4, transparent: true, opacity: 0, fog: false });
+    this.starMat = new THREE.PointsMaterial({ color: 0xffffff, size: 1.5, transparent: true, opacity: 0, fog: false });
     this.skyGroup.add(new THREE.Points(starGeo, this.starMat));
     this.scene.add(this.skyGroup);
 
-    // Blocky Minecraft clouds
+    // Blocky Minecraft clouds (fade smoothly at night)
     this.cloudGroup = new THREE.Group();
-    const cloudMat = new THREE.MeshLambertMaterial({ color: 0xffffff, transparent: true, opacity: 0.78, fog: true });
-    for (let i = 0; i < 24; i++) {
+    this.cloudMat = new THREE.MeshLambertMaterial({ color: 0xffffff, transparent: true, opacity: 0.76, fog: true });
+    for (let i = 0; i < 22; i++) {
       const cw = 14 + Math.floor(Math.random() * 22);
       const cd = 12 + Math.floor(Math.random() * 18);
-      const cm = new THREE.Mesh(new THREE.BoxGeometry(cw, 3.5, cd), cloudMat);
-      cm.position.set((Math.random() - 0.5) * 260, 160 + (Math.random() - 0.5) * 6, (Math.random() - 0.5) * 260);
+      const cm = new THREE.Mesh(new THREE.BoxGeometry(cw, 3.5, cd), this.cloudMat);
+      cm.position.set((Math.random() - 0.5) * 260, 160 + (Math.random() - 0.5) * 5, (Math.random() - 0.5) * 260);
       this.cloudGroup.add(cm);
     }
     this.scene.add(this.cloudGroup);
 
-    this.mooAvatar = createEntityModel("player", "moo");
+    // Full 64x64 textured Moo player character (shown in 3rd-person)
+    this.mooAvatar = createPlayerRig("/api/skin?name=moo", "moo", 64, true);
     this.mooAvatar.visible = false;
     this.scene.add(this.mooAvatar);
 
@@ -367,13 +293,12 @@ export class MooWebGLViewer {
   }
 
   async _loadVanillaAssets() {
-    // Use same-origin credentials (NO crossOrigin="anonymous") so Cloudflare cf_clearance cookie is always sent!
     const [atlasBlob, bundleRes] = await Promise.all([
-      fetch("/mc/vanilla_atlas.png?v=20261226a", { credentials: "same-origin" }).then((r) => {
+      fetch("/mc/vanilla_atlas.png?v=20261226b", { credentials: "same-origin" }).then((r) => {
         if (!r.ok) throw new Error(`atlas HTTP ${r.status}`);
         return r.blob();
       }),
-      fetch("/mc/vanilla_models.json?v=20261226a", { credentials: "same-origin" }).then((r) => {
+      fetch("/mc/vanilla_models.json?v=20261226b", { credentials: "same-origin" }).then((r) => {
         if (!r.ok) throw new Error(`models HTTP ${r.status}`);
         return r;
       }),
@@ -391,12 +316,10 @@ export class MooWebGLViewer {
     this.atlasW = this.bundle.atlasCols * 16;
     this.atlasH = this.bundle.atlasRows * 16;
 
-    // Draw onto offscreen canvas so Safari/WebKit guarantees synchronous decoded pixel upload to WebGL
     const canvas = document.createElement("canvas");
     canvas.width = this.atlasW;
     canvas.height = this.atlasH;
-    const ctx = canvas.getContext("2d");
-    ctx.drawImage(img, 0, 0);
+    canvas.getContext("2d").drawImage(img, 0, 0);
     URL.revokeObjectURL(objUrl);
 
     const tex = new THREE.CanvasTexture(canvas);
@@ -430,38 +353,34 @@ export class MooWebGLViewer {
       alphaTest: 0.45,
       side: THREE.DoubleSide,
     });
+    // FrontSide prevents camera water-trench bobbing from flashing a dark back-face across the viewport
     this.waterMat = new THREE.MeshStandardMaterial({
       map: tex,
       vertexColors: true,
       transparent: true,
       opacity: 0.76,
-      roughness: 0.14,
-      metalness: 0.08,
+      roughness: 0.16,
+      metalness: 0.06,
       depthWrite: false,
-      side: THREE.DoubleSide,
+      side: THREE.FrontSide,
     });
   }
 
   _bindInput() {
     const dom = this.renderer.domElement;
     dom.addEventListener("pointerdown", (e) => {
-      if (this.mode === "pov") return;
+      if (this.mode !== "third") return;
       this.dragging = true;
       this.lastMouse = { x: e.clientX, y: e.clientY };
       dom.setPointerCapture(e.pointerId);
     });
     dom.addEventListener("pointermove", (e) => {
-      if (!this.dragging) return;
+      if (!this.dragging || this.mode !== "third") return;
       const dx = e.clientX - this.lastMouse.x;
       const dy = e.clientY - this.lastMouse.y;
       this.lastMouse = { x: e.clientX, y: e.clientY };
-      if (this.mode === "third") {
-        this.orbitYaw += dx * 0.45;
-        this.orbitPitch = Math.max(-75, Math.min(82, this.orbitPitch + dy * 0.35));
-      } else if (this.mode === "free") {
-        this.freeYaw += dx * 0.35;
-        this.freePitch = Math.max(-85, Math.min(85, this.freePitch + dy * 0.35));
-      }
+      this.orbitYaw += dx * 0.45;
+      this.orbitPitch = Math.max(-70, Math.min(80, this.orbitPitch + dy * 0.35));
     });
     const endDrag = () => {
       this.dragging = false;
@@ -473,44 +392,25 @@ export class MooWebGLViewer {
       (e) => {
         if (this.mode === "third") {
           e.preventDefault();
-          this.orbitDist = Math.max(2.5, Math.min(40, this.orbitDist + e.deltaY * 0.01));
+          this.orbitDist = Math.max(2.0, Math.min(28, this.orbitDist + e.deltaY * 0.01));
         }
       },
       { passive: false }
     );
-
-    window.addEventListener("keydown", (e) => {
-      if (this.mode !== "free") return;
-      if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
-      this.keys.add(e.code);
-    });
-    window.addEventListener("keyup", (e) => {
-      this.keys.delete(e.code);
-    });
   }
 
   setMode(mode) {
-    this.mode = mode;
-    if (mode === "third") {
+    this.mode = mode === "third" ? "third" : "pov";
+    if (this.mode === "third") {
       this.orbitYaw = this.curPose.yaw + 180;
-      this.orbitPitch = 22;
-    } else if (mode === "free") {
-      this.freePos.set(this.curPose.x, this.curPose.y + 4, this.curPose.z);
-      this.freeYaw = this.curPose.yaw;
-      this.freePitch = Math.max(-60, Math.min(60, this.curPose.pitch));
+      this.orbitPitch = 20;
     }
-    this.mooAvatar.visible = mode !== "pov";
+    this.mooAvatar.visible = this.mode === "third";
+    this.fpHand.visible = this.mode === "pov";
   }
 
   setPaused(p) {
     this.paused = p;
-  }
-
-  setShadows(enabled) {
-    this.shadowsEnabled = !!enabled;
-    this.renderer.shadowMap.enabled = this.shadowsEnabled;
-    this.sunLight.castShadow = this.shadowsEnabled;
-    this.renderer.shadowMap.needsUpdate = true;
   }
 
   _connectSSE() {
@@ -530,13 +430,14 @@ export class MooWebGLViewer {
   _onWorldState(s) {
     if (!s) return;
     this.worldMeta.dim = s.dim || "overworld";
-    this.worldMeta.dayTime = s.dayTime || 0;
+    this.worldMeta.dayTime = s.dayTime ?? 6000;
     this.worldMeta.hp = s.hp ?? 20;
     this.worldMeta.food = s.food ?? 20;
     this.worldMeta.online = !!s.online;
 
     if (this.lastDim && this.lastDim !== this.worldMeta.dim) {
       this._clearAllChunks();
+      this.atmReady = false;
     }
     this.lastDim = this.worldMeta.dim;
 
@@ -549,7 +450,6 @@ export class MooWebGLViewer {
     this.targetPose.ready = true;
     if (first) {
       Object.assign(this.curPose, this.targetPose);
-      this.freePos.set(s.x, s.y + 4, s.z);
     }
 
     const seenIds = new Set();
@@ -557,17 +457,18 @@ export class MooWebGLViewer {
       seenIds.add(e.id);
       let rec = this.entityMeshes.get(e.id);
       if (!rec) {
-        const label = e.name || (e.t === "player" ? "Player" : "");
-        const group = createEntityModel(e.t, label);
+        const group = createVanillaEntity(e.t, e.name);
         group.position.set(e.x, e.y, e.z);
+        group.rotation.y = (-e.yaw * Math.PI) / 180;
         this.scene.add(group);
-        rec = { group, target: { x: e.x, y: e.y, z: e.z, yaw: e.yaw } };
+        rec = { group, target: { x: e.x, y: e.y, z: e.z, yaw: e.yaw, pitch: e.pitch || 0 } };
         this.entityMeshes.set(e.id, rec);
       } else {
         rec.target.x = e.x;
         rec.target.y = e.y;
         rec.target.z = e.z;
         rec.target.yaw = e.yaw;
+        rec.target.pitch = e.pitch || 0;
       }
     }
     for (const [id, rec] of this.entityMeshes.entries()) {
@@ -640,7 +541,6 @@ export class MooWebGLViewer {
               const key = `${ch.cx},${ch.cz}`;
               this._ingestChunk(key, ch);
               toRebuild.add(key);
-              // Refresh already-meshed neighbors so cross-chunk face culling leaves zero seams
               for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
                 const nk = `${ch.cx + dx},${ch.cz + dz}`;
                 if (this.chunkMeshes.has(nk)) toRebuild.add(nk);
@@ -789,7 +689,6 @@ export class MooWebGLViewer {
             const wx = baseX + lx;
             const wz = baseZ + lz;
 
-            // Stacked water check: if block above is also translucent fluid, fill water top to 1.0
             let fillFluidTop = false;
             if (alpha === 2) {
               const above = this._getModelAt(ch.cx, ch.cz, lx, wy + 1, lz);
@@ -808,8 +707,8 @@ export class MooWebGLViewer {
                 const d = CULL_DIRS[cullDir];
                 const nm = this._getModelAt(ch.cx, ch.cz, lx + d[0], wy + d[1], lz + d[2]);
                 if (nm) {
-                  if (nm.k === 1) continue; // hidden behind full opaque cube
-                  if (alpha === 2 && nm.a === 2) continue; // seamless internal water/glass
+                  if (nm.k === 1) continue;
+                  if (alpha === 2 && nm.a === 2) continue;
                 }
               }
 
@@ -888,8 +787,9 @@ export class MooWebGLViewer {
       return mesh;
     };
 
+    // Cutout plants/leaves cast dappled shadows onto terrain, but do NOT receiveShadow on DoubleSide faces (prevents self-shadow flicker!)
     const mOpaque = buildMesh(buckets.opaque, this.opaqueMat, true, true);
-    const mCutout = buildMesh(buckets.cutout, this.cutoutMat, true, true, this.cutoutDepthMat);
+    const mCutout = buildMesh(buckets.cutout, this.cutoutMat, true, false, this.cutoutDepthMat);
     const mEmissive = buildMesh(buckets.emissive, this.emissiveMat, false, false);
     const mWater = buildMesh(buckets.water, this.waterMat, false, true);
 
@@ -907,44 +807,50 @@ export class MooWebGLViewer {
 
   _updateAtmosphere(dt) {
     const atm = atmosphereForDimension(this.worldMeta.dim, this.worldMeta.dayTime);
-    this.scene.background.setHex(atm.sky);
-    this.scene.fog.color.setHex(atm.fog);
-    this.scene.fog.density = atm.fogDensity;
+    const k = !this.atmReady ? 1.0 : Math.min(1, dt * 2.5);
+    this.atmReady = true;
 
-    this.ambientLight.intensity = atm.ambient;
-    this.hemiLight.color.setHex(atm.hemiSky);
-    this.hemiLight.groundColor.setHex(atm.hemiGround);
-    this.hemiLight.intensity = atm.hemiIntensity;
-    this.sunLight.color.setHex(atm.sunColor);
-    this.sunLight.intensity = atm.sunIntensity;
+    this.scene.background.lerp(atm.sky, k);
+    this.scene.fog.color.copy(this.scene.background);
+    this.scene.fog.density += (atm.fogDensity - this.scene.fog.density) * k;
 
-    const anchorX = this.mode === "free" ? this.freePos.x : this.curPose.x;
-    const anchorY = this.mode === "free" ? this.freePos.y : this.curPose.y;
-    const anchorZ = this.mode === "free" ? this.freePos.z : this.curPose.z;
+    this.ambientLight.intensity += (atm.ambient - this.ambientLight.intensity) * k;
+    this.hemiLight.color.lerp(atm.hemiSky, k);
+    this.hemiLight.groundColor.lerp(atm.hemiGround, k);
+    this.hemiLight.intensity += (atm.hemiIntensity - this.hemiLight.intensity) * k;
+    this.sunLight.color.lerp(atm.sunColor, k);
+    this.sunLight.intensity += (atm.sunIntensity - this.sunLight.intensity) * k;
 
-    const sx = Math.floor(anchorX);
-    const sy = Math.floor(anchorY);
-    const sz = Math.floor(anchorZ);
+    // Lock shadow camera to coarse 16-block cells & quantized 100-tick sun steps -> ZERO shadow map shimmer!
+    const sx = Math.round(this.curPose.x / 16) * 16;
+    const sy = Math.round(this.curPose.y / 16) * 16;
+    const sz = Math.round(this.curPose.z / 16) * 16;
+    const qTick = Math.floor(((this.worldMeta.dayTime % 24000) + 24000) % 24000 / 100);
 
-    let lx = Math.cos(atm.sunAngle);
-    let ly = Math.sin(atm.sunAngle);
-    let lz = 0.32;
-    if (ly < 0.12) {
-      lx = -lx;
-      ly = Math.max(0.28, -ly);
-      lz = -0.32;
+    if (
+      sx !== this.shadowAnchor.x ||
+      sy !== this.shadowAnchor.y ||
+      sz !== this.shadowAnchor.z ||
+      qTick !== this.shadowAnchor.qTick
+    ) {
+      this.shadowAnchor = { x: sx, y: sy, z: sz, qTick };
+      const qAngle = ((qTick * 100) / 24000) * Math.PI * 2;
+      let lx = Math.cos(qAngle);
+      let ly = Math.sin(qAngle);
+      let lz = 0.34;
+      if (ly < 0) {
+        // Moonlight direction at night
+        lx = -lx;
+        ly = -ly;
+        lz = -0.34;
+      }
+      // Clamp minimum shadow-casting elevation to >= 28 deg to eliminate grazing-angle shadow acne
+      ly = Math.max(0.5, ly);
+      const len = Math.hypot(lx, ly, lz);
+      this.sunLight.target.position.set(sx, sy, sz);
+      this.sunLight.position.set(sx + (lx / len) * 96, sy + (ly / len) * 96, sz + (lz / len) * 96);
+      this.sunLight.target.updateMatrixWorld();
     }
-    const len = Math.hypot(lx, ly, lz);
-    lx /= len;
-    ly /= len;
-    lz /= len;
-
-    this.sunLight.target.position.set(sx, sy, sz);
-    this.sunLight.position.set(sx + lx * 90, sy + ly * 90, sz + lz * 90);
-    this.sunLight.target.updateMatrixWorld();
-
-    this.torchLight.position.set(this.curPose.x, this.curPose.y + 1.8, this.curPose.z);
-    this.torchLight.intensity = atm.torchIntensity;
 
     this.skyGroup.visible = atm.isOverworld;
     this.cloudGroup.visible = atm.isOverworld;
@@ -956,14 +862,19 @@ export class MooWebGLViewer {
       const cz = 42;
       this.sunMesh.position.set(cx, cy, cz);
       this.sunMesh.lookAt(this.camera.position);
+      this.sunMesh.visible = cy > -18;
+
       this.moonMesh.position.set(-cx, -cy, -cz);
       this.moonMesh.lookAt(this.camera.position);
-      this.starMat.opacity = Math.max(0, Math.min(0.85, (0.45 - (atm.dayFactor || 0)) * 2.2));
+      this.moonMesh.visible = -cy > -18;
 
-      this.cloudGroup.position.x = Math.floor(anchorX / 260) * 260;
-      this.cloudGroup.position.z = Math.floor(anchorZ / 260) * 260;
+      this.starMat.opacity = Math.max(0, Math.min(0.92, (0.5 - atm.dayFactor) * 2.0));
+      this.cloudMat.opacity = 0.22 + 0.56 * atm.dayFactor;
+
+      this.cloudGroup.position.x = Math.floor(this.curPose.x / 260) * 260;
+      this.cloudGroup.position.z = Math.floor(this.curPose.z / 260) * 260;
       for (const c of this.cloudGroup.children) {
-        c.position.x += dt * 1.4;
+        c.position.x += dt * 1.2;
         if (c.position.x > 130) c.position.x = -130;
       }
     }
@@ -971,33 +882,59 @@ export class MooWebGLViewer {
 
   _updateCamera(dt) {
     const alpha = Math.min(1, dt * 12);
+    let mooSpeed = 0;
+
     if (this.targetPose.ready) {
-      const distSq =
-        (this.targetPose.x - this.curPose.x) ** 2 +
-        (this.targetPose.y - this.curPose.y) ** 2 +
-        (this.targetPose.z - this.curPose.z) ** 2;
+      const dx = this.targetPose.x - this.curPose.x;
+      const dy = this.targetPose.y - this.curPose.y;
+      const dz = this.targetPose.z - this.curPose.z;
+      const distSq = dx * dx + dy * dy + dz * dz;
       if (distSq > 64) {
         Object.assign(this.curPose, this.targetPose);
       } else {
-        this.curPose.x += (this.targetPose.x - this.curPose.x) * alpha;
-        this.curPose.y += (this.targetPose.y - this.curPose.y) * alpha;
-        this.curPose.z += (this.targetPose.z - this.curPose.z) * alpha;
+        mooSpeed = Math.hypot(dx, dz) / Math.max(0.016, dt) * alpha;
+        this.curPose.x += dx * alpha;
+        this.curPose.y += dy * alpha;
+        this.curPose.z += dz * alpha;
         const dyaw = ((this.targetPose.yaw - this.curPose.yaw + 540) % 360) - 180;
         this.curPose.yaw += dyaw * alpha;
         this.curPose.pitch += (this.targetPose.pitch - this.curPose.pitch) * alpha;
       }
     }
 
+    // Animate Moo avatar (3rd-person) & first-person right hand
     this.mooAvatar.position.set(this.curPose.x, this.curPose.y, this.curPose.z);
     this.mooAvatar.rotation.y = (-this.curPose.yaw * Math.PI) / 180;
+    animateEntityRig(this.mooAvatar, mooSpeed, this.curPose.pitch, dt);
 
+    if (this.mode === "pov") {
+      if (mooSpeed > 0.2) {
+        this.walkBobPhase += dt * 9;
+        this.fpHand.position.set(
+          0.46 + Math.sin(this.walkBobPhase) * 0.025,
+          -0.44 + Math.abs(Math.cos(this.walkBobPhase)) * 0.025,
+          -0.58
+        );
+      } else {
+        this.fpHand.position.x += (0.46 - this.fpHand.position.x) * Math.min(1, dt * 8);
+        this.fpHand.position.y += (-0.44 - this.fpHand.position.y) * Math.min(1, dt * 8);
+      }
+    }
+
+    // Animate all nearby players & mobs
     for (const rec of this.entityMeshes.values()) {
       const g = rec.group;
       const t = rec.target;
-      g.position.x += (t.x - g.position.x) * alpha;
+      const edx = t.x - g.position.x;
+      const edz = t.z - g.position.z;
+      const espeed = Math.hypot(edx, edz) / Math.max(0.016, dt) * alpha;
+      g.position.x += edx * alpha;
       g.position.y += (t.y - g.position.y) * alpha;
-      g.position.z += (t.z - g.position.z) * alpha;
-      g.rotation.y = (-t.yaw * Math.PI) / 180;
+      g.position.z += edz * alpha;
+      const tgtRotY = (-t.yaw * Math.PI) / 180;
+      let dRot = ((tgtRotY - g.rotation.y + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
+      g.rotation.y += dRot * alpha;
+      animateEntityRig(g, espeed, t.pitch || 0, dt);
     }
 
     if (this.mode === "pov") {
@@ -1011,7 +948,7 @@ export class MooWebGLViewer {
       const ez = this.curPose.z;
       this.camera.position.set(ex, ey, ez);
       this.camera.lookAt(ex + fx, ey + fy, ez + fz);
-    } else if (this.mode === "third") {
+    } else {
       const yr = (this.orbitYaw * Math.PI) / 180;
       const pr = (this.orbitPitch * Math.PI) / 180;
       const cx = this.curPose.x;
@@ -1021,7 +958,6 @@ export class MooWebGLViewer {
       const dy = Math.sin(pr);
       const dz = -Math.cos(yr) * Math.cos(pr);
 
-      // Vanilla MC F5 camera collision: pull camera forward if a solid block obstructs line-of-sight
       let dist = this.orbitDist;
       const steps = Math.ceil(dist / 0.25);
       for (let i = 1; i <= steps; i++) {
@@ -1030,48 +966,18 @@ export class MooWebGLViewer {
         const wy = Math.floor(cy + dy * t);
         const wz = Math.floor(cz + dz * t);
         if (this._isOccluder(wx >> 4, wz >> 4, wx & 15, wy, wz & 15)) {
-          dist = Math.max(0.6, t - 0.35);
+          dist = Math.max(0.65, t - 0.35);
           break;
         }
       }
       this.camera.position.set(cx + dx * dist, cy + dy * dist, cz + dz * dist);
       this.camera.lookAt(cx, cy, cz);
-    } else if (this.mode === "free") {
-      const yr = (this.freeYaw * Math.PI) / 180;
-      const pr = (this.freePitch * Math.PI) / 180;
-      const fx = -Math.sin(yr) * Math.cos(pr);
-      const fy = -Math.sin(pr);
-      const fz = Math.cos(yr) * Math.cos(pr);
-      const rx = -Math.cos(yr);
-      const rz = -Math.sin(yr);
-      const speed = (this.keys.has("ShiftLeft") || this.keys.has("ShiftRight") ? 28 : 14) * dt;
-      if (this.keys.has("KeyW")) {
-        this.freePos.x += fx * speed;
-        this.freePos.y += fy * speed;
-        this.freePos.z += fz * speed;
-      }
-      if (this.keys.has("KeyS")) {
-        this.freePos.x -= fx * speed;
-        this.freePos.y -= fy * speed;
-        this.freePos.z -= fz * speed;
-      }
-      if (this.keys.has("KeyD")) {
-        this.freePos.x -= rx * speed;
-        this.freePos.z -= rz * speed;
-      }
-      if (this.keys.has("KeyA")) {
-        this.freePos.x += rx * speed;
-        this.freePos.z += rz * speed;
-      }
-      if (this.keys.has("Space") || this.keys.has("KeyE")) this.freePos.y += speed;
-      if (this.keys.has("KeyQ") || this.keys.has("ControlLeft")) this.freePos.y -= speed;
-      this.camera.position.copy(this.freePos);
-      this.camera.lookAt(this.freePos.x + fx, this.freePos.y + fy, this.freePos.z + fz);
     }
   }
 
   _animate() {
     let lastTime = performance.now();
+    let lastHud = 0;
     const loop = (now) => {
       requestAnimationFrame(loop);
       if (this.paused || document.hidden) {
@@ -1085,14 +991,9 @@ export class MooWebGLViewer {
       this._updateAtmosphere(dt);
       this.renderer.render(this.scene, this.camera);
 
-      this.fpsFrames++;
-      if (now - this.fpsLast >= 500) {
-        this.fpsValue = Math.round((this.fpsFrames * 1000) / (now - this.fpsLast));
-        this.fpsFrames = 0;
-        this.fpsLast = now;
+      if (now - lastHud >= 400) {
+        lastHud = now;
         this.onHud({
-          fps: this.fpsValue,
-          chunks: this.chunkMeshes.size,
           dim: this.worldMeta.dim,
           x: Math.floor(this.curPose.x),
           y: Math.floor(this.curPose.y),
@@ -1100,7 +1001,6 @@ export class MooWebGLViewer {
           hp: this.worldMeta.hp,
           food: this.worldMeta.food,
           dayTime: this.worldMeta.dayTime,
-          mode: this.mode,
         });
       }
     };

@@ -79,6 +79,7 @@ type MooAgent struct {
 	viewCache     map[string]cachedView
 	streams       *streamHub
 	webViewers    atomic.Int32
+	configModTime time.Time
 }
 
 type cachedView struct {
@@ -168,6 +169,7 @@ func New(cfg Config) *MooAgent {
 		MemoryPath:       filepath.Join(dataDir, "memory.json"),
 		OnLog:            a.Log,
 	})
+	a.ensureAndLoadRuntimeConfig()
 	if cfg.DiscordToken != "" {
 		a.discord = discord.New(discord.Config{
 			Token:            cfg.DiscordToken,
@@ -488,6 +490,7 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 		if ctx.Err() != nil {
 			return
 		}
+		a.reloadRuntimeConfigIfChanged()
 		a.mu.RLock()
 		paused := a.paused
 		interval := a.cfg.ThinkIntervalSec
@@ -721,13 +724,17 @@ func (a *MooAgent) pollTelemetryLoop(ctx context.Context) {
 	select {
 	case <-ctx.Done():
 		return
-	case <-time.After(3 * time.Second):
+	case <-time.After(1 * time.Second):
 	}
 	for {
 		t := a.rcon.PollTelemetry()
 		a.mu.Lock()
 		a.telemetry = t
+		w := a.world
 		a.mu.Unlock()
+		if w != nil && t.DayTick != nil && *t.DayTick >= 0 {
+			w.SyncDayTime(int64(*t.DayTick))
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -871,6 +878,9 @@ func (a *MooAgent) startAPIServer(ctx context.Context) {
 	})
 	mux.HandleFunc("/api/world/chunks", func(w http.ResponseWriter, r *http.Request) {
 		a.handleWorldChunks(w, r)
+	})
+	mux.HandleFunc("/api/skin", func(w http.ResponseWriter, r *http.Request) {
+		a.handlePlayerSkin(w, r)
 	})
 	mux.HandleFunc("/api/view", func(w http.ResponseWriter, r *http.Request) {
 		setCORS(w)

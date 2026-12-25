@@ -20,13 +20,14 @@ const (
 )
 
 type worldEntityDTO struct {
-	ID   int32   `json:"id"`
-	Type string  `json:"t"`
-	Name string  `json:"name,omitempty"`
-	X    float64 `json:"x"`
-	Y    float64 `json:"y"`
-	Z    float64 `json:"z"`
-	Yaw  float32 `json:"yaw"`
+	ID    int32   `json:"id"`
+	Type  string  `json:"t"`
+	Name  string  `json:"name,omitempty"`
+	X     float64 `json:"x"`
+	Y     float64 `json:"y"`
+	Z     float64 `json:"z"`
+	Yaw   float32 `json:"yaw"`
+	Pitch float32 `json:"pitch,omitempty"`
 }
 
 type worldStateDTO struct {
@@ -100,13 +101,14 @@ func (a *MooAgent) buildWorldStateDTO() worldStateDTO {
 			continue
 		}
 		dto.Entities = append(dto.Entities, worldEntityDTO{
-			ID:   e.ID,
-			Type: e.TypeName,
-			Name: e.PlayerName,
-			X:    math.Round(e.X*100) / 100,
-			Y:    math.Round(e.Y*100) / 100,
-			Z:    math.Round(e.Z*100) / 100,
-			Yaw:  float32(math.Round(float64(e.Yaw)*10) / 10),
+			ID:    e.ID,
+			Type:  e.TypeName,
+			Name:  e.PlayerName,
+			X:     math.Round(e.X*100) / 100,
+			Y:     math.Round(e.Y*100) / 100,
+			Z:     math.Round(e.Z*100) / 100,
+			Yaw:   float32(math.Round(float64(e.Yaw)*10) / 10),
+			Pitch: float32(math.Round(float64(e.Pitch)*10) / 10),
 		})
 	}
 

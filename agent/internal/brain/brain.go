@@ -140,6 +140,21 @@ func New(cfg Config) *Brain {
 	return b
 }
 
+// UpdateRuntimeConfig hot-updates non-secret model and context parameters from config.json.
+func (b *Brain) UpdateRuntimeConfig(model, reasoningEffort string, maxContextTokens int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if model != "" {
+		b.cfg.Model = model
+	}
+	if reasoningEffort != "" {
+		b.cfg.ReasoningEffort = reasoningEffort
+	}
+	if maxContextTokens > 0 {
+		b.cfg.MaxContextTokens = maxContextTokens
+	}
+}
+
 func (b *Brain) loadMemory() {
 	if b.cfg.MemoryPath == "" {
 		return

@@ -1,0 +1,503 @@
+import * as THREE from "/vendor/three.module.min.js";
+
+const SCALE = 1 / 16; // 16 MC pixels = 1 world block
+const UV_INSET = 0.04;
+const texCache = new Map();
+
+export function loadPixelTexture(url) {
+  if (texCache.has(url)) return texCache.get(url);
+  const tex = new THREE.Texture();
+  tex.magFilter = THREE.NearestFilter;
+  tex.minFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.flipY = false;
+
+  fetch(url, { credentials: "same-origin" })
+    .then((r) => {
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return r.blob();
+    })
+    .then((blob) => {
+      const objUrl = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement("canvas");
+        canvas.width = img.width;
+        canvas.height = img.height;
+        canvas.getContext("2d").drawImage(img, 0, 0);
+        URL.revokeObjectURL(objUrl);
+        tex.image = canvas;
+        tex.needsUpdate = true;
+      };
+      img.src = objUrl;
+    })
+    .catch(() => {});
+
+  texCache.set(url, tex);
+  return tex;
+}
+
+// Builds a BoxGeometry of pixel size (dx, dy, dz) mapped to official Mojang box UV at (u, v) in (texW, texH).
+// Local orientation: +Z = Front (face), -Z = Back, -X = Right arm/side, +X = Left arm/side, +Y = Up.
+export function mcBox(dx, dy, dz, u, v, texW = 64, texH = 64, inflate = 0) {
+  const geo = new THREE.BoxGeometry(
+    (dx + inflate * 2) * SCALE,
+    (dy + inflate * 2) * SCALE,
+    (dz + inflate * 2) * SCALE
+  );
+  const uv = geo.attributes.uv;
+
+  const setFace = (faceIdx, x1, y1, x2, y2) => {
+    const sx = x1 < x2 ? UV_INSET : -UV_INSET;
+    const sy = y1 < y2 ? UV_INSET : -UV_INSET;
+    const u1 = (x1 + sx) / texW;
+    const v1 = (y1 + sy) / texH;
+    const u2 = (x2 - sx) / texW;
+    const v2 = (y2 - sy) / texH;
+    const o = faceIdx * 4;
+    // Three.js BoxGeometry vertex order per face (with flipY = false):
+    // 0: top-left, 1: top-right, 2: bottom-left, 3: bottom-right
+    uv.setXY(o + 0, u1, v1);
+    uv.setXY(o + 1, u2, v1);
+    uv.setXY(o + 2, u1, v2);
+    uv.setXY(o + 3, u2, v2);
+  };
+
+  // 0: +X (character Left)
+  setFace(0, u + dz + dx, v + dz, u + 2 * dz + dx, v + dz + dy);
+  // 1: -X (character Right)
+  setFace(1, u, v + dz, u + dz, v + dz + dy);
+  // 2: +Y (Top)
+  setFace(2, u + dz, v, u + dz + dx, v + dz);
+  // 3: -Y (Bottom)
+  setFace(3, u + dz + dx, v + dz, u + dz + 2 * dx, v);
+  // 4: +Z (Front / Face)
+  setFace(4, u + dz, v + dz, u + dz + dx, v + dz + dy);
+  // 5: -Z (Back)
+  setFace(5, u + 2 * dz + dx, v + dz, u + 2 * dz + 2 * dx, v + dz + dy);
+
+  uv.needsUpdate = true;
+  return geo;
+}
+
+function makeNameTag(text) {
+  const canvas = document.createElement("canvas");
+  canvas.width = 256;
+  canvas.height = 64;
+  const ctx = canvas.getContext("2d");
+  ctx.font = "bold 26px monospace";
+  const w = Math.min(244, ctx.measureText(text).width + 24);
+  ctx.fillStyle = "rgba(10, 12, 16, 0.68)";
+  ctx.fillRect((256 - w) / 2, 12, w, 40);
+  ctx.fillStyle = "#ffffff";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, 128, 32);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
+  const sprite = new THREE.Sprite(mat);
+  sprite.scale.set(1.7, 0.42, 1);
+  return sprite;
+}
+
+function addPart(parent, geo, mat, px, py, pz, castShadow = true) {
+  const m = new THREE.Mesh(geo, mat);
+  m.position.set(px * SCALE, py * SCALE, pz * SCALE);
+  m.castShadow = castShadow;
+  m.receiveShadow = false;
+  parent.add(m);
+  return m;
+}
+
+function pivotPart(parent, geo, mat, pivotX, pivotY, pivotZ, offX, offY, offZ) {
+  const piv = new THREE.Group();
+  piv.position.set(pivotX * SCALE, pivotY * SCALE, pivotZ * SCALE);
+  addPart(piv, geo, mat, offX, offY, offZ);
+  parent.add(piv);
+  return piv;
+}
+
+// Creates a first-person right-hand viewmodel attached to camera (bottom-right corner)
+export function createFirstPersonHand(playerName = "moo") {
+  const tex = loadPixelTexture(`/api/skin?name=${encodeURIComponent(playerName)}`);
+  const mat = new THREE.MeshLambertMaterial({ map: tex, alphaTest: 0.1 });
+  const matOverlay = new THREE.MeshLambertMaterial({
+    map: tex,
+    transparent: true,
+    alphaTest: 0.1,
+    side: THREE.DoubleSide,
+  });
+
+  const holder = new THREE.Group();
+  const arm = new THREE.Mesh(mcBox(4, 12, 4, 40, 16, 64, 64, 0), mat);
+  const sleeve = new THREE.Mesh(mcBox(4, 12, 4, 40, 32, 64, 64, 0.22), matOverlay);
+  holder.add(arm);
+  holder.add(sleeve);
+
+  // Classic Minecraft first-person right-hand pose
+  holder.position.set(0.46, -0.44, -0.58);
+  holder.rotation.set(-0.55, 0.35, 0.22);
+  return holder;
+}
+
+// Creates a full 64x64 Minecraft player or humanoid mob with articulated head, arms, legs, and outer skin layer.
+export function createPlayerRig(skinUrl, label, texH = 64, hasOuterLayer = true) {
+  const tex = loadPixelTexture(skinUrl);
+  const mat = new THREE.MeshLambertMaterial({ map: tex, alphaTest: 0.1 });
+  const matOuter = new THREE.MeshLambertMaterial({
+    map: tex,
+    transparent: true,
+    alphaTest: 0.1,
+    side: THREE.DoubleSide,
+  });
+
+  const root = new THREE.Group();
+
+  // Head pivot at neck (y = 24px = 1.5 blocks)
+  const headPivot = new THREE.Group();
+  headPivot.position.set(0, 24 * SCALE, 0);
+  addPart(headPivot, mcBox(8, 8, 8, 0, 0, 64, texH, 0), mat, 0, 4, 0);
+  addPart(headPivot, mcBox(8, 8, 8, 32, 0, 64, texH, 0.45), matOuter, 0, 4, 0, false);
+  root.add(headPivot);
+
+  // Torso (y = 12..24px)
+  addPart(root, mcBox(8, 12, 4, 16, 16, 64, texH, 0), mat, 0, 18, 0);
+  if (hasOuterLayer && texH === 64) {
+    addPart(root, mcBox(8, 12, 4, 16, 32, 64, 64, 0.25), matOuter, 0, 18, 0, false);
+  }
+
+  // Right arm (-X) & Left arm (+X)
+  const rightArm = pivotPart(root, mcBox(4, 12, 4, 40, 16, 64, texH, 0), mat, -6, 22, 0, 0, -4, 0);
+  const leftArmU = texH === 64 ? 32 : 40;
+  const leftArmV = texH === 64 ? 48 : 16;
+  const leftArm = pivotPart(root, mcBox(4, 12, 4, leftArmU, leftArmV, 64, texH, 0), mat, 6, 22, 0, 0, -4, 0);
+  if (hasOuterLayer && texH === 64) {
+    addPart(rightArm, mcBox(4, 12, 4, 40, 32, 64, 64, 0.25), matOuter, 0, -4, 0, false);
+    addPart(leftArm, mcBox(4, 12, 4, 48, 48, 64, 64, 0.25), matOuter, 0, -4, 0, false);
+  }
+
+  // Right leg (-X) & Left leg (+X)
+  const rightLeg = pivotPart(root, mcBox(4, 12, 4, 0, 16, 64, texH, 0), mat, -2, 12, 0, 0, -6, 0);
+  const leftLegU = texH === 64 ? 16 : 0;
+  const leftLegV = texH === 64 ? 48 : 16;
+  const leftLeg = pivotPart(root, mcBox(4, 12, 4, leftLegU, leftLegV, 64, texH, 0), mat, 2, 12, 0, 0, -6, 0);
+  if (hasOuterLayer && texH === 64) {
+    addPart(rightLeg, mcBox(4, 12, 4, 0, 32, 64, 64, 0.25), matOuter, 0, -6, 0, false);
+    addPart(leftLeg, mcBox(4, 12, 4, 0, 48, 64, 64, 0.25), matOuter, 0, -6, 0, false);
+  }
+
+  if (label) {
+    const tag = makeNameTag(label);
+    tag.position.y = 2.3;
+    root.add(tag);
+  }
+
+  root.userData.rig = { headPivot, rightArm, leftArm, rightLeg, leftLeg, walkPhase: 0 };
+  return root;
+}
+
+// Creates official textured models for Minecraft 26.4.1 mobs & vehicles
+export function createVanillaEntity(type, name) {
+  const t = (type || "").replace(/^minecraft:/, "");
+
+  if (t === "player") {
+    const pname = name || "Player";
+    return createPlayerRig(`/api/skin?name=${encodeURIComponent(pname)}`, pname, 64, true);
+  }
+
+  // Zombie family (64x64 humanoid with raised arms)
+  if (t === "zombie" || t === "husk" || t === "drowned" || t === "zombified_piglin" || t === "piglin" || t === "piglin_brute") {
+    const texMap = {
+      zombie: "/mc/entity/zombie/zombie.png",
+      husk: "/mc/entity/zombie/husk.png",
+      drowned: "/mc/entity/zombie/drowned.png",
+      zombified_piglin: "/mc/entity/piglin/zombified_piglin.png",
+      piglin: "/mc/entity/piglin/piglin.png",
+      piglin_brute: "/mc/entity/piglin/piglin_brute.png",
+    };
+    const rig = createPlayerRig(texMap[t], "", 64, false);
+    if (t === "zombie" || t === "husk" || t === "drowned" || t === "zombified_piglin") {
+      rig.userData.rig.zombieArms = true;
+      rig.userData.rig.rightArm.rotation.x = -Math.PI / 2;
+      rig.userData.rig.leftArm.rotation.x = -Math.PI / 2;
+    }
+    return rig;
+  }
+
+  // Skeleton family (64x32 thin limbs 2x12x2)
+  if (t === "skeleton" || t === "stray" || t === "wither_skeleton" || t === "bogged") {
+    const texMap = {
+      skeleton: "/mc/entity/skeleton/skeleton.png",
+      stray: "/mc/entity/skeleton/stray.png",
+      wither_skeleton: "/mc/entity/skeleton/wither_skeleton.png",
+      bogged: "/mc/entity/skeleton/bogged.png",
+    };
+    const tex = loadPixelTexture(texMap[t]);
+    const mat = new THREE.MeshLambertMaterial({ map: tex, alphaTest: 0.1 });
+    const root = new THREE.Group();
+    const headPivot = new THREE.Group();
+    headPivot.position.set(0, 24 * SCALE, 0);
+    addPart(headPivot, mcBox(8, 8, 8, 0, 0, 64, 32), mat, 0, 4, 0);
+    root.add(headPivot);
+    addPart(root, mcBox(8, 12, 4, 16, 16, 64, 32), mat, 0, 18, 0);
+    const rightArm = pivotPart(root, mcBox(2, 12, 2, 40, 16, 64, 32), mat, -5, 22, 0, 0, -4, 0);
+    const leftArm = pivotPart(root, mcBox(2, 12, 2, 40, 16, 64, 32), mat, 5, 22, 0, 0, -4, 0);
+    const rightLeg = pivotPart(root, mcBox(2, 12, 2, 0, 16, 64, 32), mat, -2, 12, 0, 0, -6, 0);
+    const leftLeg = pivotPart(root, mcBox(2, 12, 2, 0, 16, 64, 32), mat, 2, 12, 0, 0, -6, 0);
+    root.userData.rig = { headPivot, rightArm, leftArm, rightLeg, leftLeg, walkPhase: 0 };
+    return root;
+  }
+
+  // Creeper (64x32)
+  if (t === "creeper") {
+    const tex = loadPixelTexture("/mc/entity/creeper/creeper.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex });
+    const root = new THREE.Group();
+    const headPivot = new THREE.Group();
+    headPivot.position.set(0, 18 * SCALE, 0);
+    addPart(headPivot, mcBox(8, 8, 8, 0, 0, 64, 32), mat, 0, 4, 0);
+    root.add(headPivot);
+    addPart(root, mcBox(8, 12, 4, 16, 16, 64, 32), mat, 0, 12, 0);
+    const fl = pivotPart(root, mcBox(4, 6, 4, 0, 16, 64, 32), mat, -2, 6, 4, 0, -3, 0);
+    const fr = pivotPart(root, mcBox(4, 6, 4, 0, 16, 64, 32), mat, 2, 6, 4, 0, -3, 0);
+    const bl = pivotPart(root, mcBox(4, 6, 4, 0, 16, 64, 32), mat, -2, 6, -4, 0, -3, 0);
+    const br = pivotPart(root, mcBox(4, 6, 4, 0, 16, 64, 32), mat, 2, 6, -4, 0, -3, 0);
+    root.userData.rig = { headPivot, rightLeg: fl, leftLeg: fr, rightArm: br, leftArm: bl, walkPhase: 0 };
+    return root;
+  }
+
+  // Villager / Wandering Trader / Witch (64x64)
+  if (t === "villager" || t === "wandering_trader" || t === "witch" || t === "zombie_villager") {
+    const url =
+      t === "wandering_trader"
+        ? "/mc/entity/wandering_trader/wandering_trader.png"
+        : t === "witch"
+        ? "/mc/entity/witch/witch.png"
+        : "/mc/entity/villager/villager.png";
+    const tex = loadPixelTexture(url);
+    const mat = new THREE.MeshLambertMaterial({ map: tex, alphaTest: 0.1 });
+    const root = new THREE.Group();
+    const headPivot = new THREE.Group();
+    headPivot.position.set(0, 24 * SCALE, 0);
+    addPart(headPivot, mcBox(8, 10, 8, 0, 0, 64, 64), mat, 0, 5, 0);
+    addPart(headPivot, mcBox(2, 4, 2, 24, 0, 64, 64), mat, 0, 2, 5); // iconic villager nose
+    root.add(headPivot);
+    addPart(root, mcBox(8, 12, 6, 16, 20, 64, 64), mat, 0, 18, 0);
+    addPart(root, mcBox(8, 18, 6, 0, 38, 64, 64, 0.35), mat, 0, 15, 0); // robe
+    addPart(root, mcBox(8, 4, 4, 40, 38, 64, 64), mat, 0, 17, 3); // folded arms
+    const rightLeg = pivotPart(root, mcBox(4, 12, 4, 0, 22, 64, 64), mat, -2, 12, 0, 0, -6, 0);
+    const leftLeg = pivotPart(root, mcBox(4, 12, 4, 0, 22, 64, 64), mat, 2, 12, 0, 0, -6, 0);
+    root.userData.rig = { headPivot, rightLeg, leftLeg, walkPhase: 0 };
+    return root;
+  }
+
+  // Iron Golem (128x128)
+  if (t === "iron_golem") {
+    const tex = loadPixelTexture("/mc/entity/iron_golem/iron_golem.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex, alphaTest: 0.1 });
+    const root = new THREE.Group();
+    const headPivot = new THREE.Group();
+    headPivot.position.set(0, 31 * SCALE, 2 * SCALE);
+    addPart(headPivot, mcBox(8, 10, 8, 0, 0, 128, 128), mat, 0, 5, 0);
+    addPart(headPivot, mcBox(2, 4, 2, 24, 0, 128, 128), mat, 0, 2, 5);
+    root.add(headPivot);
+    addPart(root, mcBox(18, 12, 11, 0, 40, 128, 128), mat, 0, 25, 0);
+    addPart(root, mcBox(9, 5, 6, 0, 70, 128, 128, 0.3), mat, 0, 16.5, 0);
+    const rightArm = pivotPart(root, mcBox(4, 30, 6, 60, 21, 128, 128), mat, -11, 31, 0, 0, -13, 0);
+    const leftArm = pivotPart(root, mcBox(4, 30, 6, 60, 58, 128, 128), mat, 11, 31, 0, 0, -13, 0);
+    const rightLeg = pivotPart(root, mcBox(6, 16, 5, 37, 0, 128, 128), mat, -4, 16, 0, 0, -8, 0);
+    const leftLeg = pivotPart(root, mcBox(6, 16, 5, 60, 0, 128, 128), mat, 4, 16, 0, 0, -8, 0);
+    root.userData.rig = { headPivot, rightArm, leftArm, rightLeg, leftLeg, walkPhase: 0 };
+    return root;
+  }
+
+  // Enderman (64x32)
+  if (t === "enderman") {
+    const tex = loadPixelTexture("/mc/entity/enderman/enderman.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex });
+    const root = new THREE.Group();
+    const headPivot = new THREE.Group();
+    headPivot.position.set(0, 38 * SCALE, 0);
+    addPart(headPivot, mcBox(8, 8, 8, 0, 0, 64, 32), mat, 0, 4, 0);
+    root.add(headPivot);
+    addPart(root, mcBox(8, 12, 4, 32, 16, 64, 32), mat, 0, 32, 0);
+    const rightArm = pivotPart(root, mcBox(2, 28, 2, 56, 0, 64, 32), mat, -5, 36, 0, 0, -12, 0);
+    const leftArm = pivotPart(root, mcBox(2, 28, 2, 56, 0, 64, 32), mat, 5, 36, 0, 0, -12, 0);
+    const rightLeg = pivotPart(root, mcBox(2, 26, 2, 56, 0, 64, 32), mat, -2, 26, 0, 0, -13, 0);
+    const leftLeg = pivotPart(root, mcBox(2, 26, 2, 56, 0, 64, 32), mat, 2, 26, 0, 0, -13, 0);
+    root.userData.rig = { headPivot, rightArm, leftArm, rightLeg, leftLeg, walkPhase: 0 };
+    return root;
+  }
+
+  // Cow / Mooshroom (64x64)
+  if (t === "cow" || t === "mooshroom") {
+    const tex = loadPixelTexture(t === "mooshroom" ? "/mc/entity/cow/mooshroom_red.png" : "/mc/entity/cow/cow_temperate.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex, alphaTest: 0.1 });
+    const root = new THREE.Group();
+    const headPivot = new THREE.Group();
+    headPivot.position.set(0, 20 * SCALE, 8 * SCALE);
+    addPart(headPivot, mcBox(8, 8, 6, 0, 0, 64, 64), mat, 0, 0, 3);
+    root.add(headPivot);
+    const body = addPart(root, mcBox(12, 18, 10, 18, 4, 64, 64), mat, 0, 17, 1);
+    body.rotation.x = Math.PI / 2;
+    const fl = pivotPart(root, mcBox(4, 12, 4, 0, 16, 64, 64), mat, -4, 12, 6, 0, -6, 0);
+    const fr = pivotPart(root, mcBox(4, 12, 4, 0, 16, 64, 64), mat, 4, 12, 6, 0, -6, 0);
+    const bl = pivotPart(root, mcBox(4, 12, 4, 0, 16, 64, 64), mat, -4, 12, -6, 0, -6, 0);
+    const br = pivotPart(root, mcBox(4, 12, 4, 0, 16, 64, 64), mat, 4, 12, -6, 0, -6, 0);
+    root.userData.rig = { headPivot, rightLeg: fl, leftLeg: fr, rightArm: br, leftArm: bl, walkPhase: 0 };
+    return root;
+  }
+
+  // Pig (64x64)
+  if (t === "pig") {
+    const tex = loadPixelTexture("/mc/entity/pig/pig_temperate.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex, alphaTest: 0.1 });
+    const root = new THREE.Group();
+    const headPivot = new THREE.Group();
+    headPivot.position.set(0, 12 * SCALE, 6 * SCALE);
+    addPart(headPivot, mcBox(8, 8, 8, 0, 0, 64, 64), mat, 0, 0, 4);
+    addPart(headPivot, mcBox(4, 3, 1, 16, 16, 64, 64), mat, 0, -2, 8.5); // snout
+    root.add(headPivot);
+    const body = addPart(root, mcBox(10, 16, 8, 28, 8, 64, 64), mat, 0, 10, 0);
+    body.rotation.x = Math.PI / 2;
+    const fl = pivotPart(root, mcBox(4, 6, 4, 0, 16, 64, 64), mat, -3, 6, 5, 0, -3, 0);
+    const fr = pivotPart(root, mcBox(4, 6, 4, 0, 16, 64, 64), mat, 3, 6, 5, 0, -3, 0);
+    const bl = pivotPart(root, mcBox(4, 6, 4, 0, 16, 64, 64), mat, -3, 6, -5, 0, -3, 0);
+    const br = pivotPart(root, mcBox(4, 6, 4, 0, 16, 64, 64), mat, 3, 6, -5, 0, -3, 0);
+    root.userData.rig = { headPivot, rightLeg: fl, leftLeg: fr, rightArm: br, leftArm: bl, walkPhase: 0 };
+    return root;
+  }
+
+  // Sheep (64x32 + wool coat)
+  if (t === "sheep") {
+    const tex = loadPixelTexture("/mc/entity/sheep/sheep.png");
+    const woolTex = loadPixelTexture("/mc/entity/sheep/sheep_wool.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex });
+    const woolMat = new THREE.MeshLambertMaterial({ map: woolTex });
+    const root = new THREE.Group();
+    const headPivot = new THREE.Group();
+    headPivot.position.set(0, 18 * SCALE, 8 * SCALE);
+    addPart(headPivot, mcBox(6, 6, 8, 0, 0, 64, 32), mat, 0, 0, 2);
+    addPart(headPivot, mcBox(6, 6, 6, 0, 0, 64, 32, 0.5), woolMat, 0, 0, 1);
+    root.add(headPivot);
+    const body = addPart(root, mcBox(8, 16, 6, 28, 8, 64, 32, 1.3), woolMat, 0, 15, 0);
+    body.rotation.x = Math.PI / 2;
+    const fl = pivotPart(root, mcBox(4, 12, 4, 0, 16, 64, 32), mat, -3, 12, 5, 0, -6, 0);
+    const fr = pivotPart(root, mcBox(4, 12, 4, 0, 16, 64, 32), mat, 3, 12, 5, 0, -6, 0);
+    const bl = pivotPart(root, mcBox(4, 12, 4, 0, 16, 64, 32), mat, -3, 12, -5, 0, -6, 0);
+    const br = pivotPart(root, mcBox(4, 12, 4, 0, 16, 64, 32), mat, 3, 12, -5, 0, -6, 0);
+    root.userData.rig = { headPivot, rightLeg: fl, leftLeg: fr, rightArm: br, leftArm: bl, walkPhase: 0 };
+    return root;
+  }
+
+  // Chicken (64x32)
+  if (t === "chicken") {
+    const tex = loadPixelTexture("/mc/entity/chicken/chicken_temperate.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex, alphaTest: 0.1 });
+    const root = new THREE.Group();
+    const headPivot = new THREE.Group();
+    headPivot.position.set(0, 9 * SCALE, 4 * SCALE);
+    addPart(headPivot, mcBox(4, 6, 3, 0, 0, 64, 32), mat, 0, 3, 0);
+    addPart(headPivot, mcBox(4, 2, 2, 14, 0, 64, 32), mat, 0, 3, 2.5); // beak
+    addPart(headPivot, mcBox(2, 2, 2, 14, 4, 64, 32), mat, 0, 1, 2); // wattle
+    root.add(headPivot);
+    const body = addPart(root, mcBox(6, 8, 6, 0, 9, 64, 32), mat, 0, 8, 0);
+    body.rotation.x = Math.PI / 2;
+    addPart(root, mcBox(1, 4, 6, 24, 13, 64, 32), mat, -3.5, 9, 0);
+    addPart(root, mcBox(1, 4, 6, 24, 13, 64, 32), mat, 3.5, 9, 0);
+    const rl = pivotPart(root, mcBox(3, 5, 3, 26, 0, 64, 32), mat, -1.5, 5, 0, 0, -2.5, 0);
+    const ll = pivotPart(root, mcBox(3, 5, 3, 26, 0, 64, 32), mat, 1.5, 5, 0, 0, -2.5, 0);
+    root.userData.rig = { headPivot, rightLeg: rl, leftLeg: ll, walkPhase: 0 };
+    return root;
+  }
+
+  // Spider / Cave Spider (64x32)
+  if (t === "spider" || t === "cave_spider") {
+    const tex = loadPixelTexture(t === "cave_spider" ? "/mc/entity/spider/cave_spider.png" : "/mc/entity/spider/spider.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex });
+    const root = new THREE.Group();
+    addPart(root, mcBox(8, 8, 8, 32, 4, 64, 32), mat, 0, 9, 7);
+    addPart(root, mcBox(6, 6, 6, 0, 0, 64, 32), mat, 0, 8, 0);
+    addPart(root, mcBox(10, 8, 12, 0, 12, 64, 32), mat, 0, 9, -8);
+    for (let i = 0; i < 4; i++) {
+      const z = (i - 1.5) * 3;
+      const l = addPart(root, mcBox(12, 2, 2, 18, 0, 64, 32), mat, -9, 6, z);
+      l.rotation.z = 0.45;
+      const r = addPart(root, mcBox(12, 2, 2, 18, 0, 64, 32), mat, 9, 6, z);
+      r.rotation.z = -0.45;
+    }
+    return root;
+  }
+
+  // Wolf / Fox
+  if (t === "wolf" || t === "fox") {
+    const tex = loadPixelTexture(t === "fox" ? "/mc/entity/fox/fox.png" : "/mc/entity/wolf/wolf.png");
+    const tw = t === "fox" ? 48 : 64;
+    const mat = new THREE.MeshLambertMaterial({ map: tex, alphaTest: 0.1 });
+    const root = new THREE.Group();
+    addPart(root, mcBox(6, 6, 6, 0, 0, tw, 32), mat, 0, 10, 7);
+    const body = addPart(root, mcBox(6, 12, 6, 18, 14, tw, 32), mat, 0, 9, 0);
+    body.rotation.x = Math.PI / 2;
+    addPart(root, mcBox(2, 8, 2, 0, 18, tw, 32), mat, -2, 4, 4);
+    addPart(root, mcBox(2, 8, 2, 0, 18, tw, 32), mat, 2, 4, 4);
+    addPart(root, mcBox(2, 8, 2, 0, 18, tw, 32), mat, -2, 4, -4);
+    addPart(root, mcBox(2, 8, 2, 0, 18, tw, 32), mat, 2, 4, -4);
+    return root;
+  }
+
+  // Minecart family
+  if (t.includes("minecart")) {
+    const tex = loadPixelTexture("/mc/entity/minecart/minecart.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex });
+    const root = new THREE.Group();
+    addPart(root, mcBox(16, 10, 20, 0, 0, 64, 32), mat, 0, 6, 0);
+    return root;
+  }
+
+  // Slime / Magma Cube / Ghast / Strider / Blaze fallback with official textures
+  if (t === "slime" || t === "magma_cube") {
+    const tex = loadPixelTexture(t === "magma_cube" ? "/mc/entity/slime/magmacube.png" : "/mc/entity/slime/slime.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex, transparent: true, opacity: 0.88 });
+    const root = new THREE.Group();
+    addPart(root, mcBox(12, 12, 12, 0, 0, 64, t === "magma_cube" ? 64 : 32), mat, 0, 6, 0);
+    return root;
+  }
+
+  // Clean generic fallback with Steve-proportioned mob box if rare entity
+  const tex = loadPixelTexture("/mc/entity/zombie/zombie.png");
+  const mat = new THREE.MeshLambertMaterial({ map: tex });
+  const root = new THREE.Group();
+  addPart(root, mcBox(8, 8, 8, 0, 0, 64, 64), mat, 0, 12, 0);
+  return root;
+}
+
+export function animateEntityRig(group, movedSpeed, pitchDeg, dt) {
+  const rig = group.userData && group.userData.rig;
+  if (!rig) return;
+
+  if (rig.headPivot) {
+    const targetPitch = ((pitchDeg || 0) * Math.PI) / 180;
+    rig.headPivot.rotation.x += (targetPitch - rig.headPivot.rotation.x) * Math.min(1, dt * 12);
+  }
+
+  if (movedSpeed > 0.15) {
+    rig.walkPhase += dt * Math.min(12, movedSpeed * 2.6);
+    const swing = Math.sin(rig.walkPhase) * 0.65;
+    if (rig.rightLeg) rig.rightLeg.rotation.x = swing;
+    if (rig.leftLeg) rig.leftLeg.rotation.x = -swing;
+    if (!rig.zombieArms) {
+      if (rig.rightArm) rig.rightArm.rotation.x = -swing * 0.8;
+      if (rig.leftArm) rig.leftArm.rotation.x = swing * 0.8;
+    }
+  } else {
+    const damp = Math.min(1, dt * 10);
+    if (rig.rightLeg) rig.rightLeg.rotation.x *= 1 - damp;
+    if (rig.leftLeg) rig.leftLeg.rotation.x *= 1 - damp;
+    if (!rig.zombieArms) {
+      if (rig.rightArm) rig.rightArm.rotation.x *= 1 - damp;
+      if (rig.leftArm) rig.leftArm.rotation.x *= 1 - damp;
+    }
+  }
+}
