@@ -1209,7 +1209,7 @@ export function setEntityDamageFlash(group, active) {
   }
 }
 
-export function animateEntityRig(group, movedSpeed, pitchDeg, dt, swingT = 0, sleeping = false) {
+export function animateEntityRig(group, movedSpeed, pitchDeg, dt, swingT = 0, sleeping = false, sleepFacing = "") {
   const rig = group.userData && group.userData.rig;
   if (!rig) return;
 
@@ -1222,13 +1222,42 @@ export function animateEntityRig(group, movedSpeed, pitchDeg, dt, swingT = 0, sl
     return;
   }
 
-  // Authentic Minecraft horizontal sleeping pose when lying in a bed
+  // Authentic Minecraft horizontal sleeping pose: head resting on the pillow, body flat along the mattress
   if (sleeping) {
-    group.rotation.x = -Math.PI / 2;
-    group.position.y += 0.28;
+    group.rotation.order = "YXZ";
+    let yawRad = group.rotation.y;
+    let ox = 0;
+    let oz = 0;
+    const bodyLen = 1.48;
+    if (sleepFacing === "north") {
+      yawRad = 0;
+      oz = bodyLen;
+    } else if (sleepFacing === "south") {
+      yawRad = Math.PI;
+      oz = -bodyLen;
+    } else if (sleepFacing === "east") {
+      yawRad = -Math.PI / 2;
+      ox = -bodyLen;
+    } else if (sleepFacing === "west") {
+      yawRad = Math.PI / 2;
+      ox = bodyLen;
+    } else {
+      ox = Math.sin(yawRad) * bodyLen;
+      oz = Math.cos(yawRad) * bodyLen;
+    }
+    group.rotation.set(-Math.PI / 2, yawRad, 0);
+    group.position.x += ox;
+    group.position.y += 0.14;
+    group.position.z += oz;
+    if (rig.headPivot) rig.headPivot.rotation.set(0, 0, 0);
+    if (rig.leftLeg) rig.leftLeg.rotation.x = 0;
+    if (rig.rightLeg) rig.rightLeg.rotation.x = 0;
+    if (rig.leftArm) rig.leftArm.rotation.set(0, 0, 0);
+    if (rig.rightArm) rig.rightArm.rotation.set(0, 0, 0);
     return;
-  } else if (group.rotation.x !== 0) {
+  } else if (group.rotation.x !== 0 || group.rotation.z !== 0) {
     group.rotation.x = 0;
+    group.rotation.z = 0;
   }
 
   if (rig.headPivot) {

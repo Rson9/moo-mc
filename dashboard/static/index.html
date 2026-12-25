@@ -2,22 +2,41 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="MOO" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="theme-color" content="#0b0d11" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="apple-touch-icon" href="/mc/block/grass_block_side.png" />
   <link rel="icon" type="image/png" href="/mc/block/grass_block_side.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Silkscreen:wght@400;700&display=swap" rel="stylesheet" />
   <title>MOO · Minecraft 实时视角</title>
   <style>
+    :root {
+      --hud-scale: 1;
+      --hud-height: 112px;
+      --inv-scale: 1;
+      --safe-top: env(safe-area-inset-top, 0px);
+      --safe-right: env(safe-area-inset-right, 0px);
+      --safe-bottom: env(safe-area-inset-bottom, 0px);
+      --safe-left: env(safe-area-inset-left, 0px);
+    }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     html, body {
       height: 100%;
+      height: 100dvh;
       width: 100%;
       overflow: hidden;
+      overscroll-behavior: none;
       font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, sans-serif;
       color: #f5f5f4;
       background-color: #0b0d11;
       -webkit-font-smoothing: antialiased;
+      -webkit-tap-highlight-color: transparent;
     }
     .mc-pixel {
       image-rendering: pixelated;
@@ -34,6 +53,7 @@
       inset: 0;
       background: #0b0d11;
       user-select: none;
+      touch-action: none;
     }
     .stage canvas {
       display: block;
@@ -69,14 +89,21 @@
       left: 0;
       right: 0;
       z-index: 30;
-      padding: 8px 14px;
+      padding: calc(8px + var(--safe-top)) max(14px, var(--safe-right)) 8px max(14px, var(--safe-left));
       background: rgba(14, 16, 22, 0.68);
       border-bottom: 1px solid rgba(255, 255, 255, 0.08);
       backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 10px;
+      transition: transform 0.22s ease, opacity 0.22s ease;
+    }
+    body.immersive .topbar {
+      transform: translateY(-110%);
+      opacity: 0;
+      pointer-events: none;
     }
     .brand {
       display: flex;
@@ -96,12 +123,12 @@
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      max-width: 46vw;
+      max-width: 44vw;
     }
     .topbar-right {
       display: flex;
       align-items: center;
-      gap: 12px;
+      gap: 8px;
       flex-shrink: 0;
     }
     .tps {
@@ -121,10 +148,11 @@
       background: transparent;
       color: #a8a29e;
       border: 0;
-      padding: 4px 12px;
+      padding: 4px 10px;
       font-size: 12px;
       cursor: pointer;
       border-radius: 3px;
+      white-space: nowrap;
       transition: background 0.15s, color 0.15s;
     }
     .tab-btn:hover { color: #fff; }
@@ -132,13 +160,130 @@
       background: #2f5e24;
       color: #fff;
     }
+    .top-icon-btn {
+      background: rgba(0, 0, 0, 0.36);
+      color: #d6d3d1;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 4px;
+      padding: 4px 8px;
+      font-size: 12px;
+      line-height: 1.2;
+      cursor: pointer;
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      transition: background 0.15s, color 0.15s, border-color 0.15s;
+    }
+    .top-icon-btn:hover {
+      background: rgba(40, 46, 58, 0.85);
+      color: #fff;
+    }
+    .top-icon-btn.active {
+      background: rgba(47, 94, 36, 0.9);
+      border-color: #80ff20;
+      color: #fff;
+    }
+
+    /* Floating restore pill when topbar is hidden in immersive mode */
+    .immersive-restore {
+      position: fixed;
+      top: calc(10px + var(--safe-top));
+      right: max(10px, var(--safe-right));
+      z-index: 32;
+      display: none;
+      align-items: center;
+      gap: 6px;
+    }
+    body.immersive .immersive-restore {
+      display: flex;
+    }
+    .immersive-pill {
+      background: rgba(14, 16, 22, 0.56);
+      color: rgba(245, 245, 244, 0.9);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      backdrop-filter: blur(6px);
+      -webkit-backdrop-filter: blur(6px);
+      border-radius: 999px;
+      padding: 5px 11px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .immersive-pill:hover {
+      background: rgba(24, 28, 38, 0.85);
+      color: #fff;
+    }
+
+    /* Portrait mobile sub-status strip (Action + XYZ) directly below topbar */
+    .mobile-subbar {
+      position: fixed;
+      top: calc(46px + var(--safe-top));
+      left: max(10px, var(--safe-left));
+      right: max(10px, var(--safe-right));
+      z-index: 22;
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 5px 10px;
+      background: rgba(14, 16, 22, 0.62);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      backdrop-filter: blur(6px);
+      -webkit-backdrop-filter: blur(6px);
+      border-radius: 6px;
+      pointer-events: none;
+    }
+    body.immersive .mobile-subbar {
+      display: none !important;
+    }
+    .mobile-action {
+      font-size: 11px;
+      color: #b9ff99;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+      flex: 1;
+    }
+    .mobile-pos {
+      font-size: 10px;
+      color: #e7e5e4;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    /* Non-intrusive toast (e.g. iOS Safari Add-to-Home-Screen hint) */
+    .view-toast {
+      position: fixed;
+      top: calc(56px + var(--safe-top));
+      left: 50%;
+      transform: translateX(-50%) translateY(-8px);
+      z-index: 45;
+      max-width: min(92vw, 420px);
+      padding: 8px 14px;
+      background: rgba(16, 20, 28, 0.92);
+      border: 1px solid rgba(128, 255, 32, 0.45);
+      border-radius: 6px;
+      color: #f5f5f4;
+      font-size: 12px;
+      line-height: 1.45;
+      text-align: center;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.22s ease, transform 0.22s ease;
+    }
+    .view-toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
 
     /* Minimal Bottom HUD: Vital status on left, ONLY 1st/3rd person toggle on right */
     .hud-bottom {
       position: fixed;
-      left: 14px;
-      right: 14px;
-      bottom: 14px;
+      left: max(14px, var(--safe-left));
+      right: max(14px, var(--safe-right));
+      bottom: calc(14px + var(--safe-bottom));
       z-index: 20;
       display: flex;
       align-items: flex-end;
@@ -197,16 +342,30 @@
       transition: opacity 0.04s ease-in;
     }
 
+    /* Authentic Vanilla sleep darkening overlay (dims screen smoothly while sleeping, fades out at dawn) */
+    .sleep-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 17;
+      pointer-events: none;
+      opacity: 0;
+      background: radial-gradient(circle at center, rgba(6, 9, 20, 0.72) 0%, rgba(2, 4, 12, 0.94) 100%);
+    }
+
     /* Top-right active potion effects strip */
     .effects-bar {
       position: fixed;
-      top: 54px;
-      right: 12px;
+      top: calc(54px + var(--safe-top));
+      right: max(12px, var(--safe-right));
       z-index: 19;
       display: flex;
       flex-direction: column;
       gap: 6px;
       pointer-events: none;
+      transition: top 0.2s ease;
+    }
+    body.immersive .effects-bar {
+      top: calc(44px + var(--safe-top));
     }
     .effect-chip {
       display: flex;
@@ -229,8 +388,9 @@
     .mc-hud {
       position: fixed;
       left: 50%;
-      bottom: 8px;
-      transform: translateX(-50%);
+      bottom: calc(8px + var(--safe-bottom));
+      transform: translateX(-50%) scale(var(--hud-scale));
+      transform-origin: bottom center;
       z-index: 21;
       display: flex;
       flex-direction: column;
@@ -443,6 +603,8 @@
       background: url("/mc/hud/inventory.png") no-repeat 0 0 / 512px 512px;
       image-rendering: pixelated;
       box-shadow: 0 18px 48px rgba(0, 0, 0, 0.78);
+      transform: scale(var(--inv-scale));
+      transform-origin: center center;
     }
     .inv-vanilla .slot {
       position: absolute;
@@ -520,7 +682,10 @@
     .logs-panel {
       position: fixed;
       inset: 0;
-      padding-top: 50px;
+      padding-top: calc(50px + var(--safe-top));
+      padding-bottom: var(--safe-bottom);
+      padding-left: var(--safe-left);
+      padding-right: var(--safe-right);
       z-index: 25;
       background-color: #121418;
       background-image:
@@ -573,15 +738,56 @@
       word-break: break-all;
     }
 
-    @media (max-width: 720px) {
+    /* Narrow / Portrait Mobile & Tablet */
+    @media (max-width: 860px) and (orientation: portrait), (max-width: 640px) {
+      .topbar {
+        padding: calc(6px + var(--safe-top)) max(10px, var(--safe-right)) 6px max(10px, var(--safe-left));
+        gap: 6px;
+      }
       .tps { display: none; }
-      .action { max-width: 44vw; }
-      .mc-hud { transform: translateX(-50%) scale(0.8); transform-origin: bottom center; }
+      .topbar .action { display: none; }
+      .mobile-subbar { display: flex; }
+      .effects-bar { top: calc(88px + var(--safe-top)); }
+      .tab-btn { padding: 4px 8px; font-size: 11px; }
+      .top-icon-btn { padding: 4px 7px; font-size: 11px; }
+      .top-icon-btn .btn-lbl { display: none; }
+      .hud-bottom {
+        justify-content: center;
+        bottom: calc(var(--hud-height) + var(--safe-bottom) + 12px);
+      }
+      .hud-bottom .hud-box { display: none; }
+      .btn { padding: 5px 10px; font-size: 11px; }
+      .logs { padding: 12px; font-size: 11px; }
+      .log-row { flex-wrap: wrap; gap: 4px 8px; }
+      .log-msg { width: 100%; }
+    }
+
+    /* Short Landscape (Phones rotated horizontally) */
+    @media (max-height: 540px) and (orientation: landscape) {
+      .topbar {
+        padding: calc(4px + var(--safe-top)) max(10px, var(--safe-right)) 4px max(10px, var(--safe-left));
+        gap: 8px;
+      }
+      .topbar .action { max-width: 30vw; font-size: 11px; }
+      .tps { display: none; }
+      .tab-btn { padding: 3px 8px; font-size: 11px; }
+      .top-icon-btn { padding: 3px 7px; font-size: 11px; }
+      .effects-bar { top: calc(40px + var(--safe-top)); }
+      .hud-bottom {
+        bottom: calc(6px + var(--safe-bottom));
+        left: max(10px, var(--safe-left));
+        right: max(10px, var(--safe-right));
+      }
+      .hud-box { padding: 4px 7px; font-size: 9px; }
+      .btn { padding: 4px 8px; font-size: 10px; }
+      .mc-hud { bottom: calc(4px + var(--safe-bottom)); }
+      .logs-panel { padding-top: calc(38px + var(--safe-top)); }
     }
   </style>
 </head>
 <body>
   <div id="camStage" class="stage"></div>
+  <div id="sleepOverlay" class="sleep-overlay"></div>
   <div id="damageFlash" class="damage-flash"></div>
   <div id="crosshair" class="crosshair"></div>
   <div id="effectsBar" class="effects-bar"></div>
@@ -599,8 +805,26 @@
         <button id="tabView" class="tab-btn active" type="button">实时视角</button>
         <button id="tabLogs" class="tab-btn" type="button">运行日志</button>
       </div>
+      <button id="btnImmersive" class="top-icon-btn" type="button" title="隐藏/显示顶栏 (H)">
+        <span>👁</span><span class="btn-lbl">沉浸</span>
+      </button>
+      <button id="btnFullscreen" class="top-icon-btn" type="button" title="全屏观看 (F)">
+        <span>⛶</span><span class="btn-lbl">全屏</span>
+      </button>
     </div>
   </header>
+
+  <div id="mobileSubbar" class="mobile-subbar">
+    <span id="mobileAction" class="mobile-action">▶ 连接中...</span>
+    <span id="mobilePos" class="mc-font mobile-pos">XYZ --</span>
+  </div>
+
+  <div id="immersiveRestore" class="immersive-restore">
+    <button id="btnRestoreBar" class="immersive-pill" type="button">显示顶栏</button>
+    <button id="btnExitFsFloat" class="immersive-pill" type="button" style="display:none;">退出全屏</button>
+  </div>
+
+  <div id="viewToast" class="view-toast"></div>
 
   <div id="mcHud" class="mc-hud">
     <div id="heldLabel" class="mc-font held-label"></div>
@@ -658,14 +882,18 @@
   </section>
 
   <script type="module">
-    import { MooWebGLViewer } from "/viewer.js?v=20261226m";
+    import { MooWebGLViewer } from "/viewer.js?v=20261226o";
 
     const $lamp = document.getElementById("lamp");
     const $action = document.getElementById("action");
+    const $mobileAction = document.getElementById("mobileAction");
+    const $mobilePos = document.getElementById("mobilePos");
+    const $mobileSubbar = document.getElementById("mobileSubbar");
     const $tps = document.getElementById("tps");
     const $logs = document.getElementById("logs");
     const $logsPanel = document.getElementById("logsPanel");
     const $camStage = document.getElementById("camStage");
+    const $sleepOverlay = document.getElementById("sleepOverlay");
     const $damageFlash = document.getElementById("damageFlash");
     const $effectsBar = document.getElementById("effectsBar");
     const $mcHud = document.getElementById("mcHud");
@@ -691,15 +919,116 @@
     const $tabLogs = document.getElementById("tabLogs");
     const $btnPov = document.getElementById("btnPov");
     const $btnThird = document.getElementById("btnThird");
+    const $btnImmersive = document.getElementById("btnImmersive");
+    const $btnFullscreen = document.getElementById("btnFullscreen");
+    const $btnRestoreBar = document.getElementById("btnRestoreBar");
+    const $btnExitFsFloat = document.getElementById("btnExitFsFloat");
+    const $viewToast = document.getElementById("viewToast");
 
     let activeTab = "view";
     let camMode = "pov";
     let invOpen = false;
+    let immersive = false;
+    let toastTimer = null;
     let lastHeldToast = "";
     let heldToastTimer = null;
     let lastHudInvSig = "";
     let lastBarsSig = "";
     let lastEffectsSig = "";
+
+    function showToast(msg, ms = 4200) {
+      if (toastTimer) clearTimeout(toastTimer);
+      $viewToast.textContent = msg;
+      $viewToast.classList.add("show");
+      toastTimer = setTimeout(() => $viewToast.classList.remove("show"), ms);
+    }
+
+    function updateResponsiveScale() {
+      const vw = window.visualViewport ? window.visualViewport.width : window.innerWidth;
+      const vh = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+      const isPortrait = vh > vw;
+      const hasOffhand = $offhandBox.classList.contains("show");
+      const hudBaseW = 432 + (hasOffhand ? 66 : 0);
+      const hudBaseH = 112;
+
+      let hudScale;
+      if (isPortrait || vw <= 640) {
+        hudScale = Math.min(1, (vw - 20) / hudBaseW);
+      } else if (vh <= 540) {
+        const maxHudW = vw < 760 ? vw * 0.5 : vw * 0.56;
+        hudScale = Math.min(0.82, maxHudW / hudBaseW, (vh * 0.25) / hudBaseH);
+      } else if (vw < 1024) {
+        hudScale = Math.min(0.92, (vw - 250) / hudBaseW);
+      } else {
+        hudScale = 1;
+      }
+      hudScale = Math.max(0.45, Math.min(1, hudScale));
+      document.documentElement.style.setProperty("--hud-scale", hudScale.toFixed(3));
+      document.documentElement.style.setProperty("--hud-height", `${Math.round(hudBaseH * hudScale)}px`);
+
+      const invScale = Math.max(0.55, Math.min(1.15, (vw - 24) / 352, (vh - 24) / 332));
+      document.documentElement.style.setProperty("--inv-scale", invScale.toFixed(3));
+    }
+
+    updateResponsiveScale();
+    window.addEventListener("resize", updateResponsiveScale);
+    window.addEventListener("orientationchange", () => setTimeout(updateResponsiveScale, 120));
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", updateResponsiveScale);
+    }
+
+    function setImmersive(on) {
+      immersive = !!on;
+      document.body.classList.toggle("immersive", immersive);
+      $btnImmersive.classList.toggle("active", immersive);
+    }
+
+    function getFullscreenEl() {
+      return document.fullscreenElement || document.webkitFullscreenElement || null;
+    }
+
+    function syncFullscreenUI() {
+      const isFs = !!getFullscreenEl();
+      $btnFullscreen.classList.toggle("active", isFs);
+      const lbl = $btnFullscreen.querySelector(".btn-lbl");
+      if (lbl) lbl.textContent = isFs ? "退出" : "全屏";
+      $btnExitFsFloat.style.display = isFs ? "inline-flex" : "none";
+      setTimeout(updateResponsiveScale, 80);
+    }
+
+    async function toggleFullscreen() {
+      const fsEl = getFullscreenEl();
+      if (fsEl) {
+        try {
+          if (document.exitFullscreen) await document.exitFullscreen();
+          else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+        } catch (_) {}
+        return;
+      }
+      const root = document.documentElement;
+      const req = root.requestFullscreen || root.webkitRequestFullscreen;
+      if (req) {
+        try {
+          await req.call(root, { navigationUI: "hide" });
+          // In landscape mobile fullscreen, also collapse our topbar for unobstructed viewing
+          if (window.innerHeight <= 540) setImmersive(true);
+          return;
+        } catch (_) {}
+      }
+      // Fallback (e.g. iPhone Safari where Fullscreen API is restricted on non-video elements)
+      setImmersive(!immersive);
+      const isStandalone = window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone;
+      if (immersive && !isStandalone) {
+        showToast("已隐藏页面顶栏；iOS 如需隐藏浏览器地址栏，请点「分享 → 添加到主屏幕」");
+      }
+    }
+
+    document.addEventListener("fullscreenchange", syncFullscreenUI);
+    document.addEventListener("webkitfullscreenchange", syncFullscreenUI);
+    $btnFullscreen.addEventListener("click", toggleFullscreen);
+    $btnExitFsFloat.addEventListener("click", toggleFullscreen);
+    $btnImmersive.addEventListener("click", () => setImmersive(!immersive));
+    $btnRestoreBar.addEventListener("click", () => setImmersive(false));
 
     const ROMAN = ["", "I", "II", "III", "IV", "V", "VI"];
     function formatItemName(raw) {
@@ -732,9 +1061,17 @@
       const name = slotData && slotData.n ? slotData.n : "";
       const count = slotData && slotData.c ? slotData.c : 0;
       if (name && count > 0) {
-        el.addEventListener("pointerenter", (ev) => showTooltip(ev, slotData));
-        el.addEventListener("pointermove", (ev) => showTooltip(ev, slotData));
+        el.addEventListener("pointerenter", (ev) => {
+          if (ev.pointerType !== "touch") showTooltip(ev, slotData);
+        });
+        el.addEventListener("pointermove", (ev) => {
+          if (ev.pointerType !== "touch") showTooltip(ev, slotData);
+        });
         el.addEventListener("pointerleave", hideTooltip);
+        el.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          showTooltip(ev, slotData);
+        });
         if (manifest && manifest.itemSet && manifest.itemSet.has(name)) {
           const img = document.createElement("img");
           img.className = "slot-icon";
@@ -807,7 +1144,9 @@
     }
 
     function renderHud(h) {
-      $hudPos.textContent = `${h.dim} · XYZ ${h.x}, ${h.y}, ${h.z}`;
+      const posText = `${h.dim} · XYZ ${h.x}, ${h.y}, ${h.z}`;
+      $hudPos.textContent = posText;
+      $mobilePos.textContent = `${h.x}, ${h.y}, ${h.z}`;
 
       const hpVal = Math.round(h.hp ?? 20);
       const foodVal = Math.round(h.food ?? 20);
@@ -915,7 +1254,9 @@
 
         // Show official Vanilla left-side offhand slot beside hotbar whenever Moo holds an offhand item
         $offhandBox.innerHTML = "";
-        if (offhand && offhand.n && offhand.c > 0) {
+        const hadOffhand = $offhandBox.classList.contains("show");
+        const hasOffhand = !!(offhand && offhand.n && offhand.c > 0);
+        if (hasOffhand) {
           $offhandBox.classList.add("show");
           const os = makeSlotEl(offhand, false, h.manifest, 30);
           os.style.background = "transparent";
@@ -924,6 +1265,7 @@
         } else {
           $offhandBox.classList.remove("show");
         }
+        if (hadOffhand !== hasOffhand) updateResponsiveScale();
       }
     }
 
@@ -932,6 +1274,9 @@
       onDamage: () => {
         $damageFlash.classList.add("hit");
         setTimeout(() => $damageFlash.classList.remove("hit"), 260);
+      },
+      onSleepFade: (alpha) => {
+        $sleepOverlay.style.opacity = (alpha * 0.82).toFixed(3);
       },
     });
 
@@ -945,10 +1290,16 @@
     $invModal.addEventListener("click", (e) => {
       if (e.target === $invModal) toggleInv(false);
     });
+    document.addEventListener("click", hideTooltip);
     window.addEventListener("keydown", (e) => {
       if (activeTab !== "view") return;
       if (e.key === "e" || e.key === "E") toggleInv();
-      else if (e.key === "Escape" && invOpen) toggleInv(false);
+      else if (e.key === "f" || e.key === "F") toggleFullscreen();
+      else if (e.key === "h" || e.key === "H") setImmersive(!immersive);
+      else if (e.key === "Escape") {
+        if (invOpen) toggleInv(false);
+        else if (immersive) setImmersive(false);
+      }
     });
 
     function selectTab(tab) {
@@ -960,7 +1311,11 @@
       $hudBottom.style.display = isLogs ? "none" : "flex";
       $mcHud.style.display = isLogs ? "none" : "flex";
       $effectsBar.style.display = isLogs ? "none" : "flex";
-      if (isLogs) toggleInv(false);
+      $mobileSubbar.style.visibility = isLogs ? "hidden" : "visible";
+      if (isLogs) {
+        toggleInv(false);
+        setImmersive(false);
+      }
       $crosshair.style.display = !isLogs && camMode === "pov" ? "block" : "none";
       viewer.setPaused(isLogs);
     }
@@ -994,7 +1349,9 @@
       const srv = data.server || {};
 
       $lamp.src = agent.online ? "/mc/block/redstone_lamp_on.png" : "/mc/block/redstone_lamp.png";
-      $action.textContent = "▶ " + (agent.currentAction || (agent.online ? "运行中" : "连接中..."));
+      const actText = "▶ " + (agent.currentAction || (agent.online ? "运行中" : "连接中..."));
+      $action.textContent = actText;
+      $mobileAction.textContent = actText;
       $tps.textContent = srv.tps != null ? Number(srv.tps).toFixed(1) + " TPS" : "-- TPS";
 
       const logs = Array.isArray(data.logs) ? data.logs : [];

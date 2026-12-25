@@ -1,0 +1,16 @@
+{
+  "name": "MOO · Minecraft 实时视角",
+  "short_name": "MOO",
+  "start_url": "/",
+  "display": "fullscreen",
+  "background_color": "#0b0d11",
+  "theme_color": "#0b0d11",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "/mc/block/grass_block_side.png",
+      "sizes": "16x16",
+      "type": "image/png"
+    }
+  ]
+}

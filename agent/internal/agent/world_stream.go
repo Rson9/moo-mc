@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -20,14 +21,16 @@ const (
 )
 
 type worldEntityDTO struct {
-	ID    int32   `json:"id"`
-	Type  string  `json:"t"`
-	Name  string  `json:"name,omitempty"`
-	X     float64 `json:"x"`
-	Y     float64 `json:"y"`
-	Z     float64 `json:"z"`
-	Yaw   float32 `json:"yaw"`
-	Pitch float32 `json:"pitch,omitempty"`
+	ID          int32   `json:"id"`
+	Type        string  `json:"t"`
+	Name        string  `json:"name,omitempty"`
+	X           float64 `json:"x"`
+	Y           float64 `json:"y"`
+	Z           float64 `json:"z"`
+	Yaw         float32 `json:"yaw"`
+	Pitch       float32 `json:"pitch,omitempty"`
+	Sleeping    bool    `json:"sleeping,omitempty"`
+	SleepFacing string  `json:"sleepFacing,omitempty"`
 }
 
 type worldDigDTO struct {
@@ -75,10 +78,11 @@ type worldStateDTO struct {
 	ExpLvl   int32             `json:"expLvl"`
 	Air      int32             `json:"air"`
 	InWater  bool              `json:"inWater,omitempty"`
-	Rain     float32           `json:"rain,omitempty"`
-	Thunder  float32           `json:"thunder,omitempty"`
-	Sleeping bool              `json:"sleeping,omitempty"`
-	HeldSlot int               `json:"heldSlot"`
+	Rain        float32           `json:"rain,omitempty"`
+	Thunder     float32           `json:"thunder,omitempty"`
+	Sleeping    bool              `json:"sleeping,omitempty"`
+	SleepFacing string            `json:"sleepFacing,omitempty"`
+	HeldSlot    int               `json:"heldSlot"`
 	HeldItem string            `json:"heldItem,omitempty"`
 	SwingSeq uint32            `json:"swingSeq,omitempty"`
 	Dig      *worldDigDTO      `json:"dig,omitempty"`
@@ -230,34 +234,54 @@ func (a *MooAgent) buildWorldStateDTO(includeChunks bool, includeInv bool, since
 	headBlk := w.GetBlockNameLocked(int(math.Floor(w.X)), int(math.Floor(w.Y+1.62)), int(math.Floor(w.Z)))
 	inWater := headBlk == "water" || headBlk == "bubble_column"
 
+	bedFacingAtLocked := func(x, y, z float64) string {
+		bx, by, bz := int(math.Floor(x)), int(math.Floor(y)), int(math.Floor(z))
+		for _, dy := range []int{0, -1} {
+			if st := w.GetBlockStateLocked(bx, by+dy, bz); st != 0 {
+				if strings.HasSuffix(proto.BlockNameByState(st), "_bed") {
+					if f := proto.StateFacing(st); f != "" {
+						return f
+					}
+				}
+			}
+		}
+		return ""
+	}
+
+	selfSleepFacing := ""
+	if w.Sleeping {
+		selfSleepFacing = bedFacingAtLocked(w.X, w.Y, w.Z)
+	}
+
 	dto := worldStateDTO{
-		TS:       nowMs,
-		Online:   online,
-		Action:   action,
-		X:        math.Round(w.X*1000) / 1000,
-		Y:        math.Round(w.Y*1000) / 1000,
-		Z:        math.Round(w.Z*1000) / 1000,
-		Yaw:      float32(math.Round(float64(w.Yaw)*100) / 100),
-		Pitch:    float32(math.Round(float64(w.Pitch)*100) / 100),
-		Dim:      strings.TrimPrefix(w.Dimension, "minecraft:"),
-		DayTime:  w.DayTime,
-		HP:       w.Health,
-		Food:     w.Food,
-		Exp:      float32(math.Round(float64(w.ExpProgress)*1000) / 1000),
-		ExpLvl:   w.ExpLevel,
-		Air:      w.Air,
-		InWater:  inWater,
-		Rain:     float32(math.Round(float64(w.RainLevel)*100) / 100),
-		Thunder:  float32(math.Round(float64(w.ThunderLvl)*100) / 100),
-		Sleeping: w.Sleeping,
-		HeldSlot: heldSlot,
-		HeldItem: heldItem,
-		SwingSeq: w.SwingSeq,
-		Dig:      digDTO,
-		Eating:   w.EatingUntilMs > nowMs,
-		Effects:  effectsDTO,
-		Inv:      invDTO,
-		Entities: make([]worldEntityDTO, 0, 16),
+		TS:          nowMs,
+		Online:      online,
+		Action:      action,
+		X:           math.Round(w.X*1000) / 1000,
+		Y:           math.Round(w.Y*1000) / 1000,
+		Z:           math.Round(w.Z*1000) / 1000,
+		Yaw:         float32(math.Round(float64(w.Yaw)*100) / 100),
+		Pitch:       float32(math.Round(float64(w.Pitch)*100) / 100),
+		Dim:         strings.TrimPrefix(w.Dimension, "minecraft:"),
+		DayTime:     w.DayTime,
+		HP:          w.Health,
+		Food:        w.Food,
+		Exp:         float32(math.Round(float64(w.ExpProgress)*1000) / 1000),
+		ExpLvl:      w.ExpLevel,
+		Air:         w.Air,
+		InWater:     inWater,
+		Rain:        float32(math.Round(float64(w.RainLevel)*100) / 100),
+		Thunder:     float32(math.Round(float64(w.ThunderLvl)*100) / 100),
+		Sleeping:    w.Sleeping,
+		SleepFacing: selfSleepFacing,
+		HeldSlot:    heldSlot,
+		HeldItem:    heldItem,
+		SwingSeq:    w.SwingSeq,
+		Dig:         digDTO,
+		Eating:      w.EatingUntilMs > nowMs,
+		Effects:     effectsDTO,
+		Inv:         invDTO,
+		Entities:    make([]worldEntityDTO, 0, 16),
 	}
 
 	// Collect nearby entities within 64 blocks (and dropped items / XP orbs / arrows within 28 blocks!)
@@ -280,15 +304,21 @@ func (a *MooAgent) buildWorldStateDTO(includeChunks bool, includeInv bool, since
 		if e.TypeName == "item" && e.ItemName != "" {
 			entName = e.ItemName
 		}
+		entSleepFacing := ""
+		if e.Sleeping {
+			entSleepFacing = bedFacingAtLocked(e.X, e.Y, e.Z)
+		}
 		dto.Entities = append(dto.Entities, worldEntityDTO{
-			ID:    e.ID,
-			Type:  e.TypeName,
-			Name:  entName,
-			X:     math.Round(e.X*100) / 100,
-			Y:     math.Round(e.Y*100) / 100,
-			Z:     math.Round(e.Z*100) / 100,
-			Yaw:   float32(math.Round(float64(e.Yaw)*10) / 10),
-			Pitch: float32(math.Round(float64(e.Pitch)*10) / 10),
+			ID:          e.ID,
+			Type:        e.TypeName,
+			Name:        entName,
+			X:           math.Round(e.X*100) / 100,
+			Y:           math.Round(e.Y*100) / 100,
+			Z:           math.Round(e.Z*100) / 100,
+			Yaw:         float32(math.Round(float64(e.Yaw)*10) / 10),
+			Pitch:       float32(math.Round(float64(e.Pitch)*10) / 10),
+			Sleeping:    e.Sleeping,
+			SleepFacing: entSleepFacing,
 		})
 	}
 

@@ -12,7 +12,7 @@ import {
   setEntityDamageFlash,
   createSpeechBubble,
   updateSpeechBubble,
-} from "/entities.js?v=20261226l";
+} from "/entities.js?v=20261226o";
 
 // 6-face connectivity BFS helpers (matching mesher.worker.js PAIR_BIT)
 const BFS_DIRS = [
@@ -37,6 +37,8 @@ const PAIR_BIT = new Int8Array(36).fill(-1);
 
 // Pre-allocated scratch colors so requestAnimationFrame performs strictly ZERO heap allocations!
 const _cSky = new THREE.Color();
+const _cZenith = new THREE.Color();
+const _cSunset = new THREE.Color(0xff6e32);
 const _cSun = new THREE.Color();
 const _cHemiSky = new THREE.Color();
 const _cHemiGnd = new THREE.Color();
@@ -50,6 +52,9 @@ const _cDayHemiGnd = new THREE.Color(0x615749);
 
 const _atmOut = {
   sky: _cSky,
+  zenith: _cZenith,
+  sunsetColor: _cSunset,
+  warm: 0,
   fogDensity: 0.0068,
   sunColor: _cSun,
   sunIntensity: 1.5,
@@ -65,9 +70,11 @@ const _atmOut = {
 function computeAtmosphereZeroAlloc(dim, dayTime) {
   if (dim === "the_nether") {
     _cSky.setHex(0x3b1212);
+    _cZenith.setHex(0x260909);
     _cSun.setHex(0xff9966);
     _cHemiSky.setHex(0xd96b43);
     _cHemiGnd.setHex(0x3d1414);
+    _atmOut.warm = 0;
     _atmOut.fogDensity = 0.014;
     _atmOut.sunIntensity = 0.85;
     _atmOut.hemiIntensity = 1.0;
@@ -79,9 +86,11 @@ function computeAtmosphereZeroAlloc(dim, dayTime) {
   }
   if (dim === "the_end") {
     _cSky.setHex(0x120c1c);
+    _cZenith.setHex(0x090510);
     _cSun.setHex(0xc4a8ff);
     _cHemiSky.setHex(0x8f75cc);
     _cHemiGnd.setHex(0x261d38);
+    _atmOut.warm = 0;
     _atmOut.fogDensity = 0.009;
     _atmOut.sunIntensity = 0.9;
     _atmOut.hemiIntensity = 0.95;
@@ -107,12 +116,25 @@ function computeAtmosphereZeroAlloc(dim, dayTime) {
     const k = (t - 22400) / 1600;
     dayFactor = k;
     warm = Math.sin(k * Math.PI);
+  } else if (t < 800) {
+    // Gentle sunrise afterglow right after dawn (t = 0..800)
+    warm = Math.sin(((800 - t) / 800) * (Math.PI * 0.5)) * 0.55;
   }
 
-  const r = Math.min(255, Math.max(0, Math.round(10 + 110 * dayFactor + 110 * warm)));
-  const g = Math.min(255, Math.max(0, Math.round(14 + 164 * dayFactor + 38 * warm)));
-  const b = Math.min(255, Math.max(0, Math.round(28 + 222 * dayFactor - 30 * warm)));
-  _cSky.setRGB(r / 255, g / 255, b / 255, THREE.SRGBColorSpace);
+  // Horizon sky color (lighter/warmer near horizon)
+  const hr = Math.min(255, Math.max(0, Math.round(14 + 160 * dayFactor + 125 * warm)));
+  const hg = Math.min(255, Math.max(0, Math.round(20 + 194 * dayFactor + 48 * warm)));
+  const hb = Math.min(255, Math.max(0, Math.round(42 + 213 * dayFactor - 48 * warm)));
+  _cSky.setRGB(hr / 255, hg / 255, hb / 255, THREE.SRGBColorSpace);
+
+  // Zenith sky color (deeper blue by day, deep indigo-black at night)
+  const zr = Math.min(255, Math.max(0, Math.round(4 + 78 * dayFactor + 28 * warm)));
+  const zg = Math.min(255, Math.max(0, Math.round(7 + 138 * dayFactor + 14 * warm)));
+  const zb = Math.min(255, Math.max(0, Math.round(18 + 230 * dayFactor - 8 * warm)));
+  _cZenith.setRGB(zr / 255, zg / 255, zb / 255, THREE.SRGBColorSpace);
+
+  _cSunset.setHex(t >= 11500 && t < 14000 ? 0xff6228 : 0xff9342);
+  _atmOut.warm = warm;
 
   _cSun.copy(_cDaySun);
   if (warm > 0.2) _cSun.lerp(_cWarmSun, Math.min(1, warm * 1.1));
@@ -141,6 +163,9 @@ export class MooWebGLViewer {
     this.container = container;
     this.onHud = opts.onHud || (() => {});
     this.onDamage = opts.onDamage || (() => {});
+    this.onSleepFade = opts.onSleepFade || (() => {});
+    this.sleepFade = 0;
+    this.sleepEyeOffset = 1.62;
     this.mode = "pov"; // "pov" | "third"
     this.paused = false;
 
@@ -221,6 +246,7 @@ export class MooWebGLViewer {
     const w = Math.max(1, this.container.clientWidth);
     const h = Math.max(1, this.container.clientHeight);
     this.camera = new THREE.PerspectiveCamera(74, w / h, 0.08, 320);
+    this._updateCameraProjection(w, h);
     this.scene.add(this.camera);
 
     this.fpHand = createFirstPersonHand("moo");
@@ -265,8 +291,55 @@ export class MooWebGLViewer {
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
-    // Official MC 26.4.1 Sun, Full Moon & Starfield (alpha-keyed + additive glow so black bg never shows!)
+    // Official MC 26.4.1 Sky Gradient Dome, Sun, Full Moon & Starfield
     this.skyGroup = new THREE.Group();
+    this.skyDomeMat = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      depthWrite: false,
+      fog: false,
+      uniforms: {
+        uZenith: { value: new THREE.Color(0x5292f7) },
+        uHorizon: { value: new THREE.Color(0xb7d8ff) },
+        uSunset: { value: new THREE.Color(0xff7832) },
+        uSunDir: { value: new THREE.Vector3(1, 0.2, 0.2).normalize() },
+        uWarm: { value: 0.0 },
+      },
+      vertexShader: `
+        varying vec3 vDir;
+        void main() {
+          vDir = normalize(position);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uZenith;
+        uniform vec3 uHorizon;
+        uniform vec3 uSunset;
+        uniform vec3 uSunDir;
+        uniform float uWarm;
+        varying vec3 vDir;
+        void main() {
+          vec3 d = normalize(vDir);
+          float h = clamp(d.y, 0.0, 1.0);
+          float grad = pow(h, 0.55);
+          vec3 col = mix(uHorizon, uZenith, grad);
+          // Directional sunrise/sunset warm glow along the horizon toward the sun
+          float horizonBand = exp(-abs(d.y) * 5.5);
+          float sunAlign = max(0.0, dot(normalize(vec3(d.x, 0.0, d.z)), normalize(vec3(uSunDir.x, 0.0, uSunDir.z))));
+          float glow = uWarm * horizonBand * (0.28 + 0.72 * pow(sunAlign, 2.5));
+          col = mix(col, uSunset, clamp(glow, 0.0, 0.85));
+          // Slightly darken below horizon so void doesn't glow unnaturally
+          if (d.y < 0.0) {
+            col = mix(col, uHorizon * 0.62, clamp(-d.y * 3.0, 0.0, 1.0));
+          }
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `,
+    });
+    this.skyDomeMesh = new THREE.Mesh(new THREE.SphereGeometry(245, 24, 16), this.skyDomeMat);
+    this.skyDomeMesh.renderOrder = -2;
+    this.skyGroup.add(this.skyDomeMesh);
+
     const sunTex = loadCelestialTexture("/mc/environment/celestial/sun.png");
     this.sunMesh = new THREE.Mesh(
       new THREE.PlaneGeometry(36, 36),
@@ -380,14 +453,32 @@ export class MooWebGLViewer {
     // Lightweight reusable geometry for block break debris & torch ember particles
     this.particleGeo = new THREE.BoxGeometry(0.11, 0.11, 0.11);
 
-    this._ro = new ResizeObserver(() => {
+    const handleResize = () => {
       const cw = Math.max(1, this.container.clientWidth);
       const ch = Math.max(1, this.container.clientHeight);
-      this.camera.aspect = cw / ch;
-      this.camera.updateProjectionMatrix();
+      this._updateCameraProjection(cw, ch);
       this.renderer.setSize(cw, ch);
-    });
+    };
+    this._ro = new ResizeObserver(handleResize);
     this._ro.observe(this.container);
+    window.addEventListener("orientationchange", () => setTimeout(handleResize, 120));
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", handleResize);
+    }
+  }
+
+  _updateCameraProjection(cw, ch) {
+    const aspect = cw / Math.max(1, ch);
+    this.camera.aspect = aspect;
+    if (aspect < 1) {
+      // Preserve a comfortable ~66° horizontal FOV in portrait instead of tunnel vision
+      const targetHFovRad = (66 * Math.PI) / 180;
+      const vFovRad = 2 * Math.atan(Math.tan(targetHFovRad / 2) / aspect);
+      this.camera.fov = Math.min(96, Math.max(74, (vFovRad * 180) / Math.PI));
+    } else {
+      this.camera.fov = 74;
+    }
+    this.camera.updateProjectionMatrix();
   }
 
   async _initAtlasAndWorker() {
@@ -632,28 +723,65 @@ export class MooWebGLViewer {
 
   _bindInput() {
     const dom = this.renderer.domElement;
+    dom.style.touchAction = "none";
     const unlockAudio = () => {
       if (this.audioCtx && this.audioCtx.state === "suspended") {
         this.audioCtx.resume().catch(() => {});
       }
     };
     window.addEventListener("pointerdown", unlockAudio, { passive: true });
+
+    const activePointers = new Map();
+    let lastPinchDist = 0;
+    const pinchDist = () => {
+      const pts = Array.from(activePointers.values());
+      if (pts.length < 2) return 0;
+      return Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+    };
+
     dom.addEventListener("pointerdown", (e) => {
       if (this.mode !== "third") return;
-      this.dragging = true;
-      this.lastMouse = { x: e.clientX, y: e.clientY };
-      dom.setPointerCapture(e.pointerId);
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      try {
+        dom.setPointerCapture(e.pointerId);
+      } catch (_) {}
+      if (activePointers.size === 1) {
+        this.dragging = true;
+        this.lastMouse = { x: e.clientX, y: e.clientY };
+      } else if (activePointers.size === 2) {
+        this.dragging = false;
+        lastPinchDist = pinchDist();
+      }
     });
     dom.addEventListener("pointermove", (e) => {
-      if (!this.dragging || this.mode !== "third") return;
+      if (this.mode !== "third" || !activePointers.has(e.pointerId)) return;
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (activePointers.size === 2) {
+        const dist = pinchDist();
+        if (lastPinchDist > 0 && dist > 0) {
+          const delta = lastPinchDist - dist;
+          this.orbitDist = Math.max(2.0, Math.min(28, this.orbitDist + delta * 0.04));
+        }
+        lastPinchDist = dist;
+        return;
+      }
+      if (!this.dragging) return;
       const dx = e.clientX - this.lastMouse.x;
       const dy = e.clientY - this.lastMouse.y;
       this.lastMouse = { x: e.clientX, y: e.clientY };
       this.orbitYaw += dx * 0.45;
       this.orbitPitch = Math.max(-70, Math.min(80, this.orbitPitch + dy * 0.35));
     });
-    const endDrag = () => {
-      this.dragging = false;
+    const endDrag = (e) => {
+      activePointers.delete(e.pointerId);
+      if (activePointers.size < 2) lastPinchDist = 0;
+      if (activePointers.size === 1) {
+        const [rem] = activePointers.values();
+        this.dragging = true;
+        this.lastMouse = { x: rem.x, y: rem.y };
+      } else {
+        this.dragging = false;
+      }
     };
     dom.addEventListener("pointerup", endDrag);
     dom.addEventListener("pointercancel", endDrag);
@@ -735,6 +863,7 @@ export class MooWebGLViewer {
     this.worldMeta.rain = s.rain ?? 0;
     this.worldMeta.thunder = s.thunder ?? 0;
     this.worldMeta.sleeping = !!s.sleeping;
+    this.worldMeta.sleepFacing = s.sleepFacing || "";
     this.worldMeta.online = !!s.online;
     this.eating = !!s.eating;
 
@@ -830,6 +959,8 @@ export class MooWebGLViewer {
           tz: e.z,
           tyaw: e.yaw,
           tpitch: e.pitch || 0,
+          sleeping: !!e.sleeping,
+          sleepFacing: e.sleepFacing || "",
           speed: 0,
         };
         this.scene.add(group);
@@ -846,6 +977,8 @@ export class MooWebGLViewer {
           sm.tz = e.z;
           sm.tyaw = e.yaw;
           sm.tpitch = e.pitch || 0;
+          sm.sleeping = !!e.sleeping;
+          sm.sleepFacing = e.sleepFacing || "";
         }
       }
     }
@@ -1050,6 +1183,13 @@ export class MooWebGLViewer {
     this.scene.fog.color.copy(this.scene.background);
     this.scene.fog.density += (atm.fogDensity - this.scene.fog.density) * k;
 
+    if (this.skyDomeMat) {
+      this.skyDomeMat.uniforms.uHorizon.value.lerp(atm.sky, k);
+      this.skyDomeMat.uniforms.uZenith.value.lerp(atm.zenith, k);
+      this.skyDomeMat.uniforms.uSunset.value.lerp(atm.sunsetColor, k);
+      this.skyDomeMat.uniforms.uWarm.value += (atm.warm - this.skyDomeMat.uniforms.uWarm.value) * k;
+    }
+
     this.ambientLight.intensity += (atm.ambient - this.ambientLight.intensity) * k;
     this.hemiLight.color.lerp(atm.hemiSky, k);
     this.hemiLight.groundColor.lerp(atm.hemiGround, k);
@@ -1100,6 +1240,9 @@ export class MooWebGLViewer {
       this.sunMesh.position.set(cx, cy, cz);
       this.sunMesh.lookAt(this.camera.position);
       this.sunMesh.visible = cy > -18;
+      if (this.skyDomeMat) {
+        this.skyDomeMat.uniforms.uSunDir.value.set(cx, cy, cz).normalize();
+      }
 
       this.moonMesh.position.set(-cx, -cy, -cz);
       this.moonMesh.lookAt(this.camera.position);
@@ -1191,7 +1334,7 @@ export class MooWebGLViewer {
       if (sm.speed > 0.25) this.shadowDirty = true;
       group.position.set(sm.x, sm.y, sm.z);
       group.rotation.y = (-sm.yaw * Math.PI) / 180;
-      animateEntityRig(group, sm.speed, sm.pitch, safeDt);
+      animateEntityRig(group, sm.speed, sm.pitch, safeDt, 0, !!sm.sleeping, sm.sleepFacing || "");
     }
 
     return mooSpeed;
@@ -1374,11 +1517,31 @@ export class MooWebGLViewer {
 
     this.mooAvatar.position.set(this.curPose.x, this.curPose.y, this.curPose.z);
     this.mooAvatar.rotation.y = (-this.curPose.visYaw * Math.PI) / 180;
-    animateEntityRig(this.mooAvatar, mooSpeed, this.curPose.visPitch, dt, swingT, this.worldMeta.sleeping);
+    animateEntityRig(
+      this.mooAvatar,
+      mooSpeed,
+      this.curPose.visPitch,
+      dt,
+      swingT,
+      this.worldMeta.sleeping,
+      this.worldMeta.sleepFacing
+    );
     setEntityDamageFlash(this.mooAvatar, now < this.damageFlashUntil);
     if (mooSpeed > 1.2 && !this.worldMeta.inWater && now - this.lastStepSfx > 340) {
       this.lastStepSfx = now;
       this._playSfx("step");
+    }
+
+    // Authentic Minecraft sleep darkening fade (ramps up over ~4.2s while sleeping, fades out smoothly on wake)
+    const targetFade = this.worldMeta.sleeping ? 1.0 : 0.0;
+    const fadeRate = this.worldMeta.sleeping ? dt / 4.2 : dt / 0.85;
+    const nextFade =
+      targetFade > this.sleepFade
+        ? Math.min(1.0, this.sleepFade + fadeRate)
+        : Math.max(0.0, this.sleepFade - fadeRate);
+    if (Math.abs(nextFade - this.sleepFade) > 0.002) {
+      this.sleepFade = nextFade;
+      this.onSleepFade(this.sleepFade);
     }
 
     // Update GPU rain curtain around camera when raining
@@ -1393,6 +1556,7 @@ export class MooWebGLViewer {
     }
 
     if (this.mode === "pov") {
+      this.fpHand.visible = !this.worldMeta.sleeping;
       const heldKind = (this.fpHand.userData && this.fpHand.userData.heldKind) || "empty";
       // Match Vanilla MC firstperson_righthand: bare arm vs tucked compact handheld tool/item/block in bottom-right corner
       let bx = heldKind === "empty" ? 0.46 : 0.44;
@@ -1424,13 +1588,29 @@ export class MooWebGLViewer {
       this.fpHand.position.set(bx, by, bz);
       this.fpHand.rotation.set(rx, ry, rz);
 
-      const yr = (this.curPose.visYaw * Math.PI) / 180;
-      const pr = (this.curPose.visPitch * Math.PI) / 180;
+      // Smooth eye height: 1.62 standing vs 0.22 lying on pillow when sleeping
+      const targetEyeOffset = this.worldMeta.sleeping ? 0.22 : 1.62;
+      this.sleepEyeOffset += (targetEyeOffset - this.sleepEyeOffset) * Math.min(1, dt * 10);
+
+      let camYawDeg = this.curPose.visYaw;
+      let camPitchDeg = this.curPose.visPitch;
+      if (this.worldMeta.sleeping) {
+        // Look outward from pillow toward foot of bed with a slight upward angle like vanilla MC
+        const sf = this.worldMeta.sleepFacing;
+        if (sf === "north") camYawDeg = 0;
+        else if (sf === "south") camYawDeg = 180;
+        else if (sf === "east") camYawDeg = 90;
+        else if (sf === "west") camYawDeg = -90;
+        camPitchDeg = -14;
+      }
+
+      const yr = (camYawDeg * Math.PI) / 180;
+      const pr = (camPitchDeg * Math.PI) / 180;
       const fx = -Math.sin(yr) * Math.cos(pr);
       const fy = -Math.sin(pr);
       const fz = Math.cos(yr) * Math.cos(pr);
       const ex = this.curPose.x;
-      const ey = this.curPose.y + 1.62;
+      const ey = this.curPose.y + this.sleepEyeOffset;
       const ez = this.curPose.z;
       this.camera.position.set(ex, ey, ez);
       this.camera.lookAt(ex + fx, ey + fy, ez + fz);

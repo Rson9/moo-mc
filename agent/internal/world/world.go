@@ -34,6 +34,7 @@ type Entity struct {
 	TypeName   string
 	PlayerName string
 	ItemName   string
+	Sleeping   bool
 	X, Y, Z    float64
 	Yaw, Pitch float32
 }
@@ -674,9 +675,10 @@ func (w *World) HandlePacket(p pk.Packet) {
 	}
 }
 
-// handleSetEntityData decodes:
-//   - Self Entity (eid == w.EntityID): Air (index 1, VarInt 0..300) and Pose (index 6, Sleeping = 2)
-//   - Dropped ItemEntity: DATA_ITEM (index 8, serializer 7 = ITEM_STACK)
+// handleSetEntityData decodes MC 26.4.1 EntityDataSerializers:
+//   - Self Entity (eid == w.EntityID): Air (idx 1, ser 1), Pose (idx 6, ser 21, SLEEPING=2), SleepingPos (idx 14, ser 15)
+//   - Other living entities (villagers, players, etc.): Pose (idx 6, ser 21) & SleepingPos (idx 14, ser 15)
+//   - Dropped ItemEntity: DATA_ITEM (idx 8, ser 7 = ITEM_STACK)
 func (w *World) handleSetEntityData(data []byte) {
 	r := bytes.NewReader(data)
 	var eid pk.VarInt
@@ -687,8 +689,9 @@ func (w *World) handleSetEntityData(data []byte) {
 	isSelf := w.EntityID != 0 && int32(eid) == w.EntityID
 	e, ok := w.Entities[int32(eid)]
 	isItem := ok && e != nil && e.TypeName == "item"
+	hasEnt := ok && e != nil
 	w.Mu.RUnlock()
-	if !isSelf && !isItem {
+	if !isSelf && !hasEnt {
 		return
 	}
 	for {
@@ -710,13 +713,41 @@ func (w *World) handleSetEntityData(data []byte) {
 			w.Mu.Unlock()
 			continue
 		}
-		if isSelf && idx == 6 && ser == 21 { // Entity.DATA_POSE (VarInt enum, SLEEPING = 2)
+		if idx == 6 && ser == 21 { // Entity.DATA_POSE (EntityDataSerializers.POSE = 21, SLEEPING = 2)
 			var pose pk.VarInt
 			if _, err := pose.ReadFrom(r); err != nil {
 				return
 			}
+			sleeping := pose == 2
 			w.Mu.Lock()
-			w.Sleeping = pose == 2
+			if isSelf {
+				w.Sleeping = sleeping
+			}
+			if ent, ok := w.Entities[int32(eid)]; ok && ent != nil {
+				ent.Sleeping = sleeping
+			}
+			w.Mu.Unlock()
+			continue
+		}
+		if idx == 14 && ser == 15 { // LivingEntity.DATA_SLEEPING_POS_ID (OPTIONAL_BLOCK_POS = 15)
+			var has pk.Boolean
+			if _, err := has.ReadFrom(r); err != nil {
+				return
+			}
+			if bool(has) {
+				var posVal pk.Long
+				if _, err := posVal.ReadFrom(r); err != nil {
+					return
+				}
+			}
+			sleeping := bool(has)
+			w.Mu.Lock()
+			if isSelf {
+				w.Sleeping = sleeping
+			}
+			if ent, ok := w.Entities[int32(eid)]; ok && ent != nil {
+				ent.Sleeping = sleeping
+			}
 			w.Mu.Unlock()
 			continue
 		}
@@ -739,13 +770,13 @@ func (w *World) handleSetEntityData(data []byte) {
 			}
 			return
 		}
-		// Skip simple preceding base-Entity metadata entries (flags, air, customNameVisible, silent, noGravity)
+		// Skip preceding MC 26.4.1 EntityDataSerializers entries so later indices (e.g. Pose=6, SleepingPos=14) are reached
 		switch ser {
-		case 0, 8: // BYTE, BOOLEAN
+		case 0, 10: // BYTE, BOOLEAN
 			if _, err := r.ReadByte(); err != nil {
 				return
 			}
-		case 1: // INT (VarInt)
+		case 1, 8, 9, 16, 20, 21: // INT, BLOCK_STATE, OPTIONAL_BLOCK_STATE, DIRECTION, OPTIONAL_UNSIGNED_INT, POSE
 			var v pk.VarInt
 			if _, err := v.ReadFrom(r); err != nil {
 				return
@@ -768,6 +799,39 @@ func (w *World) handleSetEntityData(data []byte) {
 		case 6: // OPTIONAL_COMPONENT
 			var has pk.Boolean
 			if _, err := has.ReadFrom(r); err != nil || bool(has) {
+				return
+			}
+		case 13, 39: // ROTATIONS (3 floats), VECTOR3 (3 floats)
+			var skip [12]byte
+			if _, err := io.ReadFull(r, skip[:]); err != nil {
+				return
+			}
+		case 14: // BLOCK_POS (int64)
+			var v pk.Long
+			if _, err := v.ReadFrom(r); err != nil {
+				return
+			}
+		case 15: // OPTIONAL_BLOCK_POS
+			var has pk.Boolean
+			if _, err := has.ReadFrom(r); err != nil {
+				return
+			}
+			if bool(has) {
+				var v pk.Long
+				if _, err := v.ReadFrom(r); err != nil {
+					return
+				}
+			}
+		case 19: // VILLAGER_DATA (3 VarInts)
+			for k := 0; k < 3; k++ {
+				var v pk.VarInt
+				if _, err := v.ReadFrom(r); err != nil {
+					return
+				}
+			}
+		case 40: // QUATERNION (4 floats)
+			var skip [16]byte
+			if _, err := io.ReadFull(r, skip[:]); err != nil {
 				return
 			}
 		default:
