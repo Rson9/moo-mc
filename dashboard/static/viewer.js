@@ -241,11 +241,25 @@ export class MooWebGLViewer {
 
     this._initThree();
     this._bindInput();
-    this._loadVanillaAssets().then(() => {
-      this._connectSSE();
-      this._startChunkPump();
-      this._animate();
-    });
+    this._loadVanillaAssets()
+      .then(() => {
+        this._connectSSE();
+        this._startChunkPump();
+        this._animate();
+      })
+      .catch((err) => {
+        console.error("Failed to load vanilla WebGL assets:", err);
+        this.onHud({
+          fps: 0,
+          chunks: 0,
+          dim: "资源加载失败(请刷新)",
+          x: 0,
+          y: 0,
+          z: 0,
+          hp: 20,
+          food: 20,
+        });
+      });
   }
 
   _initThree() {
@@ -353,22 +367,39 @@ export class MooWebGLViewer {
   }
 
   async _loadVanillaAssets() {
-    const [img, bundleRes] = await Promise.all([
-      new Promise((resolve, reject) => {
-        const im = new Image();
-        im.crossOrigin = "anonymous";
-        im.onload = () => resolve(im);
-        im.onerror = reject;
-        im.src = "/mc/vanilla_atlas.png";
+    // Use same-origin credentials (NO crossOrigin="anonymous") so Cloudflare cf_clearance cookie is always sent!
+    const [atlasBlob, bundleRes] = await Promise.all([
+      fetch("/mc/vanilla_atlas.png?v=20261226a", { credentials: "same-origin" }).then((r) => {
+        if (!r.ok) throw new Error(`atlas HTTP ${r.status}`);
+        return r.blob();
       }),
-      fetch("/mc/vanilla_models.json"),
+      fetch("/mc/vanilla_models.json?v=20261226a", { credentials: "same-origin" }).then((r) => {
+        if (!r.ok) throw new Error(`models HTTP ${r.status}`);
+        return r;
+      }),
     ]);
+
+    const objUrl = URL.createObjectURL(atlasBlob);
+    const img = await new Promise((resolve, reject) => {
+      const im = new Image();
+      im.onload = () => resolve(im);
+      im.onerror = reject;
+      im.src = objUrl;
+    });
 
     this.bundle = await bundleRes.json();
     this.atlasW = this.bundle.atlasCols * 16;
     this.atlasH = this.bundle.atlasRows * 16;
 
-    const tex = new THREE.Texture(img);
+    // Draw onto offscreen canvas so Safari/WebKit guarantees synchronous decoded pixel upload to WebGL
+    const canvas = document.createElement("canvas");
+    canvas.width = this.atlasW;
+    canvas.height = this.atlasH;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(img, 0, 0);
+    URL.revokeObjectURL(objUrl);
+
+    const tex = new THREE.CanvasTexture(canvas);
     tex.magFilter = THREE.NearestFilter;
     tex.minFilter = THREE.NearestFilter;
     tex.generateMipmaps = false;
