@@ -68,6 +68,9 @@ type worldStateDTO struct {
 	DayTime  int64             `json:"dayTime"`
 	HP       float32           `json:"hp"`
 	Food     int32             `json:"food"`
+	Exp      float32           `json:"exp"`
+	ExpLvl   int32             `json:"expLvl"`
+	InWater  bool              `json:"inWater,omitempty"`
 	HeldSlot int               `json:"heldSlot"`
 	HeldItem string            `json:"heldItem,omitempty"`
 	SwingSeq uint32            `json:"swingSeq,omitempty"`
@@ -205,6 +208,9 @@ func (a *MooAgent) buildWorldStateDTO(includeChunks bool, includeInv bool, since
 		invDTO = inv
 	}
 
+	headBlk := w.GetBlockNameLocked(int(math.Floor(w.X)), int(math.Floor(w.Y+1.62)), int(math.Floor(w.Z)))
+	inWater := headBlk == "water" || headBlk == "bubble_column"
+
 	dto := worldStateDTO{
 		TS:       nowMs,
 		Online:   online,
@@ -218,6 +224,9 @@ func (a *MooAgent) buildWorldStateDTO(includeChunks bool, includeInv bool, since
 		DayTime:  w.DayTime,
 		HP:       w.Health,
 		Food:     w.Food,
+		Exp:      float32(math.Round(float64(w.ExpProgress)*1000) / 1000),
+		ExpLvl:   w.ExpLevel,
+		InWater:  inWater,
 		HeldSlot: heldSlot,
 		HeldItem: heldItem,
 		SwingSeq: w.SwingSeq,
@@ -244,10 +253,14 @@ func (a *MooAgent) buildWorldStateDTO(includeChunks bool, includeInv bool, since
 		} else if distSq > 64*64 {
 			continue
 		}
+		entName := e.PlayerName
+		if e.TypeName == "item" && e.ItemName != "" {
+			entName = e.ItemName
+		}
 		dto.Entities = append(dto.Entities, worldEntityDTO{
 			ID:    e.ID,
 			Type:  e.TypeName,
-			Name:  e.PlayerName,
+			Name:  entName,
 			X:     math.Round(e.X*100) / 100,
 			Y:     math.Round(e.Y*100) / 100,
 			Z:     math.Round(e.Z*100) / 100,

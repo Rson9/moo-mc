@@ -225,34 +225,35 @@
       image-rendering: pixelated;
     }
 
-    /* Bottom-Center Authentic Vanilla Minecraft HUD (Hearts, Armor, Food, 9-slot Hotbar) */
+    /* Bottom-Center 1:1 Vanilla Minecraft HUD (Hearts, Armor, Food, Air, XP Bar + Level, Official 182x22 Hotbar) */
     .mc-hud {
       position: fixed;
       left: 50%;
-      bottom: 12px;
+      bottom: 8px;
       transform: translateX(-50%);
       z-index: 21;
       display: flex;
       flex-direction: column;
       align-items: center;
-      gap: 4px;
+      gap: 2px;
       pointer-events: none;
     }
     .held-label {
-      font-size: 12px;
+      font-size: 13px;
       color: #fff;
-      text-shadow: 1px 1px 0 #000, 0 0 6px rgba(0, 0, 0, 0.85);
-      min-height: 16px;
+      text-shadow: 2px 2px 0 #1f1f1f;
+      min-height: 18px;
+      margin-bottom: 2px;
       opacity: 0;
       transition: opacity 0.35s;
     }
-    .held-label.show { opacity: 0.96; }
+    .held-label.show { opacity: 1; }
     .status-bars {
       width: 364px;
       display: flex;
       justify-content: space-between;
       align-items: flex-end;
-      padding: 0 2px;
+      margin-bottom: 1px;
     }
     .bar-col {
       display: flex;
@@ -261,35 +262,113 @@
     }
     .icon-row {
       display: flex;
-      gap: 1px;
+      gap: 0;
     }
     .hud-icon {
       position: relative;
-      width: 15px;
-      height: 15px;
+      width: 16px;
+      height: 16px;
     }
     .hud-icon img {
       position: absolute;
       inset: 0;
-      width: 15px;
-      height: 15px;
+      width: 16px;
+      height: 16px;
       image-rendering: pixelated;
     }
+    .xp-wrap {
+      position: relative;
+      width: 364px;
+      height: 10px;
+      margin-bottom: 2px;
+    }
+    .xp-bg {
+      position: absolute;
+      inset: 0;
+      width: 364px;
+      height: 10px;
+      image-rendering: pixelated;
+    }
+    .xp-fill-clip {
+      position: absolute;
+      left: 0;
+      top: 0;
+      height: 10px;
+      width: 0%;
+      overflow: hidden;
+    }
+    .xp-fill {
+      width: 364px;
+      height: 10px;
+      image-rendering: pixelated;
+      display: block;
+    }
+    .xp-lvl {
+      position: absolute;
+      left: 50%;
+      top: -11px;
+      transform: translateX(-50%);
+      font-size: 13px;
+      font-weight: 700;
+      color: #80ff20;
+      text-shadow: 1px 0 0 #000, -1px 0 0 #000, 0 1px 0 #000, 0 -1px 0 #000;
+      line-height: 1;
+    }
     .hotbar-wrap {
+      position: relative;
       display: flex;
       align-items: center;
       gap: 8px;
       pointer-events: auto;
     }
+    .offhand-box {
+      position: relative;
+      width: 58px;
+      height: 48px;
+      background: url("/mc/hud/hotbar_offhand_left.png") no-repeat center / 58px 48px;
+      image-rendering: pixelated;
+      display: none;
+      align-items: center;
+      justify-content: flex-start;
+      padding-left: 6px;
+    }
+    .offhand-box.show { display: flex; }
+    .hotbar-frame {
+      position: relative;
+      width: 364px;
+      height: 44px;
+      background: url("/mc/hud/hotbar.png") no-repeat 0 0 / 364px 44px;
+      image-rendering: pixelated;
+    }
     .hotbar {
+      position: absolute;
+      left: 2px;
+      top: 2px;
       display: grid;
-      grid-template-columns: repeat(9, 38px);
-      gap: 2px;
-      padding: 3px;
-      background: rgba(16, 18, 22, 0.86);
-      border: 2px solid #555961;
-      box-shadow: inset 0 0 0 1px #1e2026, 0 4px 16px rgba(0, 0, 0, 0.55);
-      border-radius: 3px;
+      grid-template-columns: repeat(9, 40px);
+      height: 40px;
+    }
+    .hotbar-sel {
+      position: absolute;
+      top: -2px;
+      left: -2px;
+      width: 48px;
+      height: 46px;
+      background: url("/mc/hud/hotbar_selection.png") no-repeat 0 0 / 48px 46px;
+      image-rendering: pixelated;
+      pointer-events: none;
+      z-index: 3;
+    }
+    .hotbar .slot {
+      position: relative;
+      width: 40px;
+      height: 40px;
+      background: transparent;
+      border: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      user-select: none;
     }
     .slot {
       position: relative;
@@ -302,26 +381,20 @@
       justify-content: center;
       user-select: none;
     }
-    .slot.selected {
-      border: 2px solid #f5f5f4;
-      background: rgba(95, 102, 114, 0.85);
-      box-shadow: 0 0 0 1px #000, inset 0 0 6px rgba(255, 255, 255, 0.25);
-      z-index: 2;
-    }
     .slot-icon {
-      width: 28px;
-      height: 28px;
+      width: 30px;
+      height: 30px;
       image-rendering: pixelated;
       background-repeat: no-repeat;
     }
     .slot-count {
       position: absolute;
-      right: 2px;
-      bottom: 1px;
-      font-size: 11px;
+      right: 3px;
+      bottom: 2px;
+      font-size: 12px;
       font-weight: 700;
       color: #fff;
-      text-shadow: 1px 1px 0 #000, -1px 0 0 #000;
+      text-shadow: 2px 2px 0 #1f1f1f;
       line-height: 1;
       pointer-events: none;
     }
@@ -487,18 +560,30 @@
   </header>
 
   <div id="mcHud" class="mc-hud">
-    <div id="heldLabel" class="held-label"></div>
+    <div id="heldLabel" class="mc-font held-label"></div>
     <div class="status-bars">
       <div class="bar-col">
         <div id="armorRow" class="icon-row" style="display:none;"></div>
         <div id="heartRow" class="icon-row"></div>
       </div>
-      <div class="bar-col">
+      <div class="bar-col" style="align-items:flex-end;">
+        <div id="airRow" class="icon-row" style="display:none;"></div>
         <div id="foodRow" class="icon-row"></div>
       </div>
     </div>
+    <div class="xp-wrap">
+      <img class="xp-bg" src="/mc/hud/experience_bar_background.png" alt="" />
+      <div id="xpFillClip" class="xp-fill-clip">
+        <img class="xp-fill" src="/mc/hud/experience_bar_progress.png" alt="" />
+      </div>
+      <span id="xpLvl" class="mc-font xp-lvl"></span>
+    </div>
     <div class="hotbar-wrap">
-      <div id="hotbar" class="hotbar"></div>
+      <div id="offhandBox" class="offhand-box"></div>
+      <div class="hotbar-frame">
+        <div id="hotbar" class="hotbar"></div>
+        <div id="hotbarSel" class="hotbar-sel"></div>
+      </div>
       <button id="btnInv" class="btn" type="button" title="打开背包 (E)">背包</button>
     </div>
   </div>
@@ -541,7 +626,7 @@
   </section>
 
   <script type="module">
-    import { MooWebGLViewer } from "/viewer.js?v=20261226h";
+    import { MooWebGLViewer } from "/viewer.js?v=20261226i";
 
     const $lamp = document.getElementById("lamp");
     const $action = document.getElementById("action");
@@ -555,8 +640,13 @@
     const $heldLabel = document.getElementById("heldLabel");
     const $armorRow = document.getElementById("armorRow");
     const $heartRow = document.getElementById("heartRow");
+    const $airRow = document.getElementById("airRow");
     const $foodRow = document.getElementById("foodRow");
+    const $xpFillClip = document.getElementById("xpFillClip");
+    const $xpLvl = document.getElementById("xpLvl");
+    const $offhandBox = document.getElementById("offhandBox");
     const $hotbar = document.getElementById("hotbar");
+    const $hotbarSel = document.getElementById("hotbarSel");
     const $btnInv = document.getElementById("btnInv");
     const $invModal = document.getElementById("invModal");
     const $btnInvClose = document.getElementById("btnInvClose");
@@ -609,8 +699,8 @@
           const sp = document.createElement("div");
           sp.className = "slot-icon";
           sp.style.backgroundImage = 'url("/mc/vanilla_atlas.png?v=20261226e")';
-          sp.style.backgroundSize = `${cols * 28}px ${rows * 28}px`;
-          sp.style.backgroundPosition = `-${col * 28}px -${row * 28}px`;
+          sp.style.backgroundSize = `${cols * 30}px ${rows * 30}px`;
+          sp.style.backgroundPosition = `-${col * 30}px -${row * 30}px`;
           el.appendChild(sp);
         } else {
           const fallback = document.createElement("span");
@@ -664,7 +754,8 @@
       const hpVal = Math.round(h.hp ?? 20);
       const foodVal = Math.round(h.food ?? 20);
       const armorVal = (h.inv && h.inv.armorPts) || 0;
-      const barsSig = `${hpVal}:${foodVal}:${armorVal}`;
+      const inWater = !!h.inWater;
+      const barsSig = `${hpVal}:${foodVal}:${armorVal}:${inWater}`;
       if (barsSig !== lastBarsSig) {
         lastBarsSig = barsSig;
         renderIconBar($heartRow, hpVal, 10, "/mc/hud/heart_container.png", "/mc/hud/heart_half.png", "/mc/hud/heart_full.png");
@@ -675,7 +766,21 @@
         } else {
           $armorRow.style.display = "none";
         }
+        if (inWater) {
+          $airRow.style.display = "flex";
+          renderIconBar($airRow, 20, 10, "/mc/hud/air_bursting.png", "/mc/hud/air.png", "/mc/hud/air.png", true);
+        } else {
+          $airRow.style.display = "none";
+        }
       }
+
+      // Vanilla XP Bar + green level number
+      const xpPct = Math.max(0, Math.min(100, (h.exp || 0) * 100));
+      $xpFillClip.style.width = `${xpPct.toFixed(1)}%`;
+      $xpLvl.textContent = h.expLvl > 0 ? String(h.expLvl) : "";
+
+      // Slide official 48x46 hotbar selection frame onto active slot (0..8)
+      $hotbarSel.style.left = `${-2 + (h.heldSlot || 0) * 40}px`;
 
       const effs = Array.isArray(h.effects) ? h.effects : [];
       const effSig = effs.map((e) => `${e.n}:${e.l}`).join(",");
@@ -738,6 +843,18 @@
 
         $invOffhand.innerHTML = "";
         $invOffhand.appendChild(makeSlotEl(offhand, false, h.manifest, "副"));
+
+        // Show official Vanilla left-side offhand slot beside hotbar whenever Moo holds an offhand item
+        $offhandBox.innerHTML = "";
+        if (offhand && offhand.n && offhand.c > 0) {
+          $offhandBox.classList.add("show");
+          const os = makeSlotEl(offhand, false, h.manifest);
+          os.style.background = "transparent";
+          os.style.border = "0";
+          $offhandBox.appendChild(os);
+        } else {
+          $offhandBox.classList.remove("show");
+        }
       }
     }
 

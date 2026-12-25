@@ -260,10 +260,30 @@ export function createFirstPersonHand(playerName = "moo") {
   holder.rotation.set(-0.55, 0.35, 0.22);
   holder.userData.armMeshes = [arm, sleeve];
   holder.userData.itemSlot = new THREE.Group();
-  holder.userData.itemSlot.position.set(-0.08, 0.22, -0.1);
   holder.add(holder.userData.itemSlot);
   holder.userData.heldItemName = "";
+  holder.userData.heldKind = "empty"; // "empty" | "handheld" | "item" | "block"
   return holder;
+}
+
+function isHandheldTool(name) {
+  return (
+    name.endsWith("_sword") ||
+    name.endsWith("_pickaxe") ||
+    name.endsWith("_axe") ||
+    name.endsWith("_shovel") ||
+    name.endsWith("_hoe") ||
+    name === "stick" ||
+    name === "blaze_rod" ||
+    name === "breeze_rod" ||
+    name === "fishing_rod" ||
+    name === "trident" ||
+    name === "mace" ||
+    name === "bow" ||
+    name === "shears" ||
+    name === "flint_and_steel" ||
+    name === "brush"
+  );
 }
 
 // Updates a hand/arm holder (1st-person or 3rd-person) to render the exact held item sprite or mini 3D block.
@@ -272,6 +292,7 @@ export function updateHeldItemMesh(holder, itemName, manifest, atlasTex, isFirst
   const clean = (itemName || "").replace(/^minecraft:/, "");
   if (holder.userData.heldItemName === clean) return;
   holder.userData.heldItemName = clean;
+  holder.userData.heldKind = "empty";
 
   const slot = holder.userData.itemSlot;
   if (!slot) return;
@@ -284,7 +305,7 @@ export function updateHeldItemMesh(holder, itemName, manifest, atlasTex, isFirst
     }
   }
 
-  // Show bare arm when empty-handed in 1st-person; keep arm slightly tucked when holding an item
+  // Show bare arm when empty-handed in 1st-person
   if (isFirstPerson && holder.userData.armMeshes) {
     for (const am of holder.userData.armMeshes) {
       am.visible = !clean;
@@ -301,29 +322,39 @@ export function updateHeldItemMesh(holder, itemName, manifest, atlasTex, isFirst
       alphaTest: 0.2,
       side: THREE.DoubleSide,
     });
-    const sz = isFirstPerson ? 0.56 : 0.44;
+    const handheld = isHandheldTool(clean);
+    holder.userData.heldKind = handheld ? "handheld" : "item";
+    const sz = isFirstPerson ? (handheld ? 0.42 : 0.34) : (handheld ? 0.42 : 0.32);
     const geo = new THREE.PlaneGeometry(sz, sz);
-    // loadPixelTexture uses flipY = false (for mcBox UVs), so flip PlaneGeometry V so handle is at bottom-left and blade/head points up-right!
+    // loadPixelTexture uses flipY = false (for mcBox UVs), so flip PlaneGeometry V so handle is at bottom-left and blade/head points up-right.
+    // Also mirror U horizontally in 1st-person so handle sits in bottom-right corner and blade/head points up-left toward center like Vanilla MC!
     const uv = geo.attributes.uv;
     for (let i = 0; i < uv.count; i++) {
+      if (isFirstPerson) uv.setX(i, 1 - uv.getX(i));
       uv.setY(i, 1 - uv.getY(i));
     }
     uv.needsUpdate = true;
     const mesh = new THREE.Mesh(geo, mat);
     if (isFirstPerson) {
-      mesh.position.set(0.02, 0.06, 0.02);
-      mesh.rotation.set(0.28, -0.52, -0.18);
+      if (handheld) {
+        mesh.position.set(0.0, 0.0, 0.0);
+        mesh.rotation.set(0.18, -0.78, 0.22);
+      } else {
+        mesh.position.set(0.0, -0.02, 0.0);
+        mesh.rotation.set(0.12, -0.45, 0.08);
+      }
     } else {
-      mesh.position.set(0, -0.58, 0.24);
-      mesh.rotation.set(-0.3, Math.PI / 2, -0.15);
+      mesh.position.set(0, -0.56, 0.22);
+      mesh.rotation.set(-0.35, Math.PI / 2, -0.18);
     }
     slot.add(mesh);
     return;
   }
 
-  // Block item: render a crisp textured mini 3D block cube from the vanilla atlas!
+  // Block item: render a crisp textured mini 3D block cube from the vanilla atlas at classic 45-deg isometric angle!
   const tile = manifest.blockTiles ? manifest.blockTiles[clean] : -1;
   if (tile >= 0 && atlasTex) {
+    holder.userData.heldKind = "block";
     const cols = manifest.atlasCols || 32;
     const rows = manifest.atlasRows || 36;
     const col = tile % cols;
@@ -332,7 +363,7 @@ export function updateHeldItemMesh(holder, itemName, manifest, atlasTex, isFirst
     const u1 = (col + 0.99) / cols;
     const v0 = (row + 0.01) / rows;
     const v1 = (row + 0.99) / rows;
-    const sz = isFirstPerson ? 0.34 : 0.28;
+    const sz = isFirstPerson ? 0.27 : 0.22;
     const geo = new THREE.BoxGeometry(sz, sz, sz);
     const uv = geo.attributes.uv;
     for (let f = 0; f < 6; f++) {
@@ -346,11 +377,11 @@ export function updateHeldItemMesh(holder, itemName, manifest, atlasTex, isFirst
     const mat = new THREE.MeshLambertMaterial({ map: atlasTex, alphaTest: 0.4 });
     const mesh = new THREE.Mesh(geo, mat);
     if (isFirstPerson) {
-      mesh.position.set(0.0, 0.02, 0.02);
-      mesh.rotation.set(0.35, -0.65, 0.15);
+      mesh.position.set(0.0, -0.02, 0.0);
+      mesh.rotation.set(0.15, Math.PI / 4, 0.0);
     } else {
       mesh.position.set(0, -0.54, 0.18);
-      mesh.rotation.set(0.2, 0.4, 0);
+      mesh.rotation.set(0.2, Math.PI / 4, 0);
     }
     slot.add(mesh);
   }
@@ -868,15 +899,21 @@ export function createVanillaEntity(type, name) {
     return root;
   }
 
-  // Dropped Item entity (gently bobbing & rotating mini block drop)
+  // Dropped Item entity (gently bobbing & rotating real item sprite or mini 3D block)
   if (t === "item") {
     const root = new THREE.Group();
-    const mat = new THREE.MeshLambertMaterial({ color: 0xf4d35e, emissive: 0x3b2f0b });
-    const cube = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.26, 0.26), mat);
-    cube.position.y = 0.22;
-    cube.castShadow = true;
-    root.add(cube);
-    root.userData.rig = { spinMesh: cube, walkPhase: Math.random() * 6.28 };
+    const spinHolder = new THREE.Group();
+    spinHolder.position.y = 0.24;
+    root.add(spinHolder);
+    root.userData.dropHolder = spinHolder;
+    root.userData.dropItemName = "";
+    root.userData.rig = { spinMesh: spinHolder, walkPhase: Math.random() * 6.28 };
+    // Subtle neutral fallback cube until S2CPlaySetEntityData delivers the exact item name
+    const fallback = new THREE.Mesh(
+      new THREE.BoxGeometry(0.22, 0.22, 0.22),
+      new THREE.MeshLambertMaterial({ color: 0xb8b2a6 })
+    );
+    spinHolder.add(fallback);
     return root;
   }
 
@@ -913,6 +950,66 @@ export function createVanillaEntity(type, name) {
   const root = new THREE.Group();
   addPart(root, mcBox(8, 8, 8, 0, 0, 64, 64), mat, 0, 12, 0);
   return root;
+}
+
+export function updateDroppedItemVisual(group, itemName, manifest, atlasTex) {
+  if (!group || !group.userData || !group.userData.dropHolder || !manifest) return;
+  const clean = (itemName || "").replace(/^minecraft:/, "");
+  if (!clean || group.userData.dropItemName === clean) return;
+  group.userData.dropItemName = clean;
+
+  const holder = group.userData.dropHolder;
+  while (holder.children.length > 0) {
+    const ch = holder.children.pop();
+    if (ch.geometry) ch.geometry.dispose();
+    if (ch.material) {
+      if (Array.isArray(ch.material)) ch.material.forEach((m) => m.dispose());
+      else ch.material.dispose();
+    }
+  }
+
+  if (manifest.itemSet && manifest.itemSet.has(clean)) {
+    const tex = loadPixelTexture(`/mc/item/${clean}.png`);
+    const geo = new THREE.PlaneGeometry(0.38, 0.38);
+    const uv = geo.attributes.uv;
+    for (let i = 0; i < uv.count; i++) {
+      uv.setY(i, 1 - uv.getY(i));
+    }
+    uv.needsUpdate = true;
+    const mat = new THREE.MeshBasicMaterial({
+      map: tex,
+      transparent: true,
+      alphaTest: 0.2,
+      side: THREE.DoubleSide,
+    });
+    holder.add(new THREE.Mesh(geo, mat));
+    return;
+  }
+
+  const tile = manifest.blockTiles ? manifest.blockTiles[clean] : -1;
+  if (tile >= 0 && atlasTex) {
+    const cols = manifest.atlasCols || 32;
+    const rows = manifest.atlasRows || 36;
+    const col = tile % cols;
+    const row = Math.floor(tile / cols);
+    const u0 = (col + 0.01) / cols;
+    const u1 = (col + 0.99) / cols;
+    const v0 = (row + 0.01) / rows;
+    const v1 = (row + 0.99) / rows;
+    const geo = new THREE.BoxGeometry(0.26, 0.26, 0.26);
+    const uv = geo.attributes.uv;
+    for (let f = 0; f < 6; f++) {
+      const o = f * 4;
+      uv.setXY(o + 0, u0, v0);
+      uv.setXY(o + 1, u1, v0);
+      uv.setXY(o + 2, u0, v1);
+      uv.setXY(o + 3, u1, v1);
+    }
+    uv.needsUpdate = true;
+    const mesh = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ map: atlasTex, alphaTest: 0.4 }));
+    mesh.castShadow = true;
+    holder.add(mesh);
+  }
 }
 
 export function setEntityDamageFlash(group, active) {

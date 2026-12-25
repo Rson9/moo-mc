@@ -114,7 +114,7 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "place",
-				Description: "放置背包里的方块或物品（插火把、补种、铺路、建造；自动从背包调到快捷栏）。不传坐标默认放在当前脚下或身旁。",
+				Description: "放置背包里的方块或物品（自动从背包调到快捷栏；对当前脚下坐标放置实体方块会自动跳起垫脚）。不传坐标默认放在当前脚下或身旁。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{

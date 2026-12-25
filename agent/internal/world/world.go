@@ -31,6 +31,7 @@ type Entity struct {
 	TypeID     int32
 	TypeName   string
 	PlayerName string
+	ItemName   string
 	X, Y, Z    float64
 	Yaw, Pitch float32
 }
@@ -46,10 +47,12 @@ type World struct {
 	VX, VY, VZ float64
 	Yaw, Pitch float32
 	OnGround   bool
-	Health     float32
-	Food       int32
-	Saturation float32
-	GameMode   string
+	Health      float32
+	Food        int32
+	Saturation  float32
+	ExpProgress float32
+	ExpLevel    int32
+	GameMode    string
 	Dimension  string
 	HeldSlot   int
 	GameTime   int64
@@ -215,6 +218,10 @@ func (w *World) GetBlockFlags(x, y, z int) uint16 {
 func (w *World) GetBlockName(x, y, z int) string {
 	w.Mu.RLock()
 	defer w.Mu.RUnlock()
+	return w.getBlockNameLocked(x, y, z)
+}
+
+func (w *World) GetBlockNameLocked(x, y, z int) string {
 	return w.getBlockNameLocked(x, y, z)
 }
 
@@ -617,8 +624,104 @@ func (w *World) HandlePacket(p pk.Packet) {
 			w.Mu.Unlock()
 		}
 
+	case proto.S2CPlaySetExperience:
+		var (
+			bar   pk.Float
+			lvl   pk.VarInt
+			total pk.VarInt
+		)
+		if err := p.Scan(&bar, &lvl, &total); err == nil {
+			w.Mu.Lock()
+			w.ExpProgress = float32(bar)
+			w.ExpLevel = int32(lvl)
+			w.Mu.Unlock()
+		}
+
+	case proto.S2CPlaySetEntityData:
+		w.handleSetEntityData(p.Data)
+
 	case proto.S2CPlaySetEntityMotion:
 		w.handleEntityMotion(p.Data)
+	}
+}
+
+// handleSetEntityData decodes ItemEntity.DATA_ITEM (index 8, serializer 7 = ITEM_STACK)
+// so dropped items carry their exact Minecraft item/block name for the 3D viewer.
+func (w *World) handleSetEntityData(data []byte) {
+	r := bytes.NewReader(data)
+	var eid pk.VarInt
+	if _, err := eid.ReadFrom(r); err != nil {
+		return
+	}
+	w.Mu.RLock()
+	e, ok := w.Entities[int32(eid)]
+	isItem := ok && e != nil && e.TypeName == "item"
+	w.Mu.RUnlock()
+	if !isItem {
+		return
+	}
+	for {
+		idx, err := r.ReadByte()
+		if err != nil || idx == 0xFF {
+			return
+		}
+		var ser pk.VarInt
+		if _, err := ser.ReadFrom(r); err != nil {
+			return
+		}
+		if idx == 8 && ser == 7 { // ItemEntity.DATA_ITEM + EntityDataSerializers.ITEM_STACK
+			var count pk.VarInt
+			if _, err := count.ReadFrom(r); err != nil || count <= 0 {
+				return
+			}
+			var itemID pk.VarInt
+			if _, err := itemID.ReadFrom(r); err != nil {
+				return
+			}
+			name := proto.ItemNameByID(int32(itemID))
+			if name != "" {
+				w.Mu.Lock()
+				if ent, ok := w.Entities[int32(eid)]; ok && ent != nil {
+					ent.ItemName = name
+				}
+				w.Mu.Unlock()
+			}
+			return
+		}
+		// Skip simple preceding base-Entity metadata entries (flags, air, customNameVisible, silent, noGravity)
+		switch ser {
+		case 0, 8: // BYTE, BOOLEAN
+			if _, err := r.ReadByte(); err != nil {
+				return
+			}
+		case 1: // INT (VarInt)
+			var v pk.VarInt
+			if _, err := v.ReadFrom(r); err != nil {
+				return
+			}
+		case 2: // LONG (VarLong)
+			var v pk.VarLong
+			if _, err := v.ReadFrom(r); err != nil {
+				return
+			}
+		case 3: // FLOAT
+			var v pk.Float
+			if _, err := v.ReadFrom(r); err != nil {
+				return
+			}
+		case 4: // STRING
+			var v pk.String
+			if _, err := v.ReadFrom(r); err != nil {
+				return
+			}
+		case 6: // OPTIONAL_COMPONENT
+			var has pk.Boolean
+			if _, err := has.ReadFrom(r); err != nil || bool(has) {
+				return
+			}
+		default:
+			return
+		}
 	}
 }
 

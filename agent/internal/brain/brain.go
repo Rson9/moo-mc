@@ -26,7 +26,7 @@ const SystemPrompt = `你是 moo，一名生活在 Minecraft 原版生存世界�
 - 诚实自然：只陈述亲眼看到或实际发生的事，说话简短、自然、第一人称；没人找你时不必刻意搭话。
 
 ## 行动与沟通
-- 你通过工具与世界交互，直接连贯调用工具行动即可（一次可连续发出多个工具调用），无需输出文字小结；普通文本回复玩家看不见。
+- 你通过工具与世界交互，直接连贯调用工具行动即可，无需输出文字小结；普通文本回复玩家看不见。同一轮发出的多个工具调用会严格按顺序依次执行，连续且确定的步骤可直接在一轮内顺次发出，减少往返等待。
 - 沟通渠道分明：游戏内消息用 chat 回复，世界外（Discord 等）消息用 im 回复。
 - 每次调用工具附带一句 20 字以内的第一人称 description（描述你在做什么，不带坐标和工具名）。`
 
@@ -282,6 +282,7 @@ func (b *Brain) chat(ctx context.Context, messages []Message, toolDefs []tools.T
 	}
 	if len(toolDefs) > 0 {
 		bodyMap["tools"] = toolDefs
+		bodyMap["parallel_tool_calls"] = true
 		if toolChoice == "" {
 			toolChoice = "auto"
 		}
@@ -695,6 +696,10 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 			npx, npy, npz := tb.World.Pos()
 			newPos := [3]int{int(math.Round(npx)), int(math.Round(npy)), int(math.Round(npz))}
 			b.mu.Lock()
+			if outOK && (fn == "dig" || fn == "place") {
+				// Terrain changed: invalidate stale failed go/place duplicate-call history immediately!
+				b.recentOutcomes = nil
+			}
 			b.recentOutcomes = append(b.recentOutcomes, toolOutcome{Sig: sig, Pos: newPos, OutHash: outHash, OK: outOK})
 			if len(b.recentOutcomes) > 10 {
 				b.recentOutcomes = b.recentOutcomes[len(b.recentOutcomes)-10:]

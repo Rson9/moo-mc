@@ -30,7 +30,7 @@ func (tb *Toolbox) moveResult(mode string, res motion.GotoResult) map[string]any
 		return out
 	}
 	ways := tb.findWalkableWays()
-	hint := "前方被挡住了，可以换个方向绕行或先 observe 查看周围地形。"
+	hint := "四周暂无直接可走路径。"
 	if len(ways) > 0 {
 		hint = "被挡住了。可用 self.ways 里的实测可走坐标绕开。"
 	}

@@ -5,12 +5,13 @@ import {
   createPlayerRig,
   createFirstPersonHand,
   updateHeldItemMesh,
+  updateDroppedItemVisual,
   createVanillaEntity,
   animateEntityRig,
   setEntityDamageFlash,
   createSpeechBubble,
   updateSpeechBubble,
-} from "/entities.js?v=20261226h";
+} from "/entities.js?v=20261226i";
 
 // 6-face connectivity BFS helpers (matching mesher.worker.js PAIR_BIT)
 const BFS_DIRS = [
@@ -160,6 +161,9 @@ export class MooWebGLViewer {
       dayTime: 6000,
       hp: 20,
       food: 20,
+      exp: 0,
+      expLvl: 0,
+      inWater: false,
       online: false,
       heldSlot: 0,
       heldItem: "",
@@ -405,7 +409,7 @@ export class MooWebGLViewer {
     this.atlasTex = tex;
 
     // Load item & block icon manifest for 1st/3rd-person held items and HUD hotbar/inventory
-    fetch("/mc/item_manifest.json?v=20261226g", { credentials: "same-origin" })
+    fetch("/mc/item_manifest.json?v=20261226i", { credentials: "same-origin" })
       .then((r) => (r.ok ? r.json() : null))
       .then((m) => {
         if (!m) return;
@@ -579,6 +583,9 @@ export class MooWebGLViewer {
     this.prevHp = newHp;
     this.worldMeta.hp = newHp;
     this.worldMeta.food = s.food ?? 20;
+    this.worldMeta.exp = s.exp ?? 0;
+    this.worldMeta.expLvl = s.expLvl ?? 0;
+    this.worldMeta.inWater = !!s.inWater;
     this.worldMeta.online = !!s.online;
     this.eating = !!s.eating;
 
@@ -656,11 +663,16 @@ export class MooWebGLViewer {
       entMap.set(e.id, e);
       if (!this.entityMeshes.has(e.id)) {
         const group = createVanillaEntity(e.t, e.name);
+        if (e.t === "item" && e.name && this.itemManifest) {
+          updateDroppedItemVisual(group, e.name, this.itemManifest, this.atlasTex);
+        }
         group.position.set(e.x, e.y, e.z);
         group.rotation.y = (-e.yaw * Math.PI) / 180;
         this.scene.add(group);
         this.entityMeshes.set(e.id, group);
         this.shadowDirty = true;
+      } else if (e.t === "item" && e.name && this.itemManifest) {
+        updateDroppedItemVisual(this.entityMeshes.get(e.id), e.name, this.itemManifest, this.atlasTex);
       }
     }
     for (const [id, group] of this.entityMeshes.entries()) {
@@ -1040,6 +1052,9 @@ export class MooWebGLViewer {
       z: Math.floor(this.curPose.z),
       hp: this.worldMeta.hp,
       food: this.worldMeta.food,
+      exp: this.worldMeta.exp,
+      expLvl: this.worldMeta.expLvl,
+      inWater: this.worldMeta.inWater,
       dayTime: this.worldMeta.dayTime,
       heldSlot: this.worldMeta.heldSlot,
       heldItem: this.worldMeta.heldItem,
@@ -1061,31 +1076,33 @@ export class MooWebGLViewer {
     setEntityDamageFlash(this.mooAvatar, now < this.damageFlashUntil);
 
     if (this.mode === "pov") {
-      let bx = 0.46;
-      let by = -0.44;
-      let bz = -0.58;
-      let rx = -0.55;
-      let ry = 0.35;
-      let rz = 0.22;
+      const heldKind = (this.fpHand.userData && this.fpHand.userData.heldKind) || "empty";
+      // Match Vanilla MC firstperson_righthand: bare arm vs tucked compact handheld tool/item/block in bottom-right corner
+      let bx = heldKind === "empty" ? 0.46 : 0.44;
+      let by = heldKind === "empty" ? -0.44 : -0.34;
+      let bz = heldKind === "empty" ? -0.58 : -0.74;
+      let rx = heldKind === "empty" ? -0.55 : 0.0;
+      let ry = heldKind === "empty" ? 0.35 : 0.0;
+      let rz = heldKind === "empty" ? 0.22 : 0.0;
 
       if (mooSpeed > 0.2) {
         this.walkBobPhase += dt * 9;
-        bx += Math.sin(this.walkBobPhase) * 0.022;
-        by += Math.abs(Math.cos(this.walkBobPhase)) * 0.022;
+        bx += Math.sin(this.walkBobPhase) * 0.018;
+        by += Math.abs(Math.cos(this.walkBobPhase)) * 0.018;
       }
       if (this.eating) {
-        const eatBob = Math.sin(now * 0.032) * 0.055;
-        bx -= 0.14;
-        by += 0.12 + eatBob;
-        bz += 0.08;
-        rx += 0.35;
+        const eatBob = Math.sin(now * 0.032) * 0.045;
+        bx -= 0.16;
+        by += 0.1 + eatBob;
+        bz += 0.1;
+        rx += 0.32;
       } else if (swingT > 0) {
         const s = Math.sin(swingT * Math.PI);
-        bx -= s * 0.22;
-        by += s * 0.12;
-        bz -= s * 0.18;
-        rx -= s * 0.95;
-        rz += s * 0.42;
+        bx -= s * 0.18;
+        by += s * 0.08;
+        bz -= s * 0.16;
+        rx -= s * 0.85;
+        rz += s * 0.38;
       }
       this.fpHand.position.set(bx, by, bz);
       this.fpHand.rotation.set(rx, ry, rz);
