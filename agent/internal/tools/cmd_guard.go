@@ -8,7 +8,7 @@ import (
 
 // blockedAdminCommands is the single minimal server-admin safety floor
 // (preventing server shutdown, bans, OP/whitelist tampering, or datapack reloads).
-// All other Minecraft commands are open to the Mayor.
+// All other Minecraft commands are open to admin command execution.
 var blockedAdminCommands = map[string]bool{
 	"stop":      true,
 	"ban":       true,
@@ -32,9 +32,9 @@ var blockedAdminCommands = map[string]bool{
 	"forceload": true,
 }
 
-// ValidateMayorCommand checks whether a Minecraft command is permitted.
+// ValidateAdminCommand checks whether a Minecraft command is permitted.
 // Recursively unwraps `execute ... run <subcmd>` chains and blocks only server-admin commands.
-func ValidateMayorCommand(raw string) (bool, string) {
+func ValidateAdminCommand(raw string) (bool, string) {
 	cmd := strings.TrimSpace(raw)
 	cmd = strings.TrimPrefix(cmd, "/")
 	if cmd == "" {
@@ -87,8 +87,8 @@ func stripNamespace(s string) string {
 
 const maxBatchCommands = 20
 
-// RunMayorCmd executes one or a batch of Minecraft commands over a single RCON connection.
-func (tb *Toolbox) RunMayorCmd(args map[string]any) map[string]any {
+// RunAdminCmd executes one or a batch of Minecraft commands over a single RCON connection.
+func (tb *Toolbox) RunAdminCmd(args map[string]any) map[string]any {
 	var cmds []string
 	if rawList, ok := args["commands"].([]any); ok && len(rawList) > 0 {
 		for _, el := range rawList {
@@ -111,7 +111,7 @@ func (tb *Toolbox) RunMayorCmd(args map[string]any) map[string]any {
 	}
 
 	for _, c := range cmds {
-		if ok, reason := ValidateMayorCommand(c); !ok {
+		if ok, reason := ValidateAdminCommand(c); !ok {
 			return map[string]any{
 				"ok":      false,
 				"reason":  "blocked_admin_command",
@@ -143,7 +143,7 @@ func (tb *Toolbox) RunMayorCmd(args map[string]any) map[string]any {
 		if err != nil {
 			return map[string]any{"ok": false, "reason": "rcon_error", "command": cmds[0], "error": err.Error()}
 		}
-		needInv, unstuckPos := tb.afterMayorCmdCheck(cmds[0])
+		needInv, unstuckPos := tb.afterAdminCmdCheck(cmds[0])
 		if needInv {
 			tb.syncInventoryNow()
 		}
@@ -168,7 +168,7 @@ func (tb *Toolbox) RunMayorCmd(args map[string]any) map[string]any {
 	needInvSync := false
 	for i, c := range cmds {
 		out := strings.TrimSpace(resList[i])
-		invSync, unstuckPos := tb.afterMayorCmdCheck(c)
+		invSync, unstuckPos := tb.afterAdminCmdCheck(c)
 		if invSync {
 			needInvSync = true
 		}
@@ -191,7 +191,7 @@ func (tb *Toolbox) RunMayorCmd(args map[string]any) map[string]any {
 	}
 }
 
-func (tb *Toolbox) afterMayorCmdCheck(rawCmd string) (bool, *[3]int) {
+func (tb *Toolbox) afterAdminCmdCheck(rawCmd string) (bool, *[3]int) {
 	lowerCmd := strings.ToLower(rawCmd)
 	lowerUser := strings.ToLower(tb.Username)
 	var unstuckPos *[3]int

@@ -88,10 +88,10 @@ func TestPlayerInvSlotName(t *testing.T) {
 }
 
 func TestReturnRunGuardBypassBlocked(t *testing.T) {
-	if ok, _ := ValidateMayorCommand("return run stop"); ok {
+	if ok, _ := ValidateAdminCommand("return run stop"); ok {
 		t.Fatal("expected 'return run stop' to be blocked")
 	}
-	if ok, _ := ValidateMayorCommand("execute as @a run return run op someone"); ok {
+	if ok, _ := ValidateAdminCommand("execute as @a run return run op someone"); ok {
 		t.Fatal("expected nested 'execute ... return run op' to be blocked")
 	}
 }

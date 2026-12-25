@@ -10,6 +10,7 @@ import (
 
 	pk "github.com/Tnze/go-mc/net/packet"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/spatial"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -108,6 +109,71 @@ func (tb *Toolbox) equipBestToolFor(blockName string) {
 	}
 }
 
+// hasBlockLOS checks whether the player's eyes have unobstructed line of sight to either
+// the target block's center or any exposed face facing the player.
+func (tb *Toolbox) hasBlockLOS(eyeX, eyeY, eyeZ float64, bx, by, bz int) (bool, *spatial.NotableBlock) {
+	eng := tb.spatialEngine()
+	res := eng.RaycastLOS(eyeX, eyeY, eyeZ, bx, by, bz)
+	if res.Clear {
+		return true, nil
+	}
+	// Also test exposed face centers facing the eye so ledge/corner blocks remain diggable like vanilla MC.
+	cx, cy, cz := float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5
+	var faces [][3]float64
+	if eyeX < cx-0.5 {
+		faces = append(faces, [3]float64{float64(bx) + 0.05, cy, cz})
+	} else if eyeX > cx+0.5 {
+		faces = append(faces, [3]float64{float64(bx) + 0.95, cy, cz})
+	}
+	if eyeY < cy-0.5 {
+		faces = append(faces, [3]float64{cx, float64(by) + 0.05, cz})
+	} else if eyeY > cy+0.5 {
+		faces = append(faces, [3]float64{cx, float64(by) + 0.95, cz})
+	}
+	if eyeZ < cz-0.5 {
+		faces = append(faces, [3]float64{cx, cy, float64(bz) + 0.05})
+	} else if eyeZ > cz+0.5 {
+		faces = append(faces, [3]float64{cx, cy, float64(bz) + 0.95})
+	}
+	tb.World.Mu.RLock()
+	defer tb.World.Mu.RUnlock()
+	for _, pt := range faces {
+		if rayClearToPointLocked(tb.World, eyeX, eyeY, eyeZ, pt[0], pt[1], pt[2], bx, by, bz) {
+			return true, nil
+		}
+	}
+	return false, res.Blocker
+}
+
+func rayClearToPointLocked(w *world.World, x0, y0, z0, x1, y1, z1 float64, tx, ty, tz int) bool {
+	dx, dy, dz := x1-x0, y1-y0, z1-z0
+	dist := math.Sqrt(dx*dx + dy*dy + dz*dz)
+	steps := int(math.Ceil(dist / 0.15))
+	if steps < 1 {
+		return true
+	}
+	sx, sy, sz := int(math.Floor(x0)), int(math.Floor(y0)), int(math.Floor(z0))
+	last := [3]int{sx, sy, sz}
+	for i := 1; i < steps; i++ {
+		t := float64(i) / float64(steps)
+		vx := int(math.Floor(x0 + dx*t))
+		vy := int(math.Floor(y0 + dy*t))
+		vz := int(math.Floor(z0 + dz*t))
+		cur := [3]int{vx, vy, vz}
+		if cur == last {
+			continue
+		}
+		last = cur
+		if vx == tx && vy == ty && vz == tz {
+			return true
+		}
+		if world.IsSolid(w.GetBlockNameLocked(vx, vy, vz)) {
+			return false
+		}
+	}
+	return true
+}
+
 func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, string) {
 	blk := tb.World.GetBlockName(bx, by, bz)
 	if world.IsAir(blk) || world.IsLiquid(blk) {
@@ -116,6 +182,12 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 	px, py, pz := tb.World.Pos()
 	if dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py+1.62, pz) > 4.6 {
 		return "", "out_of_reach"
+	}
+	if clear, blocker := tb.hasBlockLOS(px, py+1.62, pz, bx, by, bz); !clear {
+		if blocker != nil {
+			return "", fmt.Sprintf("blocked_by_los:%s@[%d,%d,%d]", blocker.Block, blocker.Pos[0], blocker.Pos[1], blocker.Pos[2])
+		}
+		return "", "blocked_by_los"
 	}
 	tb.equipBestToolFor(blk)
 	tb.World.Mu.RLock()
@@ -205,6 +277,14 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 			hint := "未能破坏该方块。"
 			if reason == "out_of_reach" {
 				hint = fmt.Sprintf("目标距离 %.1f 格（上限 4.5 格），请先走近或先挖脚下/表层方块。", d)
+			} else if strings.HasPrefix(reason, "blocked_by_los") {
+				blockerInfo := strings.TrimPrefix(reason, "blocked_by_los:")
+				reason = "blocked_by_los"
+				if blockerInfo != "" && blockerInfo != "blocked_by_los" {
+					hint = fmt.Sprintf("视线被 %s 挡住，无法隔墙挖掘；请先挖开挡路方块或绕过去。", blockerInfo)
+				} else {
+					hint = "视线被实心方块挡住，无法隔墙挖掘；请先挖开表层或挡路方块。"
+				}
 			} else if reason == "not_broken" {
 				hint = "服务端未确认方块被破坏（可能被挡住、距离过远或工具不对），请不要假设已挖通。"
 			}

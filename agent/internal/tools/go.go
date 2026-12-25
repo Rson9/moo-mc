@@ -16,7 +16,7 @@ import (
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
-func (tb *Toolbox) moveResult(mode string, res motion.GotoResult) map[string]any {
+func (tb *Toolbox) moveResult(mode string, res motion.GotoResult, target ...[3]int) map[string]any {
 	if res.OK {
 		out := map[string]any{
 			"ok":      true,
@@ -33,10 +33,32 @@ func (tb *Toolbox) moveResult(mode string, res motion.GotoResult) map[string]any
 	}
 	ways := tb.findWalkableWays()
 	hint := "四周暂无直接可走路径。"
+	blockedReason := ""
 	if len(ways) > 0 {
 		hint = "被挡住了。可用 self.ways 里的实测可走坐标绕开。"
 	}
-	return map[string]any{
+	if res.Reason == "no_path" && len(target) > 0 {
+		tgt := target[0]
+		dy := tgt[1] - res.Pos[1]
+		tgtHead := tb.World.GetBlockName(tgt[0], tgt[1]+1, tgt[2])
+		switch {
+		case !world.IsPassable(tgtHead) && !spatial.IsPortalBlock(tgtHead):
+			blockedReason = "low_ceiling"
+			hint = fmt.Sprintf("目标位置 [%d,%d,%d] 上方有 %s（净空不足 2 格，人进不去），需先挖开上方方块。", tgt[0], tgt[1], tgt[2], tgtHead)
+		case dy < -3:
+			blockedReason = "drop_too_deep"
+			hint = fmt.Sprintf("目标比你低 %d 格（安全下落上限 3 格），请先挖台阶或绕路下去。", -dy)
+		case dy >= 2:
+			blockedReason = "vertical_step_too_high"
+			hint = fmt.Sprintf("目标比你高 %d 格（单步最多跳 1 格），需垫脚、挖阶梯或找坡道上去。", dy)
+		default:
+			blockedReason = "blocked_by_terrain"
+			if len(ways) == 0 {
+				hint = "四周被实心方块围住或无 2 格净空通道，可先挖开挡路方块。"
+			}
+		}
+	}
+	out := map[string]any{
 		"ok":     false,
 		"mode":   mode,
 		"reason": res.Reason,
@@ -48,6 +70,10 @@ func (tb *Toolbox) moveResult(mode string, res motion.GotoResult) map[string]any
 		},
 		"hint": hint,
 	}
+	if blockedReason != "" {
+		out["blocked_reason"] = blockedReason
+	}
+	return out
 }
 
 func (tb *Toolbox) isSafeStand(x, y, z int) bool {
@@ -328,7 +354,7 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 			ty = float64(tb.surfaceY(int(math.Floor(tx)), int(math.Floor(py)), int(math.Floor(tz))))
 		}
 		res := tb.Ctrl.Goto(ctx, tx, ty, tz, 0.45, 15*time.Second)
-		return tb.moveResult("point", res)
+		return tb.moveResult("point", res, [3]int{int(math.Floor(tx)), int(math.Floor(ty)), int(math.Floor(tz))})
 	}
 }
 

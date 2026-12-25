@@ -2,7 +2,7 @@ package tools
 
 import "testing"
 
-func TestValidateMayorCommand(t *testing.T) {
+func TestValidateAdminCommand(t *testing.T) {
 	blocked := []string{
 		"stop",
 		"/op Moo_Agent",
@@ -14,7 +14,7 @@ func TestValidateMayorCommand(t *testing.T) {
 		"execute as @a run stop",
 	}
 	for _, cmd := range blocked {
-		if ok, _ := ValidateMayorCommand(cmd); ok {
+		if ok, _ := ValidateAdminCommand(cmd); ok {
 			t.Errorf("expected BLOCKED for %q, got allowed", cmd)
 		}
 	}
@@ -37,7 +37,7 @@ func TestValidateMayorCommand(t *testing.T) {
 		"gamerule doDaylightCycle true",
 	}
 	for _, cmd := range allowed {
-		if ok, reason := ValidateMayorCommand(cmd); !ok {
+		if ok, reason := ValidateAdminCommand(cmd); !ok {
 			t.Errorf("expected ALLOWED for %q, got blocked (%s)", cmd, reason)
 		}
 	}

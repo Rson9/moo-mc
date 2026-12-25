@@ -14,7 +14,7 @@ import (
 
 const (
 	defaultThinkTimeout     = 500 * time.Millisecond
-	defaultMaxDropDown      = 2
+	defaultMaxDropDown      = 3
 	doorInteractRange       = 3.5
 	doorReopenCooldown      = 1500 * time.Millisecond
 	waypointHorizThreshold  = 0.35

@@ -394,11 +394,18 @@ func TestFindPathOneBlockJumpTwoBlockDropAndClimb(t *testing.T) {
 		t.Fatalf("expected path to end at (6,63,2), got %v", path[len(path)-1])
 	}
 
-	// Deepen pit at x=6 to a 3-block drop (from y=65 to y=62: floor at y=61) -> must be rejected (maxDropDown=2)
+	// Deepen pit at x=6 to a 3-block drop (from y=65 to y=62: floor at y=61) -> allowed (0 fall damage, maxDropDown=3)
 	setTestBlock(t, w, 6, 62, 2, "air")
 	setTestBlock(t, w, 6, 61, 2, "stone")
-	if p := FindPath(w, BlockPos{X: 5, Y: 65, Z: 2}, BlockPos{X: 6, Y: 62, Z: 2}, 0.5, 1000); len(p) != 0 {
-		t.Fatalf("expected 3-block drop to be rejected (maxDropDown=2), got path %v", p)
+	if p := FindPath(w, BlockPos{X: 5, Y: 65, Z: 2}, BlockPos{X: 6, Y: 62, Z: 2}, 0.5, 1000); len(p) == 0 {
+		t.Fatalf("expected 3-block drop to succeed (maxDropDown=3, 0 fall damage), got empty path")
+	}
+
+	// Deepen pit at x=6 to a 4-block drop (from y=65 to y=61: floor at y=60) -> must be rejected (fall damage starts at 4)
+	setTestBlock(t, w, 6, 61, 2, "air")
+	setTestBlock(t, w, 6, 60, 2, "stone")
+	if p := FindPath(w, BlockPos{X: 5, Y: 65, Z: 2}, BlockPos{X: 6, Y: 61, Z: 2}, 0.5, 1000); len(p) != 0 {
+		t.Fatalf("expected 4-block drop to be rejected (maxDropDown=3), got path %v", p)
 	}
 
 	// Verify 2-block-high wall cannot be jumped over

@@ -69,7 +69,6 @@ type MooAgent struct {
 	toolbox       *tools.Toolbox
 	online        bool
 	paused        bool
-	awayTurns     int
 	currentAction string
 	logs          []LogEntry
 	pendingInputs []string
@@ -534,8 +533,6 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 		}
 
 		pulse := tb.Heartbeat()
-		homeNudge := ""
-		_ = pulse
 
 		// Single flat step loop: drain any new messages every step, no artificial turn modes or preemption.
 		a.mu.Lock()
@@ -554,7 +551,7 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 			userInput = fmt.Sprintf("状态：%s\n收到消息：\n%s", string(pulseJSON), strings.Join(queued, "\n"))
 		} else if !continuingTools {
 			pulseJSON, _ := json.Marshal(pulse)
-			userInput = fmt.Sprintf("状态：%s%s", string(pulseJSON), homeNudge)
+			userInput = fmt.Sprintf("状态：%s", string(pulseJSON))
 		}
 
 		reply, calledTools, err := a.brain.Step(ctx, userInput, tb)

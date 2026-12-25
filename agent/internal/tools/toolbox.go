@@ -192,7 +192,7 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "cmd",
-				Description: "镇长全能命令工具：支持单条 command 或批量 commands（一次最多 20 条，单次 RCON 批量顺序执行）。可执行几乎所有 Minecraft 命令（仅服管开关服/白名单/OP 不可用）。对 fill 可先设 dry_run=true 零破坏预览影响的方块和矿石/箱子告警。",
+				Description: "管理员命令工具（请慎用：优先靠常规生存操作完成，仅在玩家求助或自身遇到常规手段难以解决的困境时按需使用）：支持单条 command 或批量 commands（一次最多 20 条，单次 RCON 批量顺序执行）。可执行几乎所有 Minecraft 命令（仅服管开关服/白名单/OP 不可用）。对 fill 可先设 dry_run=true 零破坏预览影响的方块和矿石/箱子告警。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -360,7 +360,7 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 	case "mark":
 		res = tb.Mark(args)
 	case "cmd":
-		res = tb.RunMayorCmd(args)
+		res = tb.RunAdminCmd(args)
 	case "chat":
 		msg := truncateRunes(strArg(args, "message"), 100)
 		if msg == "" {
