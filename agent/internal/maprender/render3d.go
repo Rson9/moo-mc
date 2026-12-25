@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
 	"math"
 	"strings"
 	"sync"
 
+	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -238,6 +240,113 @@ func isCutoutBlock(b string) bool {
 		b == "iron_bars" || strings.HasSuffix(b, "_leaves")
 }
 
+func isIsoOpaque(b string) bool {
+	return !isRenderSkip(b) && b != "water" && !isCutoutBlock(b) &&
+		!strings.HasSuffix(b, "_fence") && !strings.HasSuffix(b, "_stairs") && !strings.HasSuffix(b, "_slab")
+}
+
+type voxelMat struct {
+	skip      bool
+	water     bool
+	cutout    bool
+	isoOpaque bool
+	top       *tex16
+	bottom    *tex16
+	side      *tex16
+}
+
+// localVolume is a lock-free flat 3D voxel snapshot around the camera so DDA raycasting
+// runs with zero mutex acquisitions, zero map lookups, and zero string comparisons per step.
+type localVolume struct {
+	x0, y0, z0 int
+	sx, sy, sz int
+	grid       []uint16
+	mats       []voxelMat
+}
+
+func snapshotVolume(w *world.World, cx, cy, cz, rx, ryDown, ryUp, rz int) *localVolume {
+	x0, x1 := cx-rx, cx+rx
+	y0, y1 := max(-64, cy-ryDown), min(319, cy+ryUp)
+	z0, z1 := cz-rz, cz+rz
+	sx, sy, sz := x1-x0+1, y1-y0+1, z1-z0+1
+	v := &localVolume{
+		x0:   x0,
+		y0:   y0,
+		z0:   z0,
+		sx:   sx,
+		sy:   sy,
+		sz:   sz,
+		grid: make([]uint16, sx*sy*sz),
+		mats: []voxelMat{{skip: true}}, // 0 = air / skip
+	}
+
+	stateToID := make(map[int32]uint16, 64)
+	stateToID[0] = 0
+	nameToID := make(map[string]uint16, 64)
+
+	// Acquire world lock ONCE to read all chunks in the local bounding box.
+	w.Mu.RLock()
+	for chunkX := x0 >> 4; chunkX <= x1>>4; chunkX++ {
+		for chunkZ := z0 >> 4; chunkZ <= z1>>4; chunkZ++ {
+			ch, ok := w.Chunks[world.ChunkKey{X: int32(chunkX), Z: int32(chunkZ)}]
+			if !ok || ch == nil {
+				continue
+			}
+			bxMin := max(x0, chunkX<<4)
+			bxMax := min(x1, (chunkX<<4)+15)
+			bzMin := max(z0, chunkZ<<4)
+			bzMax := min(z1, (chunkZ<<4)+15)
+			for wy := y0; wy <= y1; wy++ {
+				yBase := (wy - y0) * sz
+				for wz := bzMin; wz <= bzMax; wz++ {
+					rowBase := (yBase + (wz - z0)) * sx
+					lz := wz & 15
+					for wx := bxMin; wx <= bxMax; wx++ {
+						st := ch.GetBlockState(wx&15, wy, lz)
+						if st == 0 {
+							continue
+						}
+						id, seen := stateToID[st]
+						if !seen {
+							name := proto.BlockNameByState(st)
+							if isRenderSkip(name) {
+								id = 0
+							} else if existing, ok := nameToID[name]; ok {
+								id = existing
+							} else {
+								id = uint16(len(v.mats))
+								v.mats = append(v.mats, voxelMat{
+									water:     name == "water",
+									cutout:    isCutoutBlock(name),
+									isoOpaque: isIsoOpaque(name),
+									top:       getBlockTex(name, 0),
+									bottom:    getBlockTex(name, 1),
+									side:      getBlockTex(name, 2),
+								})
+								nameToID[name] = id
+							}
+							stateToID[st] = id
+						}
+						if id != 0 {
+							v.grid[rowBase+(wx-x0)] = id
+						}
+					}
+				}
+			}
+		}
+	}
+	w.Mu.RUnlock()
+	return v
+}
+
+func (v *localVolume) at(wx, wy, wz int) uint16 {
+	lx, ly, lz := wx-v.x0, wy-v.y0, wz-v.z0
+	if uint(lx) >= uint(v.sx) || uint(ly) >= uint(v.sy) || uint(lz) >= uint(v.sz) {
+		return 0
+	}
+	return v.grid[(ly*v.sz+lz)*v.sx+lx]
+}
+
 func dimensionSky(dim string, dayTime int64, dy float64) (float64, float64, float64, float64) {
 	d := strings.TrimPrefix(dim, "minecraft:")
 	switch d {
@@ -252,27 +361,24 @@ func dimensionSky(dim string, dayTime int64, dy float64) (float64, float64, floa
 	}
 	t := math.Max(0, math.Min(1, dy*1.6+0.25))
 	if tod >= 13000 && tod < 23000 {
-		// Night sky
 		return 14*(1-t) + 6*t, 20*(1-t) + 10*t, 44*(1-t) + 26*t, 0.58
 	}
 	if tod >= 12000 && tod < 13000 || tod >= 23000 {
-		// Sunset / sunrise
 		return 232*(1-t) + 92*t, 138*(1-t) + 96*t, 96*(1-t) + 168*t, 0.85
 	}
-	// Daytime sky
 	return 185*(1-t) + 92*t, 222*(1-t) + 158*t, 252*(1-t) + 245*t, 1.0
 }
 
-// RenderPOV renders an 800x450 first-person 3D voxel raycasted screenshot from the bot's eyes.
-func RenderPOV(w *world.World) ([]byte, error) {
-	const W, H = 800, 450
+func renderPOVImage(w *world.World, W, H int, shadows bool) *image.NRGBA {
 	w.Mu.RLock()
 	camX, camY, camZ := w.X, w.Y+1.62, w.Z
 	yawDeg, pitchDeg := float64(w.Yaw), float64(w.Pitch)
 	dim, dayTime := w.Dimension, w.DayTime
 	w.Mu.RUnlock()
 
+	vol := snapshotVolume(w, int(math.Floor(camX)), int(math.Floor(camY)), int(math.Floor(camZ)), 52, 24, 32, 52)
 	img := image.NewNRGBA(image.Rect(0, 0, W, H))
+
 	yaw := yawDeg * math.Pi / 180.0
 	pitch := pitchDeg * math.Pi / 180.0
 
@@ -291,195 +397,210 @@ func RenderPOV(w *world.World) ([]byte, error) {
 	sunDirX, sunDirY, sunDirZ := 0.45, 0.80, 0.39
 	isOverworld := strings.TrimPrefix(dim, "minecraft:") == "" || strings.TrimPrefix(dim, "minecraft:") == "overworld"
 
-	for py := 0; py < H; py++ {
-		ndcY := 1.0 - 2.0*(float64(py)+0.5)/float64(H)
-		for px := 0; px < W; px++ {
-			ndcX := 2.0*(float64(px)+0.5)/float64(W) - 1.0
-			dx := fx + ndcX*halfW*rx + ndcY*halfH*ux
-			dy := fy + ndcY*halfH*uy
-			dz := fz + ndcX*halfW*rz + ndcY*halfH*uz
-			invL := 1.0 / math.Sqrt(dx*dx+dy*dy+dz*dz)
-			dx, dy, dz = dx*invL, dy*invL, dz*invL
+	const workers = 2
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for wi := 0; wi < workers; wi++ {
+		yStart := wi * H / workers
+		yEnd := (wi + 1) * H / workers
+		go func(y0, y1 int) {
+			defer wg.Done()
+			mats := vol.mats
+			for py := y0; py < y1; py++ {
+				ndcY := 1.0 - 2.0*(float64(py)+0.5)/float64(H)
+				rowOff := py * img.Stride
+				for px := 0; px < W; px++ {
+					ndcX := 2.0*(float64(px)+0.5)/float64(W) - 1.0
+					dx := fx + ndcX*halfW*rx + ndcY*halfH*ux
+					dy := fy + ndcY*halfH*uy
+					dz := fz + ndcX*halfW*rz + ndcY*halfH*uz
+					invL := 1.0 / math.Sqrt(dx*dx+dy*dy+dz*dz)
+					dx, dy, dz = dx*invL, dy*invL, dz*invL
 
-			ix := int(math.Floor(camX))
-			iy := int(math.Floor(camY))
-			iz := int(math.Floor(camZ))
+					ix := int(math.Floor(camX))
+					iy := int(math.Floor(camY))
+					iz := int(math.Floor(camZ))
 
-			stepX, stepY, stepZ := 1, 1, 1
-			if dx < 0 {
-				stepX = -1
-			}
-			if dy < 0 {
-				stepY = -1
-			}
-			if dz < 0 {
-				stepZ = -1
-			}
-			tDeltaX := math.Abs(1.0 / (dx + 1e-12))
-			tDeltaY := math.Abs(1.0 / (dy + 1e-12))
-			tDeltaZ := math.Abs(1.0 / (dz + 1e-12))
+					stepX, stepY, stepZ := 1, 1, 1
+					if dx < 0 {
+						stepX = -1
+					}
+					if dy < 0 {
+						stepY = -1
+					}
+					if dz < 0 {
+						stepZ = -1
+					}
+					tDeltaX := math.Abs(1.0 / (dx + 1e-12))
+					tDeltaY := math.Abs(1.0 / (dy + 1e-12))
+					tDeltaZ := math.Abs(1.0 / (dz + 1e-12))
 
-			var tMaxX, tMaxY, tMaxZ float64
-			if dx >= 0 {
-				tMaxX = (float64(ix+1) - camX) * tDeltaX
-			} else {
-				tMaxX = (camX - float64(ix)) * tDeltaX
-			}
-			if dy >= 0 {
-				tMaxY = (float64(iy+1) - camY) * tDeltaY
-			} else {
-				tMaxY = (camY - float64(iy)) * tDeltaY
-			}
-			if dz >= 0 {
-				tMaxZ = (float64(iz+1) - camZ) * tDeltaZ
-			} else {
-				tMaxZ = (camZ - float64(iz)) * tDeltaZ
-			}
+					var tMaxX, tMaxY, tMaxZ float64
+					if dx >= 0 {
+						tMaxX = (float64(ix+1) - camX) * tDeltaX
+					} else {
+						tMaxX = (camX - float64(ix)) * tDeltaX
+					}
+					if dy >= 0 {
+						tMaxY = (float64(iy+1) - camY) * tDeltaY
+					} else {
+						tMaxY = (camY - float64(iy)) * tDeltaY
+					}
+					if dz >= 0 {
+						tMaxZ = (float64(iz+1) - camZ) * tDeltaZ
+					} else {
+						tMaxZ = (camZ - float64(iz)) * tDeltaZ
+					}
 
-			sr, sg, sb, ambient := dimensionSky(dim, dayTime, dy)
-			hit := false
-			var hitDist float64
-			var hitBlock string
-			var hitAxis int
-			waterTint := false
+					sr, sg, sb, ambient := dimensionSky(dim, dayTime, dy)
+					var hitID uint16
+					var hitDist float64
+					var hitAxis int
+					waterTint := false
 
-			for iter := 0; iter < 96; iter++ {
-				if tMaxX < tMaxY && tMaxX < tMaxZ {
-					hitDist = tMaxX
-					ix += stepX
-					tMaxX += tDeltaX
-					hitAxis = 0
-				} else if tMaxY < tMaxZ {
-					hitDist = tMaxY
-					iy += stepY
-					tMaxY += tDeltaY
-					hitAxis = 1
-				} else {
-					hitDist = tMaxZ
-					iz += stepZ
-					tMaxZ += tDeltaZ
-					hitAxis = 2
-				}
-				if hitDist > 56 {
-					break
-				}
-				blk := w.GetBlockName(ix, iy, iz)
-				if isRenderSkip(blk) {
-					continue
-				}
-				if blk == "water" {
-					waterTint = true
-					continue
-				}
-				if isCutoutBlock(blk) {
+					for iter := 0; iter < 84; iter++ {
+						if tMaxX < tMaxY && tMaxX < tMaxZ {
+							hitDist = tMaxX
+							ix += stepX
+							tMaxX += tDeltaX
+							hitAxis = 0
+						} else if tMaxY < tMaxZ {
+							hitDist = tMaxY
+							iy += stepY
+							tMaxY += tDeltaY
+							hitAxis = 1
+						} else {
+							hitDist = tMaxZ
+							iz += stepZ
+							tMaxZ += tDeltaZ
+							hitAxis = 2
+						}
+						if hitDist > 50 {
+							break
+						}
+						id := vol.at(ix, iy, iz)
+						if id == 0 {
+							continue
+						}
+						m := &mats[id]
+						if m.water {
+							waterTint = true
+							continue
+						}
+						if m.cutout {
+							hx := camX + dx*hitDist
+							hy := camY + dy*hitDist
+							hz := camZ + dz*hitDist
+							var u, vv float64
+							if hitAxis == 1 {
+								u, vv = hx-math.Floor(hx), hz-math.Floor(hz)
+							} else if hitAxis == 0 {
+								u, vv = hz-math.Floor(hz), 1.0-(hy-math.Floor(hy))
+							} else {
+								u, vv = hx-math.Floor(hx), 1.0-(hy-math.Floor(hy))
+							}
+							if m.side[int(vv*16)&15][int(u*16)&15].A < 128 {
+								continue
+							}
+						}
+						hitID = id
+						break
+					}
+
+					pixOff := rowOff + px*4
+					if hitID == 0 {
+						if waterTint {
+							sr = sr*0.45 + 40*0.55
+							sg = sg*0.45 + 105*0.55
+							sb = sb*0.45 + 195*0.55
+						}
+						img.Pix[pixOff] = uint8(sr)
+						img.Pix[pixOff+1] = uint8(sg)
+						img.Pix[pixOff+2] = uint8(sb)
+						img.Pix[pixOff+3] = 255
+						continue
+					}
+
 					hx := camX + dx*hitDist
 					hy := camY + dy*hitDist
 					hz := camZ + dz*hitDist
+					m := &mats[hitID]
 					var u, vv float64
-					if hitAxis == 1 {
-						u, vv = hx-math.Floor(hx), hz-math.Floor(hz)
-					} else if hitAxis == 0 {
-						u, vv = hz-math.Floor(hz), 1.0-(hy-math.Floor(hy))
-					} else {
-						u, vv = hx-math.Floor(hx), 1.0-(hy-math.Floor(hy))
+					var tex *tex16
+					var shade float64
+					switch hitAxis {
+					case 1:
+						u = hx - math.Floor(hx)
+						vv = hz - math.Floor(hz)
+						if stepY > 0 {
+							tex = m.bottom
+							shade = 0.55
+						} else {
+							tex = m.top
+							shade = 1.0
+						}
+					case 0:
+						u = hz - math.Floor(hz)
+						vv = 1.0 - (hy - math.Floor(hy))
+						tex = m.side
+						shade = 0.84
+					default:
+						u = hx - math.Floor(hx)
+						vv = 1.0 - (hy - math.Floor(hy))
+						tex = m.side
+						shade = 0.72
 					}
-					c := getBlockTex(blk, 2)[int(vv*16)&15][int(u*16)&15]
-					if c.A < 128 {
-						continue
+					shade *= ambient
+
+					if shadows && isOverworld && ambient >= 0.8 {
+						nx, ny, nz := hx-dx*0.02, hy-dy*0.02, hz-dz*0.02
+						for s := 1; s <= 12; s++ {
+							t := float64(s) * 0.95
+							sid := vol.at(int(math.Floor(nx+sunDirX*t)), int(math.Floor(ny+sunDirY*t)), int(math.Floor(nz+sunDirZ*t)))
+							if sid != 0 && !mats[sid].water && !mats[sid].cutout {
+								shade *= 0.68
+								break
+							}
+						}
 					}
-				}
-				hit = true
-				hitBlock = blk
-				break
-			}
 
-			if !hit {
-				if waterTint {
-					sr = sr*0.45 + 40*0.55
-					sg = sg*0.45 + 105*0.55
-					sb = sb*0.45 + 195*0.55
-				}
-				img.SetNRGBA(px, py, color.NRGBA{uint8(sr), uint8(sg), uint8(sb), 255})
-				continue
-			}
+					c := tex[int(vv*16)&15][int(u*16)&15]
+					r := float64(c.R) * shade
+					g := float64(c.G) * shade
+					b := float64(c.B) * shade
 
-			hx := camX + dx*hitDist
-			hy := camY + dy*hitDist
-			hz := camZ + dz*hitDist
-			var u, vv float64
-			var face int
-			var shade float64
-			switch hitAxis {
-			case 1:
-				u = hx - math.Floor(hx)
-				vv = hz - math.Floor(hz)
-				if stepY > 0 {
-					face = 1
-					shade = 0.55
-				} else {
-					face = 0
-					shade = 1.0
-				}
-			case 0:
-				u = hz - math.Floor(hz)
-				vv = 1.0 - (hy - math.Floor(hy))
-				face = 2
-				shade = 0.84
-			default:
-				u = hx - math.Floor(hx)
-				vv = 1.0 - (hy - math.Floor(hy))
-				face = 2
-				shade = 0.72
-			}
-			shade *= ambient
-
-			if isOverworld && ambient >= 0.8 {
-				nx, ny, nz := hx-dx*0.02, hy-dy*0.02, hz-dz*0.02
-				for s := 1; s <= 14; s++ {
-					t := float64(s) * 0.9
-					sbk := w.GetBlockName(int(math.Floor(nx+sunDirX*t)), int(math.Floor(ny+sunDirY*t)), int(math.Floor(nz+sunDirZ*t)))
-					if !isRenderSkip(sbk) && sbk != "water" && !isCutoutBlock(sbk) {
-						shade *= 0.68
-						break
+					if waterTint {
+						r = r*0.55 + 36*0.45
+						g = g*0.55 + 100*0.45
+						b = b*0.55 + 190*0.45
 					}
+					fog := math.Max(0, math.Min(1, (hitDist-26.0)/24.0))
+					r = r*(1-fog) + sr*fog
+					g = g*(1-fog) + sg*fog
+					b = b*(1-fog) + sb*fog
+
+					if r > 255 {
+						r = 255
+					}
+					if g > 255 {
+						g = 255
+					}
+					if b > 255 {
+						b = 255
+					}
+					img.Pix[pixOff] = uint8(r)
+					img.Pix[pixOff+1] = uint8(g)
+					img.Pix[pixOff+2] = uint8(b)
+					img.Pix[pixOff+3] = 255
 				}
 			}
-
-			c := getBlockTex(hitBlock, face)[int(vv*16)&15][int(u*16)&15]
-			r := float64(c.R) * shade
-			g := float64(c.G) * shade
-			b := float64(c.B) * shade
-
-			if waterTint {
-				r = r*0.55 + 36*0.45
-				g = g*0.55 + 100*0.45
-				b = b*0.55 + 190*0.45
-			}
-			fog := math.Max(0, math.Min(1, (hitDist-26.0)/30.0))
-			r = r*(1-fog) + sr*fog
-			g = g*(1-fog) + sg*fog
-			b = b*(1-fog) + sb*fog
-
-			img.SetNRGBA(px, py, color.NRGBA{
-				uint8(math.Min(255, r)),
-				uint8(math.Min(255, g)),
-				uint8(math.Min(255, b)),
-				255,
-			})
-		}
+		}(yStart, yEnd)
 	}
-
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	wg.Wait()
+	return img
 }
 
-// RenderIso renders an 800x560 2.5D isometric aerial view centered on the bot's live position.
-func RenderIso(w *world.World) ([]byte, error) {
-	const W, H = 800, 560
-	const radius = 24
+func renderIsoImage(w *world.World, W, H, radius int) *image.NRGBA {
 	const hw, hh, bh = 7, 4, 8
 
 	w.Mu.RLock()
@@ -487,6 +608,7 @@ func RenderIso(w *world.World) ([]byte, error) {
 	dim := strings.TrimPrefix(w.Dimension, "minecraft:")
 	w.Mu.RUnlock()
 
+	vol := snapshotVolume(w, midX, midY, midZ, radius+1, 10, 18, radius+1)
 	img := image.NewNRGBA(image.Rect(0, 0, W, H))
 	for y := 0; y < H; y++ {
 		t := float64(y) / float64(H)
@@ -504,15 +626,11 @@ func RenderIso(w *world.World) ([]byte, error) {
 		}
 	}
 
-	cx0, cy0 := W/2, H/2+50
+	cx0, cy0 := W/2, H/2+46
 	xMin, xMax := midX-radius, midX+radius
 	zMin, zMax := midZ-radius, midZ+radius
 	yMin, yMax := max(-60, midY-10), min(318, midY+18)
-
-	isOpaque := func(s string) bool {
-		return !isRenderSkip(s) && s != "water" && !isCutoutBlock(s) &&
-			!strings.HasSuffix(s, "_fence") && !strings.HasSuffix(s, "_stairs") && !strings.HasSuffix(s, "_slab")
-	}
+	mats := vol.mats
 
 	for sum := xMin + zMin; sum <= xMax+zMax; sum++ {
 		for wx := xMin; wx <= xMax; wx++ {
@@ -521,13 +639,13 @@ func RenderIso(w *world.World) ([]byte, error) {
 				continue
 			}
 			for wy := yMin; wy <= yMax; wy++ {
-				blk := w.GetBlockName(wx, wy, wz)
-				if isRenderSkip(blk) {
+				id := vol.at(wx, wy, wz)
+				if id == 0 {
 					continue
 				}
-				if isOpaque(w.GetBlockName(wx, wy+1, wz)) &&
-					isOpaque(w.GetBlockName(wx+1, wy, wz)) &&
-					isOpaque(w.GetBlockName(wx, wy, wz+1)) {
+				if mats[vol.at(wx, wy+1, wz)].isoOpaque &&
+					mats[vol.at(wx+1, wy, wz)].isoOpaque &&
+					mats[vol.at(wx, wy, wz+1)].isoOpaque {
 					continue
 				}
 				rx, ry, rz := wx-midX, wy-midY, wz-midZ
@@ -537,10 +655,11 @@ func RenderIso(w *world.World) ([]byte, error) {
 					continue
 				}
 
-				topTex := getBlockTex(blk, 0)
-				sideTex := getBlockTex(blk, 2)
+				m := &mats[id]
+				topTex := m.top
+				sideTex := m.side
 				alpha := 1.0
-				if blk == "water" {
+				if m.water {
 					alpha = 0.65
 				}
 				blend := func(px, py int, c color.NRGBA, shade float64) {
@@ -586,7 +705,6 @@ func RenderIso(w *world.World) ([]byte, error) {
 		}
 	}
 
-	// Draw crisp cyan beacon marker at moo's standing position (center of image).
 	for dy := -16; dy <= -2; dy++ {
 		for dx := -2; dx <= 2; dx++ {
 			c := color.NRGBA{40, 235, 255, 255}
@@ -596,9 +714,44 @@ func RenderIso(w *world.World) ([]byte, error) {
 			img.SetNRGBA(cx0+dx, cy0+dy, c)
 		}
 	}
+	return img
+}
 
+// RenderPOV renders an 800x450 PNG first-person screenshot (for Discord / snapshots).
+func RenderPOV(w *world.World) ([]byte, error) {
+	img := renderPOVImage(w, 800, 450, true)
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, img); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// RenderIso renders an 800x560 PNG 2.5D isometric aerial view (for Discord / snapshots).
+func RenderIso(w *world.World) ([]byte, error) {
+	img := renderIsoImage(w, 800, 560, 24)
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// RenderPOVJPEG renders a fast 640x360 JPEG frame for live MJPEG video streaming (~25-40ms).
+func RenderPOVJPEG(w *world.World) ([]byte, error) {
+	img := renderPOVImage(w, 640, 360, true)
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 78}); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// RenderIsoJPEG renders a fast 640x448 JPEG 2.5D isometric frame for live MJPEG video streaming (~15ms).
+func RenderIsoJPEG(w *world.World) ([]byte, error) {
+	img := renderIsoImage(w, 640, 448, 22)
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 82}); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil

@@ -76,6 +76,7 @@ type MooAgent struct {
 	lastIMAt      time.Time
 	viewMu        sync.Mutex
 	viewCache     map[string]cachedView
+	streams       *streamHub
 }
 
 type cachedView struct {
@@ -145,6 +146,7 @@ func New(cfg Config) *MooAgent {
 		currentAction: "初始化中",
 		telemetry:     rcon.Telemetry{Production: []rcon.ProductionItem{}},
 		triggerCh:     make(chan struct{}, 4),
+		streams:       newStreamHub(),
 	}
 	a.brain = brain.New(brain.Config{
 		BaseURL:          cfg.BaseURL,
@@ -842,6 +844,9 @@ func (a *MooAgent) startAPIServer(ctx context.Context) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(a.snapshot())
+	})
+	mux.HandleFunc("/api/stream", func(w http.ResponseWriter, r *http.Request) {
+		a.handleMJPEGStream(ctx, w, r)
 	})
 	mux.HandleFunc("/api/view", func(w http.ResponseWriter, r *http.Request) {
 		setCORS(w)

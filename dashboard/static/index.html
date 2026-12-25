@@ -247,7 +247,7 @@
         <div class="cam-bar">
           <div class="cam-label">
             <span id="liveDot" class="live-dot"></span>
-            <span id="camTitle">第一人称实时视角（每 2s 刷新）</span>
+            <span id="camTitle">第一人称实时视频流（MJPEG）</span>
           </div>
           <div class="cam-btns">
             <button id="btnPov" class="btn active" type="button">第一人称 POV</button>
@@ -281,7 +281,6 @@
 
     let viewMode = "pov";
     let viewPaused = false;
-    let frameBusy = false;
 
     const pad2 = (n) => String(n).padStart(2, "0");
     function formatLocalTime(ts) {
@@ -293,25 +292,20 @@
       );
     }
 
-    function refreshFrame() {
-      if (viewPaused || document.hidden || frameBusy) return;
-      frameBusy = true;
-      const next = new Image();
-      next.onload = () => {
-        $camImg.src = next.src;
-        frameBusy = false;
-      };
-      next.onerror = () => { frameBusy = false; };
-      next.src = `/api/view?mode=${viewMode}&t=${Date.now()}`;
+    function connectStream() {
+      if (viewPaused || document.hidden) {
+        $camImg.removeAttribute("src");
+        return;
+      }
+      $camImg.src = `/api/stream?mode=${viewMode}&t=${Date.now()}`;
     }
 
     function setMode(m) {
       viewMode = m;
       $btnPov.classList.toggle("active", m === "pov");
       $btnIso.classList.toggle("active", m === "iso");
-      $camTitle.textContent = m === "pov" ? "第一人称实时视角（每 2s 刷新）" : "2.5D 立体鸟瞰视角（每 2s 刷新）";
-      frameBusy = false;
-      refreshFrame();
+      $camTitle.textContent = m === "pov" ? "第一人称实时视频流（MJPEG）" : "2.5D 立体鸟瞰视频流（MJPEG）";
+      connectStream();
     }
 
     $btnPov.addEventListener("click", () => setMode("pov"));
@@ -320,10 +314,10 @@
       viewPaused = !viewPaused;
       $btnPause.textContent = viewPaused ? "恢复" : "暂停";
       $liveDot.classList.toggle("paused", viewPaused);
-      if (!viewPaused) refreshFrame();
+      connectStream();
     });
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && !viewPaused) refreshFrame();
+      connectStream();
     });
 
     let lastLogKey = "";
@@ -385,9 +379,8 @@
     }
 
     poll();
-    refreshFrame();
+    connectStream();
     setInterval(poll, 2000);
-    setInterval(refreshFrame, 2000);
   </script>
 </body>
 </html>
