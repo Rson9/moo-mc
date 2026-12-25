@@ -674,6 +674,12 @@ func (tb *Toolbox) findNearestHostile(maxDist float64, wanted string) *world.Ent
 func (tb *Toolbox) findBlocksMatching(match func(string) bool, radius, limit int) [][3]int {
 	px, py, pz := tb.World.Pos()
 	bx, by, bz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
+	eye := [3]int{bx, int(math.Floor(py + 1.62)), bz}
+	win := spatial.Box{
+		MinX: bx - radius, MinY: by - 4, MinZ: bz - radius,
+		MaxX: bx + radius, MaxY: by + 5, MaxZ: bz + radius,
+	}
+	vis := spatial.BuildVisibilityMask(tb.World, win, eye)
 	type cand struct {
 		pos  [3]int
 		dist float64
@@ -682,11 +688,15 @@ func (tb *Toolbox) findBlocksMatching(match func(string) bool, radius, limit int
 	for dx := -radius; dx <= radius; dx++ {
 		for dy := -4; dy <= 5; dy++ {
 			for dz := -radius; dz <= radius; dz++ {
-				name := tb.World.GetBlockName(bx+dx, by+dy, bz+dz)
+				x, y, z := bx+dx, by+dy, bz+dz
+				if !vis.IsVisible(x, y, z) {
+					continue
+				}
+				name := tb.World.GetBlockName(x, y, z)
 				if match(name) {
 					d := math.Sqrt(float64(dx*dx + dy*dy + dz*dz))
 					if d <= float64(radius) {
-						cands = append(cands, cand{pos: [3]int{bx + dx, by + dy, bz + dz}, dist: d})
+						cands = append(cands, cand{pos: [3]int{x, y, z}, dist: d})
 					}
 				}
 			}

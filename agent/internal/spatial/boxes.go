@@ -165,6 +165,31 @@ func DecomposeBoxes(w *world.World, box Box, includeAir bool) ([]VoxelBox, int) 
 	return DecomposeFlat(blocks, box, includeAir), unloaded
 }
 
+// DecomposeVisibleBoxes reads box from w, masks any voxel not visible in vis (preventing X-ray),
+// and returns lossless 3D boxes of visible blocks.
+func DecomposeVisibleBoxes(w *world.World, box Box, vis *VisibilityMask, includeAir bool) ([]VoxelBox, int) {
+	box = box.Normalized()
+	blocks, unloaded := ReadFlatVoxels(w, box)
+	if vis != nil {
+		dx, dy, dz := box.DX(), box.DY(), box.DZ()
+		for ly := 0; ly < dy; ly++ {
+			for lz := 0; lz < dz; lz++ {
+				for lx := 0; lx < dx; lx++ {
+					if !vis.IsVisible(box.MinX+lx, box.MinY+ly, box.MinZ+lz) {
+						idx := (ly*dz+lz)*dx + lx
+						if includeAir {
+							blocks[idx] = "unseen"
+						} else {
+							blocks[idx] = "air"
+						}
+					}
+				}
+			}
+		}
+	}
+	return DecomposeFlat(blocks, box, includeAir), unloaded
+}
+
 // SaveSnapshot stores a voxel snapshot of box in the Engine's 16-slot ring buffer.
 func (e *Engine) SaveSnapshot(box Box) (id string, volume int, unloaded int) {
 	box = box.Normalized()

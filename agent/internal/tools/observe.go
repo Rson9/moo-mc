@@ -49,6 +49,11 @@ func (tb *Toolbox) spatialEngine() *spatial.Engine {
 	return tb.Spatial
 }
 
+func (tb *Toolbox) selfEyeCell() [3]int {
+	px, py, pz := tb.World.Pos()
+	return [3]int{int(math.Floor(px)), int(math.Floor(py + 1.62)), int(math.Floor(pz))}
+}
+
 // Observe is a convenience wrapper defaulting to mode="scan" for probe/debug callers.
 func (tb *Toolbox) Observe(radius int) map[string]any {
 	return tb.ObserveDispatch(map[string]any{"mode": "scan", "radius": float64(radius)})
@@ -298,6 +303,7 @@ func (tb *Toolbox) observeScan(args map[string]any) map[string]any {
 	}
 
 	hf, graph := tb.spatialEngine().GetHeightfieldAndGraph(win)
+	vis := spatial.BuildVisibilityMask(tb.World, win, tb.selfEyeCell())
 
 	// Find self region & sky exposure
 	selfRegion := graph.CellToRegion[selfCell]
@@ -317,9 +323,13 @@ func (tb *Toolbox) observeScan(args map[string]any) map[string]any {
 		}
 	}
 
-	// Sort regions: self's region first, then enclosed regions and closest regions to center.
-	regs := make([]spatial.Region, len(graph.Regions))
-	copy(regs, graph.Regions)
+	// Filter regions to visible cavity (preventing X-ray into sealed underground caves) and sort by distance.
+	regs := make([]spatial.Region, 0, len(graph.Regions))
+	for _, r := range graph.Regions {
+		if r.Ref == selfRegion || vis.IsVisible(r.Anchor[0], r.Anchor[1], r.Anchor[2]) || vis.IsVisible(r.Anchor[0], r.Anchor[1]+1, r.Anchor[2]) {
+			regs = append(regs, r)
+		}
+	}
 	distSq := func(a, b [3]int) int {
 		dx, dy, dz := a[0]-b[0], a[1]-b[1], a[2]-b[2]
 		return dx*dx + dy*dy + dz*dz
@@ -358,6 +368,9 @@ func (tb *Toolbox) observeScan(args map[string]any) map[string]any {
 			continue
 		}
 		ep := [3]int{int(math.Floor(e.X)), int(math.Floor(e.Y)), int(math.Floor(e.Z))}
+		if !vis.IsVisible(ep[0], ep[1], ep[2]) && !vis.IsVisible(ep[0], ep[1]+1, ep[2]) {
+			continue
+		}
 		regRef := graph.CellToRegion[ep]
 		ev := entView{
 			Ref:    fmt.Sprintf("entity:%d", e.ID),
@@ -557,9 +570,11 @@ func (tb *Toolbox) observeRead(args map[string]any) map[string]any {
 		out["ref_stale"] = true
 	}
 
+	vis := spatial.BuildVisibilityMask(tb.World, box, tb.selfEyeCell())
+
 	switch repr {
 	case "boxes":
-		boxes, unloaded := spatial.DecomposeBoxes(tb.World, box, includeAir)
+		boxes, unloaded := spatial.DecomposeVisibleBoxes(tb.World, box, vis, includeAir)
 		if unloaded > 0 {
 			out["unloaded_voxels"] = unloaded
 		}
@@ -597,8 +612,14 @@ func (tb *Toolbox) observeRead(args map[string]any) map[string]any {
 		var cols []colEntry
 		for z := box.MinZ; z <= box.MaxZ; z++ {
 			for x := box.MinX; x <= box.MaxX; x++ {
-				if sp := hf.SpansAt(x, z); len(sp) > 0 {
-					cols = append(cols, colEntry{XZ: [2]int{x, z}, Spans: sp})
+				var visSpans []spatial.Span
+				for _, sp := range hf.SpansAt(x, z) {
+					if vis.IsVisible(x, sp.YFloor, z) {
+						visSpans = append(visSpans, sp)
+					}
+				}
+				if len(visSpans) > 0 {
+					cols = append(cols, colEntry{XZ: [2]int{x, z}, Spans: visSpans})
 				}
 			}
 		}
@@ -650,6 +671,12 @@ func (tb *Toolbox) observeRead(args map[string]any) map[string]any {
 				for x := box.MinX; x <= box.MaxX; x++ {
 					name := flat[idx]
 					idx++
+					if !vis.IsVisible(x, y, z) {
+						if includeAir {
+							list = append(list, vox{Pos: [3]int{x, y, z}, B: "unseen"})
+						}
+						continue
+					}
 					if !includeAir && world.IsAir(name) {
 						continue
 					}
@@ -667,25 +694,33 @@ func (tb *Toolbox) readSingleVoxel(p [3]int) map[string]any {
 	if !tb.World.HasChunkAt(p[0], p[2]) {
 		return map[string]any{"ok": false, "reason": "chunk_unloaded", "pos": p, "hint": "该坐标所在区块尚未加载。"}
 	}
-	blk := tb.World.GetBlockName(p[0], p[1], p[2])
+	win := spatial.Box{MinX: p[0] - 2, MinY: p[1] - 4, MinZ: p[2] - 2, MaxX: p[0] + 2, MaxY: p[1] + 3, MaxZ: p[2] + 2}
+	vis := spatial.BuildVisibilityMask(tb.World, win, tb.selfEyeCell())
+	visBlock := func(x, y, z int) string {
+		if !vis.IsVisible(x, y, z) {
+			return "unseen"
+		}
+		return tb.World.GetBlockName(x, y, z)
+	}
+	blk := visBlock(p[0], p[1], p[2])
 	var col []map[string]any
 	for y := p[1] + 2; y >= p[1]-3; y-- {
-		col = append(col, map[string]any{"y": y, "b": tb.World.GetBlockName(p[0], y, p[2])})
+		col = append(col, map[string]any{"y": y, "b": visBlock(p[0], y, p[2])})
 	}
 	return map[string]any{
-		"ok":        true,
-		"mode":      "read",
-		"pos":       p,
-		"block":     blk,
-		"solid":     world.IsSolid(blk),
-		"passable":  world.IsPassable(blk),
-		"portal":    spatial.IsPortalBlock(blk),
-		"column":    col,
+		"ok":       true,
+		"mode":     "read",
+		"pos":      p,
+		"block":    blk,
+		"solid":    blk == "unseen" || world.IsSolid(blk),
+		"passable": blk != "unseen" && world.IsPassable(blk),
+		"portal":   blk != "unseen" && spatial.IsPortalBlock(blk),
+		"column":   col,
 		"neighbors": map[string]string{
-			"north": tb.World.GetBlockName(p[0], p[1], p[2]-1),
-			"south": tb.World.GetBlockName(p[0], p[1], p[2]+1),
-			"east":  tb.World.GetBlockName(p[0]+1, p[1], p[2]),
-			"west":  tb.World.GetBlockName(p[0]-1, p[1], p[2]),
+			"north": visBlock(p[0], p[1], p[2]-1),
+			"south": visBlock(p[0], p[1], p[2]+1),
+			"east":  visBlock(p[0]+1, p[1], p[2]),
+			"west":  visBlock(p[0]-1, p[1], p[2]),
 		},
 	}
 }
@@ -757,6 +792,7 @@ func (tb *Toolbox) observeMatch(args map[string]any) map[string]any {
 		}
 	}
 
+	vis := spatial.BuildVisibilityMask(tb.World, scope, tb.selfEyeCell())
 	req := spatial.MatchRequest{
 		Scope:       scope,
 		Origin:      origin,
@@ -769,6 +805,7 @@ func (tb *Toolbox) observeMatch(args map[string]any) map[string]any {
 		NearDist:    int(numArg(args, "near_dist", 4)),
 		NotNearBlk:  strArg(args, "not_near"),
 		NotNearDist: int(numArg(args, "not_near_dist", 4)),
+		Vis:         vis,
 		Limit:       int(numArg(args, "limit", 8)),
 	}
 

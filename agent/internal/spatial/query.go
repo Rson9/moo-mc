@@ -22,6 +22,7 @@ type MatchRequest struct {
 	NearDist    int
 	NotNearBlk  string // optional: must NOT have this block within NotNearDist
 	NotNearDist int
+	Vis         *VisibilityMask // optional: when non-nil, only visible voxels/surfaces may match (no X-ray)
 	Limit       int
 }
 
@@ -79,13 +80,13 @@ func (e *Engine) Match(req MatchRequest) ([]MatchCandidate, int) {
 	bDX, bDZ := box.DX(), box.DZ()
 	if req.NearBlock != "" {
 		var anyHit bool
-		nearMask, anyHit = buildNearMaskLocked(e.World, box, req.NearDist, req.NearBlock)
+		nearMask, anyHit = buildNearMaskLocked(e.World, box, req.NearDist, req.NearBlock, req.Vis)
 		if !anyHit {
 			return []MatchCandidate{}, 0
 		}
 	}
 	if req.NotNearBlk != "" {
-		notNearMask, _ = buildNearMaskLocked(e.World, box, req.NotNearDist, req.NotNearBlk)
+		notNearMask, _ = buildNearMaskLocked(e.World, box, req.NotNearDist, req.NotNearBlk, req.Vis)
 	}
 
 	type rawHit struct {
@@ -136,6 +137,22 @@ func (e *Engine) Match(req MatchRequest) ([]MatchCandidate, int) {
 				}
 				if !e.World.HasChunkAtLocked(x, z) || !e.World.HasChunkAtLocked(x+dx-1, z+dz-1) {
 					continue
+				}
+				if req.Vis != nil {
+					visOK := false
+					for vy := 0; vy < dy && !visOK; vy++ {
+						for vz := 0; vz < dz && !visOK; vz++ {
+							for vx := 0; vx < dx; vx++ {
+								if req.Vis.IsVisible(x+vx, y+vy, z+vz) {
+									visOK = true
+									break
+								}
+							}
+						}
+					}
+					if !visOK {
+						continue
+					}
 				}
 				_ = rowBase
 
@@ -282,7 +299,7 @@ func columnSkyExposedLocked(w *world.World, hf *Heightfield, x, y, z int) bool {
 
 // buildNearMaskLocked performs a single O(V) scan over the expanded box for blocks matching pred,
 // then marks every cell in box within (±r, ±2, ±r) of a hit. Returns (mask, anyHit).
-func buildNearMaskLocked(w *world.World, box Box, r int, pred string) ([]bool, bool) {
+func buildNearMaskLocked(w *world.World, box Box, r int, pred string, vis *VisibilityMask) ([]bool, bool) {
 	if r < 1 {
 		r = 1
 	}
@@ -314,6 +331,9 @@ func buildNearMaskLocked(w *world.World, box Box, r int, pred string) ([]bool, b
 			for y := minY; y <= maxY; y++ {
 				st := cachedCh.GetBlockState(lx, y, lz)
 				if st == 0 && pred != "air" && pred != "any" && pred != "passable" && pred != "replaceable" {
+					continue
+				}
+				if vis != nil && !vis.IsVisible(x, y, z) {
 					continue
 				}
 				if !MatchesPredicate(proto.BlockNameByState(st), pred) {

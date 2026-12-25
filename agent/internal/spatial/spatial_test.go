@@ -292,3 +292,59 @@ func TestSpatialConcurrentWorldWriteNoDeadlock(t *testing.T) {
 	close(stop)
 	<-done
 }
+
+func TestConnectedCavityVisibilityNoXRay(t *testing.T) {
+	w, ch := makeTestWorld(t)
+	coal := stateID(t, "coal_ore")
+	air := stateID(t, "air")
+	// Bury coal_ore at (5, 66, 5) under solid stone/grass (y=67..69)
+	ch.SetBlockState(5, 66, 5, coal)
+
+	win := Box{MinX: 0, MinY: 60, MinZ: 0, MaxX: 15, MaxY: 75, MaxZ: 15}
+	eye := [3]int{5, 71, 5}
+	vis := BuildVisibilityMask(w, win, eye)
+
+	if !vis.IsVisible(5, 69, 5) {
+		t.Errorf("surface grass (5,69,5) should be visible")
+	}
+	if !vis.IsVisible(9, 70, 9) {
+		t.Errorf("cabin crafting_table (9,70,9) connected via oak_door should be visible")
+	}
+	if vis.IsVisible(5, 66, 5) {
+		t.Errorf("buried coal_ore (5,66,5) must NOT be visible (X-ray leak)")
+	}
+	if vis.IsVisible(3, 62, 11) {
+		t.Errorf("sealed underground cave (3,62,11) must NOT be visible from surface (X-ray leak)")
+	}
+
+	eng := NewEngine(w)
+	cands, total := eng.Match(MatchRequest{
+		Scope:     win,
+		Origin:    [3]int{5, 70, 5},
+		Footprint: [3]int{1, 1, 1},
+		Volume:    "coal_ore",
+		Vis:       vis,
+	})
+	if total != 0 || len(cands) != 0 {
+		t.Fatalf("expected 0 visible coal_ore when buried, got total=%d cands=%+v", total, cands)
+	}
+
+	// Dig a shaft down to (5, 67, 5) exposing the coal_ore
+	ch.SetBlockState(5, 69, 5, air)
+	ch.SetBlockState(5, 68, 5, air)
+	ch.SetBlockState(5, 67, 5, air)
+	vis2 := BuildVisibilityMask(w, win, eye)
+	if !vis2.IsVisible(5, 66, 5) {
+		t.Fatalf("exposed coal_ore (5,66,5) must become visible after digging shaft")
+	}
+	cands2, total2 := eng.Match(MatchRequest{
+		Scope:     win,
+		Origin:    [3]int{5, 70, 5},
+		Footprint: [3]int{1, 1, 1},
+		Volume:    "coal_ore",
+		Vis:       vis2,
+	})
+	if total2 != 1 || len(cands2) != 1 {
+		t.Fatalf("expected 1 visible coal_ore after exposing it, got total=%d cands=%+v", total2, cands2)
+	}
+}
