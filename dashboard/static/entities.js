@@ -38,6 +38,51 @@ export function loadPixelTexture(url) {
   return tex;
 }
 
+// Loads a celestial PNG (sun/moon) whose black background is opaque in vanilla MC,
+// converting black pixels to transparent alpha so it never renders as a black square.
+export function loadCelestialTexture(url) {
+  const key = "celestial:" + url;
+  if (texCache.has(key)) return texCache.get(key);
+  const tex = new THREE.Texture();
+  tex.magFilter = THREE.NearestFilter;
+  tex.minFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.flipY = false;
+
+  fetch(url, { credentials: "same-origin" })
+    .then((r) => {
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return r.blob();
+    })
+    .then((blob) => {
+      const objUrl = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement("canvas");
+        canvas.width = img.width;
+        canvas.height = img.height;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(img, 0, 0);
+        URL.revokeObjectURL(objUrl);
+        const id = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const d = id.data;
+        for (let i = 0; i < d.length; i += 4) {
+          const lum = Math.max(d[i], d[i + 1], d[i + 2]);
+          d[i + 3] = lum < 14 ? 0 : Math.min(255, Math.round(lum * 1.35));
+        }
+        ctx.putImageData(id, 0, 0);
+        tex.image = canvas;
+        tex.needsUpdate = true;
+      };
+      img.src = objUrl;
+    })
+    .catch(() => {});
+
+  texCache.set(key, tex);
+  return tex;
+}
+
 // Builds a BoxGeometry of pixel size (dx, dy, dz) mapped to official Mojang box UV at (u, v) in (texW, texH).
 // Local orientation: +Z = Front (face), -Z = Back, -X = Right arm/side, +X = Left arm/side, +Y = Up.
 export function mcBox(dx, dy, dz, u, v, texW = 64, texH = 64, inflate = 0) {
@@ -530,6 +575,191 @@ export function createVanillaEntity(type, name) {
     return root;
   }
 
+  // Cod (32x32)
+  if (t === "cod") {
+    const tex = loadPixelTexture("/mc/entity/fish/cod.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex, alphaTest: 0.1, side: THREE.DoubleSide });
+    const root = new THREE.Group();
+    addPart(root, mcBox(2, 4, 7, 0, 0, 32, 32), mat, 0, 3, 0, false);
+    addPart(root, mcBox(2, 4, 3, 11, 0, 32, 32), mat, 0, 3, 5, false);
+    addPart(root, mcBox(2, 3, 1, 0, 0, 32, 32), mat, 0, 3, 7, false);
+    const tail = pivotPart(root, mcBox(0.4, 4, 4, 22, 3, 32, 32), mat, 0, 3, -3.5, 0, 0, -2);
+    addPart(root, mcBox(0.4, 1.5, 6, 20, 0, 32, 32), mat, 0, 5.5, 0, false);
+    root.userData.rig = { tailFin: tail, walkPhase: Math.random() * 6 };
+    return root;
+  }
+
+  // Salmon (32x32)
+  if (t === "salmon") {
+    const tex = loadPixelTexture("/mc/entity/fish/salmon.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex, alphaTest: 0.1, side: THREE.DoubleSide });
+    const root = new THREE.Group();
+    addPart(root, mcBox(2, 4, 8, 0, 0, 32, 32), mat, 0, 3, 2, false);
+    addPart(root, mcBox(2, 4, 3, 22, 0, 32, 32), mat, 0, 3, 7.5, false);
+    const tail = pivotPart(root, mcBox(2, 4, 8, 0, 13, 32, 32), mat, 0, 3, -2, 0, 0, -4);
+    addPart(tail, mcBox(0.4, 4, 5, 20, 10, 32, 32), mat, 0, 0, -9.5, false);
+    root.userData.rig = { tailFin: tail, walkPhase: Math.random() * 6 };
+    return root;
+  }
+
+  // Tropical Fish (32x32 grayscale tinted with lively reef color)
+  if (t === "tropical_fish") {
+    const tex = loadPixelTexture("/mc/entity/fish/tropical_a.png");
+    const reefColors = [0xff8c42, 0xffd166, 0x4cc9f0, 0xf72585, 0x80ed99];
+    const col = reefColors[Math.floor(Math.random() * reefColors.length)];
+    const mat = new THREE.MeshLambertMaterial({ map: tex, color: col, alphaTest: 0.1, side: THREE.DoubleSide });
+    const root = new THREE.Group();
+    addPart(root, mcBox(2, 3, 6, 0, 0, 32, 32), mat, 0, 2.5, 0, false);
+    const tail = pivotPart(root, mcBox(0.4, 3, 4, 22, 0, 32, 32), mat, 0, 2.5, -3, 0, 0, -2);
+    root.userData.rig = { tailFin: tail, walkPhase: Math.random() * 6 };
+    return root;
+  }
+
+  // Pufferfish (32x32)
+  if (t === "pufferfish") {
+    const tex = loadPixelTexture("/mc/entity/fish/pufferfish.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex, alphaTest: 0.1 });
+    const root = new THREE.Group();
+    addPart(root, mcBox(5, 5, 5, 0, 20, 32, 32), mat, 0, 3, 0, false);
+    return root;
+  }
+
+  // Squid / Glow Squid (64x32)
+  if (t === "squid" || t === "glow_squid") {
+    const isGlow = t === "glow_squid";
+    const tex = loadPixelTexture(isGlow ? "/mc/entity/squid/glow_squid.png" : "/mc/entity/squid/squid.png");
+    const mat = isGlow
+      ? new THREE.MeshBasicMaterial({ map: tex })
+      : new THREE.MeshLambertMaterial({ map: tex });
+    const root = new THREE.Group();
+    addPart(root, mcBox(12, 16, 12, 0, 0, 64, 32), mat, 0, 14, 0, false);
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2;
+      const tent = addPart(root, mcBox(2, 14, 2, 48, 0, 64, 32), mat, Math.cos(a) * 4.5, 1, Math.sin(a) * 4.5, false);
+      tent.rotation.x = Math.sin(a) * 0.18;
+      tent.rotation.z = -Math.cos(a) * 0.18;
+    }
+    return root;
+  }
+
+  // Dolphin (64x64)
+  if (t === "dolphin") {
+    const tex = loadPixelTexture("/mc/entity/dolphin/dolphin.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex });
+    const root = new THREE.Group();
+    addPart(root, mcBox(8, 7, 13, 22, 0, 64, 64), mat, 0, 5, 0, false);
+    addPart(root, mcBox(8, 7, 6, 0, 0, 64, 64), mat, 0, 5, 9.5, false);
+    addPart(root, mcBox(4, 2, 4, 0, 13, 64, 64), mat, 0, 3, 14, false);
+    const tail = pivotPart(root, mcBox(4, 5, 11, 0, 19, 64, 64), mat, 0, 5, -6.5, 0, 0, -5.5);
+    addPart(root, mcBox(1, 4, 5, 51, 0, 64, 64), mat, 0, 10, 0, false);
+    root.userData.rig = { tailFin: tail, walkPhase: Math.random() * 6 };
+    return root;
+  }
+
+  // Turtle (128x64)
+  if (t === "turtle") {
+    const tex = loadPixelTexture("/mc/entity/turtle/turtle.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex });
+    const root = new THREE.Group();
+    addPart(root, mcBox(16, 6, 18, 7, 37, 128, 64), mat, 0, 4, 0, false);
+    addPart(root, mcBox(6, 5, 6, 3, 0, 128, 64), mat, 0, 4, 11, false);
+    addPart(root, mcBox(10, 1.5, 5, 27, 24, 128, 64), mat, -11, 2, 5, false);
+    addPart(root, mcBox(10, 1.5, 5, 27, 30, 128, 64), mat, 11, 2, 5, false);
+    return root;
+  }
+
+  // Axolotl (64x64)
+  if (t === "axolotl") {
+    const tex = loadPixelTexture("/mc/entity/axolotl/axolotl_lucy.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex, alphaTest: 0.1, side: THREE.DoubleSide });
+    const root = new THREE.Group();
+    addPart(root, mcBox(8, 4, 10, 0, 11, 64, 64), mat, 0, 3, 0, false);
+    addPart(root, mcBox(8, 5, 5, 0, 1, 64, 64), mat, 0, 3.5, 7, false);
+    const tail = pivotPart(root, mcBox(0.5, 5, 11, 2, 19, 64, 64), mat, 0, 3, -5, 0, 0, -5.5);
+    root.userData.rig = { tailFin: tail, walkPhase: Math.random() * 6 };
+    return root;
+  }
+
+  // Tadpole & Frog
+  if (t === "tadpole") {
+    const tex = loadPixelTexture("/mc/entity/tadpole/tadpole.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex, alphaTest: 0.1, side: THREE.DoubleSide });
+    const root = new THREE.Group();
+    addPart(root, mcBox(3, 2, 3, 0, 0, 16, 16), mat, 0, 2, 0, false);
+    const tail = pivotPart(root, mcBox(0.4, 2, 6, 0, 0, 16, 16), mat, 0, 2, -1.5, 0, 0, -3);
+    root.userData.rig = { tailFin: tail, walkPhase: Math.random() * 6 };
+    return root;
+  }
+  if (t === "frog") {
+    const tex = loadPixelTexture("/mc/entity/frog/frog_temperate.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex, alphaTest: 0.1 });
+    const root = new THREE.Group();
+    addPart(root, mcBox(7, 4, 9, 3, 1, 48, 48), mat, 0, 3, 0, false);
+    return root;
+  }
+
+  // Boats (128x64)
+  if (t === "boat" || t.endsWith("_boat") || t.endsWith("_raft")) {
+    const tex = loadPixelTexture("/mc/entity/boat/oak.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex });
+    const root = new THREE.Group();
+    addPart(root, mcBox(20, 6, 28, 0, 0, 128, 64), mat, 0, 3, 0);
+    return root;
+  }
+
+  // Horse / Donkey / Mule (64x64)
+  if (t === "horse" || t === "donkey" || t === "mule") {
+    const url = t === "donkey" ? "/mc/entity/horse/donkey.png" : t === "mule" ? "/mc/entity/horse/mule.png" : "/mc/entity/horse/horse_brown.png";
+    const tex = loadPixelTexture(url);
+    const mat = new THREE.MeshLambertMaterial({ map: tex });
+    const root = new THREE.Group();
+    const headPivot = new THREE.Group();
+    headPivot.position.set(0, 22 * SCALE, 10 * SCALE);
+    addPart(headPivot, mcBox(6, 5, 11, 0, 13, 64, 64), mat, 0, 7, 4);
+    addPart(headPivot, mcBox(4, 12, 7, 0, 35, 64, 64), mat, 0, 2, 0);
+    root.add(headPivot);
+    addPart(root, mcBox(10, 10, 22, 0, 32, 64, 64), mat, 0, 16, 0);
+    const fl = pivotPart(root, mcBox(4, 11, 4, 48, 21, 64, 64), mat, -3, 11, 8, 0, -5.5, 0);
+    const fr = pivotPart(root, mcBox(4, 11, 4, 48, 21, 64, 64), mat, 3, 11, 8, 0, -5.5, 0);
+    const bl = pivotPart(root, mcBox(4, 11, 4, 48, 21, 64, 64), mat, -3, 11, -8, 0, -5.5, 0);
+    const br = pivotPart(root, mcBox(4, 11, 4, 48, 21, 64, 64), mat, 3, 11, -8, 0, -5.5, 0);
+    root.userData.rig = { headPivot, rightLeg: fl, leftLeg: fr, rightArm: br, leftArm: bl, walkPhase: 0 };
+    return root;
+  }
+
+  // Cat / Rabbit / Bee / Bat
+  if (t === "cat" || t === "ocelot") {
+    const tex = loadPixelTexture("/mc/entity/cat/cat_red.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex });
+    const root = new THREE.Group();
+    addPart(root, mcBox(5, 4, 5, 0, 0, 64, 32), mat, 0, 8, 7);
+    const body = addPart(root, mcBox(4, 16, 6, 20, 0, 64, 32), mat, 0, 7, 0);
+    body.rotation.x = Math.PI / 2;
+    return root;
+  }
+  if (t === "rabbit") {
+    const tex = loadPixelTexture("/mc/entity/rabbit/rabbit_brown.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex });
+    const root = new THREE.Group();
+    addPart(root, mcBox(5, 4, 5, 32, 0, 64, 32), mat, 0, 6, 4);
+    addPart(root, mcBox(6, 5, 8, 0, 0, 64, 32), mat, 0, 3.5, 0);
+    return root;
+  }
+  if (t === "bee") {
+    const tex = loadPixelTexture("/mc/entity/bee/bee.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex, alphaTest: 0.1 });
+    const root = new THREE.Group();
+    addPart(root, mcBox(7, 7, 10, 0, 0, 64, 64), mat, 0, 5, 0, false);
+    return root;
+  }
+  if (t === "bat") {
+    const tex = loadPixelTexture("/mc/entity/bat/bat.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex, alphaTest: 0.1 });
+    const root = new THREE.Group();
+    addPart(root, mcBox(4, 6, 4, 0, 0, 64, 64), mat, 0, 5, 0, false);
+    return root;
+  }
+
   // Slime / Magma Cube / Ghast / Strider / Blaze fallback with official textures
   if (t === "slime" || t === "magma_cube") {
     const tex = loadPixelTexture(t === "magma_cube" ? "/mc/entity/slime/magmacube.png" : "/mc/entity/slime/slime.png");
@@ -554,6 +784,12 @@ export function animateEntityRig(group, movedSpeed, pitchDeg, dt) {
   if (rig.headPivot) {
     const targetPitch = ((pitchDeg || 0) * Math.PI) / 180;
     rig.headPivot.rotation.x += (targetPitch - rig.headPivot.rotation.x) * Math.min(1, dt * 12);
+  }
+
+  if (rig.tailFin) {
+    rig.walkPhase += dt * (movedSpeed > 0.1 ? 11 : 4.5);
+    rig.tailFin.rotation.y = Math.sin(rig.walkPhase) * (movedSpeed > 0.1 ? 0.35 : 0.16);
+    return;
   }
 
   if (movedSpeed > 0.15) {

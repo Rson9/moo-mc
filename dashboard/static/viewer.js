@@ -1,13 +1,13 @@
 import * as THREE from "/vendor/three.module.min.js";
 import {
-  loadPixelTexture,
+  loadCelestialTexture,
   createPlayerRig,
   createFirstPersonHand,
   createVanillaEntity,
   animateEntityRig,
   createSpeechBubble,
   updateSpeechBubble,
-} from "/entities.js?v=20261226e";
+} from "/entities.js?v=20261226f";
 
 // 6-face connectivity BFS helpers (matching mesher.worker.js PAIR_BIT)
 const BFS_DIRS = [
@@ -227,15 +227,16 @@ export class MooWebGLViewer {
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
-    // Official MC 26.4.1 Sun, Full Moon & Starfield
+    // Official MC 26.4.1 Sun, Full Moon & Starfield (alpha-keyed + additive glow so black bg never shows!)
     this.skyGroup = new THREE.Group();
-    const sunTex = loadPixelTexture("/mc/environment/celestial/sun.png");
+    const sunTex = loadCelestialTexture("/mc/environment/celestial/sun.png");
     this.sunMesh = new THREE.Mesh(
-      new THREE.PlaneGeometry(24, 24),
+      new THREE.PlaneGeometry(36, 36),
       new THREE.MeshBasicMaterial({
         map: sunTex,
         transparent: true,
         blending: THREE.AdditiveBlending,
+        toneMapped: false,
         depthWrite: false,
         fog: false,
         side: THREE.DoubleSide,
@@ -243,12 +244,14 @@ export class MooWebGLViewer {
     );
     this.skyGroup.add(this.sunMesh);
 
-    const moonTex = loadPixelTexture("/mc/environment/celestial/moon/full_moon.png");
+    const moonTex = loadCelestialTexture("/mc/environment/celestial/moon/full_moon.png");
     this.moonMesh = new THREE.Mesh(
-      new THREE.PlaneGeometry(18, 18),
+      new THREE.PlaneGeometry(28, 28),
       new THREE.MeshBasicMaterial({
         map: moonTex,
         transparent: true,
+        blending: THREE.AdditiveBlending,
+        toneMapped: false,
         depthWrite: false,
         fog: false,
         side: THREE.DoubleSide,
@@ -304,7 +307,7 @@ export class MooWebGLViewer {
   }
 
   async _initAtlasAndWorker() {
-    this.worker = new Worker("/mesher.worker.js?v=20261226e");
+    this.worker = new Worker("/mesher.worker.js?v=20261226f");
     let atlasCols = 32;
     let atlasRows = 36;
     const workerReady = new Promise((resolve, reject) => {
