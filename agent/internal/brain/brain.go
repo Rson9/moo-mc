@@ -509,179 +509,173 @@ func hashOutput(s string) uint64 {
 	return h.Sum64()
 }
 
-func (b *Brain) RunTurn(ctx context.Context, userInput string, tb *tools.Toolbox, maxSteps int, requireTool bool) (string, error) {
+// Step executes a single LLM decision + tool call cycle.
+// If userInput is non-empty, it is committed as a user message along with the model response.
+// Returns (textReply, calledTools, err).
+func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (string, bool, error) {
 	systemMsg := Message{Role: "system", Content: SystemPrompt}
-	userMsg := Message{Role: "user", Content: userInput}
 	toolDefs := tools.Definitions()
-	var reply string
 
 	b.mu.Lock()
-	b.history = append(b.history, userMsg)
+	msgs := make([]Message, 0, 2+len(b.history))
+	msgs = append(msgs, systemMsg)
+	msgs = append(msgs, b.history...)
 	b.mu.Unlock()
 
-	toolChoice := "auto"
-	if requireTool {
-		toolChoice = "required"
+	var pendingUser *Message
+	if strings.TrimSpace(userInput) != "" {
+		um := Message{Role: "user", Content: userInput}
+		pendingUser = &um
+		msgs = append(msgs, um)
 	}
 
-	for step := 1; step <= maxSteps; step++ {
-		b.mu.Lock()
-		msgs := make([]Message, 0, 1+len(b.history))
-		msgs = append(msgs, systemMsg)
-		msgs = append(msgs, b.history...)
-		b.mu.Unlock()
-
-		res, err := b.chat(ctx, msgs, toolDefs, toolChoice, 2048, 25*time.Second)
-		if err != nil && ctx.Err() == nil && isRetryableLLMError(err) {
-			b.log("WARN", fmt.Sprintf("LLM 请求异常(%v)，500ms 后重试一次...", truncateRunes(err.Error(), 60)))
-			select {
-			case <-ctx.Done():
-				return "", ctx.Err()
-			case <-time.After(500 * time.Millisecond):
-			}
-			res, err = b.chat(ctx, msgs, toolDefs, toolChoice, 2048, 25*time.Second)
+	res, err := b.chat(ctx, msgs, toolDefs, "auto", 2048, 25*time.Second)
+	if err != nil && ctx.Err() == nil && isRetryableLLMError(err) {
+		b.log("WARN", fmt.Sprintf("LLM 请求异常(%v)，500ms 后重试一次...", truncateRunes(err.Error(), 60)))
+		select {
+		case <-ctx.Done():
+			return "", false, ctx.Err()
+		case <-time.After(500 * time.Millisecond):
 		}
-		if err != nil {
-			return "", err
-		}
+		res, err = b.chat(ctx, msgs, toolDefs, "auto", 2048, 25*time.Second)
+	}
+	if err != nil {
+		return "", false, err
+	}
 
-		// Guard against truncated tool JSON when finish_reason == "length"
-		if res.FinishReason == "length" && len(res.ToolCalls) > 0 {
-			truncated := false
-			for _, tc := range res.ToolCalls {
-				var js map[string]any
-				if json.Unmarshal([]byte(tc.Function.Arguments), &js) != nil {
-					truncated = true
-					break
-				}
-			}
-			if truncated {
-				return "", fmt.Errorf("LLM response truncated mid-tool-call (finish_reason=length)")
-			}
-		}
-
-		names := make([]string, 0, len(res.ToolCalls))
+	// Guard against truncated tool JSON when finish_reason == "length"
+	if res.FinishReason == "length" && len(res.ToolCalls) > 0 {
 		for _, tc := range res.ToolCalls {
-			n := tc.Function.Name
-			if n == "" {
-				n = "tool"
+			var js map[string]any
+			if json.Unmarshal([]byte(tc.Function.Arguments), &js) != nil {
+				return "", false, fmt.Errorf("LLM response truncated mid-tool-call (finish_reason=length)")
 			}
-			names = append(names, n)
 		}
-		actionLabel := "reply"
-		if len(names) > 0 {
-			actionLabel = names[0]
+	}
+
+	names := make([]string, 0, len(res.ToolCalls))
+	for _, tc := range res.ToolCalls {
+		n := tc.Function.Name
+		if n == "" {
+			n = "tool"
 		}
-		joinedNames := strings.Join(names, ",")
-		b.recordUsage(res.Usage, res.LatencyMs, actionLabel, joinedNames)
-		logAction := joinedNames
-		if logAction == "" {
-			logAction = "reply"
-		}
-		b.log("BRAIN", fmt.Sprintf("%s | %d tok (cache %d, %dms)", logAction, res.Usage.TotalTokens, res.Usage.CachedTokens, res.LatencyMs))
+		names = append(names, n)
+	}
+	actionLabel := "reply"
+	if len(names) > 0 {
+		actionLabel = names[0]
+	}
+	joinedNames := strings.Join(names, ",")
+	b.recordUsage(res.Usage, res.LatencyMs, actionLabel, joinedNames)
+	logAction := joinedNames
+	if logAction == "" {
+		logAction = "reply"
+	}
+	b.log("BRAIN", fmt.Sprintf("%s | %d tok (cache %d, %dms)", logAction, res.Usage.TotalTokens, res.Usage.CachedTokens, res.LatencyMs))
 
-		var contentVal any = res.Content
-		if res.Content == "" {
-			contentVal = nil
-		}
-		assistantMsg := Message{
-			Role:      "assistant",
-			Content:   contentVal,
-			ToolCalls: res.ToolCalls,
-		}
+	var contentVal any = res.Content
+	if res.Content == "" {
+		contentVal = nil
+	}
+	assistantMsg := Message{
+		Role:      "assistant",
+		Content:   contentVal,
+		ToolCalls: res.ToolCalls,
+	}
 
-		if len(res.ToolCalls) == 0 {
-			b.mu.Lock()
-			b.history = append(b.history, assistantMsg)
-			b.mu.Unlock()
-			reply = strings.TrimSpace(res.Content)
-			break
-		}
+	stepMsgs := make([]Message, 0, 2+len(res.ToolCalls))
+	if pendingUser != nil {
+		stepMsgs = append(stepMsgs, *pendingUser)
+	}
+	stepMsgs = append(stepMsgs, assistantMsg)
 
-		stepMsgs := make([]Message, 0, 1+len(res.ToolCalls))
-		stepMsgs = append(stepMsgs, assistantMsg)
-
-		for _, tc := range res.ToolCalls {
-			if ctx.Err() != nil {
-				return "", ctx.Err()
-			}
-			fn := tc.Function.Name
-			raw := tc.Function.Arguments
-			if raw == "" {
-				raw = "{}"
-			}
-			var meta struct {
-				Description string `json:"description"`
-			}
-			_ = json.Unmarshal([]byte(raw), &meta)
-
-			px, py, pz := tb.World.Pos()
-			posBucket := [3]int{int(math.Round(px)), int(math.Round(py)), int(math.Round(pz))}
-			sig := normalizedToolSig(fn, raw)
-
-			// Detect stagnant loops: block only if the same sig in the same 2-block area
-			// already failed >= 2 times, or (for non-repeatable actions) produced the exact same output >= 2 times.
-			b.mu.Lock()
-			failHits := 0
-			sameHashCount := map[uint64]int{}
-			maxSameHash := 0
-			for _, prev := range b.recentOutcomes {
-				if prev.Sig != sig {
-					continue
-				}
-				if math.Abs(float64(prev.Pos[0]-posBucket[0])) > 2 || math.Abs(float64(prev.Pos[2]-posBucket[2])) > 2 {
-					continue
-				}
-				if !prev.OK {
-					failHits++
-				}
-				sameHashCount[prev.OutHash]++
-				if sameHashCount[prev.OutHash] > maxSameHash {
-					maxSameHash = sameHashCount[prev.OutHash]
-				}
-			}
-			dup := failHits >= 2 || (maxSameHash >= 2 && !isRepeatableActionTool(fn, raw))
-			b.mu.Unlock()
-
-			var out string
-			if dup {
-				out = `{"ok":false,"reason":"duplicate_call","hint":"你刚刚已经在同一片区域反复重复这个操作且没有新进展，请换一个目标或调整做法。"}`
-			} else {
-				out = tb.Execute(ctx, fn, raw)
-				outHash := hashOutput(out)
-				outOK := !strings.Contains(out, `"ok":false`)
-				npx, npy, npz := tb.World.Pos()
-				newPos := [3]int{int(math.Round(npx)), int(math.Round(npy)), int(math.Round(npz))}
-				b.mu.Lock()
-				b.recentOutcomes = append(b.recentOutcomes, toolOutcome{Sig: sig, Pos: newPos, OutHash: outHash, OK: outOK})
-				if len(b.recentOutcomes) > 10 {
-					b.recentOutcomes = b.recentOutcomes[len(b.recentOutcomes)-10:]
-				}
-				b.mu.Unlock()
-			}
-			shortOut := truncateRunes(out, 140)
-			if meta.Description != "" {
-				b.log("ACT", fmt.Sprintf("%s (%s) -> %s", meta.Description, fn, shortOut))
-			} else {
-				b.log("ACT", fmt.Sprintf("%s -> %s", fn, shortOut))
-			}
-			stepMsgs = append(stepMsgs, Message{
-				Role:       "tool",
-				ToolCallID: tc.ID,
-				Name:       fn,
-				Content:    out,
-			})
-		}
-
-		// Commit completed (assistant + all tool responses) incrementally so preemption never erases past actions.
+	if len(res.ToolCalls) == 0 {
 		b.mu.Lock()
 		b.history = append(b.history, stepMsgs...)
 		b.saveMemoryLocked()
 		b.mu.Unlock()
+		b.compactIfNeeded(ctx, 12)
+		return strings.TrimSpace(res.Content), false, nil
 	}
 
+	for _, tc := range res.ToolCalls {
+		if ctx.Err() != nil {
+			return "", false, ctx.Err()
+		}
+		fn := tc.Function.Name
+		raw := tc.Function.Arguments
+		if raw == "" {
+			raw = "{}"
+		}
+		var meta struct {
+			Description string `json:"description"`
+		}
+		_ = json.Unmarshal([]byte(raw), &meta)
+
+		px, py, pz := tb.World.Pos()
+		posBucket := [3]int{int(math.Round(px)), int(math.Round(py)), int(math.Round(pz))}
+		sig := normalizedToolSig(fn, raw)
+
+		// Detect stagnant loops: block only if the same sig in the same 2-block area
+		// already failed >= 2 times, or (for non-repeatable actions) produced the exact same output >= 2 times.
+		b.mu.Lock()
+		failHits := 0
+		sameHashCount := map[uint64]int{}
+		maxSameHash := 0
+		for _, prev := range b.recentOutcomes {
+			if prev.Sig != sig {
+				continue
+			}
+			if math.Abs(float64(prev.Pos[0]-posBucket[0])) > 2 || math.Abs(float64(prev.Pos[2]-posBucket[2])) > 2 {
+				continue
+			}
+			if !prev.OK {
+				failHits++
+			}
+			sameHashCount[prev.OutHash]++
+			if sameHashCount[prev.OutHash] > maxSameHash {
+				maxSameHash = sameHashCount[prev.OutHash]
+			}
+		}
+		dup := failHits >= 2 || (maxSameHash >= 2 && !isRepeatableActionTool(fn, raw))
+		b.mu.Unlock()
+
+		var out string
+		if dup {
+			out = `{"ok":false,"reason":"duplicate_call","hint":"你刚刚已经在同一片区域反复重复这个操作且没有新进展，请换一个目标或调整做法。"}`
+		} else {
+			out = tb.Execute(ctx, fn, raw)
+			outHash := hashOutput(out)
+			outOK := !strings.Contains(out, `"ok":false`)
+			npx, npy, npz := tb.World.Pos()
+			newPos := [3]int{int(math.Round(npx)), int(math.Round(npy)), int(math.Round(npz))}
+			b.mu.Lock()
+			b.recentOutcomes = append(b.recentOutcomes, toolOutcome{Sig: sig, Pos: newPos, OutHash: outHash, OK: outOK})
+			if len(b.recentOutcomes) > 10 {
+				b.recentOutcomes = b.recentOutcomes[len(b.recentOutcomes)-10:]
+			}
+			b.mu.Unlock()
+		}
+		shortOut := truncateRunes(out, 140)
+		if meta.Description != "" {
+			b.log("ACT", fmt.Sprintf("%s (%s) -> %s", meta.Description, fn, shortOut))
+		} else {
+			b.log("ACT", fmt.Sprintf("%s -> %s", fn, shortOut))
+		}
+		stepMsgs = append(stepMsgs, Message{
+			Role:       "tool",
+			ToolCallID: tc.ID,
+			Name:       fn,
+			Content:    out,
+		})
+	}
+
+	b.mu.Lock()
+	b.history = append(b.history, stepMsgs...)
+	b.saveMemoryLocked()
+	b.mu.Unlock()
 	b.compactIfNeeded(ctx, 12)
-	return reply, nil
+	return "", true, nil
 }
 
 func truncateRunes(s string, n int) string {

@@ -70,26 +70,17 @@ type MooAgent struct {
 	logs          []LogEntry
 	pendingInputs []string
 	recentSummary []string
-	telemetry        rcon.Telemetry
-	triggerCh        chan struct{}
-	turnCancel       context.CancelFunc
-	turnIsAutonomous bool
-	lastIMAt         time.Time
+	telemetry     rcon.Telemetry
+	triggerCh     chan struct{}
+	lastIMAt      time.Time
 }
 
 func (a *MooAgent) enqueueInput(line string) {
 	a.mu.Lock()
 	a.pendingInputs = append(a.pendingInputs, line)
 	paused := a.paused
-	var preempt context.CancelFunc
-	if !paused && a.turnIsAutonomous && a.turnCancel != nil {
-		preempt = a.turnCancel
-	}
 	a.mu.Unlock()
 
-	if preempt != nil {
-		preempt()
-	}
 	a.brain.ClearRecentToolSigs()
 	if !paused {
 		select {
@@ -447,6 +438,7 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 	}
 
 	playerRetries := 0
+	continuingTools := false
 	for {
 		if ctx.Err() != nil {
 			return
@@ -503,8 +495,7 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 			}
 		}
 
-		// Atomically pop pendingInputs AND install turnCancel under the same lock (zero preemption race window).
-		turnCtx, turnCancel := context.WithCancel(ctx)
+		// Single flat step loop: drain any new messages every step, no artificial turn modes or preemption.
 		a.mu.Lock()
 		queued := a.pendingInputs
 		if len(queued) > 5 {
@@ -513,35 +504,23 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 		} else {
 			a.pendingInputs = nil
 		}
-		isAutonomous := len(queued) == 0
-		a.turnCancel = turnCancel
-		a.turnIsAutonomous = isAutonomous
 		a.mu.Unlock()
 
-		pulseJSON, _ := json.Marshal(pulse)
 		var userInput string
-		if !isAutonomous {
+		if len(queued) > 0 {
+			pulseJSON, _ := json.Marshal(pulse)
 			userInput = fmt.Sprintf("状态：%s\n收到消息：\n%s", string(pulseJSON), strings.Join(queued, "\n"))
-		} else {
-			userInput = fmt.Sprintf("状态：%s%s\n自由决定你现在想做什么。", string(pulseJSON), homeNudge)
+		} else if !continuingTools {
+			pulseJSON, _ := json.Marshal(pulse)
+			userInput = fmt.Sprintf("状态：%s%s", string(pulseJSON), homeNudge)
 		}
 
-		reply, err := a.brain.RunTurn(turnCtx, userInput, tb, 12, isAutonomous)
-
-		turnCancel()
-		a.mu.Lock()
-		a.turnCancel = nil
-		a.turnIsAutonomous = false
-		a.mu.Unlock()
-
+		reply, calledTools, err := a.brain.Step(ctx, userInput, tb)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			// Preempted by incoming player chat while in autonomous patrol: jump straight to player turn!
-			if isAutonomous && errors.Is(err, context.Canceled) {
-				continue
-			}
+			continuingTools = false
 			a.Log("ERR", "Loop 执行异常: "+err.Error())
 			low := strings.ToLower(err.Error())
 			if !errors.Is(err, context.DeadlineExceeded) &&
@@ -554,7 +533,7 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 				a.Log("WARN", "检测到上下文格式或长度错误，已清空历史重试")
 			}
 			// Re-enqueue player messages on transient error so user chat is never silently dropped.
-			if !isAutonomous && playerRetries < 2 {
+			if len(queued) > 0 && playerRetries < 2 {
 				playerRetries++
 				a.mu.Lock()
 				a.pendingInputs = append(queued, a.pendingInputs...)
@@ -570,6 +549,7 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 			continue
 		}
 		playerRetries = 0
+		continuingTools = calledTools
 		if reply != "" {
 			a.mu.Lock()
 			a.recentSummary = append(a.recentSummary, reply)
@@ -583,23 +563,23 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 		a.mu.RLock()
 		hasPending := len(a.pendingInputs) > 0
 		a.mu.RUnlock()
-		if !hasPending {
-			waitSec := interval
-			if !a.hasActivePresence(tb.World) {
-				minS, maxS := a.cfg.IdleMinSec, a.cfg.IdleMaxSec
-				if maxS < minS {
-					maxS = minS
-				}
-				if maxS > 0 {
-					waitSec = minS
-					if maxS > minS {
-						waitSec += rand.Intn(maxS - minS + 1)
-					}
-				}
+		if hasPending {
+			continue
+		}
+		if !a.hasActivePresence(tb.World) {
+			minS, maxS := a.cfg.IdleMinSec, a.cfg.IdleMaxSec
+			if maxS < minS {
+				maxS = minS
 			}
-			if waitSec > 0 {
+			if maxS > 0 {
+				waitSec := minS
+				if maxS > minS {
+					waitSec += rand.Intn(maxS - minS + 1)
+				}
 				a.sleepOrWake(ctx, tb.World, time.Duration(waitSec)*time.Second)
 			}
+		} else if !calledTools && interval > 0 {
+			a.sleepOrWake(ctx, tb.World, time.Duration(interval)*time.Second)
 		}
 	}
 }
@@ -816,21 +796,14 @@ func (a *MooAgent) startAPIServer(ctx context.Context) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		var cancelTurn context.CancelFunc
 		a.mu.Lock()
 		if body.Paused != nil {
 			a.paused = *body.Paused
-			if a.paused && a.turnCancel != nil {
-				cancelTurn = a.turnCancel
-			}
 		}
 		if body.ThinkIntervalSec != nil && *body.ThinkIntervalSec >= 0 && *body.ThinkIntervalSec <= 600 {
 			a.cfg.ThinkIntervalSec = *body.ThinkIntervalSec
 		}
 		a.mu.Unlock()
-		if cancelTurn != nil {
-			cancelTurn()
-		}
 		if body.MaxContextTokens != nil && *body.MaxContextTokens >= 16000 && *body.MaxContextTokens <= 500000 {
 			a.brain.SetMaxContextTokens(*body.MaxContextTokens)
 		}
