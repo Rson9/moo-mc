@@ -327,6 +327,9 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 		if drops := tb.nearbyDrops(6.0); len(drops) > 0 {
 			out["drops"] = drops
 		}
+		if rev := tb.revealedNeighbors(bx, by, bz); len(rev) > 0 {
+			out["revealed"] = rev
+		}
 		return out
 	}
 
@@ -406,4 +409,20 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 		out["drops"] = drops
 	}
 	return out
+}
+
+// revealedNeighbors inspects the 6 orthogonal neighbors of a freshly dug block (0ms, 6 reads)
+// and reports any non-filler blocks immediately exposed (ores, lava, water, chests, spawners, etc.).
+func (tb *Toolbox) revealedNeighbors(bx, by, bz int) []spatial.NotableBlock {
+	offsets := [6][3]int{{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}}
+	var rev []spatial.NotableBlock
+	for _, d := range offsets {
+		nx, ny, nz := bx+d[0], by+d[1], bz+d[2]
+		b := tb.World.GetBlockName(nx, ny, nz)
+		if spatial.IsBulkFillerBlock(b) {
+			continue
+		}
+		rev = append(rev, spatial.NotableBlock{Block: b, Pos: [3]int{nx, ny, nz}})
+	}
+	return rev
 }

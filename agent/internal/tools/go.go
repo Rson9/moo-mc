@@ -66,8 +66,9 @@ func (tb *Toolbox) moveResult(mode string, res motion.GotoResult, target ...[3]i
 		"moved":  res.Moved,
 		"pos":    res.Pos,
 		"self": map[string]any{
-			"pos":  res.Pos,
-			"ways": ways,
+			"pos":    res.Pos,
+			"ways":   ways,
+			"around": tb.localAround(res.Pos),
 		},
 		"hint": hint,
 	}
@@ -426,9 +427,40 @@ func (tb *Toolbox) findWalkableWays() []walkableWay {
 	return ways
 }
 
+func (tb *Toolbox) localAround(pos [3]int) map[string]string {
+	x, y, z := pos[0], pos[1], pos[2]
+	pair := func(nx, nz int) string {
+		f := tb.World.GetBlockName(nx, y, nz)
+		h := tb.World.GetBlockName(nx, y+1, nz)
+		if f == h {
+			return f
+		}
+		return f + "/" + h
+	}
+	return map[string]string{
+		"n":    pair(x, z-1),
+		"s":    pair(x, z+1),
+		"e":    pair(x+1, z),
+		"w":    pair(x-1, z),
+		"up":   tb.World.GetBlockName(x, y+2, z),
+		"down": tb.World.GetBlockName(x, y-1, z),
+	}
+}
+
 func (tb *Toolbox) nearSummary() map[string]any {
 	tb.World.Mu.RLock()
 	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+	bx, by, bz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
+	eye := [3]int{bx, int(math.Floor(py + 1.62)), bz}
+	tb.World.Mu.RUnlock()
+
+	win := spatial.Box{
+		MinX: bx - 8, MinY: by - 4, MinZ: bz - 8,
+		MaxX: bx + 8, MaxY: by + 5, MaxZ: bz + 8,
+	}
+	vis := spatial.BuildVisibilityMask(tb.World, win, eye)
+
+	tb.World.Mu.RLock()
 	type nearEnt struct {
 		Name string `json:"name"`
 		Dist int    `json:"dist"`
@@ -440,9 +472,10 @@ func (tb *Toolbox) nearSummary() map[string]any {
 		if e.ID == tb.World.EntityID || e.TypeName == "experience_orb" {
 			continue
 		}
+		ex, ey, ez := int(math.Floor(e.X)), int(math.Floor(e.Y)), int(math.Floor(e.Z))
 		d := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
 		if e.TypeName == "item" {
-			if d <= 8 {
+			if d <= 8 && (vis.IsVisible(ex, ey, ez) || vis.IsVisible(ex, ey+1, ez)) {
 				dropName := e.ItemName
 				if dropName == "" {
 					dropName = "item"
@@ -456,6 +489,9 @@ func (tb *Toolbox) nearSummary() map[string]any {
 			continue
 		}
 		if d > 12 {
+			continue
+		}
+		if win.Contains(ex, ey, ez) && !vis.IsVisible(ex, ey, ez) && !vis.IsVisible(ex, ey+1, ez) {
 			continue
 		}
 		name := e.TypeName
@@ -479,41 +515,7 @@ func (tb *Toolbox) nearSummary() map[string]any {
 		drops = drops[:4]
 	}
 
-	type nearBlk struct {
-		Name string `json:"name"`
-		Dist int    `json:"dist"`
-		Pos  [3]int `json:"pos"`
-	}
-	bx, by, bz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
-	var blocks []nearBlk
-	seenKind := map[string]int{}
-	for dx := -8; dx <= 8; dx++ {
-		for dy := -3; dy <= 4; dy++ {
-			for dz := -8; dz <= 8; dz++ {
-				x, y, z := bx+dx, by+dy, bz+dz
-				b := tb.World.GetBlockName(x, y, z)
-				if !spatial.IsNotableFunctionalBlock(b) {
-					continue
-				}
-				d := int(math.Round(math.Sqrt(float64(dx*dx + dy*dy + dz*dz))))
-				if d <= 8 {
-					blocks = append(blocks, nearBlk{Name: b, Dist: d, Pos: [3]int{x, y, z}})
-				}
-			}
-		}
-	}
-	sort.Slice(blocks, func(i, j int) bool { return blocks[i].Dist < blocks[j].Dist })
-	var picked []nearBlk
-	for _, b := range blocks {
-		if seenKind[b.Name] >= 2 {
-			continue
-		}
-		seenKind[b.Name]++
-		picked = append(picked, b)
-		if len(picked) >= 4 {
-			break
-		}
-	}
+	surfaces := spatial.SummarizeVisibleSurfaces(tb.World, win, vis, [3]int{bx, by, bz}, 4)
 
 	out := map[string]any{}
 	if len(ents) > 0 {
@@ -522,8 +524,8 @@ func (tb *Toolbox) nearSummary() map[string]any {
 	if len(drops) > 0 {
 		out["drops"] = drops
 	}
-	if len(picked) > 0 {
-		out["blocks"] = picked
+	if len(surfaces) > 0 {
+		out["surfaces"] = surfaces
 	}
 	return out
 }

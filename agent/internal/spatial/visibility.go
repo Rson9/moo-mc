@@ -252,7 +252,7 @@ type VisibleSurfaceSummary struct {
 	Dist    float64 `json:"dist"`
 }
 
-func isBulkFillerBlock(name string) bool {
+func IsBulkFillerBlock(name string) bool {
 	if world.IsAir(name) || IsCanopyBlock(name) {
 		return true
 	}
@@ -314,7 +314,7 @@ func SummarizeVisibleSurfaces(w *world.World, box Box, vis *VisibilityMask, orig
 					continue
 				}
 				name := proto.BlockNameByState(st)
-				if isBulkFillerBlock(name) {
+				if IsBulkFillerBlock(name) {
 					continue
 				}
 				dx, dy, dz := x-origin[0], y-origin[1], z-origin[2]
