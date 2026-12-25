@@ -18,18 +18,100 @@ type placeSupport struct {
 	cx, cy, cz       float32
 }
 
+func faceName(face int32) string {
+	switch face {
+	case 0:
+		return "bottom"
+	case 1:
+		return "top"
+	case 2:
+		return "north"
+	case 3:
+		return "south"
+	case 4:
+		return "west"
+	case 5:
+		return "east"
+	default:
+		return "unknown"
+	}
+}
+
+func parseFacing(s string) (yaw float32, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "south":
+		return 0, true
+	case "west":
+		return 90, true
+	case "north":
+		return 180, true
+	case "east":
+		return -90, true
+	default:
+		return 0, false
+	}
+}
+
+func yawToCardinal(yawDeg float32) (name string, dx, dz int) {
+	a := math.Mod(float64(yawDeg)+3600.0, 360.0)
+	switch {
+	case a >= 315 || a < 45:
+		return "south", 0, 1
+	case a >= 45 && a < 135:
+		return "west", -1, 0
+	case a >= 135 && a < 225:
+		return "north", 0, -1
+	default:
+		return "east", 1, 0
+	}
+}
+
+func isNonBlockingEntityType(t string) bool {
+	switch t {
+	case "item", "experience_orb", "arrow", "spectral_arrow", "area_effect_cloud",
+		"text_display", "block_display", "item_display", "item_frame", "glow_item_frame", "painting", "leash_knot":
+		return true
+	default:
+		return false
+	}
+}
+
+func (tb *Toolbox) findBlockingEntity(tx, ty, tz int) (*world.Entity, bool) {
+	tb.World.Mu.RLock()
+	defer tb.World.Mu.RUnlock()
+	for _, e := range tb.World.Entities {
+		if e.ID == tb.World.EntityID || isNonBlockingEntityType(e.TypeName) {
+			continue
+		}
+		if float64(tx) < e.X+0.35 && float64(tx+1) > e.X-0.35 &&
+			float64(ty) < e.Y+1.8 && float64(ty+1) > e.Y &&
+			float64(tz) < e.Z+0.35 && float64(tz+1) > e.Z-0.35 {
+			cp := *e
+			return &cp, true
+		}
+	}
+	return nil, false
+}
+
 // findPlaceSupport finds an adjacent solid block to place against, preferring the closest visible face to player eyes.
-func (tb *Toolbox) findPlaceSupport(tx, ty, tz int, eyeX, eyeY, eyeZ float64, onlyBelow bool) (placeSupport, bool) {
+// half may be "", "bottom", or "top" to control click Y on side faces and ceiling/floor preference.
+func (tb *Toolbox) findPlaceSupport(tx, ty, tz int, eyeX, eyeY, eyeZ float64, onlyBelow bool, half string) (placeSupport, bool) {
+	sideY := float32(0.5)
+	if half == "top" {
+		sideY = 0.75
+	} else if half == "bottom" {
+		sideY = 0.25
+	}
 	candidates := []placeSupport{
 		{tx, ty - 1, tz, 1, 0.5, 1.0, 0.5}, // Top of block below
 	}
 	if !onlyBelow {
 		candidates = append(candidates,
-			placeSupport{tx, ty, tz + 1, 2, 0.5, 0.5, 0.0}, // North face of +Z neighbor
-			placeSupport{tx, ty, tz - 1, 3, 0.5, 0.5, 1.0}, // South face of -Z neighbor
-			placeSupport{tx + 1, ty, tz, 4, 0.0, 0.5, 0.5}, // West face of +X neighbor
-			placeSupport{tx - 1, ty, tz, 5, 1.0, 0.5, 0.5}, // East face of -X neighbor
-			placeSupport{tx, ty + 1, tz, 0, 0.5, 0.0, 0.5}, // Bottom of block above
+			placeSupport{tx, ty, tz + 1, 2, 0.5, sideY, 0.0}, // North face of +Z neighbor
+			placeSupport{tx, ty, tz - 1, 3, 0.5, sideY, 1.0}, // South face of -Z neighbor
+			placeSupport{tx + 1, ty, tz, 4, 0.0, sideY, 0.5}, // West face of +X neighbor
+			placeSupport{tx - 1, ty, tz, 5, 1.0, sideY, 0.5}, // East face of -X neighbor
+			placeSupport{tx, ty + 1, tz, 0, 0.5, 0.0, 0.5},   // Bottom of block above
 		)
 	}
 	bestIdx := -1
@@ -39,13 +121,28 @@ func (tb *Toolbox) findPlaceSupport(tx, ty, tz int, eyeX, eyeY, eyeZ float64, on
 		if !world.IsSolid(blk) {
 			continue
 		}
-		// Compute hit-point distance from eyes; give floor support a slight preference for stability.
+		// Compute hit-point distance from eyes; bias floor/ceiling according to requested half.
 		hx := float64(c.refX) + float64(c.cx)
 		hy := float64(c.refY) + float64(c.cy)
 		hz := float64(c.refZ) + float64(c.cz)
 		score := dist3(hx, hy, hz, eyeX, eyeY, eyeZ)
-		if c.face == 1 {
-			score -= 0.4
+		switch half {
+		case "top":
+			if c.face == 0 {
+				score -= 0.6
+			} else if c.face >= 2 && c.face <= 5 {
+				score -= 0.4
+			}
+		case "bottom":
+			if c.face == 1 {
+				score -= 0.6
+			} else if c.face >= 2 && c.face <= 5 {
+				score -= 0.2
+			}
+		default:
+			if c.face == 1 {
+				score -= 0.4
+			}
 		}
 		if score < bestScore {
 			bestScore = score
@@ -58,6 +155,65 @@ func (tb *Toolbox) findPlaceSupport(tx, ty, tz int, eyeX, eyeY, eyeZ float64, on
 	return placeSupport{}, false
 }
 
+func (tb *Toolbox) diagnoseNotPlaced(tx, ty, tz int, usedFacing string, fdx, fdz int, sup placeSupport, supName string) map[string]any {
+	frontX, frontY, frontZ := tx+fdx, ty, tz+fdz
+	frontBlk := tb.World.GetBlockName(frontX, frontY, frontZ)
+	frontBelowBlk := tb.World.GetBlockName(frontX, frontY-1, frontZ)
+	aboveBlk := tb.World.GetBlockName(tx, ty+1, tz)
+
+	out := map[string]any{
+		"ok":          false,
+		"reason":      "not_placed",
+		"pos":         [3]int{tx, ty, tz},
+		"used_facing": usedFacing,
+		"support": map[string]any{
+			"block": supName,
+			"pos":   [3]int{sup.refX, sup.refY, sup.refZ},
+			"face":  faceName(sup.face),
+		},
+		"facing_neighbor": map[string]any{
+			"pos":   [3]int{frontX, frontY, frontZ},
+			"block": frontBlk,
+			"below": frontBelowBlk,
+		},
+		"above": map[string]any{
+			"pos":   [3]int{tx, ty + 1, tz},
+			"block": aboveBlk,
+		},
+	}
+
+	if ent, blocked := tb.findBlockingEntity(frontX, frontY, frontZ); blocked {
+		out["facing_entity"] = map[string]any{
+			"type": ent.TypeName,
+			"pos":  [3]int{int(math.Floor(ent.X)), int(math.Floor(ent.Y)), int(math.Floor(ent.Z))},
+		}
+		out["hint"] = fmt.Sprintf(
+			"服务端拒绝放置：当前朝向 %s，前方相邻格 [%d,%d,%d] 有实体 %s 占位；可传 facing 换个空闲朝向或等实体离开。",
+			usedFacing, frontX, frontY, frontZ, ent.TypeName,
+		)
+		return out
+	}
+
+	switch {
+	case !world.IsPassable(frontBlk):
+		out["hint"] = fmt.Sprintf(
+			"服务端拒绝放置：当前朝向 %s，前方相邻格 [%d,%d,%d] 已有 %s（多格/定向方块沿此朝向会被挡住）；可传 facing 换个空闲朝向或换位置。",
+			usedFacing, frontX, frontY, frontZ, frontBlk,
+		)
+	case !world.IsPassable(aboveBlk):
+		out["hint"] = fmt.Sprintf(
+			"服务端拒绝放置：上方相邻格 [%d,%d,%d] 已有 %s（高 2 格方块会被挡住），或该物品不能放在当前支撑面 %s(%s) 上。",
+			tx, ty+1, tz, aboveBlk, supName, faceName(sup.face),
+		)
+	default:
+		out["hint"] = fmt.Sprintf(
+			"服务端拒绝放置（朝向 %s，支撑面 %s/%s，前方邻格 %s/下垫 %s）；可能物品不可放置在该表面、缺少足够支撑或视线被遮挡。",
+			usedFacing, supName, faceName(sup.face), frontBlk, frontBelowBlk,
+		)
+	}
+	return out
+}
+
 func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]any {
 	if tb.isAdventure() {
 		return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式，无法放置方块。"}
@@ -66,6 +222,22 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 	if itemKw == "" {
 		return map[string]any{"ok": false, "reason": "missing_item", "hint": "请指定要放置的物品名称。"}
 	}
+	facingArg := strings.ToLower(strings.TrimSpace(strArg(args, "facing")))
+	var explicitYaw float32
+	hasExplicitFacing := false
+	if facingArg != "" {
+		y, ok := parseFacing(facingArg)
+		if !ok {
+			return map[string]any{"ok": false, "reason": "invalid_params", "hint": "facing 仅支持 north / south / east / west。"}
+		}
+		explicitYaw = y
+		hasExplicitFacing = true
+	}
+	halfArg := strings.ToLower(strings.TrimSpace(strArg(args, "half")))
+	if halfArg != "" && halfArg != "bottom" && halfArg != "top" {
+		return map[string]any{"ok": false, "reason": "invalid_params", "hint": "half 仅支持 bottom / top。"}
+	}
+
 	slot := tb.ensureInHotbar(func(n string) bool { return n == itemKw || strings.Contains(n, itemKw) })
 	if slot < 0 {
 		return map[string]any{"ok": false, "reason": "no_item", "item": itemKw, "hint": fmt.Sprintf("背包里没有 %s，先 observe 看背包。", itemKw)}
@@ -109,6 +281,9 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 		tx, ty, tz = int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
 	} else {
 		rad := float64(yawDeg) * math.Pi / 180.0
+		if hasExplicitFacing {
+			rad = float64(explicitYaw) * math.Pi / 180.0
+		}
 		tx = int(math.Floor(px - math.Sin(rad)*1.5))
 		ty = int(math.Floor(py))
 		tz = int(math.Floor(pz + math.Cos(rad)*1.5))
@@ -133,6 +308,18 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 	// If placing a solid block right inside our own feet cell (pillar-up), jump first so it places beneath our feet!
 	isNonSolidItem := isSeed || strings.Contains(heldName, "torch") || strings.Contains(heldName, "carpet") ||
 		strings.Contains(heldName, "sapling") || strings.Contains(heldName, "rail") || strings.Contains(heldName, "sign")
+	if !isNonSolidItem {
+		if ent, blocked := tb.findBlockingEntity(tx, ty, tz); blocked {
+			return map[string]any{
+				"ok":         false,
+				"reason":     "entity_blocking",
+				"pos":        [3]int{tx, ty, tz},
+				"entity":     ent.TypeName,
+				"entity_pos": [3]int{int(math.Floor(ent.X)), int(math.Floor(ent.Y)), int(math.Floor(ent.Z))},
+				"hint":       fmt.Sprintf("目标格被实体 %s 挡住了，等它离开或换个坐标再放。", ent.TypeName),
+			}
+		}
+	}
 	inSelfAABB := !isNonSolidItem &&
 		float64(tx) < px+0.3 && float64(tx+1) > px-0.3 &&
 		float64(ty) < py+1.8 && float64(ty+1) > py &&
@@ -157,7 +344,7 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 		}
 	}
 
-	sup, ok := tb.findPlaceSupport(tx, ty, tz, px, py+1.62, pz, isSeed)
+	sup, ok := tb.findPlaceSupport(tx, ty, tz, px, py+1.62, pz, isSeed, halfArg)
 	if !ok {
 		return map[string]any{"ok": false, "reason": "no_support", "hint": "目标周围没有实体支撑方块，换个靠地或靠墙的坐标再放。"}
 	}
@@ -173,8 +360,22 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 		}()
 	}
 
-	tb.Ctrl.LookAt(float64(sup.refX)+float64(sup.cx), float64(sup.refY)+float64(sup.cy), float64(sup.refZ)+float64(sup.cz))
-	time.Sleep(60 * time.Millisecond)
+	hx := float64(sup.refX) + float64(sup.cx)
+	hy := float64(sup.refY) + float64(sup.cy)
+	hz := float64(sup.refZ) + float64(sup.cz)
+	var finalYaw float32
+	if hasExplicitFacing {
+		// Preserve exact cardinal yaw for directional/multi-block placement while pitching naturally toward support.
+		curX, curY, curZ := tb.World.Pos()
+		horiz := math.Hypot(hx-curX, hz-curZ)
+		targetPitch := float32(-math.Atan2(hy-(curY+1.62), horiz) * 180.0 / math.Pi)
+		finalYaw, _ = tb.Ctrl.LookAngles(explicitYaw, targetPitch)
+	} else {
+		finalYaw, _ = tb.Ctrl.LookAt(hx, hy, hz)
+	}
+	// Wait >1 physics tick (50ms) so MovePlayerPosRot reaches the server before UseItemOn.
+	time.Sleep(80 * time.Millisecond)
+
 	_ = tb.Client.WritePacket(pk.Marshal(
 		proto.C2SPlayUseItemOn,
 		pk.VarInt(0),
@@ -186,11 +387,13 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 	))
 	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
 	tb.World.RecordSwing()
+
+	usedFacing, fdx, fdz := yawToCardinal(finalYaw)
 	for i := 0; i < 6; i++ {
 		time.Sleep(50 * time.Millisecond)
 		if cur := tb.World.GetBlockName(tx, ty, tz); cur != prevBlk {
-			return map[string]any{"ok": true, "placed": cur, "pos": [3]int{tx, ty, tz}}
+			return map[string]any{"ok": true, "placed": cur, "pos": [3]int{tx, ty, tz}, "facing": usedFacing}
 		}
 	}
-	return map[string]any{"ok": false, "reason": "not_placed", "pos": [3]int{tx, ty, tz}, "hint": "服务端未确认方块放置成功（可能被挡住、距离不够或物品不可放置）。"}
+	return tb.diagnoseNotPlaced(tx, ty, tz, usedFacing, fdx, fdz, sup, supName)
 }

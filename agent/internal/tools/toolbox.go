@@ -114,7 +114,7 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "place",
-				Description: "放置背包里的方块或物品（自动从背包调到快捷栏；对当前脚下坐标放置实体方块会自动跳起垫脚）。不传坐标默认放在当前脚下或身旁。",
+				Description: "放置背包里的方块或物品（自动从背包调到快捷栏；对当前脚下坐标放置实体方块会自动跳起垫脚）。定向或多格方块（床、门、楼梯、箱子、熔炉、活塞等）可传 facing 指定水平朝向；半砖/倒置楼梯/活板门可传 half。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -123,6 +123,8 @@ func Definitions() []ToolDef {
 						"x":           map[string]any{"type": "number"},
 						"y":           map[string]any{"type": "number"},
 						"z":           map[string]any{"type": "number"},
+						"facing":      map[string]any{"type": "string", "enum": []string{"north", "south", "east", "west"}, "description": "可选：放置时的水平朝向（north=-Z, south=+Z, east=+X, west=-X），用于控制床/门/楼梯/箱子/熔炉等定向方块朝向"},
+						"half":        map[string]any{"type": "string", "enum": []string{"bottom", "top"}, "description": "可选：放置于方块下半格(bottom)或上半格(top)，用于半砖/倒置楼梯/活板门"},
 					},
 					"required": []string{"description", "item"},
 				},

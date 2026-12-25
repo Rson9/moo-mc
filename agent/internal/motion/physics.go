@@ -258,6 +258,11 @@ func (ctl *Controller) LookAt(tx, ty, tz float64) (float32, float32) {
 	horiz := math.Hypot(dx, dz)
 	targetYaw := float32(-math.Atan2(dx, dz) * 180.0 / math.Pi)
 	targetPitch := float32(-math.Atan2(dy, horiz) * 180.0 / math.Pi)
+	return ctl.LookAngles(targetYaw, targetPitch)
+}
+
+// LookAngles smoothly turns the player's head to the exact target yaw and pitch (degrees).
+func (ctl *Controller) LookAngles(targetYaw, targetPitch float32) (float32, float32) {
 	if targetPitch > 90 {
 		targetPitch = 90
 	} else if targetPitch < -90 {
