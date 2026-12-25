@@ -19,10 +19,12 @@ import (
 )
 
 type Slot struct {
-	ItemID   int32
-	Name     string
-	Count    int32
-	HasComps bool
+	ItemID    int32
+	Name      string
+	Count     int32
+	Damage    int32
+	Enchanted bool
+	HasComps  bool
 }
 
 type Entity struct {
@@ -52,6 +54,10 @@ type World struct {
 	Saturation  float32
 	ExpProgress float32
 	ExpLevel    int32
+	Air         int32 // 0..300 (300 = full air / 10 bubbles)
+	RainLevel   float32
+	ThunderLvl  float32
+	Sleeping    bool
 	GameMode    string
 	Dimension  string
 	HeldSlot   int
@@ -193,6 +199,7 @@ func New() *World {
 		Dimension:   "overworld",
 		Health:      20,
 		Food:        20,
+		Air:         300,
 		Chunks:      make(map[ChunkKey]*Chunk),
 		Entities:    make(map[int32]*Entity),
 		Players:     make(map[uuid.UUID]string),
@@ -510,12 +517,26 @@ func (w *World) HandlePacket(p pk.Packet) {
 			ev  pk.UnsignedByte
 			val pk.Float
 		)
-		if err := p.Scan(&ev, &val); err == nil && ev == 3 {
-			if gm, ok := gameModeName(int(math.Round(float64(val)))); ok {
-				w.Mu.Lock()
-				w.GameMode = gm
-				w.Mu.Unlock()
+		if err := p.Scan(&ev, &val); err == nil {
+			w.Mu.Lock()
+			switch ev {
+			case 1: // END_RAINING
+				w.RainLevel = 0
+				w.ThunderLvl = 0
+			case 2: // BEGIN_RAINING
+				if w.RainLevel < 1 {
+					w.RainLevel = 1
+				}
+			case 3: // CHANGE_GAME_MODE
+				if gm, ok := gameModeName(int(math.Round(float64(val)))); ok {
+					w.GameMode = gm
+				}
+			case 7: // RAIN_LEVEL_CHANGE
+				w.RainLevel = float32(val)
+			case 8: // THUNDER_LEVEL_CHANGE
+				w.ThunderLvl = float32(val)
 			}
+			w.Mu.Unlock()
 		}
 
 	case proto.S2CPlaySetTime:
@@ -645,8 +666,9 @@ func (w *World) HandlePacket(p pk.Packet) {
 	}
 }
 
-// handleSetEntityData decodes ItemEntity.DATA_ITEM (index 8, serializer 7 = ITEM_STACK)
-// so dropped items carry their exact Minecraft item/block name for the 3D viewer.
+// handleSetEntityData decodes:
+//   - Self Entity (eid == w.EntityID): Air (index 1, VarInt 0..300) and Pose (index 6, Sleeping = 2)
+//   - Dropped ItemEntity: DATA_ITEM (index 8, serializer 7 = ITEM_STACK)
 func (w *World) handleSetEntityData(data []byte) {
 	r := bytes.NewReader(data)
 	var eid pk.VarInt
@@ -654,10 +676,11 @@ func (w *World) handleSetEntityData(data []byte) {
 		return
 	}
 	w.Mu.RLock()
+	isSelf := w.EntityID != 0 && int32(eid) == w.EntityID
 	e, ok := w.Entities[int32(eid)]
 	isItem := ok && e != nil && e.TypeName == "item"
 	w.Mu.RUnlock()
-	if !isItem {
+	if !isSelf && !isItem {
 		return
 	}
 	for {
@@ -669,7 +692,27 @@ func (w *World) handleSetEntityData(data []byte) {
 		if _, err := ser.ReadFrom(r); err != nil {
 			return
 		}
-		if idx == 8 && ser == 7 { // ItemEntity.DATA_ITEM + EntityDataSerializers.ITEM_STACK
+		if isSelf && idx == 1 && ser == 1 { // Entity.DATA_AIR_SUPPLY_ID (VarInt 0..300)
+			var air pk.VarInt
+			if _, err := air.ReadFrom(r); err != nil {
+				return
+			}
+			w.Mu.Lock()
+			w.Air = int32(air)
+			w.Mu.Unlock()
+			continue
+		}
+		if isSelf && idx == 6 && ser == 21 { // Entity.DATA_POSE (VarInt enum, SLEEPING = 2)
+			var pose pk.VarInt
+			if _, err := pose.ReadFrom(r); err != nil {
+				return
+			}
+			w.Mu.Lock()
+			w.Sleeping = pose == 2
+			w.Mu.Unlock()
+			continue
+		}
+		if isItem && idx == 8 && ser == 7 { // ItemEntity.DATA_ITEM + EntityDataSerializers.ITEM_STACK
 			var count pk.VarInt
 			if _, err := count.ReadFrom(r); err != nil || count <= 0 {
 				return
@@ -1418,6 +1461,108 @@ func stripNestedCompounds(obj string) string {
 	return b.String()
 }
 
+var reSNBTDamage = regexp.MustCompile(`"minecraft:damage"\s*:\s*(\d+)`)
+
+func parseSNBTDamage(obj string) int32 {
+	if m := reSNBTDamage.FindStringSubmatch(obj); len(m) >= 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+			return int32(n)
+		}
+	}
+	return 0
+}
+
+// ItemMaxDamage returns exact vanilla MC 26.4.1 max durability for damageable tools, weapons, and armor.
+func ItemMaxDamage(name string) int32 {
+	n := strings.TrimPrefix(strings.ToLower(name), "minecraft:")
+	switch {
+	case strings.HasPrefix(n, "wooden_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword")):
+		return 59
+	case strings.HasPrefix(n, "stone_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword")):
+		return 131
+	case strings.HasPrefix(n, "copper_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword")):
+		return 190
+	case strings.HasPrefix(n, "iron_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword")):
+		return 250
+	case strings.HasPrefix(n, "golden_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword")):
+		return 32
+	case strings.HasPrefix(n, "diamond_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword")):
+		return 1561
+	case strings.HasPrefix(n, "netherite_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword")):
+		return 2031
+	}
+	switch n {
+	case "bow":
+		return 384
+	case "crossbow":
+		return 465
+	case "trident":
+		return 250
+	case "mace":
+		return 500
+	case "shield":
+		return 336
+	case "shears":
+		return 238
+	case "flint_and_steel", "fishing_rod", "brush":
+		return 64
+	case "elytra":
+		return 432
+	case "leather_helmet":
+		return 55
+	case "leather_chestplate":
+		return 80
+	case "leather_leggings":
+		return 75
+	case "leather_boots":
+		return 65
+	case "golden_helmet":
+		return 77
+	case "golden_chestplate":
+		return 112
+	case "golden_leggings":
+		return 105
+	case "golden_boots":
+		return 91
+	case "chainmail_helmet", "iron_helmet":
+		return 165
+	case "chainmail_chestplate", "iron_chestplate":
+		return 240
+	case "chainmail_leggings", "iron_leggings":
+		return 225
+	case "chainmail_boots", "iron_boots":
+		return 195
+	case "copper_helmet":
+		return 121
+	case "copper_chestplate":
+		return 176
+	case "copper_leggings":
+		return 165
+	case "copper_boots":
+		return 143
+	case "turtle_helmet":
+		return 275
+	case "diamond_helmet":
+		return 363
+	case "diamond_chestplate":
+		return 528
+	case "diamond_leggings":
+		return 495
+	case "diamond_boots":
+		return 429
+	case "netherite_helmet":
+		return 407
+	case "netherite_chestplate":
+		return 592
+	case "netherite_leggings":
+		return 555
+	case "netherite_boots":
+		return 481
+	default:
+		return 0
+	}
+}
+
 func (w *World) IsInvSynced() bool {
 	w.Mu.RLock()
 	ok := w.InvSynced
@@ -1464,7 +1609,13 @@ func (w *World) SyncInventoryFromSNBT(snbt string) {
 		default:
 			continue
 		}
-		next[winSlot] = Slot{Name: name, Count: int32(cnt), HasComps: strings.Contains(top, "components:")}
+		next[winSlot] = Slot{
+			Name:      name,
+			Count:     int32(cnt),
+			Damage:    parseSNBTDamage(obj),
+			Enchanted: strings.Contains(obj, `"minecraft:enchantments"`),
+			HasComps:  strings.Contains(top, "components:"),
+		}
 	}
 	w.Inv = next
 	w.InvSynced = true
@@ -1513,6 +1664,12 @@ func (w *World) SyncEquipmentFromSNBT(snbt string) {
 		if mc := reSNBTCount.FindStringSubmatch(top); len(mc) >= 2 {
 			cnt, _ = strconv.Atoi(mc[1])
 		}
-		w.Inv[winSlot] = Slot{Name: mi[1], Count: int32(cnt), HasComps: strings.Contains(top, "components:")}
+		w.Inv[winSlot] = Slot{
+			Name:      mi[1],
+			Count:     int32(cnt),
+			Damage:    parseSNBTDamage(objs[0]),
+			Enchanted: strings.Contains(objs[0], `"minecraft:enchantments"`),
+			HasComps:  strings.Contains(top, "components:"),
+		}
 	}
 }

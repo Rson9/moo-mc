@@ -398,80 +398,123 @@
       line-height: 1;
       pointer-events: none;
     }
-    .slot-empty-tag {
-      font-size: 9px;
-      color: rgba(255, 255, 255, 0.25);
+    .slot-dur-bg {
+      position: absolute;
+      left: 4px;
+      right: 4px;
+      bottom: 3px;
+      height: 4px;
+      background: #000;
+      pointer-events: none;
+    }
+    .slot-dur-fill {
+      height: 2px;
+      background: #3cff00;
+    }
+    .slot.enchanted::after {
+      content: "";
+      position: absolute;
+      inset: 3px;
+      background: linear-gradient(125deg, rgba(168, 85, 247, 0) 20%, rgba(192, 132, 252, 0.42) 50%, rgba(168, 85, 247, 0) 80%);
+      background-size: 220% 220%;
+      animation: glint 2.4s linear infinite;
+      pointer-events: none;
+    }
+    @keyframes glint {
+      0% { background-position: 100% 100%; }
+      100% { background-position: 0% 0%; }
     }
 
-    /* Full Inventory Modal (toggle via 背包 button or E key) */
+    /* 1:1 Official MC 26.4.1 Survival Inventory Screen (inventory.png 176x166 scaled 2x = 352x332) */
     .inv-modal {
       position: fixed;
       inset: 0;
       z-index: 35;
-      background: rgba(8, 10, 14, 0.55);
-      backdrop-filter: blur(3px);
+      background: rgba(6, 8, 12, 0.62);
       display: none;
       align-items: center;
       justify-content: center;
     }
     .inv-modal.open { display: flex; }
-    .inv-card {
-      background: #c6c6c6;
-      color: #222;
-      border: 3px solid #2b2b2b;
-      box-shadow: inset 2px 2px 0 #ffffff, inset -2px -2px 0 #555555, 0 14px 40px rgba(0, 0, 0, 0.7);
-      padding: 14px 16px;
-      border-radius: 4px;
+    .inv-vanilla {
+      position: relative;
+      width: 352px;
+      height: 332px;
+      background: url("/mc/hud/inventory.png") no-repeat 0 0 / 512px 512px;
+      image-rendering: pixelated;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.78);
+    }
+    .inv-vanilla .slot {
+      position: absolute;
+      width: 32px;
+      height: 32px;
+      background: transparent;
+      border: 0;
+    }
+    .inv-vanilla .slot:hover {
+      background: rgba(255, 255, 255, 0.28);
+    }
+    .inv-vanilla .slot .slot-icon {
+      width: 28px;
+      height: 28px;
+    }
+    .inv-preview {
+      position: absolute;
+      left: 52px;
+      top: 16px;
+      width: 98px;
+      height: 140px;
       display: flex;
       flex-direction: column;
-      gap: 10px;
-    }
-    .inv-head {
-      display: flex;
-      justify-content: space-between;
       align-items: center;
-      font-size: 13px;
-      font-weight: 700;
-      color: #3a3a3a;
+      justify-content: center;
+      pointer-events: none;
+      overflow: hidden;
     }
-    .inv-close {
-      background: #8b8b8b;
-      border: 2px solid #373737;
-      color: #fff;
+    .inv-preview-face {
+      width: 48px;
+      height: 48px;
+      background: url("/api/skin?name=moo") no-repeat -48px -48px / 384px 384px;
+      image-rendering: pixelated;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.65);
+    }
+    .inv-preview-name {
+      margin-top: 8px;
       font-size: 11px;
-      padding: 2px 8px;
+      color: #e7e5e4;
+      text-shadow: 1px 1px 0 #000;
+    }
+    .inv-close-x {
+      position: absolute;
+      right: 8px;
+      top: 6px;
+      background: rgba(0, 0, 0, 0.35);
+      border: 1px solid #555;
+      color: #eee;
+      font-size: 11px;
+      padding: 1px 6px;
       cursor: pointer;
     }
-    .inv-equip-row {
-      display: flex;
-      align-items: center;
-      gap: 12px;
+
+    /* Authentic Vanilla dark-purple bordered floating item tooltip */
+    .mc-tooltip {
+      position: fixed;
+      z-index: 50;
+      pointer-events: none;
+      display: none;
+      background: rgba(16, 0, 16, 0.94);
+      border: 2px solid #28007f;
+      box-shadow: 0 0 0 2px #100010, inset 0 0 0 1px #5000ff;
+      padding: 5px 8px;
+      border-radius: 2px;
+      font-size: 12px;
+      line-height: 1.4;
+      color: #fff;
+      text-shadow: 1px 1px 0 #1f1f1f;
+      white-space: nowrap;
     }
-    .inv-grid-4 {
-      display: grid;
-      grid-template-columns: repeat(4, 38px);
-      gap: 2px;
-    }
-    .inv-grid-9 {
-      display: grid;
-      grid-template-columns: repeat(9, 38px);
-      gap: 2px;
-    }
-    .inv-card .slot {
-      background: #8b8b8b;
-      border-top: 2px solid #373737;
-      border-left: 2px solid #373737;
-      border-right: 2px solid #ffffff;
-      border-bottom: 2px solid #ffffff;
-    }
-    .inv-card .slot.selected {
-      outline: 2px solid #2f5e24;
-    }
-    .inv-sub {
-      font-size: 11px;
-      color: #444;
-      margin-bottom: -6px;
-    }
+    .mc-tooltip .tt-ench { color: #55ffff; }
+    .mc-tooltip .tt-sub { color: #aaaaaa; font-size: 11px; }
 
     /* Fullscreen Logs Tab Panel */
     .logs-panel {
@@ -599,34 +642,23 @@
   </div>
 
   <div id="invModal" class="inv-modal">
-    <div class="inv-card">
-      <div class="inv-head">
-        <span>Moo 物品栏与装备</span>
-        <button id="btnInvClose" class="inv-close" type="button">关闭 (E)</button>
+    <div id="invVanilla" class="inv-vanilla">
+      <button id="btnInvClose" class="inv-close-x" type="button" title="关闭 (E)">✕</button>
+      <div class="inv-preview">
+        <div class="inv-preview-face"></div>
+        <div class="mc-font inv-preview-name">moo</div>
       </div>
-      <div class="inv-equip-row">
-        <div>
-          <div class="inv-sub" style="margin-bottom:4px;">护甲（头/胸/腿/脚）</div>
-          <div id="invArmor" class="inv-grid-4"></div>
-        </div>
-        <div>
-          <div class="inv-sub" style="margin-bottom:4px;">副手</div>
-          <div id="invOffhand"></div>
-        </div>
-      </div>
-      <div class="inv-sub">背包（27 格）</div>
-      <div id="invMain" class="inv-grid-9"></div>
-      <div class="inv-sub">快捷栏（9 格）</div>
-      <div id="invHotbar" class="inv-grid-9"></div>
+      <div id="invSlotsLayer"></div>
     </div>
   </div>
+  <div id="mcTooltip" class="mc-tooltip"></div>
 
   <section id="logsPanel" class="logs-panel">
     <main id="logs" class="logs"></main>
   </section>
 
   <script type="module">
-    import { MooWebGLViewer } from "/viewer.js?v=20261226j";
+    import { MooWebGLViewer } from "/viewer.js?v=20261226k";
 
     const $lamp = document.getElementById("lamp");
     const $action = document.getElementById("action");
@@ -650,10 +682,8 @@
     const $btnInv = document.getElementById("btnInv");
     const $invModal = document.getElementById("invModal");
     const $btnInvClose = document.getElementById("btnInvClose");
-    const $invArmor = document.getElementById("invArmor");
-    const $invOffhand = document.getElementById("invOffhand");
-    const $invMain = document.getElementById("invMain");
-    const $invHotbar = document.getElementById("invHotbar");
+    const $invSlotsLayer = document.getElementById("invSlotsLayer");
+    const $mcTooltip = document.getElementById("mcTooltip");
     const $hudBottom = document.getElementById("hudBottom");
     const $hudPos = document.getElementById("hudPos");
     const $crosshair = document.getElementById("crosshair");
@@ -677,13 +707,34 @@
       return raw.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
     }
 
-    function makeSlotEl(slotData, selected, manifest, emptyTag = "") {
+    function showTooltip(ev, slotData) {
+      if (!slotData || !slotData.n || !slotData.c) return;
+      const titleClass = slotData.e ? "tt-ench" : "";
+      let html = `<div class="${titleClass}">${formatItemName(slotData.n)}</div>`;
+      if (slotData.c > 1) html += `<div class="tt-sub">数量: ${slotData.c}</div>`;
+      if (slotData.d > 0 && slotData.m > 0) {
+        const rem = Math.max(0, slotData.m - slotData.d);
+        html += `<div class="tt-sub">耐久: ${rem} / ${slotData.m}</div>`;
+      }
+      $mcTooltip.innerHTML = html;
+      $mcTooltip.style.display = "block";
+      $mcTooltip.style.left = `${Math.min(window.innerWidth - 180, ev.clientX + 14)}px`;
+      $mcTooltip.style.top = `${Math.max(8, ev.clientY - 12)}px`;
+    }
+    function hideTooltip() {
+      $mcTooltip.style.display = "none";
+    }
+
+    function makeSlotEl(slotData, selected, manifest, iconPx = 30) {
       const el = document.createElement("div");
-      el.className = "slot" + (selected ? " selected" : "");
+      const isEnch = !!(slotData && slotData.e);
+      el.className = "slot" + (selected ? " selected" : "") + (isEnch ? " enchanted" : "");
       const name = slotData && slotData.n ? slotData.n : "";
       const count = slotData && slotData.c ? slotData.c : 0;
       if (name && count > 0) {
-        el.title = `${formatItemName(name)} ×${count}`;
+        el.addEventListener("pointerenter", (ev) => showTooltip(ev, slotData));
+        el.addEventListener("pointermove", (ev) => showTooltip(ev, slotData));
+        el.addEventListener("pointerleave", hideTooltip);
         if (manifest && manifest.itemSet && manifest.itemSet.has(name)) {
           const img = document.createElement("img");
           img.className = "slot-icon";
@@ -699,8 +750,8 @@
           const sp = document.createElement("div");
           sp.className = "slot-icon";
           sp.style.backgroundImage = 'url("/mc/vanilla_atlas.png?v=20261226e")';
-          sp.style.backgroundSize = `${cols * 30}px ${rows * 30}px`;
-          sp.style.backgroundPosition = `-${col * 30}px -${row * 30}px`;
+          sp.style.backgroundSize = `${cols * iconPx}px ${rows * iconPx}px`;
+          sp.style.backgroundPosition = `-${col * iconPx}px -${row * iconPx}px`;
           el.appendChild(sp);
         } else {
           const fallback = document.createElement("span");
@@ -715,11 +766,18 @@
           cnt.textContent = String(count);
           el.appendChild(cnt);
         }
-      } else if (emptyTag) {
-        const tag = document.createElement("span");
-        tag.className = "slot-empty-tag";
-        tag.textContent = emptyTag;
-        el.appendChild(tag);
+        // Vanilla green -> yellow -> red durability bar
+        if (slotData.d > 0 && slotData.m > 0) {
+          const ratio = Math.max(0, Math.min(1, (slotData.m - slotData.d) / slotData.m));
+          const bg = document.createElement("div");
+          bg.className = "slot-dur-bg";
+          const fill = document.createElement("div");
+          fill.className = "slot-dur-fill";
+          fill.style.width = `${Math.round(ratio * 100)}%`;
+          fill.style.backgroundColor = `hsl(${Math.round(ratio * 120)}, 100%, 48%)`;
+          bg.appendChild(fill);
+          el.appendChild(bg);
+        }
       }
       return el;
     }
@@ -755,7 +813,9 @@
       const foodVal = Math.round(h.food ?? 20);
       const armorVal = (h.inv && h.inv.armorPts) || 0;
       const inWater = !!h.inWater;
-      const barsSig = `${hpVal}:${foodVal}:${armorVal}:${inWater}`;
+      const airPts = Math.max(0, Math.min(20, Math.ceil((h.air ?? 300) / 15)));
+      const showAir = inWater || airPts < 20;
+      const barsSig = `${hpVal}:${foodVal}:${armorVal}:${showAir}:${airPts}`;
       if (barsSig !== lastBarsSig) {
         lastBarsSig = barsSig;
         renderIconBar($heartRow, hpVal, 10, "/mc/hud/heart_container.png", "/mc/hud/heart_half.png", "/mc/hud/heart_full.png");
@@ -766,9 +826,9 @@
         } else {
           $armorRow.style.display = "none";
         }
-        if (inWater) {
+        if (showAir) {
           $airRow.style.display = "flex";
-          renderIconBar($airRow, 20, 10, "/mc/hud/air_bursting.png", "/mc/hud/air.png", "/mc/hud/air.png", true);
+          renderIconBar($airRow, airPts, 10, "/mc/hud/air_bursting.png", "/mc/hud/air_bursting.png", "/mc/hud/air.png", true);
         } else {
           $airRow.style.display = "none";
         }
@@ -823,32 +883,41 @@
         const offhand = (h.inv && h.inv.offhand) || null;
 
         $hotbar.innerHTML = "";
-        $invHotbar.innerHTML = "";
         for (let i = 0; i < 9; i++) {
           const isSel = i === (h.heldSlot || 0);
-          $hotbar.appendChild(makeSlotEl(hotbar[i], isSel, h.manifest));
-          $invHotbar.appendChild(makeSlotEl(hotbar[i], isSel, h.manifest));
+          $hotbar.appendChild(makeSlotEl(hotbar[i], isSel, h.manifest, 30));
         }
 
-        $invMain.innerHTML = "";
-        for (let i = 0; i < 27; i++) {
-          $invMain.appendChild(makeSlotEl(main[i], false, h.manifest));
-        }
-
-        const armorTags = ["头", "胸", "腿", "脚"];
-        $invArmor.innerHTML = "";
+        // Populate 1:1 Vanilla inventory.png exact slot coordinates (2x scale)
+        $invSlotsLayer.innerHTML = "";
+        const placeInvSlot = (slotData, leftPx, topPx) => {
+          const s = makeSlotEl(slotData, false, h.manifest, 28);
+          s.style.left = `${leftPx}px`;
+          s.style.top = `${topPx}px`;
+          $invSlotsLayer.appendChild(s);
+        };
+        // 4 Armor slots: x=16, y=16, 52, 88, 124
         for (let i = 0; i < 4; i++) {
-          $invArmor.appendChild(makeSlotEl(armor[i], false, h.manifest, armorTags[i]));
+          placeInvSlot(armor[i], 16, 16 + i * 36);
         }
-
-        $invOffhand.innerHTML = "";
-        $invOffhand.appendChild(makeSlotEl(offhand, false, h.manifest, "副"));
+        // Offhand slot: x=154, y=124
+        placeInvSlot(offhand, 154, 124);
+        // 27 Main inventory slots (3 rows x 9 cols): x=16+c*36, y=168+r*36
+        for (let r = 0; r < 3; r++) {
+          for (let c = 0; c < 9; c++) {
+            placeInvSlot(main[r * 9 + c], 16 + c * 36, 168 + r * 36);
+          }
+        }
+        // 9 Hotbar slots: x=16+c*36, y=284
+        for (let c = 0; c < 9; c++) {
+          placeInvSlot(hotbar[c], 16 + c * 36, 284);
+        }
 
         // Show official Vanilla left-side offhand slot beside hotbar whenever Moo holds an offhand item
         $offhandBox.innerHTML = "";
         if (offhand && offhand.n && offhand.c > 0) {
           $offhandBox.classList.add("show");
-          const os = makeSlotEl(offhand, false, h.manifest);
+          const os = makeSlotEl(offhand, false, h.manifest, 30);
           os.style.background = "transparent";
           os.style.border = "0";
           $offhandBox.appendChild(os);

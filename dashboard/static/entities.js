@@ -439,12 +439,82 @@ export function createPlayerRig(skinUrl, label, texH = 64, hasOuterLayer = true)
     root.add(tag);
   }
 
+  // Attach 3D worn armor layers (initially hidden, toggled dynamically by updatePlayerArmor)
+  const makeArmorMat = () =>
+    new THREE.MeshLambertMaterial({
+      transparent: true,
+      alphaTest: 0.1,
+      side: THREE.DoubleSide,
+    });
+  const helmMat = makeArmorMat();
+  const chestMat = makeArmorMat();
+  const legsMat = makeArmorMat();
+  const bootsMat = makeArmorMat();
+
+  const armorHead = addPart(headPivot, mcBox(8, 8, 8, 0, 0, 64, 32, 0.92), helmMat, 0, 4, 0, false);
+  const armorChestBody = addPart(root, mcBox(8, 12, 4, 16, 16, 64, 32, 0.85), chestMat, 0, 18, 0, false);
+  const armorChestRArm = addPart(rightArm, mcBox(4, 12, 4, 40, 16, 64, 32, 0.82), chestMat, 0, -4, 0, false);
+  const armorChestLArm = addPart(leftArm, mcBox(4, 12, 4, 40, 16, 64, 32, 0.82), chestMat, 0, -4, 0, false);
+  const armorLegsBody = addPart(root, mcBox(8, 12, 4, 16, 16, 64, 32, 0.52), legsMat, 0, 18, 0, false);
+  const armorLegsR = addPart(rightLeg, mcBox(4, 12, 4, 0, 16, 64, 32, 0.52), legsMat, 0, -6, 0, false);
+  const armorLegsL = addPart(leftLeg, mcBox(4, 12, 4, 0, 16, 64, 32, 0.52), legsMat, 0, -6, 0, false);
+  const armorBootsR = addPart(rightLeg, mcBox(4, 12, 4, 0, 16, 64, 32, 0.86), bootsMat, 0, -6, 0, false);
+  const armorBootsL = addPart(leftLeg, mcBox(4, 12, 4, 0, 16, 64, 32, 0.86), bootsMat, 0, -6, 0, false);
+
+  for (const m of [armorHead, armorChestBody, armorChestRArm, armorChestLArm, armorLegsBody, armorLegsR, armorLegsL, armorBootsR, armorBootsL]) {
+    m.visible = false;
+  }
+
   const rightArmItemSlot = new THREE.Group();
   rightArm.add(rightArmItemSlot);
   root.userData.itemSlot = rightArmItemSlot;
   root.userData.heldItemName = "";
+  root.userData.armorSig = "";
+  root.userData.armorSlots = {
+    head: { meshes: [armorHead], mat: helmMat, layer: 1 },
+    chest: { meshes: [armorChestBody, armorChestRArm, armorChestLArm], mat: chestMat, layer: 1 },
+    legs: { meshes: [armorLegsBody, armorLegsR, armorLegsL], mat: legsMat, layer: 2 },
+    feet: { meshes: [armorBootsR, armorBootsL], mat: bootsMat, layer: 1 },
+  };
   root.userData.rig = { headPivot, rightArm, leftArm, rightLeg, leftLeg, walkPhase: 0, swingProg: 0, bodyMats: [mat, matOuter] };
   return root;
+}
+
+function armorMaterialKey(itemName) {
+  const n = (itemName || "").replace(/^minecraft:/, "");
+  if (!n) return "";
+  if (n === "turtle_helmet") return "turtle_scute";
+  if (n.startsWith("leather_")) return "leather";
+  if (n.startsWith("chainmail_")) return "chainmail";
+  if (n.startsWith("copper_")) return "copper";
+  if (n.startsWith("iron_")) return "iron";
+  if (n.startsWith("golden_")) return "gold";
+  if (n.startsWith("diamond_")) return "diamond";
+  if (n.startsWith("netherite_")) return "netherite";
+  return "";
+}
+
+// Dynamically shows/hides official 3D worn armor (helmet, chestplate, leggings, boots) on a player rig.
+export function updatePlayerArmor(playerGroup, armorArr) {
+  if (!playerGroup || !playerGroup.userData || !playerGroup.userData.armorSlots) return;
+  const list = Array.isArray(armorArr) ? armorArr : [];
+  const names = [0, 1, 2, 3].map((i) => (list[i] && list[i].n ? list[i].n : ""));
+  const sig = names.join("|");
+  if (playerGroup.userData.armorSig === sig) return;
+  playerGroup.userData.armorSig = sig;
+
+  const keys = ["head", "chest", "legs", "feet"];
+  for (let i = 0; i < 4; i++) {
+    const slotObj = playerGroup.userData.armorSlots[keys[i]];
+    const matKey = armorMaterialKey(names[i]);
+    const show = !!matKey;
+    for (const m of slotObj.meshes) m.visible = show;
+    if (show) {
+      slotObj.mat.map = loadPixelTexture(`/mc/armor/layer${slotObj.layer}_${matKey}.png`);
+      slotObj.mat.color.setHex(matKey === "leather" ? 0xa06540 : 0xffffff);
+      slotObj.mat.needsUpdate = true;
+    }
+  }
 }
 
 // Creates official textured models for Minecraft 26.4.1 mobs & vehicles
@@ -890,6 +960,117 @@ export function createVanillaEntity(type, name) {
     return root;
   }
 
+  // Illager family (Pillager, Vindicator, Evoker)
+  if (t === "pillager" || t === "vindicator" || t === "evoker") {
+    const tex = loadPixelTexture(`/mc/entity/illager/${t}.png`);
+    const mat = new THREE.MeshLambertMaterial({ map: tex, alphaTest: 0.1 });
+    const root = new THREE.Group();
+    const headPivot = new THREE.Group();
+    headPivot.position.set(0, 24 * SCALE, 0);
+    addPart(headPivot, mcBox(8, 10, 8, 0, 0, 64, 64), mat, 0, 5, 0);
+    addPart(headPivot, mcBox(2, 4, 2, 24, 0, 64, 64), mat, 0, 2, 5);
+    root.add(headPivot);
+    addPart(root, mcBox(8, 12, 6, 16, 20, 64, 64), mat, 0, 18, 0);
+    const rightArm = pivotPart(root, mcBox(4, 12, 4, 40, 46, 64, 64), mat, -6, 22, 0, 0, -4, 0);
+    const leftArm = pivotPart(root, mcBox(4, 12, 4, 40, 46, 64, 64), mat, 6, 22, 0, 0, -4, 0);
+    const rightLeg = pivotPart(root, mcBox(4, 12, 4, 0, 22, 64, 64), mat, -2, 12, 0, 0, -6, 0);
+    const leftLeg = pivotPart(root, mcBox(4, 12, 4, 0, 22, 64, 64), mat, 2, 12, 0, 0, -6, 0);
+    root.userData.rig = { headPivot, rightArm, leftArm, rightLeg, leftLeg, walkPhase: 0 };
+    return root;
+  }
+
+  // Blaze (64x32 glowing head + spinning rods)
+  if (t === "blaze") {
+    const tex = loadPixelTexture("/mc/entity/blaze/blaze.png");
+    const mat = new THREE.MeshBasicMaterial({ map: tex });
+    const root = new THREE.Group();
+    addPart(root, mcBox(8, 8, 8, 0, 0, 64, 32), mat, 0, 20, 0, false);
+    const rods = new THREE.Group();
+    for (let i = 0; i < 4; i++) {
+      const a = (i / 4) * Math.PI * 2;
+      addPart(rods, mcBox(2, 8, 2, 0, 16, 64, 32), mat, Math.cos(a) * 7, 12, Math.sin(a) * 7, false);
+    }
+    root.add(rods);
+    root.userData.rig = { spinMesh: rods, walkPhase: 0 };
+    return root;
+  }
+
+  // Ghast (64x32 giant floating cube + tentacles)
+  if (t === "ghast") {
+    const tex = loadPixelTexture("/mc/entity/ghast/ghast.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex });
+    const root = new THREE.Group();
+    addPart(root, mcBox(16, 16, 16, 0, 0, 64, 32), mat, 0, 32, 0, false);
+    root.scale.set(2.5, 2.5, 2.5);
+    return root;
+  }
+
+  // Guardian / Elder Guardian
+  if (t === "guardian" || t === "elder_guardian") {
+    const tex = loadPixelTexture(t === "elder_guardian" ? "/mc/entity/guardian/guardian_elder.png" : "/mc/entity/guardian/guardian.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex });
+    const root = new THREE.Group();
+    addPart(root, mcBox(12, 12, 12, 0, 0, 64, 64), mat, 0, 8, 0, false);
+    if (t === "elder_guardian") root.scale.set(2.1, 2.1, 2.1);
+    return root;
+  }
+
+  // Llama / Camel / Goat / Panda / Parrot / Phantom / Warden / Bosses
+  if (t === "llama" || t === "trader_llama") {
+    const tex = loadPixelTexture("/mc/entity/llama/llama_creamy.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex });
+    const root = new THREE.Group();
+    addPart(root, mcBox(4, 14, 6, 0, 0, 128, 64), mat, 0, 24, 6);
+    addPart(root, mcBox(12, 12, 18, 29, 0, 128, 64), mat, 0, 16, 0);
+    addPart(root, mcBox(4, 14, 4, 29, 29, 128, 64), mat, -4, 7, 5);
+    addPart(root, mcBox(4, 14, 4, 29, 29, 128, 64), mat, 4, 7, 5);
+    addPart(root, mcBox(4, 14, 4, 29, 29, 128, 64), mat, -4, 7, -5);
+    addPart(root, mcBox(4, 14, 4, 29, 29, 128, 64), mat, 4, 7, -5);
+    return root;
+  }
+  if (t === "panda") {
+    const tex = loadPixelTexture("/mc/entity/panda/panda.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex });
+    const root = new THREE.Group();
+    addPart(root, mcBox(13, 10, 9, 0, 6, 64, 64), mat, 0, 11, 10);
+    addPart(root, mcBox(18, 13, 26, 0, 25, 64, 64), mat, 0, 10, 0);
+    return root;
+  }
+  if (t === "goat") {
+    const tex = loadPixelTexture("/mc/entity/goat/goat.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex });
+    const root = new THREE.Group();
+    addPart(root, mcBox(5, 7, 10, 34, 46, 64, 64), mat, 0, 14, 8);
+    addPart(root, mcBox(9, 11, 16, 1, 1, 64, 64), mat, 0, 11, 0);
+    return root;
+  }
+  if (t === "parrot") {
+    const tex = loadPixelTexture("/mc/entity/parrot/parrot_red_blue.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex });
+    const root = new THREE.Group();
+    addPart(root, mcBox(3, 3, 3, 2, 2, 32, 32), mat, 0, 9, 1, false);
+    addPart(root, mcBox(3, 6, 3, 2, 8, 32, 32), mat, 0, 5, 0, false);
+    return root;
+  }
+  if (t === "phantom") {
+    const tex = loadPixelTexture("/mc/entity/phantom/phantom.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex });
+    const root = new THREE.Group();
+    addPart(root, mcBox(7, 3, 5, 0, 0, 64, 64), mat, 0, 4, 6, false);
+    addPart(root, mcBox(5, 3, 9, 0, 8, 64, 64), mat, 0, 4, 0, false);
+    addPart(root, mcBox(13, 1, 9, 23, 12, 64, 64), mat, -9, 4, 0, false);
+    addPart(root, mcBox(13, 1, 9, 23, 12, 64, 64), mat, 9, 4, 0, false);
+    return root;
+  }
+  if (t === "warden") {
+    const tex = loadPixelTexture("/mc/entity/warden/warden.png");
+    const mat = new THREE.MeshLambertMaterial({ map: tex });
+    const root = new THREE.Group();
+    addPart(root, mcBox(16, 16, 10, 0, 32, 128, 128), mat, 0, 40, 0);
+    addPart(root, mcBox(18, 21, 11, 0, 0, 128, 128), mat, 0, 22, 0);
+    return root;
+  }
+
   // Slime / Magma Cube / Ghast / Strider / Blaze fallback with official textures
   if (t === "slime" || t === "magma_cube") {
     const tex = loadPixelTexture(t === "magma_cube" ? "/mc/entity/slime/magmacube.png" : "/mc/entity/slime/slime.png");
@@ -1020,15 +1201,26 @@ export function setEntityDamageFlash(group, active) {
   }
 }
 
-export function animateEntityRig(group, movedSpeed, pitchDeg, dt, swingT = 0) {
+export function animateEntityRig(group, movedSpeed, pitchDeg, dt, swingT = 0, sleeping = false) {
   const rig = group.userData && group.userData.rig;
   if (!rig) return;
 
   if (rig.spinMesh) {
     rig.walkPhase += dt * 2.6;
     rig.spinMesh.rotation.y = rig.walkPhase;
-    rig.spinMesh.position.y = 0.22 + Math.sin(rig.walkPhase * 1.4) * 0.06;
+    if (group.userData.dropHolder) {
+      rig.spinMesh.position.y = 0.24 + Math.sin(rig.walkPhase * 1.4) * 0.06;
+    }
     return;
+  }
+
+  // Authentic Minecraft horizontal sleeping pose when lying in a bed
+  if (sleeping) {
+    group.rotation.x = -Math.PI / 2;
+    group.position.y += 0.28;
+    return;
+  } else if (group.rotation.x !== 0) {
+    group.rotation.x = 0;
   }
 
   if (rig.headPivot) {

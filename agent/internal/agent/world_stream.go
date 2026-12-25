@@ -38,8 +38,11 @@ type worldDigDTO struct {
 }
 
 type worldSlotDTO struct {
-	Name  string `json:"n,omitempty"`
-	Count int32  `json:"c,omitempty"`
+	Name      string `json:"n,omitempty"`
+	Count     int32  `json:"c,omitempty"`
+	Damage    int32  `json:"d,omitempty"`
+	MaxDmg    int32  `json:"m,omitempty"`
+	Enchanted bool   `json:"e,omitempty"`
 }
 
 type worldInvDTO struct {
@@ -70,7 +73,11 @@ type worldStateDTO struct {
 	Food     int32             `json:"food"`
 	Exp      float32           `json:"exp"`
 	ExpLvl   int32             `json:"expLvl"`
+	Air      int32             `json:"air"`
 	InWater  bool              `json:"inWater,omitempty"`
+	Rain     float32           `json:"rain,omitempty"`
+	Thunder  float32           `json:"thunder,omitempty"`
+	Sleeping bool              `json:"sleeping,omitempty"`
 	HeldSlot int               `json:"heldSlot"`
 	HeldItem string            `json:"heldItem,omitempty"`
 	SwingSeq uint32            `json:"swingSeq,omitempty"`
@@ -172,6 +179,8 @@ func (a *MooAgent) buildWorldStateDTO(includeChunks bool, includeInv bool, since
 		}
 		invHash ^= uint64(s.Count)
 		invHash *= 1099511628211
+		invHash ^= uint64(s.Damage)
+		invHash *= 1099511628211
 	}
 	for i := 5; i <= 8; i++ {
 		hashSlot(w.Inv[i])
@@ -180,31 +189,37 @@ func (a *MooAgent) buildWorldStateDTO(includeChunks bool, includeInv bool, since
 		hashSlot(w.Inv[i])
 	}
 
+	makeSlotDTO := func(s world.Slot) worldSlotDTO {
+		if s.Count <= 0 || s.Name == "" {
+			return worldSlotDTO{}
+		}
+		dto := worldSlotDTO{Name: s.Name, Count: s.Count, Enchanted: s.Enchanted}
+		if s.Damage > 0 {
+			if mx := world.ItemMaxDamage(s.Name); mx > 0 {
+				dto.Damage = s.Damage
+				dto.MaxDmg = mx
+			}
+		}
+		return dto
+	}
+
 	var invDTO *worldInvDTO
 	if includeInv {
 		inv := &worldInvDTO{}
 		for i := 0; i < 9; i++ {
-			s := w.Inv[36+i]
-			if s.Count > 0 && s.Name != "" {
-				inv.Hotbar[i] = worldSlotDTO{Name: s.Name, Count: s.Count}
-			}
+			inv.Hotbar[i] = makeSlotDTO(w.Inv[36+i])
 		}
 		for i := 0; i < 27; i++ {
-			s := w.Inv[9+i]
-			if s.Count > 0 && s.Name != "" {
-				inv.Main[i] = worldSlotDTO{Name: s.Name, Count: s.Count}
-			}
+			inv.Main[i] = makeSlotDTO(w.Inv[9+i])
 		}
 		for i := 0; i < 4; i++ {
 			s := w.Inv[5+i]
+			inv.Armor[i] = makeSlotDTO(s)
 			if s.Count > 0 && s.Name != "" {
-				inv.Armor[i] = worldSlotDTO{Name: s.Name, Count: s.Count}
 				inv.ArmorPoints += armorDefensePoints(s.Name)
 			}
 		}
-		if s := w.Inv[45]; s.Count > 0 && s.Name != "" {
-			inv.Offhand = worldSlotDTO{Name: s.Name, Count: s.Count}
-		}
+		inv.Offhand = makeSlotDTO(w.Inv[45])
 		invDTO = inv
 	}
 
@@ -226,7 +241,11 @@ func (a *MooAgent) buildWorldStateDTO(includeChunks bool, includeInv bool, since
 		Food:     w.Food,
 		Exp:      float32(math.Round(float64(w.ExpProgress)*1000) / 1000),
 		ExpLvl:   w.ExpLevel,
+		Air:      w.Air,
 		InWater:  inWater,
+		Rain:     float32(math.Round(float64(w.RainLevel)*100) / 100),
+		Thunder:  float32(math.Round(float64(w.ThunderLvl)*100) / 100),
+		Sleeping: w.Sleeping,
 		HeldSlot: heldSlot,
 		HeldItem: heldItem,
 		SwingSeq: w.SwingSeq,

@@ -32,10 +32,13 @@ const PAD_OFF = [P_STRIDE_Y, -P_STRIDE_Y, P_STRIDE_Z, -P_STRIDE_Z, 1, -1];
 // Pre-allocated scratch buffers reused across every section build (ZERO GC!)
 const padState = new Uint16Array(5832);
 const padOcc = new Uint8Array(5832); // 0=open, 1=full opaque occluder, 2=translucent fluid
+const padLight = new Uint8Array(5832); // 0..14 BFS local block light from torches/lava/furnaces/lanterns
+const lightQueue = new Uint16Array(5832);
 const greedyKey = new Float64Array(256); // 16x16 slice merge key (0 = empty/not mergeable)
 const greedyTile = new Int32Array(256);
 const greedyTint = new Int32Array(256);
 const greedyAO = new Uint8Array(256);
+const greedyLight = new Uint8Array(256);
 const visVisited = new Uint8Array(4096);
 const visQueue = new Uint16Array(4096);
 
@@ -133,6 +136,75 @@ const PAIR_BIT = new Int8Array(36).fill(-1);
       bit++;
     }
   }
+}
+
+// Compute local 0..14 BFS blockLight from all emissive blocks (torches, lanterns, lava, lit furnaces, campfires)
+// inside the 18x18x18 padded neighborhood. Returns Float32Array of up to 8 interior emitter positions for ambient particles.
+function computeBlockLight(baseX, baseY, baseZ) {
+  padLight.fill(0);
+  let qHead = 0;
+  let qTail = 0;
+  const emitterCoords = [];
+
+  for (let py = 0; py < 18; py++) {
+    const pyOff = py * P_STRIDE_Y;
+    for (let pz = 0; pz < 18; pz++) {
+      const pzOff = pyOff + pz * P_STRIDE_Z;
+      for (let px = 0; px < 18; px++) {
+        const idx = pzOff + px;
+        const st = padState[idx];
+        if (st === 0) continue;
+        const mIdx = stateModel[st] || 0;
+        if (mIdx === 0) continue;
+        const m = models[mIdx];
+        if (m && (m.e || 0) > 0) {
+          padLight[idx] = 14;
+          lightQueue[qTail++] = idx;
+          if (emitterCoords.length < 24 && px >= 1 && px <= 16 && py >= 1 && py <= 16 && pz >= 1 && pz <= 16) {
+            emitterCoords.push(baseX + px - 1 + 0.5, baseY + py - 1 + 0.72, baseZ + pz - 1 + 0.5);
+          }
+        }
+      }
+    }
+  }
+
+  while (qHead < qTail) {
+    const idx = lightQueue[qHead++];
+    const nextL = padLight[idx] - 1;
+    if (nextL <= 0) continue;
+
+    const py = (idx / P_STRIDE_Y) | 0;
+    const rem = idx - py * P_STRIDE_Y;
+    const pz = (rem / P_STRIDE_Z) | 0;
+    const px = rem - pz * P_STRIDE_Z;
+
+    if (px < 17) {
+      const ni = idx + 1;
+      if (padOcc[ni] !== 1 && padLight[ni] < nextL) { padLight[ni] = nextL; lightQueue[qTail++] = ni; }
+    }
+    if (px > 0) {
+      const ni = idx - 1;
+      if (padOcc[ni] !== 1 && padLight[ni] < nextL) { padLight[ni] = nextL; lightQueue[qTail++] = ni; }
+    }
+    if (pz < 17) {
+      const ni = idx + P_STRIDE_Z;
+      if (padOcc[ni] !== 1 && padLight[ni] < nextL) { padLight[ni] = nextL; lightQueue[qTail++] = ni; }
+    }
+    if (pz > 0) {
+      const ni = idx - P_STRIDE_Z;
+      if (padOcc[ni] !== 1 && padLight[ni] < nextL) { padLight[ni] = nextL; lightQueue[qTail++] = ni; }
+    }
+    if (py < 17) {
+      const ni = idx + P_STRIDE_Y;
+      if (padOcc[ni] !== 1 && padLight[ni] < nextL) { padLight[ni] = nextL; lightQueue[qTail++] = ni; }
+    }
+    if (py > 0) {
+      const ni = idx - P_STRIDE_Y;
+      if (padOcc[ni] !== 1 && padLight[ni] < nextL) { padLight[ni] = nextL; lightQueue[qTail++] = ni; }
+    }
+  }
+
+  return emitterCoords.length > 0 ? new Float32Array(emitterCoords) : null;
 }
 
 // Compute 15-bit 6-face visibility connectivity mask for underground cave culling
@@ -479,9 +551,20 @@ function emitNonGreedyFace(bucket, fd, wx, wy, wz, pIdx, isEmissive, doAO, fillF
     else ao3 = aoLevel;
 
     const mult = shade * AO_CURVE[aoLevel];
-    colArr[v3] = (tr * mult) | 0;
-    colArr[v3 + 1] = (tg * mult) | 0;
-    colArr[v3 + 2] = (tb * mult) | 0;
+    let cr = (tr * mult) | 0;
+    let cg = (tg * mult) | 0;
+    let cb = (tb * mult) | 0;
+    if (!isEmissive) {
+      const bl = cullDir >= 0 ? padLight[pIdx + PAD_OFF[cullDir]] : padLight[pIdx];
+      if (bl > 0) {
+        cr = Math.min(255, cr + bl * 7);
+        cg = Math.min(255, cg + bl * 5);
+        cb = Math.min(255, cb + ((bl * 2) | 0));
+      }
+    }
+    colArr[v3] = cr;
+    colArr[v3 + 1] = cg;
+    colArr[v3 + 2] = cb;
   }
 
   const idx = bucket.idx;
@@ -506,7 +589,7 @@ function emitNonGreedyFace(bucket, fd, wx, wy, wz, pIdx, isEmissive, doAO, fillF
 }
 
 // Emit a greedy-merged W x H quad into bOpaque with repeat UVs (0..W, 0..H) + tileOrigin!
-function emitGreedyQuad(dir, baseX, baseY, baseZ, slice, u0, v0, W, H, tile, tintInt, aoLevel) {
+function emitGreedyQuad(dir, baseX, baseY, baseZ, slice, u0, v0, W, H, tile, tintInt, aoLevel, blockLight) {
   bOpaque.ensure(4, 6);
   const vStart = bOpaque.vCount;
   const pos = bOpaque.pos;
@@ -524,9 +607,14 @@ function emitGreedyQuad(dir, baseX, baseY, baseZ, slice, u0, v0, W, H, tile, tin
   const tg = tintInt < 0 ? 255 : (tintInt >> 8) & 255;
   const tb = tintInt < 0 ? 255 : tintInt & 255;
   const mult = DIR_SHADE[dir] * AO_CURVE[aoLevel];
-  const cr = (tr * mult) | 0;
-  const cg = (tg * mult) | 0;
-  const cb = (tb * mult) | 0;
+  let cr = (tr * mult) | 0;
+  let cg = (tg * mult) | 0;
+  let cb = (tb * mult) | 0;
+  if (blockLight > 0) {
+    cr = Math.min(255, cr + blockLight * 7);
+    cg = Math.min(255, cg + blockLight * 5);
+    cb = Math.min(255, cb + ((blockLight * 2) | 0));
+  }
   const n = DIR_NORM_I8[dir];
 
   let x0, y0, z0, x1, y1, z1, x2, y2, z2, x3, y3, z3;
@@ -647,6 +735,7 @@ function buildSection(cx, sy, cz) {
   const baseX = cx * 16;
   const baseY = sy * 16;
   const baseZ = cz * 16;
+  const emitters = computeBlockLight(baseX, baseY, baseZ);
 
   // 3) Greedy Meshing pass over all 6 directions for full opaque cubes (with uniform 4-corner AO)
   for (let dir = 0; dir < 6; dir++) {
@@ -703,12 +792,15 @@ function buildSection(cx, sy, cz) {
 
           const tile = fd[0] >= 0 ? fd[0] : whiteTile;
           const tint = fd[1];
+          const bl = padLight[pIdx + nOff];
+          const blBucket = bl >> 1; // 0..7 smooth light bands
           const gi = rowBase + u;
-          // Unique non-zero key combining (tile, tint, ao0)
-          greedyKey[gi] = ((tile + 1) * 4 + ao0) * 16777217 + (tint + 1);
+          // Unique non-zero key combining (tile, tint, ao0, blBucket)
+          greedyKey[gi] = (((tile + 1) * 32 + ao0 * 8 + blBucket) * 16777217) + (tint + 1);
           greedyTile[gi] = tile;
           greedyTint[gi] = tint;
           greedyAO[gi] = ao0;
+          greedyLight[gi] = bl;
           anyCell = true;
         }
       }
@@ -738,7 +830,7 @@ function buildSection(cx, sy, cz) {
             H++;
           }
 
-          emitGreedyQuad(dir, baseX, baseY, baseZ, slice, u, v, W, H, greedyTile[gi], greedyTint[gi], greedyAO[gi]);
+          emitGreedyQuad(dir, baseX, baseY, baseZ, slice, u, v, W, H, greedyTile[gi], greedyTint[gi], greedyAO[gi], greedyLight[gi]);
 
           // Clear consumed cells
           for (let dv = 0; dv < H; dv++) {
@@ -795,6 +887,7 @@ function buildSection(cx, sy, cz) {
   }
 
   const transfer = [solidMask.buffer];
+  if (emitters) transfer.push(emitters.buffer);
   self.postMessage(
     {
       type: "sectionMesh",
@@ -803,6 +896,7 @@ function buildSection(cx, sy, cz) {
       cz,
       visMask,
       solidMask,
+      emitters,
       opaque: bOpaque.pack(transfer),
       cutout: bCutout.pack(transfer),
       emissive: bEmissive.pack(transfer),

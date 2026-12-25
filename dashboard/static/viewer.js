@@ -5,13 +5,14 @@ import {
   createPlayerRig,
   createFirstPersonHand,
   updateHeldItemMesh,
+  updatePlayerArmor,
   updateDroppedItemVisual,
   createVanillaEntity,
   animateEntityRig,
   setEntityDamageFlash,
   createSpeechBubble,
   updateSpeechBubble,
-} from "/entities.js?v=20261226i";
+} from "/entities.js?v=20261226k";
 
 // 6-face connectivity BFS helpers (matching mesher.worker.js PAIR_BIT)
 const BFS_DIRS = [
@@ -146,6 +147,7 @@ export class MooWebGLViewer {
     // 16x16x16 section meshes, 15-bit visibility masks & compact 512-byte solid bitmasks
     this.sectionMeshes = new Map(); // "cx,sy,cz" -> THREE.Group
     this.sectionVis = new Map();    // "cx,sy,cz" -> 15-bit connectivity mask
+    this.sectionEmitters = new Map(); // "cx,sy,cz" -> Float32Array of torch/lava world coords
     this.solidMasks = new Map();    // "cx,sy,cz" -> Uint8Array(512)
     this.uploadQueue = [];
     this.lastDim = "";
@@ -163,7 +165,11 @@ export class MooWebGLViewer {
       food: 20,
       exp: 0,
       expLvl: 0,
+      air: 300,
       inWater: false,
+      rain: 0,
+      thunder: 0,
+      sleeping: false,
       online: false,
       heldSlot: 0,
       heldItem: "",
@@ -171,6 +177,7 @@ export class MooWebGLViewer {
       inv: null,
     };
     this.prevHp = 20;
+    this.prevExpLvl = 0;
     this.damageFlashUntil = 0;
     this.lastSwingSeq = 0;
     this.swingStartMs = 0;
@@ -179,6 +186,10 @@ export class MooWebGLViewer {
     this.itemManifest = null;
     this.atlasTex = null;
     this.breakParticles = [];
+    this.lastEmberSpawn = 0;
+    this.lastStepSfx = 0;
+    this.sfxMuted = false;
+    this.audioCtx = null;
 
     // Third-person orbit camera with smooth spring-damped collision distance
     this.orbitYaw = 0;
@@ -348,7 +359,25 @@ export class MooWebGLViewer {
     this.digOutline.visible = false;
     this.scene.add(this.digOutline);
 
-    // Lightweight reusable geometry for block break debris particles
+    // Lightweight 1-draw-call GPU rain curtain around camera using official MC 26.4.1 rain.png
+    this.rainTex = loadPixelTexture("/mc/environment/rain.png");
+    this.rainTex.wrapS = THREE.RepeatWrapping;
+    this.rainTex.wrapT = THREE.RepeatWrapping;
+    this.rainTex.repeat.set(16, 4);
+    this.rainMesh = new THREE.Mesh(
+      new THREE.CylinderGeometry(11, 11, 24, 16, 1, true),
+      new THREE.MeshBasicMaterial({
+        map: this.rainTex,
+        transparent: true,
+        opacity: 0.55,
+        depthWrite: false,
+        side: THREE.BackSide,
+      })
+    );
+    this.rainMesh.visible = false;
+    this.scene.add(this.rainMesh);
+
+    // Lightweight reusable geometry for block break debris & torch ember particles
     this.particleGeo = new THREE.BoxGeometry(0.11, 0.11, 0.11);
 
     this._ro = new ResizeObserver(() => {
@@ -362,7 +391,7 @@ export class MooWebGLViewer {
   }
 
   async _initAtlasAndWorker() {
-    this.worker = new Worker("/mesher.worker.js?v=20261226f");
+    this.worker = new Worker("/mesher.worker.js?v=20261226k");
     let atlasCols = 32;
     let atlasRows = 36;
     const workerReady = new Promise((resolve, reject) => {
@@ -497,8 +526,77 @@ export class MooWebGLViewer {
     this._animate();
   }
 
+  setMuted(muted) {
+    this.sfxMuted = !!muted;
+  }
+
+  _playSfx(kind) {
+    if (this.sfxMuted || this.paused) return;
+    try {
+      if (!this.audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        this.audioCtx = new AC();
+      }
+      if (this.audioCtx.state === "suspended") return;
+      const ctx = this.audioCtx;
+      const now = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      if (kind === "step") {
+        osc.type = "triangle";
+        osc.frequency.setValueAtTime(110 + Math.random() * 25, now);
+        osc.frequency.exponentialRampToValueAtTime(55, now + 0.045);
+        gain.gain.setValueAtTime(0.035, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
+        osc.start(now);
+        osc.stop(now + 0.055);
+      } else if (kind === "dig") {
+        osc.type = "square";
+        osc.frequency.setValueAtTime(160 + Math.random() * 40, now);
+        osc.frequency.exponentialRampToValueAtTime(80, now + 0.05);
+        gain.gain.setValueAtTime(0.03, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
+        osc.start(now);
+        osc.stop(now + 0.06);
+      } else if (kind === "break") {
+        osc.type = "sawtooth";
+        osc.frequency.setValueAtTime(240, now);
+        osc.frequency.exponentialRampToValueAtTime(65, now + 0.09);
+        gain.gain.setValueAtTime(0.06, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.095);
+        osc.start(now);
+        osc.stop(now + 0.1);
+      } else if (kind === "hurt") {
+        osc.type = "sawtooth";
+        osc.frequency.setValueAtTime(190, now);
+        osc.frequency.exponentialRampToValueAtTime(75, now + 0.14);
+        gain.gain.setValueAtTime(0.09, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+        osc.start(now);
+        osc.stop(now + 0.16);
+      } else if (kind === "xp") {
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(880, now);
+        osc.frequency.setValueAtTime(1174, now + 0.07);
+        gain.gain.setValueAtTime(0.05, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+        osc.start(now);
+        osc.stop(now + 0.19);
+      }
+    } catch (_) {}
+  }
+
   _bindInput() {
     const dom = this.renderer.domElement;
+    const unlockAudio = () => {
+      if (this.audioCtx && this.audioCtx.state === "suspended") {
+        this.audioCtx.resume().catch(() => {});
+      }
+    };
+    window.addEventListener("pointerdown", unlockAudio, { passive: true });
     dom.addEventListener("pointerdown", (e) => {
       if (this.mode !== "third") return;
       this.dragging = true;
@@ -578,14 +676,24 @@ export class MooWebGLViewer {
     const newHp = s.hp ?? 20;
     if (this.curPose.ready && newHp < this.prevHp - 0.1) {
       this.damageFlashUntil = now + 280;
+      this._playSfx("hurt");
       this.onDamage();
     }
     this.prevHp = newHp;
     this.worldMeta.hp = newHp;
     this.worldMeta.food = s.food ?? 20;
+    const newExpLvl = s.expLvl ?? 0;
+    if (this.curPose.ready && newExpLvl > this.prevExpLvl) {
+      this._playSfx("xp");
+    }
+    this.prevExpLvl = newExpLvl;
     this.worldMeta.exp = s.exp ?? 0;
-    this.worldMeta.expLvl = s.expLvl ?? 0;
+    this.worldMeta.expLvl = newExpLvl;
+    this.worldMeta.air = s.air ?? 300;
     this.worldMeta.inWater = !!s.inWater;
+    this.worldMeta.rain = s.rain ?? 0;
+    this.worldMeta.thunder = s.thunder ?? 0;
+    this.worldMeta.sleeping = !!s.sleeping;
     this.worldMeta.online = !!s.online;
     this.eating = !!s.eating;
 
@@ -605,6 +713,7 @@ export class MooWebGLViewer {
     }
     if (s.inv) {
       this.worldMeta.inv = s.inv;
+      updatePlayerArmor(this.mooAvatar, s.inv.armor);
       hudChanged = true;
     }
     if (Array.isArray(s.effects)) {
@@ -617,6 +726,7 @@ export class MooWebGLViewer {
     if (typeof s.swingSeq === "number" && s.swingSeq !== this.lastSwingSeq) {
       if (this.lastSwingSeq !== 0) {
         this.swingStartMs = now;
+        this._playSfx("dig");
       }
       this.lastSwingSeq = s.swingSeq;
     }
@@ -634,6 +744,7 @@ export class MooWebGLViewer {
     } else {
       if (this.lastDigTarget) {
         this._spawnBreakParticles(this.lastDigTarget.x, this.lastDigTarget.y, this.lastDigTarget.z);
+        this._playSfx("break");
         this.lastDigTarget = null;
       }
       this.digBox.visible = false;
@@ -724,6 +835,7 @@ export class MooWebGLViewer {
     }
     this.sectionMeshes.clear();
     this.sectionVis.clear();
+    this.sectionEmitters.clear();
     this.solidMasks.clear();
     this.uploadQueue.length = 0;
     this.occlusionDirty = true;
@@ -733,6 +845,7 @@ export class MooWebGLViewer {
   _removeSection(key) {
     this.solidMasks.delete(key);
     this.sectionVis.delete(key);
+    this.sectionEmitters.delete(key);
     const prev = this.sectionMeshes.get(key);
     if (prev) {
       this.scene.remove(prev);
@@ -760,6 +873,9 @@ export class MooWebGLViewer {
       this._removeSection(key);
       this.solidMasks.set(key, msg.solidMask);
       this.sectionVis.set(key, msg.visMask ?? 0x7fff);
+      if (msg.emitters && msg.emitters.length >= 3) {
+        this.sectionEmitters.set(key, msg.emitters);
+      }
 
       const group = new THREE.Group();
       const cx0 = msg.cx * 16;
@@ -1026,7 +1142,43 @@ export class MooWebGLViewer {
     }
   }
 
-  _updateParticles(dt) {
+  _updateParticles(now, dt) {
+    // Gently spawn rising flame/smoke embers above nearby torches/campfires/furnaces (strictly capped at 36 total)
+    if (now - this.lastEmberSpawn > 260 && this.breakParticles.length < 28 && this.sectionEmitters.size > 0) {
+      this.lastEmberSpawn = now;
+      const px = this.curPose.x, py = this.curPose.y, pz = this.curPose.z;
+      let spawned = 0;
+      for (const arr of this.sectionEmitters.values()) {
+        for (let i = 0; i < arr.length; i += 3) {
+          const ex = arr[i], ey = arr[i + 1], ez = arr[i + 2];
+          const d2 = (ex - px) * (ex - px) + (ey - py) * (ey - py) + (ez - pz) * (ez - pz);
+          if (d2 < 24 * 24 && Math.random() < 0.28) {
+            const isSmoke = Math.random() < 0.35;
+            const mat = new THREE.MeshBasicMaterial({
+              color: isSmoke ? 0x555555 : 0xffaa22,
+              transparent: true,
+              opacity: isSmoke ? 0.55 : 0.9,
+            });
+            const m = new THREE.Mesh(this.particleGeo, mat);
+            m.scale.set(0.55, 0.55, 0.55);
+            m.position.set(ex + (Math.random() - 0.5) * 0.16, ey, ez + (Math.random() - 0.5) * 0.16);
+            this.scene.add(m);
+            this.breakParticles.push({
+              mesh: m,
+              vx: (Math.random() - 0.5) * 0.25,
+              vy: 0.75 + Math.random() * 0.55,
+              vz: (Math.random() - 0.5) * 0.25,
+              grav: 0,
+              life: 0.55 + Math.random() * 0.3,
+              maxLife: 0.85,
+            });
+            if (++spawned >= 2) break;
+          }
+        }
+        if (spawned >= 2) break;
+      }
+    }
+
     for (let i = this.breakParticles.length - 1; i >= 0; i--) {
       const p = this.breakParticles[i];
       p.life -= dt;
@@ -1036,7 +1188,7 @@ export class MooWebGLViewer {
         this.breakParticles.splice(i, 1);
         continue;
       }
-      p.vy -= 11.5 * dt;
+      p.vy -= (p.grav ?? 11.5) * dt;
       p.mesh.position.x += p.vx * dt;
       p.mesh.position.y += p.vy * dt;
       p.mesh.position.z += p.vz * dt;
@@ -1056,6 +1208,7 @@ export class MooWebGLViewer {
       food: this.worldMeta.food,
       exp: this.worldMeta.exp,
       expLvl: this.worldMeta.expLvl,
+      air: this.worldMeta.air,
       inWater: this.worldMeta.inWater,
       dayTime: this.worldMeta.dayTime,
       heldSlot: this.worldMeta.heldSlot,
@@ -1078,8 +1231,23 @@ export class MooWebGLViewer {
 
     this.mooAvatar.position.set(this.curPose.x, this.curPose.y, this.curPose.z);
     this.mooAvatar.rotation.y = (-this.curPose.visYaw * Math.PI) / 180;
-    animateEntityRig(this.mooAvatar, mooSpeed, this.curPose.visPitch, dt, swingT);
+    animateEntityRig(this.mooAvatar, mooSpeed, this.curPose.visPitch, dt, swingT, this.worldMeta.sleeping);
     setEntityDamageFlash(this.mooAvatar, now < this.damageFlashUntil);
+    if (mooSpeed > 1.2 && !this.worldMeta.inWater && now - this.lastStepSfx > 340) {
+      this.lastStepSfx = now;
+      this._playSfx("step");
+    }
+
+    // Update GPU rain curtain around camera when raining
+    const rainAmt = this.worldMeta.rain || 0;
+    if (rainAmt > 0.05 && this.worldMeta.dim === "overworld") {
+      this.rainMesh.visible = true;
+      this.rainMesh.position.set(this.camera.position.x, this.camera.position.y, this.camera.position.z);
+      this.rainMesh.material.opacity = Math.min(0.62, rainAmt * 0.58);
+      this.rainTex.offset.y = (this.rainTex.offset.y + dt * 3.8) % 1;
+    } else {
+      this.rainMesh.visible = false;
+    }
 
     if (this.mode === "pov") {
       const heldKind = (this.fpHand.userData && this.fpHand.userData.heldKind) || "empty";
@@ -1169,7 +1337,7 @@ export class MooWebGLViewer {
 
       this._drainUploadQueue();
       this._updateCamera(now, dt);
-      this._updateParticles(dt);
+      this._updateParticles(now, dt);
       this._updateCaveOcclusion();
       this._updateAtmosphere(dt);
 
