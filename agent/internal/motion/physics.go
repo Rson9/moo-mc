@@ -946,15 +946,26 @@ func (ctl *Controller) step() {
 		dx := tgt.X - pos.X
 		dz := tgt.Z - pos.Z
 		dist := math.Hypot(dx, dz)
+		var turningInPlace bool
 		if dist > 0.05 {
 			desiredYaw := float32(-math.Atan2(dx, dz) * 180.0 / math.Pi)
+			yawErr := math.Abs(math.Mod(float64(desiredYaw-yaw)+540.0, 360.0) - 180.0)
 			yaw = stepAngleDeg(yaw, desiredYaw, 26.0)
 			pitch = stepAngleDeg(pitch, 0, 18.0)
-			fwd := 0.98
-			if dist < 0.2 {
-				fwd *= dist / 0.2
+			if yawErr > 45.0 {
+				// Turn in place before accelerating forward so we never orbit/jump in circles around a waypoint!
+				ctrl.forward = 0
+				turningInPlace = true
+			} else {
+				fwd := 0.98
+				if yawErr > 15.0 {
+					fwd *= math.Cos(yawErr * math.Pi / 180.0)
+				}
+				if dist < 0.2 {
+					fwd *= dist / 0.2
+				}
+				ctrl.forward = fwd
 			}
-			ctrl.forward = fwd
 		}
 
 		if inWater || inLava {
@@ -967,7 +978,7 @@ func (ctl *Controller) step() {
 			} else if tgt.Y >= pos.Y-0.1 {
 				ctrl.sneak = true
 			}
-		} else if onGround {
+		} else if onGround && !turningInPlace {
 			needJump := tgt.Y > pos.Y+StepHeight
 			if !needJump && dist > 0.05 {
 				// Probe slightly ahead to see if a full-height (> StepHeight) obstacle blocks feet while head+1 is clear

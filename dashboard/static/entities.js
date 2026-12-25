@@ -1015,17 +1015,25 @@ export function createVanillaEntity(type, name) {
     return root;
   }
 
-  // Llama / Camel / Goat / Panda / Parrot / Phantom / Warden / Bosses
+  // Llama / Trader Llama (128x64 exact Mojang LlamaModel UVs: snout + neck/head + ears + rotated 12x18x10 body + 4 legs)
   if (t === "llama" || t === "trader_llama") {
     const tex = loadPixelTexture("/mc/entity/llama/llama_creamy.png");
-    const mat = new THREE.MeshLambertMaterial({ map: tex });
+    const mat = new THREE.MeshLambertMaterial({ map: tex, alphaTest: 0.1 });
     const root = new THREE.Group();
-    addPart(root, mcBox(4, 14, 6, 0, 0, 128, 64), mat, 0, 24, 6);
-    addPart(root, mcBox(12, 12, 18, 29, 0, 128, 64), mat, 0, 16, 0);
-    addPart(root, mcBox(4, 14, 4, 29, 29, 128, 64), mat, -4, 7, 5);
-    addPart(root, mcBox(4, 14, 4, 29, 29, 128, 64), mat, 4, 7, 5);
-    addPart(root, mcBox(4, 14, 4, 29, 29, 128, 64), mat, -4, 7, -5);
-    addPart(root, mcBox(4, 14, 4, 29, 29, 128, 64), mat, 4, 7, -5);
+    const headPivot = new THREE.Group();
+    headPivot.position.set(0, 17 * SCALE, 6 * SCALE);
+    addPart(headPivot, mcBox(8, 18, 6, 0, 14, 128, 64), mat, 0, 7, 0); // head + long neck
+    addPart(headPivot, mcBox(4, 4, 9, 0, 0, 128, 64), mat, 0, 13, 5.5); // snout
+    addPart(headPivot, mcBox(3, 3, 2, 17, 0, 128, 64), mat, -2.5, 17.5, 0); // right ear
+    addPart(headPivot, mcBox(3, 3, 2, 17, 0, 128, 64), mat, 2.5, 17.5, 0); // left ear
+    root.add(headPivot);
+    const body = addPart(root, mcBox(12, 18, 10, 29, 0, 128, 64), mat, 0, 19, 0);
+    body.rotation.x = Math.PI / 2;
+    const fl = pivotPart(root, mcBox(4, 14, 4, 29, 29, 128, 64), mat, -3.5, 14, 6, 0, -7, 0);
+    const fr = pivotPart(root, mcBox(4, 14, 4, 29, 29, 128, 64), mat, 3.5, 14, 6, 0, -7, 0);
+    const bl = pivotPart(root, mcBox(4, 14, 4, 29, 29, 128, 64), mat, -3.5, 14, -5, 0, -7, 0);
+    const br = pivotPart(root, mcBox(4, 14, 4, 29, 29, 128, 64), mat, 3.5, 14, -5, 0, -7, 0);
+    root.userData.rig = { headPivot, rightLeg: fl, leftLeg: fr, rightArm: br, leftArm: bl, walkPhase: 0 };
     return root;
   }
   if (t === "panda") {

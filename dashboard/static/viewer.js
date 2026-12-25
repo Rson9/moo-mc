@@ -12,7 +12,7 @@ import {
   setEntityDamageFlash,
   createSpeechBubble,
   updateSpeechBubble,
-} from "/entities.js?v=20261226k";
+} from "/entities.js?v=20261226l";
 
 // 6-face connectivity BFS helpers (matching mesher.worker.js PAIR_BIT)
 const BFS_DIRS = [
@@ -766,24 +766,46 @@ export class MooWebGLViewer {
     }
     this.lastDim = this.worldMeta.dim;
 
-    // Push snapshot into 110ms interpolation buffer
-    const entMap = new Map();
+    // Sync entities and update their smooth interpolation targets (MC mobs update every 3 ticks = 150ms)
     const seenIds = new Set();
     for (const e of s.entities || []) {
       seenIds.add(e.id);
-      entMap.set(e.id, e);
-      if (!this.entityMeshes.has(e.id)) {
-        const group = createVanillaEntity(e.t, e.name);
+      let group = this.entityMeshes.get(e.id);
+      if (!group) {
+        group = createVanillaEntity(e.t, e.name);
         if (e.t === "item" && e.name && this.itemManifest) {
           updateDroppedItemVisual(group, e.name, this.itemManifest, this.atlasTex);
         }
         group.position.set(e.x, e.y, e.z);
         group.rotation.y = (-e.yaw * Math.PI) / 180;
+        group.userData.smooth = {
+          x: e.x,
+          y: e.y,
+          z: e.z,
+          yaw: e.yaw,
+          pitch: e.pitch || 0,
+          tx: e.x,
+          ty: e.y,
+          tz: e.z,
+          tyaw: e.yaw,
+          tpitch: e.pitch || 0,
+          speed: 0,
+        };
         this.scene.add(group);
         this.entityMeshes.set(e.id, group);
         this.shadowDirty = true;
-      } else if (e.t === "item" && e.name && this.itemManifest) {
-        updateDroppedItemVisual(this.entityMeshes.get(e.id), e.name, this.itemManifest, this.atlasTex);
+      } else {
+        if (e.t === "item" && e.name && this.itemManifest) {
+          updateDroppedItemVisual(group, e.name, this.itemManifest, this.atlasTex);
+        }
+        const sm = group.userData.smooth;
+        if (sm) {
+          sm.tx = e.x;
+          sm.ty = e.y;
+          sm.tz = e.z;
+          sm.tyaw = e.yaw;
+          sm.tpitch = e.pitch || 0;
+        }
       }
     }
     for (const [id, group] of this.entityMeshes.entries()) {
@@ -801,7 +823,6 @@ export class MooWebGLViewer {
       z: s.z,
       yaw: s.yaw,
       pitch: s.pitch,
-      entities: entMap,
     };
     this.poseBuffer.push(snap);
     if (this.poseBuffer.length > 24) {
@@ -1096,21 +1117,40 @@ export class MooWebGLViewer {
     const mooSpeed = moved / Math.max(0.008, dt);
     if (moved > 0.004) this.shadowDirty = true;
 
-    // Interpolate all entities on the exact same timeline!
-    for (const [id, group] of this.entityMeshes.entries()) {
-      const eb = b.entities.get(id);
-      if (!eb) continue;
-      const ea = a.entities.get(id) || eb;
-      const ex = ea.x + (eb.x - ea.x) * t;
-      const ey = ea.y + (eb.y - ea.y) * t;
-      const ez = ea.z + (eb.z - ea.z) * t;
-      const eyaw = lerpAngleDeg(ea.yaw, eb.yaw, t);
-      const epitch = (ea.pitch || 0) + ((eb.pitch || 0) - (ea.pitch || 0)) * t;
-      const espeed = Math.hypot(ex - group.position.x, ez - group.position.z) / Math.max(0.008, dt);
-      if (espeed > 0.25) this.shadowDirty = true;
-      group.position.set(ex, ey, ez);
-      group.rotation.y = (-eyaw * Math.PI) / 180;
-      animateEntityRig(group, espeed, epitch, dt);
+    // Smoothly damp all entities at 60fps to bridge MC's 3-tick (150ms) mob packet cadence
+    const safeDt = Math.min(0.1, Math.max(0.001, dt));
+    const posAlpha = 1 - Math.exp(-9.5 * safeDt);
+    const rotAlpha = 1 - Math.exp(-12.0 * safeDt);
+    const spdAlpha = 1 - Math.exp(-10.0 * safeDt);
+    for (const group of this.entityMeshes.values()) {
+      const sm = group.userData.smooth;
+      if (!sm) continue;
+      const dx = sm.tx - sm.x;
+      const dy = sm.ty - sm.y;
+      const dz = sm.tz - sm.z;
+      const oldX = sm.x;
+      const oldZ = sm.z;
+      if (dx * dx + dy * dy + dz * dz > 36) {
+        // Teleported > 6 blocks: snap directly
+        sm.x = sm.tx;
+        sm.y = sm.ty;
+        sm.z = sm.tz;
+        sm.yaw = sm.tyaw;
+        sm.pitch = sm.tpitch;
+        sm.speed = 0;
+      } else {
+        sm.x += dx * posAlpha;
+        sm.y += dy * posAlpha;
+        sm.z += dz * posAlpha;
+        sm.yaw = lerpAngleDeg(sm.yaw, sm.tyaw, rotAlpha);
+        sm.pitch += (sm.tpitch - sm.pitch) * rotAlpha;
+        const instSpeed = Math.hypot(sm.x - oldX, sm.z - oldZ) / safeDt;
+        sm.speed += (instSpeed - sm.speed) * spdAlpha;
+      }
+      if (sm.speed > 0.25) this.shadowDirty = true;
+      group.position.set(sm.x, sm.y, sm.z);
+      group.rotation.y = (-sm.yaw * Math.PI) / 180;
+      animateEntityRig(group, sm.speed, sm.pitch, safeDt);
     }
 
     return mooSpeed;
