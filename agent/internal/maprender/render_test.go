@@ -9,11 +9,20 @@ import (
 func TestRenderMinimapPNG(t *testing.T) {
 	w := world.New()
 	w.SetPos(304.5, 66.0, -468.5, 90, 0, true)
-	pngBytes, err := RenderMinimapPNG(w)
-	if err != nil {
-		t.Fatalf("RenderMinimapPNG failed: %v", err)
-	}
-	if len(pngBytes) < 100 || string(pngBytes[:4]) != "\x89PNG" {
-		t.Fatalf("invalid PNG output (len=%d)", len(pngBytes))
+	for _, tc := range []struct {
+		name string
+		fn   func(*world.World) ([]byte, error)
+	}{
+		{"iso", RenderIso},
+		{"pov", RenderPOV},
+		{"minimap", RenderMinimapPNG},
+	} {
+		pngBytes, err := tc.fn(w)
+		if err != nil {
+			t.Fatalf("%s failed: %v", tc.name, err)
+		}
+		if len(pngBytes) < 100 || string(pngBytes[:4]) != "\x89PNG" {
+			t.Fatalf("%s invalid PNG output (len=%d)", tc.name, len(pngBytes))
+		}
 	}
 }

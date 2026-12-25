@@ -295,8 +295,12 @@ func (tb *Toolbox) IM(args map[string]any) map[string]any {
 		}
 		msg := strArg(args, "message")
 		attachMap, _ := args["attach_map"].(bool)
+		imgMode := strings.ToLower(strings.TrimSpace(strArg(args, "image_mode")))
+		if imgMode != "" {
+			attachMap = true
+		}
 		if msg == "" && !attachMap {
-			return map[string]any{"ok": false, "reason": "empty", "hint": "请提供 message 或设置 attach_map=true"}
+			return map[string]any{"ok": false, "reason": "empty", "hint": "请提供 message 或设置 image_mode (pov/iso) / attach_map=true"}
 		}
 		chatID, label := tb.Contacts.ResolveTarget(strArg(args, "to"))
 		if chatID == "" {
@@ -310,15 +314,25 @@ func (tb *Toolbox) IM(args map[string]any) map[string]any {
 			out["sent"] = truncateRunes(msg, 200)
 		}
 		if attachMap && tb.World != nil {
-			pngBytes, err := maprender.RenderMinimapPNG(tb.World)
+			var pngBytes []byte
+			var err error
+			fname := "moo_iso.png"
+			if imgMode == "pov" {
+				fname = "moo_pov.png"
+				pngBytes, err = maprender.RenderPOV(tb.World)
+			} else {
+				imgMode = "iso"
+				pngBytes, err = maprender.RenderIso(tb.World)
+			}
 			if err != nil {
 				out["map_sent"] = false
 				out["map_error"] = err.Error()
-			} else if err := tb.IMBackend.SendImage(chatID, "moo_agent_map.png", pngBytes); err != nil {
+			} else if err := tb.IMBackend.SendImage(chatID, fname, pngBytes); err != nil {
 				out["map_sent"] = false
 				out["map_error"] = err.Error()
 			} else {
 				out["map_sent"] = true
+				out["image_mode"] = imgMode
 			}
 		}
 		return out
