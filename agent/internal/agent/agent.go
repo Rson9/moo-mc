@@ -848,6 +848,12 @@ func (a *MooAgent) startAPIServer(ctx context.Context) {
 	mux.HandleFunc("/api/stream", func(w http.ResponseWriter, r *http.Request) {
 		a.handleMJPEGStream(ctx, w, r)
 	})
+	mux.HandleFunc("/api/world/stream", func(w http.ResponseWriter, r *http.Request) {
+		a.handleWorldStream(ctx, w, r)
+	})
+	mux.HandleFunc("/api/world/chunks", func(w http.ResponseWriter, r *http.Request) {
+		a.handleWorldChunks(w, r)
+	})
 	mux.HandleFunc("/api/view", func(w http.ResponseWriter, r *http.Request) {
 		setCORS(w)
 		if r.Method == http.MethodOptions {

@@ -68,6 +68,7 @@ type World struct {
 
 	ChunkParseErrors int
 	ChunksLoaded     int
+	chunkRevSeq      uint32
 
 	LastOverlayMsg string
 	LastOverlayAt  time.Time
@@ -193,6 +194,8 @@ func (w *World) HandlePacket(p pk.Packet) {
 			w.ChunkParseErrors++
 		}
 		if ch != nil {
+			w.chunkRevSeq++
+			ch.Rev = w.chunkRevSeq
 			w.Chunks[ChunkKey{X: ch.X, Z: ch.Z}] = ch
 			w.ChunksLoaded = len(w.Chunks)
 		}

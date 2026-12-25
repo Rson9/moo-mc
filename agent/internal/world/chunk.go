@@ -57,6 +57,7 @@ func (s *Section) Set(lx, ly, lz int, state int32) {
 type Chunk struct {
 	X, Z     int32
 	MinY     int
+	Rev      uint32
 	Sections []*Section
 }
 
@@ -77,6 +78,7 @@ func (c *Chunk) SetBlockState(lx, y, lz int, state int32) {
 		c.Sections[secIdx] = &Section{}
 	}
 	c.Sections[secIdx].Set(lx, (y-c.MinY)&15, lz, state)
+	c.Rev++
 }
 
 // ParseLevelChunkWithLight parses S2CPlayLevelChunkWithLight (MC 26.4.1 / 1.21.5+ format).

@@ -87,8 +87,8 @@
       flex-direction: row;
     }
     .viewport-pane {
-      width: 52%;
-      min-width: 340px;
+      width: 56%;
+      min-width: 360px;
       display: flex;
       flex-direction: column;
       background: #0e1014;
@@ -125,6 +125,7 @@
     .cam-btns {
       display: flex;
       gap: 6px;
+      flex-wrap: wrap;
     }
     .btn {
       background: #232730;
@@ -146,21 +147,38 @@
       position: relative;
       flex: 1;
       min-height: 0;
-      display: flex;
-      align-items: center;
-      justify-content: center;
       background: #090a0d;
       border: 1px solid #262a33;
       border-radius: 4px;
       overflow: hidden;
+      user-select: none;
     }
-    .cam-img {
-      max-width: 100%;
-      max-height: 100%;
-      width: auto;
-      height: auto;
-      object-fit: contain;
+    .cam-stage canvas {
       display: block;
+      width: 100%;
+      height: 100%;
+    }
+    .crosshair {
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      width: 14px;
+      height: 14px;
+      transform: translate(-50%, -50%);
+      pointer-events: none;
+      opacity: 0.7;
+    }
+    .crosshair::before, .crosshair::after {
+      content: "";
+      position: absolute;
+      background: #fff;
+      box-shadow: 0 0 2px rgba(0,0,0,0.9);
+    }
+    .crosshair::before {
+      left: 6px; top: 0; width: 2px; height: 14px;
+    }
+    .crosshair::after {
+      left: 0; top: 6px; width: 14px; height: 2px;
     }
     .cam-hud {
       position: absolute;
@@ -174,6 +192,19 @@
       color: #e7e5e4;
       pointer-events: none;
       backdrop-filter: blur(4px);
+    }
+    .cam-hint {
+      position: absolute;
+      right: 10px;
+      bottom: 10px;
+      background: rgba(12, 14, 18, 0.68);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      padding: 4px 8px;
+      border-radius: 3px;
+      font-size: 10px;
+      color: #a8a29e;
+      pointer-events: none;
+      display: none;
     }
 
     .logs {
@@ -219,7 +250,7 @@
       .viewport-pane {
         width: 100%;
         min-width: 0;
-        height: 44%;
+        height: 48%;
         border-right: 0;
         border-bottom: 2px solid #0a0b0e;
       }
@@ -247,40 +278,77 @@
         <div class="cam-bar">
           <div class="cam-label">
             <span id="liveDot" class="live-dot"></span>
-            <span id="camTitle">第一人称实时视频流（MJPEG）</span>
+            <span id="camTitle">WebGL 实时 3D 渲染（浏览器 GPU）</span>
           </div>
           <div class="cam-btns">
-            <button id="btnPov" class="btn active" type="button">第一人称 POV</button>
-            <button id="btnIso" class="btn" type="button">2.5D 鸟瞰</button>
+            <button id="btnPov" class="btn active" type="button">第一人称</button>
+            <button id="btnThird" class="btn" type="button">第三人称</button>
+            <button id="btnFree" class="btn" type="button">自由漫游</button>
             <button id="btnPause" class="btn" type="button">暂停</button>
           </div>
         </div>
-        <div class="cam-stage">
-          <img id="camImg" class="cam-img" alt="MOO 实时画面" />
-          <div id="camHud" class="mc-font cam-hud">加载视角中...</div>
+        <div id="camStage" class="cam-stage">
+          <div id="crosshair" class="crosshair"></div>
+          <div id="camHud" class="mc-font cam-hud">WebGL 初始化中...</div>
+          <div id="camHint" class="cam-hint">拖拽旋转 · 滚轮缩放</div>
         </div>
       </section>
       <main id="logs" class="logs"></main>
     </div>
   </div>
 
-  <script>
+  <script type="module">
+    import { MooWebGLViewer } from "/viewer.js";
+
     const $lamp = document.getElementById("lamp");
     const $action = document.getElementById("action");
     const $xyz = document.getElementById("xyz");
     const $tps = document.getElementById("tps");
     const $ctx = document.getElementById("ctx");
     const $logs = document.getElementById("logs");
-    const $camImg = document.getElementById("camImg");
+    const $camStage = document.getElementById("camStage");
     const $camHud = document.getElementById("camHud");
-    const $camTitle = document.getElementById("camTitle");
+    const $camHint = document.getElementById("camHint");
+    const $crosshair = document.getElementById("crosshair");
     const $liveDot = document.getElementById("liveDot");
     const $btnPov = document.getElementById("btnPov");
-    const $btnIso = document.getElementById("btnIso");
+    const $btnThird = document.getElementById("btnThird");
+    const $btnFree = document.getElementById("btnFree");
     const $btnPause = document.getElementById("btnPause");
 
-    let viewMode = "pov";
-    let viewPaused = false;
+    let paused = false;
+    const viewer = new MooWebGLViewer($camStage, {
+      onHud: (h) => {
+        $camHud.textContent = `${h.fps} FPS · ${h.chunks} chunks · ${h.dim} · XYZ ${h.x}, ${h.y}, ${h.z} · HP ${Math.round(h.hp)}/20`;
+      },
+    });
+
+    function selectMode(m) {
+      viewer.setMode(m);
+      $btnPov.classList.toggle("active", m === "pov");
+      $btnThird.classList.toggle("active", m === "third");
+      $btnFree.classList.toggle("active", m === "free");
+      $crosshair.style.display = m === "pov" ? "block" : "none";
+      if (m === "third") {
+        $camHint.textContent = "拖拽绕 Moo 旋转 · 滚轮缩放";
+        $camHint.style.display = "block";
+      } else if (m === "free") {
+        $camHint.textContent = "拖拽转视角 · WASD 飞行 · Space/Q 升降 · Shift 加速";
+        $camHint.style.display = "block";
+      } else {
+        $camHint.style.display = "none";
+      }
+    }
+
+    $btnPov.addEventListener("click", () => selectMode("pov"));
+    $btnThird.addEventListener("click", () => selectMode("third"));
+    $btnFree.addEventListener("click", () => selectMode("free"));
+    $btnPause.addEventListener("click", () => {
+      paused = !paused;
+      viewer.setPaused(paused);
+      $btnPause.textContent = paused ? "恢复" : "暂停";
+      $liveDot.classList.toggle("paused", paused);
+    });
 
     const pad2 = (n) => String(n).padStart(2, "0");
     function formatLocalTime(ts) {
@@ -292,37 +360,9 @@
       );
     }
 
-    function connectStream() {
-      if (viewPaused || document.hidden) {
-        $camImg.removeAttribute("src");
-        return;
-      }
-      $camImg.src = `/api/stream?mode=${viewMode}&t=${Date.now()}`;
-    }
-
-    function setMode(m) {
-      viewMode = m;
-      $btnPov.classList.toggle("active", m === "pov");
-      $btnIso.classList.toggle("active", m === "iso");
-      $camTitle.textContent = m === "pov" ? "第一人称实时视频流（MJPEG）" : "2.5D 立体鸟瞰视频流（MJPEG）";
-      connectStream();
-    }
-
-    $btnPov.addEventListener("click", () => setMode("pov"));
-    $btnIso.addEventListener("click", () => setMode("iso"));
-    $btnPause.addEventListener("click", () => {
-      viewPaused = !viewPaused;
-      $btnPause.textContent = viewPaused ? "恢复" : "暂停";
-      $liveDot.classList.toggle("paused", viewPaused);
-      connectStream();
-    });
-    document.addEventListener("visibilitychange", () => {
-      connectStream();
-    });
-
     let lastLogKey = "";
 
-    function render(data) {
+    function renderOverview(data) {
       const agent = data.agent || {};
       const brain = data.brain || {};
       const srv = data.server || {};
@@ -331,11 +371,6 @@
       $action.textContent = "▶ " + (agent.currentAction || (agent.online ? "运行中" : "连接中..."));
       $xyz.textContent = "XYZ " + (Array.isArray(agent.pos) ? agent.pos.join(", ") : "--");
       $tps.textContent = srv.tps != null ? Number(srv.tps).toFixed(1) + " TPS" : "-- TPS";
-
-      const dim = (agent.dimension || "overworld").replace(/^minecraft:/, "");
-      const hp = agent.hp != null ? agent.hp : "--";
-      const posStr = Array.isArray(agent.pos) ? agent.pos.join(", ") : "--";
-      $camHud.textContent = `${dim} · XYZ ${posStr} · HP ${hp}/20`;
 
       const ctxMax = brain.maxContextTokens || 400000;
       const ctxUsed = brain.lastPromptTokens || 0;
@@ -365,22 +400,24 @@
         msg.className = "log-msg";
         msg.textContent = l.msg || "";
 
-        row.append(ts, lvl, msg);
+        row.appendChild(ts);
+        row.appendChild(lvl);
+        row.appendChild(msg);
         frag.appendChild(row);
       }
-      $logs.replaceChildren(frag);
+      $logs.innerHTML = "";
+      $logs.appendChild(frag);
     }
 
     async function poll() {
       try {
-        const r = await fetch("/api/overview", { cache: "no-store" });
-        if (r.ok) render(await r.json());
-      } catch {}
+        const res = await fetch("/api/overview", { cache: "no-store" });
+        if (res.ok) renderOverview(await res.json());
+      } catch (_) {}
     }
 
     poll();
-    connectStream();
-    setInterval(poll, 2000);
+    setInterval(poll, 3000);
   </script>
 </body>
 </html>
