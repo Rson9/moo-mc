@@ -605,7 +605,7 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 		msgs = append(msgs, um)
 	}
 
-	res, err := b.chat(ctx, msgs, toolDefs, "auto", 2048, 25*time.Second)
+	res, err := b.chat(ctx, msgs, toolDefs, "auto", 8192, 45*time.Second)
 	if err != nil && ctx.Err() == nil && isRetryableLLMError(err) {
 		b.log("WARN", fmt.Sprintf("LLM 请求异常(%v)，500ms 后重试一次...", truncateRunes(err.Error(), 60)))
 		select {
@@ -613,7 +613,7 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 			return "", false, ctx.Err()
 		case <-time.After(500 * time.Millisecond):
 		}
-		res, err = b.chat(ctx, msgs, toolDefs, "auto", 2048, 25*time.Second)
+		res, err = b.chat(ctx, msgs, toolDefs, "auto", 8192, 45*time.Second)
 	}
 	if err != nil {
 		return "", false, err

@@ -340,8 +340,8 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 	maxCount := int(numArg(args, "count", 3))
 	if maxCount < 1 {
 		maxCount = 1
-	} else if maxCount > 6 {
-		maxCount = 6
+	} else if maxCount > 12 {
+		maxCount = 12
 	}
 
 	cands := tb.findBlocksByKeyword(kw, 16, 24)

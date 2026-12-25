@@ -119,7 +119,7 @@ func Definitions() []ToolDef {
 						"y":           map[string]any{"type": "number"},
 						"z":           map[string]any{"type": "number"},
 						"block":       map[string]any{"type": "string", "description": "方块名关键词，如 oak_log / iron_ore / stone"},
-						"count":       map[string]any{"type": "number", "description": "采集数量 1~6"},
+						"count":       map[string]any{"type": "number", "description": "采集数量 1~12"},
 					},
 					"required": []string{"description"},
 				},
