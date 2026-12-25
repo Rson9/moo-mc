@@ -10,7 +10,7 @@ import {
   setEntityDamageFlash,
   createSpeechBubble,
   updateSpeechBubble,
-} from "/entities.js?v=20261226g";
+} from "/entities.js?v=20261226h";
 
 // 6-face connectivity BFS helpers (matching mesher.worker.js PAIR_BIT)
 const BFS_DIRS = [

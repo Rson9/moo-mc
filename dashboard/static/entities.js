@@ -302,13 +302,20 @@ export function updateHeldItemMesh(holder, itemName, manifest, atlasTex, isFirst
       side: THREE.DoubleSide,
     });
     const sz = isFirstPerson ? 0.56 : 0.44;
-    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(sz, sz), mat);
+    const geo = new THREE.PlaneGeometry(sz, sz);
+    // loadPixelTexture uses flipY = false (for mcBox UVs), so flip PlaneGeometry V so handle is at bottom-left and blade/head points up-right!
+    const uv = geo.attributes.uv;
+    for (let i = 0; i < uv.count; i++) {
+      uv.setY(i, 1 - uv.getY(i));
+    }
+    uv.needsUpdate = true;
+    const mesh = new THREE.Mesh(geo, mat);
     if (isFirstPerson) {
       mesh.position.set(0.02, 0.06, 0.02);
-      mesh.rotation.set(0.35, -0.55, -0.2);
+      mesh.rotation.set(0.28, -0.52, -0.18);
     } else {
-      mesh.position.set(0, -0.56, 0.22);
-      mesh.rotation.set(-0.35, Math.PI / 2, 0.2);
+      mesh.position.set(0, -0.58, 0.24);
+      mesh.rotation.set(-0.3, Math.PI / 2, -0.15);
     }
     slot.add(mesh);
     return;

@@ -243,69 +243,12 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 		return map[string]any{"ok": true, "mode": "turn", "degrees": deg}
 
 	case "tp":
-		tb.Ctrl.Stop()
-		if tb.RCON == nil || tb.RCON.Password == "" {
-			return map[string]any{"ok": false, "reason": "rcon_unavailable", "hint": "RCON 未配置，无法传送。"}
+		return map[string]any{
+			"ok":     false,
+			"mode":   "tp",
+			"reason": "tp_disabled",
+			"hint":   "纯原版生存模式下不支持瞬移传送，请使用 mode=point / target / wander 正常行走，或用 place 在脚下垫方块跳出坑。",
 		}
-		var cmd string
-		if mk := strArg(args, "mark"); mk != "" {
-			m, ok := tb.Marks.Find(mk)
-			if !ok {
-				return map[string]any{"ok": false, "reason": "mark_not_found", "hint": "没有这个书签，先 mark(list) 查看。"}
-			}
-			ix, iz := m.Pos[0], m.Pos[2]
-			sy := tb.safeTeleportY(ix, iz, float64(m.Pos[1]), true)
-			cmd = fmt.Sprintf("tp %s %.1f %.1f %.1f", tb.Username, float64(ix)+0.5, sy, float64(iz)+0.5)
-		} else if tgt := strArg(args, "target"); tgt != "" {
-			if e := tb.findEntityByName(tgt, 256); e != nil {
-				ix, iz := int(math.Floor(e.X)), int(math.Floor(e.Z))
-				sy := tb.safeTeleportY(ix, iz, e.Y, true)
-				cmd = tb.tpCoordsCmd(float64(ix)+0.5, sy, float64(iz)+0.5)
-			} else {
-				clean := reNonIdent.ReplaceAllString(tgt, "")
-				if clean == "" {
-					return map[string]any{"ok": false, "reason": "target_not_found", "hint": "未找到传送目标。"}
-				}
-				cmd = fmt.Sprintf("tp %s %s", tb.Username, clean)
-			}
-		} else if _, hasX := args["x"]; hasX {
-			if _, hasZ := args["z"]; !hasZ {
-				return map[string]any{"ok": false, "reason": "invalid_coords", "hint": "请同时提供 x 和 z 坐标。"}
-			}
-			tx := numArg(args, "x", float64(HomePos[0]))
-			tz := numArg(args, "z", float64(HomePos[2]))
-			_, hasY := args["y"]
-			reqY := numArg(args, "y", float64(HomePos[1]))
-			ix, iz := int(math.Floor(tx)), int(math.Floor(tz))
-			sy := tb.safeTeleportY(ix, iz, reqY, hasY)
-			cmd = tb.tpCoordsCmd(float64(ix)+0.5, sy, float64(iz)+0.5)
-		} else {
-			ix, iz := HomePos[0], HomePos[2]
-			sy := tb.safeTeleportY(ix, iz, float64(HomePos[1]), true)
-			cmd = fmt.Sprintf("tp %s %.1f %.1f %.1f", tb.Username, float64(ix)+0.5, sy, float64(iz)+0.5)
-		}
-		resp, err := tb.RCON.ExecOne(cmd)
-		if err != nil {
-			return map[string]any{"ok": false, "mode": "tp", "reason": "rcon_error", "error": err.Error()}
-		}
-		trimmed := strings.TrimSpace(resp)
-		if strings.Contains(strings.ToLower(trimmed), "no entity was found") {
-			return map[string]any{"ok": false, "mode": "tp", "reason": "target_not_found", "rcon": trimmed, "hint": "未找到该传送目标。"}
-		}
-		adjusted, unstuckPos := tb.ensureUnstuckAfterTP()
-		nx, ny, nz := tb.World.Pos()
-		out := map[string]any{
-			"ok":   true,
-			"mode": "tp",
-			"pos":  [3]int{int(math.Floor(nx)), int(math.Floor(ny)), int(math.Floor(nz))},
-			"rcon": trimmed,
-			"near": tb.nearSummary(),
-		}
-		if adjusted {
-			out["unstuckTo"] = unstuckPos
-			out["hint"] = "目标坐标卡在实心方块内，已自动微调到附近最近安全空位。"
-		}
-		return out
 
 	case "target":
 		wanted := strArg(args, "target")

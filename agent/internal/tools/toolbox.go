@@ -73,12 +73,12 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "go",
-				Description: "移动、转向或传送。point=A*寻路到x,z；target=走向玩家/生物；wander=自由探索；turn=转身；tp=直接传送。",
+				Description: "移动或转向。point=A*寻路到x,z；target=走向玩家/生物；wander=自由探索；turn=转身。纯原版生存不支持传送。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"description": desc,
-						"mode":        map[string]any{"type": "string", "enum": []string{"point", "target", "wander", "turn", "tp"}},
+						"mode":        map[string]any{"type": "string", "enum": []string{"point", "target", "wander", "turn"}},
 						"x":           map[string]any{"type": "number"},
 						"y":           map[string]any{"type": "number"},
 						"z":           map[string]any{"type": "number"},

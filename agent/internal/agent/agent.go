@@ -424,26 +424,36 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 		ctrl.Run(sessionCtx)
 	}()
 
+	// Synchronously populate real Inventory + equipment BEFORE thinkLoop starts
+	// so the very first observe never sees a false empty inventory after reconnect!
+	syncInvOnce := func() {
+		if a.rcon == nil || a.rcon.Password == "" {
+			return
+		}
+		if res, err := a.rcon.Exec(map[string]string{
+			"inv": "data get entity " + a.cfg.Username + " Inventory",
+			"eq":  "data get entity " + a.cfg.Username + " equipment",
+		}); err == nil {
+			if raw := res["inv"]; raw != "" {
+				w.SyncInventoryFromSNBT(raw)
+			}
+			if raw := res["eq"]; raw != "" {
+				w.SyncEquipmentFromSNBT(raw)
+			}
+		}
+	}
+	syncInvOnce()
+
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		for {
-			if res, err := a.rcon.Exec(map[string]string{
-				"inv": "data get entity " + a.cfg.Username + " Inventory",
-				"eq":  "data get entity " + a.cfg.Username + " equipment",
-			}); err == nil {
-				if raw := res["inv"]; raw != "" {
-					w.SyncInventoryFromSNBT(raw)
-				}
-				if raw := res["eq"]; raw != "" {
-					w.SyncEquipmentFromSNBT(raw)
-				}
-			}
 			select {
 			case <-sessionCtx.Done():
 				return
 			case <-time.After(20 * time.Second):
 			}
+			syncInvOnce()
 		}
 	}()
 

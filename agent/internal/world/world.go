@@ -62,7 +62,8 @@ type World struct {
 	PlayerSkins map[uuid.UUID]string
 
 	// Inventory (player window 0: 0..45)
-	Inv [46]Slot
+	Inv       [46]Slot
+	InvSynced bool
 
 	// Open non-player container
 	OpenWindowID   int32
@@ -1314,6 +1315,13 @@ func stripNestedCompounds(obj string) string {
 	return b.String()
 }
 
+func (w *World) IsInvSynced() bool {
+	w.Mu.RLock()
+	ok := w.InvSynced
+	w.Mu.RUnlock()
+	return ok
+}
+
 // SyncInventoryFromSNBT updates player main/hotbar inventory slots from RCON `data get entity <user> Inventory`.
 // Preserves armor (5..8) and offhand (45) slots populated by SyncEquipmentFromSNBT (MC 26.4.1 stores them in `equipment`).
 func (w *World) SyncInventoryFromSNBT(snbt string) {
@@ -1356,6 +1364,7 @@ func (w *World) SyncInventoryFromSNBT(snbt string) {
 		next[winSlot] = Slot{Name: name, Count: int32(cnt), HasComps: strings.Contains(top, "components:")}
 	}
 	w.Inv = next
+	w.InvSynced = true
 	w.Mu.Unlock()
 }
 

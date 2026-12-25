@@ -182,6 +182,7 @@ type Controller struct {
 	// Internal physics state (1:1 with prismarine-physics entity state)
 	isInWeb   bool
 	jumpTicks int
+	jumpUntil time.Time
 }
 
 func NewController(c *proto.Client, w *world.World) *Controller {
@@ -278,6 +279,14 @@ func (ctl *Controller) Run(ctx context.Context) {
 // Step advances the physics simulation by one 50ms Minecraft tick.
 func (ctl *Controller) Step() {
 	ctl.step()
+}
+
+// Jump triggers a single in-place vertical jump (used for vanilla pillar-up block placement).
+func (ctl *Controller) Jump(dur time.Duration) {
+	ctl.mu.Lock()
+	ctl.target = nil
+	ctl.jumpUntil = time.Now().Add(dur)
+	ctl.mu.Unlock()
 }
 
 func getPlayerBB(pos Vec3) AABB {
@@ -896,6 +905,12 @@ func (ctl *Controller) step() {
 
 	// Derive control inputs from target waypoint
 	var ctrl controlInput
+	ctl.mu.Lock()
+	forcedJump := time.Now().Before(ctl.jumpUntil)
+	ctl.mu.Unlock()
+	if forcedJump {
+		ctrl.jump = true
+	}
 	if tgt != nil {
 		dx := tgt.X - pos.X
 		dz := tgt.Z - pos.Z

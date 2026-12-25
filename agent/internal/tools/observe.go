@@ -317,6 +317,9 @@ func (tb *Toolbox) nearSummary() map[string]any {
 }
 
 func (tb *Toolbox) Observe(radius int) map[string]any {
+	if !tb.World.IsInvSynced() {
+		tb.syncInventoryNow()
+	}
 	if radius < 4 || radius > 24 {
 		radius = 16
 	}
