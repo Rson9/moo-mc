@@ -83,7 +83,7 @@ func (b *Bot) runOnce(ctx context.Context) error {
 			b.botID = r.User.ID
 		}
 		b.mu.Unlock()
-		_ = s.UpdateGameStatus(0, "Minecraft · Moo Town")
+		_ = s.UpdateGameStatus(0, "Minecraft · 生存世界")
 		tag := "Discord Bot"
 		if r.User != nil {
 			tag = r.User.Username

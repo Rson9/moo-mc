@@ -22,6 +22,7 @@ type RuntimeConfig struct {
 	ThinkIntervalSec int    `json:"think_interval_sec"`
 	IdleMinSec       int    `json:"idle_min_sec"`
 	IdleMaxSec       int    `json:"idle_max_sec"`
+	InvincibleBuffs  bool   `json:"invincible_buffs"`
 }
 
 func (a *MooAgent) configFilePath() string {
@@ -42,6 +43,7 @@ func (a *MooAgent) ensureAndLoadRuntimeConfig() {
 			ThinkIntervalSec: a.cfg.ThinkIntervalSec,
 			IdleMinSec:       a.cfg.IdleMinSec,
 			IdleMaxSec:       a.cfg.IdleMaxSec,
+			InvincibleBuffs:  a.cfg.InvincibleBuffs,
 		}
 		if raw, err := json.MarshalIndent(initial, "", "  "); err == nil {
 			_ = os.WriteFile(p, append(raw, '\n'), 0644)
@@ -99,6 +101,7 @@ func (a *MooAgent) reloadRuntimeConfigIfChanged() {
 	if rc.IdleMaxSec >= 0 {
 		a.cfg.IdleMaxSec = rc.IdleMaxSec
 	}
+	a.cfg.InvincibleBuffs = rc.InvincibleBuffs
 	model, effort, maxCtx := a.cfg.Model, a.cfg.ReasoningEffort, a.cfg.MaxContextTokens
 	idleMin, idleMax := a.cfg.IdleMinSec, a.cfg.IdleMaxSec
 	a.mu.Unlock()

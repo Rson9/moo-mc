@@ -40,6 +40,7 @@ type Config struct {
 	IdleMinSec       int
 	IdleMaxSec       int
 	MaxContextTokens int
+	InvincibleBuffs  bool
 	DataDir          string
 	DiscordToken     string
 	DiscordChannelID string
@@ -242,7 +243,7 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			w.Mu.Lock()
 			w.EntityID = entityID
 			w.Mu.Unlock()
-			a.Log("SYS", fmt.Sprintf("%s 已直连进入 Moo Town! entityID=%d", a.cfg.Username, entityID))
+			a.Log("SYS", fmt.Sprintf("%s 已直连进入世界! entityID=%d", a.cfg.Username, entityID))
 			go func() {
 				time.Sleep(1500 * time.Millisecond)
 				a.applyInvincibleBuffs()
@@ -638,7 +639,10 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 }
 
 func (a *MooAgent) applyInvincibleBuffs() {
-	if a.rcon == nil || a.rcon.Password == "" {
+	a.mu.RLock()
+	enabled := a.cfg.InvincibleBuffs
+	a.mu.RUnlock()
+	if !enabled || a.rcon == nil || a.rcon.Password == "" {
 		return
 	}
 	user := a.cfg.Username
