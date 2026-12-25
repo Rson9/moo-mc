@@ -257,3 +257,38 @@ func TestDiffSnapshotAndMirror(t *testing.T) {
 		t.Fatalf("expected symmetrical walls diff=0, got err=%v diff=%+v", err, sym)
 	}
 }
+
+func TestSpatialConcurrentWorldWriteNoDeadlock(t *testing.T) {
+	w, _ := makeTestWorld(t)
+	eng := NewEngine(w)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				w.Mu.Lock()
+				w.X += 0.001
+				w.Mu.Unlock()
+			}
+		}
+	}()
+
+	win := Box{MinX: 0, MinY: 60, MinZ: 0, MaxX: 15, MaxY: 75, MaxZ: 15}
+	skyFalse := false
+	for i := 0; i < 10; i++ {
+		_, _ = eng.GetHeightfieldAndGraph(win)
+		_, _ = DecomposeBoxes(w, Box{MinX: 8, MinY: 69, MinZ: 8, MaxX: 13, MaxY: 73, MaxZ: 13}, false)
+		_, _ = eng.Match(MatchRequest{
+			Scope: win, Origin: [3]int{10, 70, 10}, Footprint: [3]int{2, 2, 1},
+			Floor: "solid", Volume: "air", Sky: &skyFalse, Reachable: true, Limit: 4,
+		})
+		_ = eng.RaycastLOS(10.5, 71.62, 10.5, 14, 70, 10)
+		_ = eng.FindPath([3]int{10, 70, 10}, [3]int{10, 70, 6}, 2000)
+	}
+	close(stop)
+	<-done
+}

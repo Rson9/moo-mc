@@ -20,7 +20,7 @@ func ReadFlatVoxels(w *world.World, box Box) (blocks []string, unloaded int) {
 	for y := box.MinY; y <= box.MaxY; y++ {
 		for z := box.MinZ; z <= box.MaxZ; z++ {
 			for x := box.MinX; x <= box.MaxX; x++ {
-				if !w.HasChunkAt(x, z) {
+				if !w.HasChunkAtLocked(x, z) {
 					blocks[idx] = "air"
 					unloaded++
 				} else {

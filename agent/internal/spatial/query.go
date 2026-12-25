@@ -88,7 +88,7 @@ func (e *Engine) Match(req MatchRequest) ([]MatchCandidate, int) {
 	for y := box.MinY; y <= maxY; y++ {
 		for z := box.MinZ; z <= maxZ; z++ {
 			for x := box.MinX; x <= maxX; x++ {
-				if !e.World.HasChunkAt(x, z) {
+				if !e.World.HasChunkAtLocked(x, z) {
 					continue
 				}
 
@@ -248,7 +248,7 @@ func hasBlockNearbyLocked(w *world.World, cx, cy, cz, r int, pred string) bool {
 	for y := cy - 2; y <= cy+2; y++ {
 		for z := cz - r; z <= cz+r; z++ {
 			for x := cx - r; x <= cx+r; x++ {
-				if !w.HasChunkAt(x, z) {
+				if !w.HasChunkAtLocked(x, z) {
 					continue
 				}
 				if MatchesPredicate(w.GetBlockNameLocked(x, y, z), pred) {
@@ -337,7 +337,7 @@ func (h *astarHeap) Pop() any {
 }
 
 func (e *Engine) isWalkableCellLocked(x, y, z int) bool {
-	if !e.World.HasChunkAt(x, z) {
+	if !e.World.HasChunkAtLocked(x, z) {
 		return false
 	}
 	below := e.World.GetBlockNameLocked(x, y-1, z)

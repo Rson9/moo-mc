@@ -246,6 +246,10 @@ func (w *World) getBlockNameLocked(x, y, z int) string {
 func (w *World) HasChunkAt(x, z int) bool {
 	w.Mu.RLock()
 	defer w.Mu.RUnlock()
+	return w.HasChunkAtLocked(x, z)
+}
+
+func (w *World) HasChunkAtLocked(x, z int) bool {
 	_, ok := w.Chunks[ChunkKey{X: int32(x >> 4), Z: int32(z >> 4)}]
 	return ok
 }
