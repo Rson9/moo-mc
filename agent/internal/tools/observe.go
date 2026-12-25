@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/spatial"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
@@ -664,8 +665,9 @@ func (tb *Toolbox) observeRead(args map[string]any) map[string]any {
 			out["unloaded_voxels"] = unloaded
 		}
 		type vox struct {
-			Pos [3]int `json:"pos"`
-			B   string `json:"b"`
+			Pos   [3]int         `json:"pos"`
+			B     string         `json:"b"`
+			Props map[string]any `json:"props,omitempty"`
 		}
 		var list []vox
 		idx := 0
@@ -683,7 +685,8 @@ func (tb *Toolbox) observeRead(args map[string]any) map[string]any {
 					if !includeAir && world.IsAir(name) {
 						continue
 					}
-					list = append(list, vox{Pos: [3]int{x, y, z}, B: name})
+					st := tb.World.GetBlockState(x, y, z)
+					list = append(list, vox{Pos: [3]int{x, y, z}, B: name, Props: proto.StatePropsMap(st)})
 				}
 			}
 		}
@@ -706,17 +709,24 @@ func (tb *Toolbox) readSingleVoxel(p [3]int) map[string]any {
 		return tb.World.GetBlockName(x, y, z)
 	}
 	blk := visBlock(p[0], p[1], p[2])
+	var props map[string]any
+	isOpen := false
+	if blk != "unseen" {
+		st := tb.World.GetBlockState(p[0], p[1], p[2])
+		props = proto.StatePropsMap(st)
+		isOpen = proto.HasStateOpen(st) && proto.IsStateOpen(st)
+	}
 	var col []map[string]any
 	for y := p[1] + 2; y >= p[1]-3; y-- {
 		col = append(col, map[string]any{"y": y, "b": visBlock(p[0], y, p[2])})
 	}
-	return map[string]any{
+	out := map[string]any{
 		"ok":       true,
 		"mode":     "read",
 		"pos":      p,
 		"block":    blk,
-		"solid":    blk == "unseen" || world.IsSolid(blk),
-		"passable": blk != "unseen" && world.IsPassable(blk),
+		"solid":    blk == "unseen" || (world.IsSolid(blk) && !isOpen),
+		"passable": blk != "unseen" && (world.IsPassable(blk) || isOpen),
 		"portal":   blk != "unseen" && spatial.IsPortalBlock(blk),
 		"column":   col,
 		"neighbors": map[string]string{
@@ -726,6 +736,10 @@ func (tb *Toolbox) readSingleVoxel(p [3]int) map[string]any {
 			"west":  visBlock(p[0]-1, p[1], p[2]),
 		},
 	}
+	if len(props) > 0 {
+		out["props"] = props
+	}
+	return out
 }
 
 // -----------------------------------------------------------------------------

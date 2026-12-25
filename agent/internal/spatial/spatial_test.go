@@ -348,3 +348,56 @@ func TestConnectedCavityVisibilityNoXRay(t *testing.T) {
 		t.Fatalf("expected 1 visible coal_ore after exposing it, got total=%d cands=%+v", total2, cands2)
 	}
 }
+
+func TestOpenDoorLOSAndStateTransparency(t *testing.T) {
+	// Find open and closed birch_door states, and bottom vs double oak_slab states
+	var openDoor, closedDoor, bottomSlab, doubleSlab int32
+	for id := int32(0); id <= proto.MaxBlockStateID; id++ {
+		n := proto.BlockNameByState(id)
+		if n == "birch_door" {
+			if proto.IsStateOpen(id) && openDoor == 0 {
+				openDoor = id
+			} else if !proto.IsStateOpen(id) && closedDoor == 0 {
+				closedDoor = id
+			}
+		} else if n == "oak_slab" {
+			if proto.IsStateDoubleSlab(id) && doubleSlab == 0 {
+				doubleSlab = id
+			} else if !proto.IsStateDoubleSlab(id) && bottomSlab == 0 {
+				bottomSlab = id
+			}
+		}
+	}
+	if openDoor == 0 || closedDoor == 0 || bottomSlab == 0 || doubleSlab == 0 {
+		t.Fatalf("failed to find expected MC 26.4.1 states")
+	}
+
+	// Open door must NOT block LOS; closed door MUST block LOS
+	if IsBlockingLOSState(openDoor) {
+		t.Errorf("open birch_door must not block LOS")
+	}
+	if !IsBlockingLOSState(closedDoor) {
+		t.Errorf("closed birch_door must block LOS")
+	}
+
+	// Bottom slab transmits light; double slab is opaque
+	if !IsLightTransmittingState(bottomSlab) {
+		t.Errorf("single oak_slab should transmit light")
+	}
+	if IsLightTransmittingState(doubleSlab) {
+		t.Errorf("double oak_slab must be opaque")
+	}
+
+	// MC 26.4.1 transparent blocks & potted plant collision guard
+	for _, trans := range []string{"copper_grate", "iron_chain", "copper_bars", "oak_shelf", "flower_pot", "potted_oak_sapling"} {
+		if !IsLightTransmitting(trans) {
+			t.Errorf("%s should be light-transmitting", trans)
+		}
+	}
+	if world.IsPassable("potted_oak_sapling") || world.IsPassable("potted_red_tulip") {
+		t.Errorf("potted plants must not be passable")
+	}
+	if !world.IsPassable("nether_portal") || !world.IsPassable("powder_snow") || !world.IsPassable("brain_coral_wall_fan") {
+		t.Errorf("nether_portal, powder_snow, brain_coral_wall_fan must be passable")
+	}
+}

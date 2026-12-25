@@ -59,7 +59,9 @@ func IsBed(name string) bool {
 }
 
 func IsContainer(name string) bool {
-	return name == "chest" || name == "trapped_chest" || name == "barrel" || strings.HasSuffix(name, "shulker_box")
+	return name == "chest" || name == "trapped_chest" || name == "barrel" ||
+		name == "copper_chest" || strings.HasSuffix(name, "_copper_chest") ||
+		strings.HasSuffix(name, "shulker_box")
 }
 
 func IsFurnace(name string) bool {
@@ -69,6 +71,10 @@ func IsFurnace(name string) bool {
 func IsPassable(name string) bool {
 	if IsAir(name) || IsLiquid(name) || IsClimbable(name) {
 		return true
+	}
+	// Potted plants (e.g. potted_oak_sapling, potted_red_tulip) are solid flower pots, NOT passable saplings/tulips.
+	if strings.HasPrefix(name, "potted_") {
+		return false
 	}
 	switch name {
 	case "short_grass", "tall_grass", "fern", "large_fern", "dead_bush", "seagrass", "tall_seagrass",
@@ -82,7 +88,13 @@ func IsPassable(name string) bool {
 		"moss_carpet", "pale_moss_carpet", "leaf_litter", "wildflowers", "firefly_bush",
 		"light", "structure_void", "bush", "cactus_flower", "string", "glow_lichen",
 		"hanging_roots", "sculk_vein", "small_dripleaf", "pale_hanging_moss", "spore_blossom",
-		"pitcher_plant", "torchflower", "wither_rose", "short_dry_grass", "tall_dry_grass":
+		"pitcher_plant", "torchflower", "wither_rose", "short_dry_grass", "tall_dry_grass",
+		"nether_portal", "end_portal", "end_gateway", "powder_snow",
+		"crimson_roots", "warped_roots", "nether_sprouts", "nether_wart",
+		"melon_stem", "attached_melon_stem", "pumpkin_stem", "attached_pumpkin_stem",
+		"pitcher_crop", "torchflower_crop", "closed_eyeblossom", "open_eyeblossom",
+		"golden_dandelion", "red_shrub", "mangrove_propagule", "big_dripleaf_stem",
+		"frogspawn", "resin_clump", "shelf_mushroom":
 		return true
 	}
 	if strings.HasSuffix(name, "_carpet") ||
@@ -95,6 +107,7 @@ func IsPassable(name string) bool {
 		strings.HasSuffix(name, "_tulip") ||
 		strings.HasSuffix(name, "_coral") ||
 		strings.HasSuffix(name, "_coral_fan") ||
+		strings.HasSuffix(name, "_coral_wall_fan") ||
 		strings.HasSuffix(name, "_candle") {
 		return true
 	}

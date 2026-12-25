@@ -397,11 +397,11 @@ func (e *Engine) RaycastLOS(eyeX, eyeY, eyeZ float64, tx, ty, tz int) LOSResult 
 		if vx == tx && vy == ty && vz == tz {
 			return LOSResult{Clear: true}
 		}
-		b := e.World.GetBlockNameLocked(vx, vy, vz)
-		if world.IsSolid(b) {
+		st := e.World.GetBlockStateLocked(vx, vy, vz)
+		if IsBlockingLOSState(st) {
 			return LOSResult{
 				Clear:   false,
-				Blocker: &NotableBlock{Block: b, Pos: cur},
+				Blocker: &NotableBlock{Block: proto.BlockNameByState(st), Pos: cur},
 			}
 		}
 	}
@@ -442,14 +442,26 @@ func (e *Engine) isWalkableCellLocked(x, y, z int) bool {
 		return false
 	}
 	below := e.World.GetBlockNameLocked(x, y-1, z)
-	feet := e.World.GetBlockNameLocked(x, y, z)
-	head := e.World.GetBlockNameLocked(x, y+1, z)
+	feetSt := e.World.GetBlockStateLocked(x, y, z)
+	headSt := e.World.GetBlockStateLocked(x, y+1, z)
+	feet := proto.BlockNameByState(feetSt)
+	head := proto.BlockNameByState(headSt)
 	if !world.IsSolid(below) || IsHazardBlock(below) || IsHazardBlock(feet) {
 		return false
 	}
-	feetOK := (world.IsPassable(feet) && !world.IsLiquid(feet)) || IsPortalBlock(feet)
-	headOK := (world.IsPassable(head) && !world.IsLiquid(head)) || IsPortalBlock(head)
-	return feetOK && headOK
+	if proto.IsStateWaterlogged(feetSt) || proto.IsStateWaterlogged(headSt) {
+		return false
+	}
+	passableCell := func(st int32, name string) bool {
+		if name == "iron_door" || name == "iron_trapdoor" {
+			return proto.IsStateOpen(st)
+		}
+		if name == "snow" {
+			return (proto.BlockFlagsByState(st) & proto.BlockFlagSnowMask) <= 1
+		}
+		return (world.IsPassable(name) && !world.IsLiquid(name)) || IsPortalBlock(name)
+	}
+	return passableCell(feetSt, feet) && passableCell(headSt, head)
 }
 
 // FindPath runs a bounded 3D A* (maxNodes expansions) to determine reachability and portals crossed.

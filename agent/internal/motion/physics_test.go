@@ -272,12 +272,25 @@ func TestDoorAndFenceGateTraversal(t *testing.T) {
 
 	// Wall 1 at x=4, z=0..6, y=64..66 with wooden door at (4, 64..65, 3)
 	fillTestBox(t, w, 4, 64, 0, 4, 66, 6, "stone")
-	setTestBlock(t, w, 4, 64, 3, "oak_door")
-	setTestBlock(t, w, 4, 65, 3, "oak_door")
+	// Place explicitly CLOSED oak_door and oak_fence_gate states so useOne must be emitted.
+	findClosedState := func(name string) int32 {
+		for id := int32(0); id <= proto.MaxBlockStateID; id++ {
+			if proto.BlockNameByState(id) == name && !proto.IsStateOpen(id) {
+				return id
+			}
+		}
+		t.Fatalf("closed state not found for %s", name)
+		return 0
+	}
+	closedDoorSt := findClosedState("oak_door")
+	closedGateSt := findClosedState("oak_fence_gate")
+	ch0 := w.Chunks[world.ChunkKey{X: 0, Z: 0}]
+	ch0.SetBlockState(4, 64, 3, closedDoorSt)
+	ch0.SetBlockState(4, 65, 3, closedDoorSt)
 
-	// Wall 2 at x=7, z=0..6, y=64..66 with wooden fence gate at (7, 64, 3) and air at (7, 65, 3)
+	// Wall 2 at x=7, z=0..6, y=64..66 with closed wooden fence gate at (7, 64, 3) and air at (7, 65, 3)
 	fillTestBox(t, w, 7, 64, 0, 7, 66, 6, "stone")
-	setTestBlock(t, w, 7, 64, 3, "oak_fence_gate")
+	ch0.SetBlockState(7, 64, 3, closedGateSt)
 	setTestBlock(t, w, 7, 65, 3, "air")
 
 	// 1. Verify Movements marks door & fence gate with useOne: true
@@ -319,7 +332,22 @@ func TestDoorAndFenceGateTraversal(t *testing.T) {
 		t.Fatalf("expected path to end at (9,64,3), got %v", path[len(path)-1])
 	}
 
-	// 3. Verify Goto physically traverses through the door & gate and arrives
+	// 3. Simulate server opening the door & gate, then verify Goto physically traverses and arrives
+	findOpenState := func(name string) int32 {
+		for id := int32(0); id <= proto.MaxBlockStateID; id++ {
+			if proto.BlockNameByState(id) == name && proto.IsStateOpen(id) {
+				return id
+			}
+		}
+		t.Fatalf("open state not found for %s", name)
+		return 0
+	}
+	openDoorSt := findOpenState("oak_door")
+	openGateSt := findOpenState("oak_fence_gate")
+	ch0.SetBlockState(4, 64, 3, openDoorSt)
+	ch0.SetBlockState(4, 65, 3, openDoorSt)
+	ch0.SetBlockState(7, 64, 3, openGateSt)
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go ctl.Run(ctx)
@@ -329,14 +357,21 @@ func TestDoorAndFenceGateTraversal(t *testing.T) {
 		t.Fatalf("expected Goto to traverse door & fence gate and arrive, got %+v", res)
 	}
 
-	// 4. Verify iron_door and oak_fence block traversal
-	setTestBlock(t, w, 4, 64, 3, "iron_door")
-	setTestBlock(t, w, 4, 65, 3, "iron_door")
+	// 4. Verify closed iron_door blocks traversal while open iron_door is walkable, and oak_fence blocks
+	closedIronDoor := findClosedState("iron_door")
+	ch0.SetBlockState(4, 64, 3, closedIronDoor)
+	ch0.SetBlockState(4, 65, 3, closedIronDoor)
 	// Seal sides so only x=4, z=3 could connect x<4 to x>4
 	fillTestBox(t, w, 4, 64, 0, 4, 66, 2, "stone")
 	fillTestBox(t, w, 4, 64, 4, 4, 66, 6, "stone")
 	if p := FindPath(w, BlockPos{X: 3, Y: 64, Z: 3}, BlockPos{X: 5, Y: 64, Z: 3}, 0.5, 1000); len(p) != 0 {
-		t.Fatalf("expected iron_door to block pathfinding, got path %v", p)
+		t.Fatalf("expected closed iron_door to block pathfinding, got path %v", p)
+	}
+	openIronDoor := findOpenState("iron_door")
+	ch0.SetBlockState(4, 64, 3, openIronDoor)
+	ch0.SetBlockState(4, 65, 3, openIronDoor)
+	if p := FindPath(w, BlockPos{X: 3, Y: 64, Z: 3}, BlockPos{X: 5, Y: 64, Z: 3}, 0.5, 1000); len(p) == 0 {
+		t.Fatalf("expected open iron_door to be walkable")
 	}
 
 	setTestBlock(t, w, 4, 64, 3, "oak_fence")

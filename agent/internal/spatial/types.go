@@ -89,6 +89,7 @@ type Portal struct {
 	FromRef  string `json:"-"`
 	ToRef    string `json:"to"`
 	Passable bool   `json:"passable"`
+	Open     *bool  `json:"open,omitempty"`
 }
 
 // NotableBlock is a physically functional block inside or bounding a region.

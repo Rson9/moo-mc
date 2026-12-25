@@ -211,6 +211,10 @@ func New() *World {
 func (w *World) GetBlockState(x, y, z int) int32 {
 	w.Mu.RLock()
 	defer w.Mu.RUnlock()
+	return w.GetBlockStateLocked(x, y, z)
+}
+
+func (w *World) GetBlockStateLocked(x, y, z int) int32 {
 	ch, ok := w.Chunks[ChunkKey{X: int32(x >> 4), Z: int32(z >> 4)}]
 	if !ok {
 		return 0

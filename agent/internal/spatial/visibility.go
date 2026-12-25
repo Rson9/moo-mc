@@ -16,21 +16,83 @@ func IsLightTransmitting(name string) bool {
 		IsCanopyBlock(name) || IsPortalBlock(name) || world.IsBed(name) {
 		return true
 	}
-	if strings.Contains(name, "glass") || strings.HasSuffix(name, "_fence") ||
-		strings.HasSuffix(name, "_wall") || strings.HasSuffix(name, "_slab") ||
-		strings.HasSuffix(name, "_stairs") || strings.HasSuffix(name, "_cauldron") ||
-		strings.HasSuffix(name, "_lantern") || strings.HasSuffix(name, "_campfire") {
+	if strings.HasPrefix(name, "potted_") ||
+		strings.Contains(name, "glass") ||
+		strings.HasSuffix(name, "_fence") ||
+		strings.HasSuffix(name, "_wall") ||
+		strings.HasSuffix(name, "_slab") ||
+		strings.HasSuffix(name, "_stairs") ||
+		strings.HasSuffix(name, "_cauldron") ||
+		strings.HasSuffix(name, "_lantern") ||
+		strings.HasSuffix(name, "_campfire") ||
+		strings.HasSuffix(name, "_chain") ||
+		strings.HasSuffix(name, "_grate") ||
+		strings.HasSuffix(name, "_bars") ||
+		strings.HasSuffix(name, "_copper_chest") ||
+		strings.HasSuffix(name, "_lightning_rod") ||
+		strings.HasSuffix(name, "_copper_golem_statue") ||
+		strings.HasSuffix(name, "_shelf") ||
+		strings.HasSuffix(name, "_candle_cake") ||
+		strings.HasSuffix(name, "_head") ||
+		strings.HasSuffix(name, "_skull") ||
+		strings.HasSuffix(name, "_shulker_box") ||
+		strings.HasSuffix(name, "_amethyst_bud") {
 		return true
 	}
 	switch name {
-	case "iron_bars", "chain", "ice", "frosted_ice", "slime_block", "honey_block",
-		"spawner", "trial_spawner", "cobweb", "chest", "trapped_chest", "ender_chest",
-		"anvil", "chipped_anvil", "damaged_anvil", "grindstone", "lantern", "campfire",
-		"cauldron", "hopper", "brewing_stand", "enchanting_table", "lectern", "bell",
-		"beacon", "end_rod", "lightning_rod", "bamboo", "cactus", "farmland", "dirt_path":
+	case "iron_bars", "iron_chain", "chain", "copper_grate", "copper_bars", "copper_chest",
+		"copper_golem_statue", "lightning_rod", "flower_pot", "candle", "cake", "candle_cake",
+		"shulker_box", "amethyst_cluster", "pointed_dripstone", "ice_crystal", "icicle", "sulfur_spike",
+		"repeater", "comparator", "daylight_detector", "stonecutter", "end_portal_frame",
+		"sculk_sensor", "calibrated_sculk_sensor", "sculk_shrieker",
+		"azalea", "flowering_azalea", "big_dripleaf", "lily_pad", "cocoa", "chorus_plant", "chorus_flower",
+		"sea_pickle", "turtle_egg", "sniffer_egg", "dragon_egg",
+		"barrier", "ice", "frosted_ice", "brittle_ice", "slime_block", "honey_block",
+		"moving_piston", "piston_head", "conduit", "decorated_pot", "heavy_core", "dried_ghast",
+		"composter", "vault", "spawner", "trial_spawner", "cobweb",
+		"chest", "trapped_chest", "ender_chest", "anvil", "chipped_anvil", "damaged_anvil",
+		"grindstone", "lantern", "campfire", "cauldron", "hopper", "brewing_stand",
+		"enchanting_table", "lectern", "bell", "beacon", "end_rod", "bamboo", "cactus",
+		"farmland", "dirt_path":
 		return true
 	}
 	return false
+}
+
+// IsLightTransmittingState evaluates optical transparency using full MC 26.4.1 block state
+// (properly treating double slabs and 8-layer snow as opaque full cubes).
+func IsLightTransmittingState(stateID int32) bool {
+	if stateID == 0 {
+		return true
+	}
+	if proto.IsStateDoubleSlab(stateID) {
+		return false
+	}
+	name := proto.BlockNameByState(stateID)
+	if name == "snow" {
+		layers := proto.BlockFlagsByState(stateID) & proto.BlockFlagSnowMask
+		if layers >= 8 {
+			return false
+		}
+	}
+	return IsLightTransmitting(name)
+}
+
+// IsBlockingLOSState reports whether a block state physically blocks line-of-sight / digging rays.
+// Open doors, open fence gates, open trapdoors, air, and passable blocks do NOT block LOS.
+func IsBlockingLOSState(stateID int32) bool {
+	if stateID == 0 {
+		return false
+	}
+	if proto.HasStateOpen(stateID) && proto.IsStateOpen(stateID) {
+		return false
+	}
+	name := proto.BlockNameByState(stateID)
+	if name == "snow" {
+		layers := proto.BlockFlagsByState(stateID) & proto.BlockFlagSnowMask
+		return layers >= 8
+	}
+	return world.IsSolid(name)
 }
 
 // VisibilityMask marks every voxel in Window as:
@@ -151,7 +213,7 @@ func BuildVisibilityMask(w *world.World, box Box, eye [3]int) *VisibilityMask {
 		for z := win.MinZ; z <= win.MaxZ; z++ {
 			for x := win.MinX; x <= win.MaxX; x++ {
 				st := getState(x, win.MaxY, z)
-				if st == 0 || IsLightTransmitting(proto.BlockNameByState(st)) {
+				if IsLightTransmittingState(st) {
 					seed(x, win.MaxY, z)
 				}
 			}
@@ -171,7 +233,7 @@ func BuildVisibilityMask(w *world.World, box Box, eye [3]int) *VisibilityMask {
 			nidx := idx - 1
 			if vm.Data[nidx] == 0 {
 				st := getState(x-1, y, z)
-				if st == 0 || IsLightTransmitting(proto.BlockNameByState(st)) {
+				if IsLightTransmittingState(st) {
 					vm.Data[nidx] = 2
 					queue = append(queue, nidx)
 				} else {
@@ -183,7 +245,7 @@ func BuildVisibilityMask(w *world.World, box Box, eye [3]int) *VisibilityMask {
 			nidx := idx + 1
 			if vm.Data[nidx] == 0 {
 				st := getState(x+1, y, z)
-				if st == 0 || IsLightTransmitting(proto.BlockNameByState(st)) {
+				if IsLightTransmittingState(st) {
 					vm.Data[nidx] = 2
 					queue = append(queue, nidx)
 				} else {
@@ -195,7 +257,7 @@ func BuildVisibilityMask(w *world.World, box Box, eye [3]int) *VisibilityMask {
 			nidx := idx - strideZ
 			if vm.Data[nidx] == 0 {
 				st := getState(x, y, z-1)
-				if st == 0 || IsLightTransmitting(proto.BlockNameByState(st)) {
+				if IsLightTransmittingState(st) {
 					vm.Data[nidx] = 2
 					queue = append(queue, nidx)
 				} else {
@@ -207,7 +269,7 @@ func BuildVisibilityMask(w *world.World, box Box, eye [3]int) *VisibilityMask {
 			nidx := idx + strideZ
 			if vm.Data[nidx] == 0 {
 				st := getState(x, y, z+1)
-				if st == 0 || IsLightTransmitting(proto.BlockNameByState(st)) {
+				if IsLightTransmittingState(st) {
 					vm.Data[nidx] = 2
 					queue = append(queue, nidx)
 				} else {
@@ -219,7 +281,7 @@ func BuildVisibilityMask(w *world.World, box Box, eye [3]int) *VisibilityMask {
 			nidx := idx - strideY
 			if vm.Data[nidx] == 0 {
 				st := getState(x, y-1, z)
-				if st == 0 || IsLightTransmitting(proto.BlockNameByState(st)) {
+				if IsLightTransmittingState(st) {
 					vm.Data[nidx] = 2
 					queue = append(queue, nidx)
 				} else {
@@ -231,7 +293,7 @@ func BuildVisibilityMask(w *world.World, box Box, eye [3]int) *VisibilityMask {
 			nidx := idx + strideY
 			if vm.Data[nidx] == 0 {
 				st := getState(x, y+1, z)
-				if st == 0 || IsLightTransmitting(proto.BlockNameByState(st)) {
+				if IsLightTransmittingState(st) {
 					vm.Data[nidx] = 2
 					queue = append(queue, nidx)
 				} else {

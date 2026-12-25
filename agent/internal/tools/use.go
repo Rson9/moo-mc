@@ -633,7 +633,17 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 		if held == "" {
 			held = tb.World.HeldItem().Name
 		}
-		isBlockSwitch := world.IsDoor(fresh) || world.IsFenceGate(fresh) || strings.HasSuffix(fresh, "_trapdoor") ||
+		if fresh == "iron_door" || fresh == "iron_trapdoor" {
+			return map[string]any{
+				"ok":     false,
+				"reason": "redstone_only",
+				"block":  fresh,
+				"pos":    [3]int{bx, by, bz},
+				"hint":   fmt.Sprintf("%s 无法徒手开关，需要按钮、拉杆或踏板等红石信号驱动。", fresh),
+			}
+		}
+		isBlockSwitch := world.IsDoor(fresh) || world.IsFenceGate(fresh) ||
+			(strings.HasSuffix(fresh, "_trapdoor") && fresh != "iron_trapdoor") ||
 			strings.HasSuffix(fresh, "_button") || fresh == "lever" || fresh == "bell" ||
 			strings.HasSuffix(fresh, "cauldron") || fresh == "note_block"
 		if tb.isAdventure() && !isBlockSwitch && (held == "bucket" || held == "water_bucket" || held == "lava_bucket") {
@@ -674,7 +684,7 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 				"hint":      "服务端未产生任何方块状态或物品消耗变化（该物品可能无法作用于此方块，或方块已达上限）。",
 			}
 		}
-		return map[string]any{
+		res := map[string]any{
 			"ok":           true,
 			"action":       "activate_block",
 			"block":        tb.World.GetBlockName(bx, by, bz),
@@ -683,6 +693,10 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 			"blockChanged": blockChanged,
 			"itemChanged":  itemChanged,
 		}
+		if props := proto.StatePropsMap(stateAfter); len(props) > 0 {
+			res["props"] = props
+		}
+		return res
 	}
 
 	held := equipped

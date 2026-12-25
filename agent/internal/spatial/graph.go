@@ -5,6 +5,7 @@ import (
 	"math"
 	"sort"
 
+	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -343,11 +344,21 @@ func BuildGraph(w *world.World, hf *Heightfield) *SpatialGraph {
 				k1 := edgeKey{a, b, pc.portalTy}
 				if !seenEdges[k1] {
 					seenEdges[k1] = true
+					pSt := w.GetBlockStateLocked(pc.pos[0], pc.pos[1], pc.pos[2])
+					var openPtr *bool
+					passable := true
+					if proto.HasStateOpen(pSt) {
+						ov := proto.IsStateOpen(pSt)
+						openPtr = &ov
+						if (pc.portalTy == "iron_door" || pc.portalTy == "iron_trapdoor") && !ov {
+							passable = false
+						}
+					}
 					regions[a].Portals = append(regions[a].Portals, Portal{
-						Pos: pc.pos, Type: pc.portalTy, FromRef: regions[a].Ref, ToRef: regions[b].Ref, Passable: true,
+						Pos: pc.pos, Type: pc.portalTy, FromRef: regions[a].Ref, ToRef: regions[b].Ref, Passable: passable, Open: openPtr,
 					})
 					regions[b].Portals = append(regions[b].Portals, Portal{
-						Pos: pc.pos, Type: pc.portalTy, FromRef: regions[b].Ref, ToRef: regions[a].Ref, Passable: true,
+						Pos: pc.pos, Type: pc.portalTy, FromRef: regions[b].Ref, ToRef: regions[a].Ref, Passable: passable, Open: openPtr,
 					})
 				}
 			}

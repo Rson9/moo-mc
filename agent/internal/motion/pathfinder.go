@@ -192,22 +192,41 @@ func (m *Movements) getBlock(pos BlockPos, dx, dy, dz int) blockInfo {
 			height: float64(by),
 		}
 	}
-	name := m.w.GetBlockName(bx, by, bz)
+	st := m.w.GetBlockState(bx, by, bz)
+	flags := proto.BlockFlagsByState(st)
+	name := proto.BlockNameByState(st)
 	avoid := isBlockToAvoid(name)
 	climbable := world.IsClimbable(name)
-	liquid := isWaterLike(name) || name == "lava"
+	liquid := isWaterLike(name) || name == "lava" || proto.IsStateWaterlogged(st)
 	fence := world.IsFenceOrWall(name)
 	openable := isOpenableBlock(name)
 	carpet := isCarpetLike(name)
 	anyDoor := isAnyDoor(name)
 	fenceGate := world.IsFenceGate(name)
+	trapdoor := strings.HasSuffix(name, "_trapdoor")
+	isOpenPortal := (anyDoor || fenceGate || trapdoor) && proto.IsStateOpen(st)
 
-	passable := world.IsPassable(name)
+	passable := world.IsPassable(name) || isOpenPortal
+	if name == "snow" {
+		if (flags & proto.BlockFlagSnowMask) >= 2 {
+			passable = false
+		}
+	}
 	safe := (passable || climbable || carpet) && !avoid
 	physical := !passable && !avoid && !fence && !anyDoor && !fenceGate
 
 	h := float64(by)
-	if colH := blockCollisionHeight(name); colH > 0 {
+	if name == "snow" {
+		if layers := flags & proto.BlockFlagSnowMask; layers >= 2 {
+			if layers >= 8 {
+				h = float64(by) + 1.0
+			} else {
+				h = float64(by) + float64(layers-1)/8.0
+			}
+		}
+	} else if proto.IsStateDoubleSlab(st) || (world.IsSlab(name) && flags&proto.BlockFlagSlabTop != 0) {
+		h = float64(by) + 1.0
+	} else if colH := blockCollisionHeight(name); colH > 0 {
 		h = float64(by) + colH
 	} else if carpet {
 		h = float64(by) + 0.0625

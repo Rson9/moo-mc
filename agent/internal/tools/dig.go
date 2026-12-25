@@ -167,7 +167,7 @@ func rayClearToPointLocked(w *world.World, x0, y0, z0, x1, y1, z1 float64, tx, t
 		if vx == tx && vy == ty && vz == tz {
 			return true
 		}
-		if world.IsSolid(w.GetBlockNameLocked(vx, vy, vz)) {
+		if spatial.IsBlockingLOSState(w.GetBlockStateLocked(vx, vy, vz)) {
 			return false
 		}
 	}
@@ -200,8 +200,9 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 	fatigueLvl := int(tb.World.Effects[world.EffectMiningFatigue])
 	tb.World.Mu.RUnlock()
 
-	headBlk := tb.World.GetBlockName(int(math.Floor(px)), int(math.Floor(py+1.62)), int(math.Floor(pz)))
-	inWater := headBlk == "water" || headBlk == "bubble_column"
+	headSt := tb.World.GetBlockState(int(math.Floor(px)), int(math.Floor(py+1.62)), int(math.Floor(pz)))
+	headBlk := proto.BlockNameByState(headSt)
+	inWater := headBlk == "water" || headBlk == "bubble_column" || proto.IsStateWaterlogged(headSt)
 
 	dur := 0
 	if !isCreative {
