@@ -262,11 +262,22 @@ func (tb *Toolbox) nearSummary() map[string]any {
 		Pos  [3]int `json:"pos"`
 	}
 	var ents []nearEnt
+	var drops []nearEnt
 	for _, e := range tb.World.Entities {
-		if e.ID == tb.World.EntityID || e.TypeName == "item" || e.TypeName == "experience_orb" {
+		if e.ID == tb.World.EntityID || e.TypeName == "experience_orb" {
 			continue
 		}
 		d := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
+		if e.TypeName == "item" {
+			if d <= 8 {
+				drops = append(drops, nearEnt{
+					Name: "item",
+					Dist: int(math.Round(d)),
+					Pos:  [3]int{int(math.Round(e.X)), int(math.Round(e.Y)), int(math.Round(e.Z))},
+				})
+			}
+			continue
+		}
 		if d > 12 {
 			continue
 		}
@@ -286,11 +297,18 @@ func (tb *Toolbox) nearSummary() map[string]any {
 	if len(ents) > 3 {
 		ents = ents[:3]
 	}
+	sort.Slice(drops, func(i, j int) bool { return drops[i].Dist < drops[j].Dist })
+	if len(drops) > 4 {
+		drops = drops[:4]
+	}
 	blocks := tb.scanNearbyBlocks(12, 3)
 
 	out := map[string]any{}
 	if len(ents) > 0 {
 		out["entities"] = ents
+	}
+	if len(drops) > 0 {
+		out["drops"] = drops
 	}
 	if len(blocks) > 0 {
 		out["blocks"] = blocks

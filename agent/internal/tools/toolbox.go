@@ -323,6 +323,12 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 		tb.OnAction(truncateRunes(desc, 36))
 	}
 
+	var beforeInv map[string]int
+	trackInv := tb.World != nil && (name == "go" || name == "dig" || name == "place" || name == "use" || name == "cmd")
+	if trackInv {
+		beforeInv = tb.World.InvSummary()
+	}
+
 	var res any
 	switch name {
 	case "observe":
@@ -387,8 +393,33 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 		res = map[string]any{"ok": false, "reason": "unknown_tool:" + name}
 	}
 
+	if trackInv {
+		if resMap, ok := res.(map[string]any); ok && resMap != nil {
+			if _, hasGained := resMap["gained"]; !hasGained {
+				if delta := diffInvSummary(beforeInv, tb.World.InvSummary()); len(delta) > 0 {
+					resMap["invDelta"] = delta
+				}
+			}
+		}
+	}
+
 	b, _ := json.Marshal(res)
 	return string(b)
+}
+
+func diffInvSummary(before, after map[string]int) map[string]int {
+	delta := map[string]int{}
+	for k, v := range after {
+		if d := v - before[k]; d != 0 {
+			delta[k] = d
+		}
+	}
+	for k, v := range before {
+		if _, ok := after[k]; !ok && v != 0 {
+			delta[k] = -v
+		}
+	}
+	return delta
 }
 
 func (tb *Toolbox) Mark(args map[string]any) map[string]any {
