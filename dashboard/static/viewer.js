@@ -155,7 +155,7 @@ export class MooWebGLViewer {
     // 20Hz Timestamped Interpolation Buffer (110ms playhead eliminates network jitter!)
     this.poseBuffer = []; // [{ ts, x, y, z, yaw, pitch, entities }]
     this.clockOffset = null;
-    this.curPose = { x: 0, y: 70, z: 0, yaw: 0, pitch: 0, ready: false };
+    this.curPose = { x: 0, y: 70, z: 0, yaw: 0, pitch: 0, visYaw: 0, visPitch: 0, ready: false };
     this.worldMeta = {
       dim: "overworld",
       dayTime: 6000,
@@ -702,6 +702,8 @@ export class MooWebGLViewer {
       this.curPose.z = s.z;
       this.curPose.yaw = s.yaw;
       this.curPose.pitch = s.pitch;
+      this.curPose.visYaw = s.yaw;
+      this.curPose.visPitch = s.pitch;
       this.curPose.ready = true;
     }
 
@@ -1070,9 +1072,13 @@ export class MooWebGLViewer {
     const swingElapsed = now - this.swingStartMs;
     const swingT = swingElapsed >= 0 && swingElapsed < 250 ? swingElapsed / 250 : 0;
 
+    const rotAlpha = 1 - Math.exp(-16 * dt);
+    this.curPose.visYaw = lerpAngleDeg(this.curPose.visYaw, this.curPose.yaw, rotAlpha);
+    this.curPose.visPitch += (this.curPose.pitch - this.curPose.visPitch) * rotAlpha;
+
     this.mooAvatar.position.set(this.curPose.x, this.curPose.y, this.curPose.z);
-    this.mooAvatar.rotation.y = (-this.curPose.yaw * Math.PI) / 180;
-    animateEntityRig(this.mooAvatar, mooSpeed, this.curPose.pitch, dt, swingT);
+    this.mooAvatar.rotation.y = (-this.curPose.visYaw * Math.PI) / 180;
+    animateEntityRig(this.mooAvatar, mooSpeed, this.curPose.visPitch, dt, swingT);
     setEntityDamageFlash(this.mooAvatar, now < this.damageFlashUntil);
 
     if (this.mode === "pov") {
@@ -1107,8 +1113,8 @@ export class MooWebGLViewer {
       this.fpHand.position.set(bx, by, bz);
       this.fpHand.rotation.set(rx, ry, rz);
 
-      const yr = (this.curPose.yaw * Math.PI) / 180;
-      const pr = (this.curPose.pitch * Math.PI) / 180;
+      const yr = (this.curPose.visYaw * Math.PI) / 180;
+      const pr = (this.curPose.visPitch * Math.PI) / 180;
       const fx = -Math.sin(yr) * Math.cos(pr);
       const fy = -Math.sin(pr);
       const fz = Math.cos(yr) * Math.cos(pr);

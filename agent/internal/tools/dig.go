@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"time"
 
@@ -11,6 +12,44 @@ import (
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
+
+func (tb *Toolbox) nearbyDrops(radius float64) []map[string]any {
+	px, py, pz := tb.World.Pos()
+	type dropInfo struct {
+		name string
+		dist float64
+		pos  [3]int
+	}
+	var found []dropInfo
+	tb.World.Mu.RLock()
+	for _, e := range tb.World.Entities {
+		if e == nil || e.TypeName != "item" {
+			continue
+		}
+		d := dist3(e.X, e.Y, e.Z, px, py, pz)
+		if d <= radius {
+			nm := e.ItemName
+			if nm == "" {
+				nm = "item"
+			}
+			found = append(found, dropInfo{
+				name: nm,
+				dist: math.Round(d*10) / 10,
+				pos:  [3]int{int(math.Floor(e.X)), int(math.Floor(e.Y)), int(math.Floor(e.Z))},
+			})
+		}
+	}
+	tb.World.Mu.RUnlock()
+	sort.Slice(found, func(i, j int) bool { return found[i].dist < found[j].dist })
+	if len(found) > 6 {
+		found = found[:6]
+	}
+	out := make([]map[string]any, 0, len(found))
+	for _, d := range found {
+		out = append(out, map[string]any{"item": d.name, "pos": d.pos, "dist": d.dist})
+	}
+	return out
+}
 
 // MC 26.4.1 ServerboundPlayerActionPacket$Action enum ordinals
 // (26.4 inserted CHANGE_DESTROY_DIRECTION at 1, shifting ABORT..STAB by +1).
@@ -178,8 +217,8 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 				"hint":    hint,
 			}
 		}
-		// Give nearby drop 150ms to be picked up, then sync inventory diff so the agent knows what entered its bag.
-		time.Sleep(150 * time.Millisecond)
+		// Give nearby drop 200ms to spawn/be picked up, then report both real inventory delta and any unpicked ground drops.
+		time.Sleep(200 * time.Millisecond)
 		tb.syncInventoryNow()
 		afterInv := tb.World.InvSummary()
 		gained := map[string]int{}
@@ -205,6 +244,9 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 				out["lootHint"] = fmt.Sprintf("背包已满(36/36)，掉落物留在 (%d,%d,%d) 地上未捡起。", bx, by, bz)
 			}
 		}
+		if drops := tb.nearbyDrops(6.0); len(drops) > 0 {
+			out["drops"] = drops
+		}
 		return out
 	}
 
@@ -224,6 +266,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 		return map[string]any{"ok": false, "reason": "none_dug", "hint": fmt.Sprintf("附近没找到可采集的 %s。", kw)}
 	}
 
+	beforeInv := tb.World.InvSummary()
 	dug := 0
 	summary := map[string]int{}
 	for _, pos := range cands {
@@ -259,5 +302,21 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 	if dug == 0 {
 		return map[string]any{"ok": false, "reason": "none_dug", "hint": fmt.Sprintf("附近没找到可采集的 %s。", kw)}
 	}
-	return map[string]any{"ok": true, "dug": dug, "items": summary}
+	time.Sleep(200 * time.Millisecond)
+	tb.syncInventoryNow()
+	afterInv := tb.World.InvSummary()
+	gained := map[string]int{}
+	for k, v := range afterInv {
+		if diff := v - beforeInv[k]; diff > 0 {
+			gained[k] = diff
+		}
+	}
+	out := map[string]any{"ok": true, "dug": dug, "broken": summary}
+	if len(gained) > 0 {
+		out["gained"] = gained
+	}
+	if drops := tb.nearbyDrops(8.0); len(drops) > 0 {
+		out["drops"] = drops
+	}
+	return out
 }

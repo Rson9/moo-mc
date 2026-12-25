@@ -238,28 +238,59 @@ func (ctl *Controller) OnServerPosition(x, y, z float64, yaw, pitch float32) {
 	ctl.mu.Unlock()
 }
 
+// stepAngleDeg moves cur toward target by at most maxStep degrees along the shortest arc.
+func stepAngleDeg(cur, target, maxStep float32) float32 {
+	diff := float32(math.Mod(float64(target-cur)+540.0, 360.0) - 180.0)
+	if diff > maxStep {
+		return cur + maxStep
+	}
+	if diff < -maxStep {
+		return cur - maxStep
+	}
+	return target
+}
+
 func (ctl *Controller) LookAt(tx, ty, tz float64) (float32, float32) {
 	x, y, z := ctl.world.Pos()
 	dx := tx - x
 	dy := ty - (y + 1.62)
 	dz := tz - z
 	horiz := math.Hypot(dx, dz)
-	yaw := float32(-math.Atan2(dx, dz) * 180.0 / math.Pi)
-	pitch := float32(-math.Atan2(dy, horiz) * 180.0 / math.Pi)
-	if pitch > 90 {
-		pitch = 90
-	} else if pitch < -90 {
-		pitch = -90
+	targetYaw := float32(-math.Atan2(dx, dz) * 180.0 / math.Pi)
+	targetPitch := float32(-math.Atan2(dy, horiz) * 180.0 / math.Pi)
+	if targetPitch > 90 {
+		targetPitch = 90
+	} else if targetPitch < -90 {
+		targetPitch = -90
+	}
+
+	// Smooth human-like head turn (~640 deg/s, max ~240ms) instead of 1-tick 180° whip-snap.
+	const maxDegPerStep float32 = 32.0
+	for i := 0; i < 6; i++ {
+		ctl.world.Mu.Lock()
+		curYaw, curPitch := ctl.world.Yaw, ctl.world.Pitch
+		nextYaw := stepAngleDeg(curYaw, targetYaw, maxDegPerStep)
+		nextPitch := stepAngleDeg(curPitch, targetPitch, maxDegPerStep)
+		ctl.world.Yaw = nextYaw
+		ctl.world.Pitch = nextPitch
+		ctl.world.Mu.Unlock()
+
+		yawDiff := math.Abs(math.Mod(float64(targetYaw-nextYaw)+540.0, 360.0) - 180.0)
+		pitchDiff := math.Abs(float64(targetPitch - nextPitch))
+		if yawDiff < 1.5 && pitchDiff < 1.5 {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
 	}
 
 	ctl.world.Mu.Lock()
-	ctl.world.Yaw = yaw
-	ctl.world.Pitch = pitch
+	ctl.world.Yaw = targetYaw
+	ctl.world.Pitch = targetPitch
 	ctl.world.Mu.Unlock()
 
 	// step() emits MovePlayerPosRot + ClientTickEnd on the next 50ms tick, preserving
 	// MC 26.4.1's single-position-packet-per-tick invariant.
-	return yaw, pitch
+	return targetYaw, targetPitch
 }
 
 // Run starts the 20 TPS physics and movement sync loop.
@@ -916,8 +947,9 @@ func (ctl *Controller) step() {
 		dz := tgt.Z - pos.Z
 		dist := math.Hypot(dx, dz)
 		if dist > 0.05 {
-			yaw = float32(-math.Atan2(dx, dz) * 180.0 / math.Pi)
-			pitch = 0
+			desiredYaw := float32(-math.Atan2(dx, dz) * 180.0 / math.Pi)
+			yaw = stepAngleDeg(yaw, desiredYaw, 26.0)
+			pitch = stepAngleDeg(pitch, 0, 18.0)
 			fwd := 0.98
 			if dist < 0.2 {
 				fwd *= dist / 0.2

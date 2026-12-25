@@ -270,8 +270,12 @@ func (tb *Toolbox) nearSummary() map[string]any {
 		d := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
 		if e.TypeName == "item" {
 			if d <= 8 {
+				dropName := e.ItemName
+				if dropName == "" {
+					dropName = "item"
+				}
 				drops = append(drops, nearEnt{
-					Name: "item",
+					Name: dropName,
 					Dist: int(math.Round(d)),
 					Pos:  [3]int{int(math.Round(e.X)), int(math.Round(e.Y)), int(math.Round(e.Z))},
 				})
@@ -392,6 +396,9 @@ func (tb *Toolbox) Observe(radius int) map[string]any {
 			ev.Type = "hostile"
 			hostiles = append(hostiles, ev)
 		} else if e.TypeName == "item" {
+			if e.ItemName != "" {
+				ev.Name = e.ItemName
+			}
 			ev.Type = "item"
 			loot = append(loot, ev)
 		} else if e.TypeName != "experience_orb" {
