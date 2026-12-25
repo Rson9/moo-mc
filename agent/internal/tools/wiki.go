@@ -10,18 +10,25 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
-const mcWikiAPI = "https://minecraft.wiki/api.php"
+const (
+	mcWikiAPI     = "https://minecraft.wiki/api.php"
+	wikiPageRunes = 4000
+)
 
-type wikiCacheEntry struct {
-	result map[string]any
-	at     time.Time
+type wikiArticleCache struct {
+	title   string
+	text    string
+	related []string
+	found   bool
+	at      time.Time
 }
 
 var (
 	wikiMu    sync.RWMutex
-	wikiCache = map[string]wikiCacheEntry{}
+	wikiCache = map[string]wikiArticleCache{}
 	wikiHTTP  = &http.Client{Timeout: 10 * time.Second}
 )
 
@@ -46,6 +53,18 @@ func wikiGetJSON(ctx context.Context, params url.Values, out any) error {
 	return json.Unmarshal(body, out)
 }
 
+func headingLevel(s string) int {
+	t := strings.TrimSpace(s)
+	if !strings.HasPrefix(t, "==") || !strings.HasSuffix(t, "==") {
+		return 0
+	}
+	n := 0
+	for n < len(t) && t[n] == '=' {
+		n++
+	}
+	return n
+}
+
 // listWikiSections returns top-level (== Heading ==) section names from MediaWiki plaintext.
 func listWikiSections(fullText string) []string {
 	var sections []string
@@ -59,18 +78,6 @@ func listWikiSections(fullText string) []string {
 		}
 	}
 	return sections
-}
-
-func headingLevel(s string) int {
-	t := strings.TrimSpace(s)
-	if !strings.HasPrefix(t, "==") || !strings.HasSuffix(t, "==") {
-		return 0
-	}
-	n := 0
-	for n < len(t) && t[n] == '=' {
-		n++
-	}
-	return n
 }
 
 // stripEmptyHeadings removes MediaWiki headings that have no body text or child subheadings.
@@ -104,35 +111,91 @@ func stripEmptyHeadings(text string) string {
 	return cleaned
 }
 
-func extractWikiSection(fullText, sectionKW string, maxRunes int) (string, bool) {
+func extractWikiSectionText(fullText, sectionKW string) (string, bool) {
 	text := stripEmptyHeadings(fullText)
-	if sectionKW != "" {
-		kw := strings.ToLower(strings.TrimSpace(sectionKW))
-		lines := strings.Split(text, "\n")
-		start := -1
-		for i, line := range lines {
-			t := strings.TrimSpace(line)
-			if strings.HasPrefix(t, "==") && strings.Contains(strings.ToLower(t), kw) {
-				start = i
-				break
-			}
-		}
-		if start < 0 {
-			return "", false
-		}
-		var sb strings.Builder
-		sb.WriteString(lines[start])
-		for i := start + 1; i < len(lines); i++ {
-			t := strings.TrimSpace(lines[i])
-			if strings.HasPrefix(t, "== ") && !strings.HasPrefix(t, "===") {
-				break
-			}
-			sb.WriteByte('\n')
-			sb.WriteString(lines[i])
-		}
-		text = strings.TrimSpace(sb.String())
+	if sectionKW == "" {
+		return text, true
 	}
-	return truncateRunes(text, maxRunes), true
+	kw := strings.ToLower(strings.TrimSpace(sectionKW))
+	lines := strings.Split(text, "\n")
+	start := -1
+	for i, line := range lines {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "==") && strings.Contains(strings.ToLower(t), kw) {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		return "", false
+	}
+	var sb strings.Builder
+	sb.WriteString(lines[start])
+	for i := start + 1; i < len(lines); i++ {
+		t := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(t, "== ") && !strings.HasPrefix(t, "===") {
+			break
+		}
+		sb.WriteByte('\n')
+		sb.WriteString(lines[i])
+	}
+	return strings.TrimSpace(sb.String()), true
+}
+
+// paginateWikiText splits text into pages of at most maxRunes runes, preferring newline boundaries.
+func paginateWikiText(text string, maxRunes int) []string {
+	text = strings.TrimSpace(text)
+	if text == "" || maxRunes <= 0 {
+		return []string{text}
+	}
+	if utf8.RuneCountInString(text) <= maxRunes {
+		return []string{text}
+	}
+	lines := strings.Split(text, "\n")
+	var pages []string
+	var cur strings.Builder
+	curRunes := 0
+	flush := func() {
+		if s := strings.TrimSpace(cur.String()); s != "" {
+			pages = append(pages, s)
+		}
+		cur.Reset()
+		curRunes = 0
+	}
+	for _, line := range lines {
+		lr := utf8.RuneCountInString(line)
+		// If a single line exceeds maxRunes, split it on rune boundaries.
+		if lr > maxRunes {
+			flush()
+			rs := []rune(line)
+			for i := 0; i < len(rs); i += maxRunes {
+				end := i + maxRunes
+				if end > len(rs) {
+					end = len(rs)
+				}
+				pages = append(pages, strings.TrimSpace(string(rs[i:end])))
+			}
+			continue
+		}
+		add := lr
+		if curRunes > 0 {
+			add++ // newline
+		}
+		if curRunes > 0 && curRunes+add > maxRunes {
+			flush()
+		}
+		if curRunes > 0 {
+			cur.WriteByte('\n')
+			curRunes++
+		}
+		cur.WriteString(line)
+		curRunes += lr
+	}
+	flush()
+	if len(pages) == 0 {
+		return []string{""}
+	}
+	return pages
 }
 
 func fetchWikiExtract(ctx context.Context, title string) (pageTitle, pageText string, found bool, err error) {
@@ -165,21 +228,72 @@ func fetchWikiExtract(ctx context.Context, title string) (pageTitle, pageText st
 	return "", "", false, nil
 }
 
-// Wiki queries the official English Minecraft Wiki (minecraft.wiki) and local craft recipes.
+func getWikiArticle(ctx context.Context, query string) (wikiArticleCache, error) {
+	key := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(query), "minecraft:"))
+	wikiMu.RLock()
+	if ent, ok := wikiCache[key]; ok && time.Since(ent.at) < 30*time.Minute {
+		wikiMu.RUnlock()
+		return ent, nil
+	}
+	wikiMu.RUnlock()
+
+	titleQuery := strings.TrimPrefix(query, "minecraft:")
+	pageTitle, pageText, found, err := fetchWikiExtract(ctx, titleQuery)
+	if err != nil {
+		return wikiArticleCache{}, err
+	}
+	var related []string
+	if !found {
+		searchParams := url.Values{
+			"action":    {"opensearch"},
+			"search":    {strings.ReplaceAll(titleQuery, "_", " ")},
+			"limit":     {"5"},
+			"namespace": {"0"},
+			"format":    {"json"},
+		}
+		var osResp []json.RawMessage
+		if err := wikiGetJSON(ctx, searchParams, &osResp); err == nil && len(osResp) >= 2 {
+			var titles []string
+			_ = json.Unmarshal(osResp[1], &titles)
+			if len(titles) > 0 {
+				pageTitle, pageText, found, err = fetchWikiExtract(ctx, titles[0])
+				if err != nil {
+					return wikiArticleCache{}, err
+				}
+				if len(titles) > 1 {
+					related = titles[1:]
+				}
+			}
+		}
+	}
+
+	ent := wikiArticleCache{
+		title:   pageTitle,
+		text:    pageText,
+		related: related,
+		found:   found,
+		at:      time.Now(),
+	}
+	wikiMu.Lock()
+	if len(wikiCache) > 64 {
+		wikiCache = map[string]wikiArticleCache{}
+	}
+	wikiCache[key] = ent
+	wikiMu.Unlock()
+	return ent, nil
+}
+
+// Wiki queries the official English Minecraft Wiki (minecraft.wiki) with pagination and local craft recipes.
 func (tb *Toolbox) Wiki(ctx context.Context, args map[string]any) map[string]any {
 	query := strings.TrimSpace(strArg(args, "query"))
 	if query == "" {
 		return map[string]any{"ok": false, "reason": "missing_query", "hint": "Provide an English Minecraft term, e.g. hopper, copper_ore, redstone_repeater, Commands/fill."}
 	}
 	section := strings.TrimSpace(strArg(args, "section"))
-
-	cacheKey := strings.ToLower(query) + "|" + strings.ToLower(section)
-	wikiMu.RLock()
-	if ent, ok := wikiCache[cacheKey]; ok && time.Since(ent.at) < 30*time.Minute {
-		wikiMu.RUnlock()
-		return ent.result
+	page := int(numArg(args, "page", 1))
+	if page < 1 {
+		page = 1
 	}
-	wikiMu.RUnlock()
 
 	// Match local survivalRecipes using normalized English item ID.
 	var localRecipe map[string]any
@@ -196,9 +310,7 @@ func (tb *Toolbox) Wiki(ctx context.Context, args map[string]any) map[string]any
 		}
 	}
 
-	// Step 1: Try direct title/redirect lookup first (handles underscores like copper_ore -> Copper Ore).
-	titleQuery := strings.TrimPrefix(query, "minecraft:")
-	pageTitle, pageText, found, err := fetchWikiExtract(ctx, titleQuery)
+	art, err := getWikiArticle(ctx, query)
 	if err != nil {
 		out := map[string]any{"ok": false, "reason": "wiki_error", "error": err.Error()}
 		if localRecipe != nil {
@@ -206,38 +318,7 @@ func (tb *Toolbox) Wiki(ctx context.Context, args map[string]any) map[string]any
 		}
 		return out
 	}
-
-	var related []string
-	// Step 2: Fallback to OpenSearch (prefix/title search) if exact title missed.
-	if !found {
-		searchParams := url.Values{
-			"action":    {"opensearch"},
-			"search":    {strings.ReplaceAll(titleQuery, "_", " ")},
-			"limit":     {"5"},
-			"namespace": {"0"},
-			"format":    {"json"},
-		}
-		var osResp []json.RawMessage
-		if err := wikiGetJSON(ctx, searchParams, &osResp); err == nil && len(osResp) >= 2 {
-			var titles []string
-			_ = json.Unmarshal(osResp[1], &titles)
-			if len(titles) > 0 {
-				pageTitle, pageText, found, err = fetchWikiExtract(ctx, titles[0])
-				if err != nil {
-					out := map[string]any{"ok": false, "reason": "wiki_error", "error": err.Error()}
-					if localRecipe != nil {
-						out["localCraftRecipe"] = localRecipe
-					}
-					return out
-				}
-				if len(titles) > 1 {
-					related = titles[1:]
-				}
-			}
-		}
-	}
-
-	if !found {
+	if !art.found {
 		out := map[string]any{
 			"ok":     false,
 			"reason": "not_found",
@@ -250,34 +331,34 @@ func (tb *Toolbox) Wiki(ctx context.Context, args map[string]any) map[string]any
 		return out
 	}
 
-	sections := listWikiSections(pageText)
-	summary, secOK := extractWikiSection(pageText, section, 1200)
+	sections := listWikiSections(art.text)
+	content, secOK := extractWikiSectionText(art.text, section)
 	if !secOK {
-		summary, _ = extractWikiSection(pageText, "", 600)
+		content, _ = extractWikiSectionText(art.text, "")
+	}
+	pages := paginateWikiText(content, wikiPageRunes)
+	totalPages := len(pages)
+	if page > totalPages {
+		page = totalPages
 	}
 
 	res := map[string]any{
-		"ok":       true,
-		"title":    pageTitle,
-		"summary":  summary,
-		"sections": sections,
+		"ok":         true,
+		"title":      art.title,
+		"page":       page,
+		"totalPages": totalPages,
+		"hasMore":    page < totalPages,
+		"summary":    pages[page-1],
+		"sections":   sections,
 	}
 	if section != "" && !secOK {
 		res["sectionNotFound"] = section
 	}
-	if len(related) > 0 {
-		res["related"] = related
+	if len(art.related) > 0 {
+		res["related"] = art.related
 	}
 	if localRecipe != nil {
 		res["localCraftRecipe"] = localRecipe
 	}
-
-	wikiMu.Lock()
-	if len(wikiCache) > 64 {
-		wikiCache = map[string]wikiCacheEntry{}
-	}
-	wikiCache[cacheKey] = wikiCacheEntry{result: res, at: time.Now()}
-	wikiMu.Unlock()
-
 	return res
 }

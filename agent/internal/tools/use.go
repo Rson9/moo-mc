@@ -402,6 +402,8 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 			time.Sleep(400 * time.Millisecond)
 			return map[string]any{"ok": true, "action": "activate_item_on_block", "block": fresh, "pos": [3]int{bx, by, bz}, "item": equipped, "heldNow": tb.World.HeldItem().Name}
 		}
+		stateBefore := tb.World.GetBlockState(bx, by, bz)
+		heldBefore := tb.World.HeldItem()
 		_ = tb.Client.WritePacket(pk.Marshal(
 			proto.C2SPlayUseItemOn, pk.VarInt(0),
 			pk.Long(world.EncodeBlockPos(bx, by, bz)),
@@ -409,7 +411,31 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 			pk.Boolean(false), pk.Boolean(false), pk.VarInt(tb.Ctrl.NextSeq()),
 		))
 		time.Sleep(250 * time.Millisecond)
-		return map[string]any{"ok": true, "action": "activate_block", "block": fresh, "pos": [3]int{bx, by, bz}, "item": equipped}
+		stateAfter := tb.World.GetBlockState(bx, by, bz)
+		heldAfter := tb.World.HeldItem()
+		blockChanged := stateAfter != stateBefore
+		itemChanged := heldAfter.Name != heldBefore.Name || heldAfter.Count != heldBefore.Count
+		if equipped != "" && !blockChanged && !itemChanged {
+			return map[string]any{
+				"ok":        false,
+				"reason":    "no_effect",
+				"action":    "activate_block",
+				"block":     tb.World.GetBlockName(bx, by, bz),
+				"pos":       [3]int{bx, by, bz},
+				"item":      equipped,
+				"heldCount": heldAfter.Count,
+				"hint":      "服务端未产生任何方块状态或物品消耗变化（该物品可能无法作用于此方块，或方块已达上限）。",
+			}
+		}
+		return map[string]any{
+			"ok":           true,
+			"action":       "activate_block",
+			"block":        tb.World.GetBlockName(bx, by, bz),
+			"pos":          [3]int{bx, by, bz},
+			"item":         equipped,
+			"blockChanged": blockChanged,
+			"itemChanged":  itemChanged,
+		}
 	}
 
 	held := equipped

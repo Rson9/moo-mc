@@ -85,6 +85,25 @@ type toolOutcome struct {
 	Sig     string
 	Pos     [3]int
 	OutHash uint64
+	OK      bool
+}
+
+func isRepeatableActionTool(fn, rawArgs string) bool {
+	switch fn {
+	case "wiki", "im", "chat", "mark", "dig", "place":
+		return true
+	case "use":
+		var a struct {
+			Action string `json:"action"`
+		}
+		if json.Unmarshal([]byte(rawArgs), &a) == nil {
+			switch strings.ToLower(a.Action) {
+			case "attack", "eat", "craft", "chest", "smelt", "trade", "drop":
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type Brain struct {
@@ -600,32 +619,41 @@ func (b *Brain) RunTurn(ctx context.Context, userInput string, tb *tools.Toolbox
 			posBucket := [3]int{int(math.Round(px)), int(math.Round(py)), int(math.Round(pz))}
 			sig := normalizedToolSig(fn, raw)
 
-			// Detect both in-place stagnation (A-A-A) and ping-pong loops (A-B-A-B-A-B):
-			// block if the exact same sig appeared >= 2 times recently and returned to a previously visited pos (within 2 blocks).
+			// Detect stagnant loops: block only if the same sig in the same 2-block area
+			// already failed >= 2 times, or (for non-repeatable actions) produced the exact same output >= 2 times.
 			b.mu.Lock()
-			sameSigHits := 0
-			revisitedPos := false
+			failHits := 0
+			sameHashCount := map[uint64]int{}
+			maxSameHash := 0
 			for _, prev := range b.recentOutcomes {
-				if prev.Sig == sig {
-					sameSigHits++
-					if math.Abs(float64(prev.Pos[0]-posBucket[0])) <= 2 && math.Abs(float64(prev.Pos[2]-posBucket[2])) <= 2 {
-						revisitedPos = true
-					}
+				if prev.Sig != sig {
+					continue
+				}
+				if math.Abs(float64(prev.Pos[0]-posBucket[0])) > 2 || math.Abs(float64(prev.Pos[2]-posBucket[2])) > 2 {
+					continue
+				}
+				if !prev.OK {
+					failHits++
+				}
+				sameHashCount[prev.OutHash]++
+				if sameHashCount[prev.OutHash] > maxSameHash {
+					maxSameHash = sameHashCount[prev.OutHash]
 				}
 			}
-			dup := sameSigHits >= 2 && revisitedPos
+			dup := failHits >= 2 || (maxSameHash >= 2 && !isRepeatableActionTool(fn, raw))
 			b.mu.Unlock()
 
 			var out string
 			if dup {
-				out = `{"ok":false,"reason":"duplicate_call","hint":"你刚刚已经在同一片区域反复重复这个操作（原地打转或来回折返），请换一个完全不同的目标或先整理背包/做别的事。"}`
+				out = `{"ok":false,"reason":"duplicate_call","hint":"你刚刚已经在同一片区域反复重复这个操作且没有新进展，请换一个目标或调整做法。"}`
 			} else {
 				out = tb.Execute(ctx, fn, raw)
 				outHash := hashOutput(out)
+				outOK := !strings.Contains(out, `"ok":false`)
 				npx, npy, npz := tb.World.Pos()
 				newPos := [3]int{int(math.Round(npx)), int(math.Round(npy)), int(math.Round(npz))}
 				b.mu.Lock()
-				b.recentOutcomes = append(b.recentOutcomes, toolOutcome{Sig: sig, Pos: newPos, OutHash: outHash})
+				b.recentOutcomes = append(b.recentOutcomes, toolOutcome{Sig: sig, Pos: newPos, OutHash: outHash, OK: outOK})
 				if len(b.recentOutcomes) > 10 {
 					b.recentOutcomes = b.recentOutcomes[len(b.recentOutcomes)-10:]
 				}

@@ -236,6 +236,7 @@ func Definitions() []ToolDef {
 						"description": desc,
 						"query":       map[string]any{"type": "string", "description": "英文词条或物品/方块 ID（如 hopper / copper_ore / Commands/fill）"},
 						"section":     map[string]any{"type": "string", "description": "可选：只截取指定章节，如 Obtaining / Usage / Crafting / Syntax"},
+						"page":        map[string]any{"type": "integer", "description": "可选：分页页码（从 1 开始，默认 1；当 hasMore=true 时可翻下一页）"},
 					},
 					"required": []string{"description", "query"},
 				},

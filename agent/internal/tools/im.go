@@ -91,7 +91,7 @@ func (cs *ContactStore) RecordInbound(userID, chatID, chatType string) {
 	now := time.Now().UTC().Format(time.RFC3339)
 	for i := range cs.contacts {
 		if userID != "" && cs.contacts[i].UserID == userID {
-			if chatType != "group" || cs.contacts[i].ChatID == "" {
+			if chatID != "" {
 				cs.contacts[i].ChatID = chatID
 			}
 			if chatType != "" {
@@ -191,7 +191,7 @@ func (cs *ContactStore) Bind(userID, name, note string) map[string]any {
 		userID = cs.lastUserID
 	}
 	if userID == "" {
-		return map[string]any{"ok": false, "reason": "missing_user_id", "hint": "请提供 user_id，或先收到对方一条企微消息"}
+		return map[string]any{"ok": false, "reason": "missing_user_id", "hint": "请提供 user_id，或先收到对方一条 IM 消息"}
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	for i := range cs.contacts {
@@ -200,15 +200,26 @@ func (cs *ContactStore) Bind(userID, name, note string) map[string]any {
 			if note != "" {
 				cs.contacts[i].Note = note
 			}
+			if cs.lastChatID != "" && userID == cs.lastUserID {
+				cs.contacts[i].ChatID = cs.lastChatID
+			}
 			cs.contacts[i].UpdatedAt = now
 			cs.persistLocked()
 			return map[string]any{"ok": true, "contact": cs.contacts[i]}
 		}
 	}
+	chatID := userID
+	chatType := "single"
+	if cs.lastChatID != "" && userID == cs.lastUserID {
+		chatID = cs.lastChatID
+		if chatID != userID {
+			chatType = "group"
+		}
+	}
 	entry := Contact{
 		UserID:    userID,
-		ChatID:    userID,
-		ChatType:  "single",
+		ChatID:    chatID,
+		ChatType:  chatType,
 		Name:      name,
 		Note:      note,
 		UpdatedAt: now,
@@ -258,7 +269,7 @@ func (tb *Toolbox) IM(args map[string]any) map[string]any {
 
 	case "send":
 		if tb.IMBackend == nil {
-			return map[string]any{"ok": false, "reason": "im_not_configured", "hint": "当前未配置企业微信通道"}
+			return map[string]any{"ok": false, "reason": "im_not_configured", "hint": "当前未配置 IM 通道"}
 		}
 		msg := strArg(args, "message")
 		attachMap, _ := args["attach_map"].(bool)
@@ -267,7 +278,7 @@ func (tb *Toolbox) IM(args map[string]any) map[string]any {
 		}
 		chatID, label := tb.Contacts.ResolveTarget(strArg(args, "to"))
 		if chatID == "" {
-			return map[string]any{"ok": false, "reason": "no_recipient", "hint": "暂无可发送的企微会话，请先指定 to 或等对方在企微联系你"}
+			return map[string]any{"ok": false, "reason": "no_recipient", "hint": "暂无可发送的 IM 会话，请先指定 to 或等对方联系你"}
 		}
 		out := map[string]any{"ok": true, "to": label, "chat_id": chatID}
 		if msg != "" {
