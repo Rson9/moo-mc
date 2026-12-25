@@ -14,155 +14,22 @@ type craftRecipe struct {
 	Output      string
 	Yield       int
 	NeedsTable  bool
-	Ingredients map[string]int // exact item id or "#planks" / "#log" / "#wool" / "#cobble" / "#slab"
+	Ingredients map[string]int // exact item id, "#tag" from recipeItemTags, or "a|b" alternatives
 }
 
 var reClearedItems = regexp.MustCompile(`Removed\s+(\d+)\s+item`)
 
-var survivalRecipes = []craftRecipe{
-	// Basic 2x2 recipes
-	{Output: "oak_planks", Yield: 4, NeedsTable: false, Ingredients: map[string]int{"oak_log": 1}},
-	{Output: "spruce_planks", Yield: 4, NeedsTable: false, Ingredients: map[string]int{"spruce_log": 1}},
-	{Output: "birch_planks", Yield: 4, NeedsTable: false, Ingredients: map[string]int{"birch_log": 1}},
-	{Output: "jungle_planks", Yield: 4, NeedsTable: false, Ingredients: map[string]int{"jungle_log": 1}},
-	{Output: "acacia_planks", Yield: 4, NeedsTable: false, Ingredients: map[string]int{"acacia_log": 1}},
-	{Output: "dark_oak_planks", Yield: 4, NeedsTable: false, Ingredients: map[string]int{"dark_oak_log": 1}},
-	{Output: "mangrove_planks", Yield: 4, NeedsTable: false, Ingredients: map[string]int{"mangrove_log": 1}},
-	{Output: "cherry_planks", Yield: 4, NeedsTable: false, Ingredients: map[string]int{"cherry_log": 1}},
-	{Output: "pale_oak_planks", Yield: 4, NeedsTable: false, Ingredients: map[string]int{"pale_oak_log": 1}},
-	{Output: "bamboo_planks", Yield: 2, NeedsTable: false, Ingredients: map[string]int{"bamboo_block": 1}},
-	{Output: "stick", Yield: 4, NeedsTable: false, Ingredients: map[string]int{"#planks": 2}},
-	{Output: "crafting_table", Yield: 1, NeedsTable: false, Ingredients: map[string]int{"#planks": 4}},
-	{Output: "torch", Yield: 4, NeedsTable: false, Ingredients: map[string]int{"coal": 1, "stick": 1}},
-	{Output: "torch", Yield: 4, NeedsTable: false, Ingredients: map[string]int{"charcoal": 1, "stick": 1}},
-	{Output: "stone_bricks", Yield: 4, NeedsTable: false, Ingredients: map[string]int{"stone": 4}},
-	{Output: "sugar", Yield: 1, NeedsTable: false, Ingredients: map[string]int{"sugar_cane": 1}},
-	{Output: "bone_meal", Yield: 3, NeedsTable: false, Ingredients: map[string]int{"bone": 1}},
-	{Output: "iron_nugget", Yield: 9, NeedsTable: false, Ingredients: map[string]int{"iron_ingot": 1}},
-	{Output: "gold_nugget", Yield: 9, NeedsTable: false, Ingredients: map[string]int{"gold_ingot": 1}},
-	{Output: "iron_ingot", Yield: 9, NeedsTable: false, Ingredients: map[string]int{"iron_block": 1}},
-	{Output: "gold_ingot", Yield: 9, NeedsTable: false, Ingredients: map[string]int{"gold_block": 1}},
-	{Output: "diamond", Yield: 9, NeedsTable: false, Ingredients: map[string]int{"diamond_block": 1}},
-	{Output: "emerald", Yield: 9, NeedsTable: false, Ingredients: map[string]int{"emerald_block": 1}},
-	{Output: "coal", Yield: 9, NeedsTable: false, Ingredients: map[string]int{"coal_block": 1}},
-	{Output: "wheat", Yield: 9, NeedsTable: false, Ingredients: map[string]int{"hay_block": 1}},
-	{Output: "flint_and_steel", Yield: 1, NeedsTable: false, Ingredients: map[string]int{"iron_ingot": 1, "flint": 1}},
-	{Output: "shears", Yield: 1, NeedsTable: false, Ingredients: map[string]int{"iron_ingot": 2}},
-
-	// 3x3 Crafting Table recipes: Utility & Storage
-	{Output: "chest", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"#planks": 8}},
-	{Output: "oak_slab", Yield: 6, NeedsTable: true, Ingredients: map[string]int{"oak_planks": 3}},
-	{Output: "spruce_slab", Yield: 6, NeedsTable: true, Ingredients: map[string]int{"spruce_planks": 3}},
-	{Output: "barrel", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"#planks": 6, "#slab": 2}},
-	{Output: "furnace", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"#cobble": 8}},
-	{Output: "blast_furnace", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"iron_ingot": 5, "furnace": 1, "smooth_stone": 3}},
-	{Output: "smoker", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"#log": 4, "furnace": 1}},
-	{Output: "anvil", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"iron_block": 3, "iron_ingot": 4}},
-	{Output: "enchanting_table", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"book": 1, "diamond": 2, "obsidian": 4}},
-	{Output: "campfire", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"stick": 3, "coal": 1, "#log": 3}},
-	{Output: "ladder", Yield: 3, NeedsTable: true, Ingredients: map[string]int{"stick": 7}},
-	{Output: "oak_door", Yield: 3, NeedsTable: true, Ingredients: map[string]int{"oak_planks": 6}},
-	{Output: "spruce_door", Yield: 3, NeedsTable: true, Ingredients: map[string]int{"spruce_planks": 6}},
-	{Output: "oak_fence", Yield: 3, NeedsTable: true, Ingredients: map[string]int{"oak_planks": 4, "stick": 2}},
-	{Output: "oak_sign", Yield: 3, NeedsTable: true, Ingredients: map[string]int{"oak_planks": 6, "stick": 1}},
-	{Output: "white_bed", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"white_wool": 3, "#planks": 3}},
-	{Output: "bread", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"wheat": 3}},
-	{Output: "paper", Yield: 3, NeedsTable: true, Ingredients: map[string]int{"sugar_cane": 3}},
-	{Output: "book", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"paper": 3, "leather": 1}},
-	{Output: "bookshelf", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"#planks": 6, "book": 3}},
-	{Output: "lantern", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"torch": 1, "iron_nugget": 8}},
-	{Output: "bucket", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"iron_ingot": 3}},
-	{Output: "fishing_rod", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"stick": 3, "string": 2}},
-	{Output: "shield", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"#planks": 6, "iron_ingot": 1}},
-	{Output: "bow", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"stick": 3, "string": 3}},
-	{Output: "arrow", Yield: 4, NeedsTable: true, Ingredients: map[string]int{"flint": 1, "stick": 1, "feather": 1}},
-	{Output: "oak_boat", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"oak_planks": 5}},
-	{Output: "iron_block", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"iron_ingot": 9}},
-	{Output: "gold_block", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"gold_ingot": 9}},
-	{Output: "diamond_block", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"diamond": 9}},
-	{Output: "emerald_block", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"emerald": 9}},
-	{Output: "coal_block", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"coal": 9}},
-	{Output: "copper_block", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"copper_ingot": 9}},
-	{Output: "copper_ingot", Yield: 9, NeedsTable: false, Ingredients: map[string]int{"copper_block": 1}},
-	{Output: "redstone_block", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"redstone": 9}},
-	{Output: "hay_block", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"wheat": 9}},
-
-	// Redstone, Automation & Building Blocks
-	{Output: "hopper", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"iron_ingot": 5, "chest": 1}},
-	{Output: "minecart", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"iron_ingot": 5}},
-	{Output: "hopper_minecart", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"hopper": 1, "minecart": 1}},
-	{Output: "chest_minecart", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"chest": 1, "minecart": 1}},
-	{Output: "rail", Yield: 16, NeedsTable: true, Ingredients: map[string]int{"iron_ingot": 6, "stick": 1}},
-	{Output: "powered_rail", Yield: 6, NeedsTable: true, Ingredients: map[string]int{"gold_ingot": 6, "stick": 1, "redstone": 1}},
-	{Output: "piston", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"#planks": 3, "#cobble": 4, "iron_ingot": 1, "redstone": 1}},
-	{Output: "observer", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"#cobble": 6, "redstone": 2, "quartz": 1}},
-	{Output: "dropper", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"#cobble": 7, "redstone": 1}},
-	{Output: "dispenser", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"#cobble": 7, "bow": 1, "redstone": 1}},
-	{Output: "redstone_torch", Yield: 1, NeedsTable: false, Ingredients: map[string]int{"redstone": 1, "stick": 1}},
-	{Output: "repeater", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"redstone_torch": 2, "redstone": 1, "stone": 3}},
-	{Output: "comparator", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"redstone_torch": 3, "quartz": 1, "stone": 3}},
-	{Output: "lever", Yield: 1, NeedsTable: false, Ingredients: map[string]int{"stick": 1, "#cobble": 1}},
-	{Output: "stone_brick_slab", Yield: 6, NeedsTable: true, Ingredients: map[string]int{"stone_bricks": 3}},
-	{Output: "stone_brick_stairs", Yield: 4, NeedsTable: true, Ingredients: map[string]int{"stone_bricks": 6}},
-	{Output: "cobblestone_slab", Yield: 6, NeedsTable: true, Ingredients: map[string]int{"cobblestone": 3}},
-	{Output: "cobblestone_stairs", Yield: 4, NeedsTable: true, Ingredients: map[string]int{"cobblestone": 6}},
-	{Output: "oak_stairs", Yield: 4, NeedsTable: true, Ingredients: map[string]int{"oak_planks": 6}},
-	{Output: "spruce_stairs", Yield: 4, NeedsTable: true, Ingredients: map[string]int{"spruce_planks": 6}},
-	{Output: "oak_trapdoor", Yield: 2, NeedsTable: true, Ingredients: map[string]int{"oak_planks": 6}},
-	{Output: "spruce_trapdoor", Yield: 2, NeedsTable: true, Ingredients: map[string]int{"spruce_planks": 6}},
-	{Output: "oak_fence_gate", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"oak_planks": 2, "stick": 4}},
-	{Output: "spruce_fence_gate", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"spruce_planks": 2, "stick": 4}},
-	{Output: "glass_pane", Yield: 16, NeedsTable: true, Ingredients: map[string]int{"glass": 6}},
-	{Output: "composter", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"#slab": 7}},
-
-	// Tools & Weapons
-	{Output: "wooden_pickaxe", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"#planks": 3, "stick": 2}},
-	{Output: "wooden_axe", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"#planks": 3, "stick": 2}},
-	{Output: "wooden_shovel", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"#planks": 1, "stick": 2}},
-	{Output: "wooden_hoe", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"#planks": 2, "stick": 2}},
-	{Output: "wooden_sword", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"#planks": 2, "stick": 1}},
-	{Output: "stone_pickaxe", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"#cobble": 3, "stick": 2}},
-	{Output: "stone_axe", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"#cobble": 3, "stick": 2}},
-	{Output: "stone_shovel", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"#cobble": 1, "stick": 2}},
-	{Output: "stone_hoe", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"#cobble": 2, "stick": 2}},
-	{Output: "stone_sword", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"#cobble": 2, "stick": 1}},
-	{Output: "iron_pickaxe", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"iron_ingot": 3, "stick": 2}},
-	{Output: "iron_axe", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"iron_ingot": 3, "stick": 2}},
-	{Output: "iron_shovel", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"iron_ingot": 1, "stick": 2}},
-	{Output: "iron_hoe", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"iron_ingot": 2, "stick": 2}},
-	{Output: "iron_sword", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"iron_ingot": 2, "stick": 1}},
-	{Output: "diamond_pickaxe", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"diamond": 3, "stick": 2}},
-	{Output: "diamond_axe", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"diamond": 3, "stick": 2}},
-	{Output: "diamond_shovel", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"diamond": 1, "stick": 2}},
-	{Output: "diamond_hoe", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"diamond": 2, "stick": 2}},
-	{Output: "diamond_sword", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"diamond": 2, "stick": 1}},
-
-	// Armor
-	{Output: "iron_helmet", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"iron_ingot": 5}},
-	{Output: "iron_chestplate", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"iron_ingot": 8}},
-	{Output: "iron_leggings", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"iron_ingot": 7}},
-	{Output: "iron_boots", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"iron_ingot": 4}},
-	{Output: "diamond_helmet", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"diamond": 5}},
-	{Output: "diamond_chestplate", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"diamond": 8}},
-	{Output: "diamond_leggings", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"diamond": 7}},
-	{Output: "diamond_boots", Yield: 1, NeedsTable: true, Ingredients: map[string]int{"diamond": 4}},
-}
-
-func matchesRecipeTag(itemName, key string) bool {
-	switch key {
-	case "#planks":
-		return strings.HasSuffix(itemName, "_planks")
-	case "#slab":
-		return strings.HasSuffix(itemName, "_slab")
-	case "#log":
-		return strings.HasSuffix(itemName, "_log")
-	case "#wool":
-		return strings.HasSuffix(itemName, "_wool")
-	case "#cobble":
-		return itemName == "cobblestone" || itemName == "cobbled_deepslate" || itemName == "blackstone"
-	default:
-		return itemName == key
+func matchesRecipeKey(itemName, key string) bool {
+	for _, part := range strings.Split(key, "|") {
+		if strings.HasPrefix(part, "#") {
+			if set, ok := recipeItemTags[strings.TrimPrefix(part, "#")]; ok && set[itemName] {
+				return true
+			}
+		} else if itemName == part {
+			return true
+		}
 	}
+	return false
 }
 
 // resolveCraftPlan verifies whether inv satisfies recipe*times and returns concrete (itemName -> consumeCount) map.
@@ -178,7 +45,7 @@ func resolveCraftPlan(inv map[string]int, rec craftRecipe, times int) (map[strin
 
 	for key, per := range rec.Ingredients {
 		need := per * times
-		if !strings.HasPrefix(key, "#") {
+		if !strings.HasPrefix(key, "#") && !strings.Contains(key, "|") {
 			if rem[key] < need {
 				return nil, fmt.Sprintf("缺少材料 %s（需要 %d，当前 %d）", key, need, rem[key])
 			}
@@ -189,7 +56,7 @@ func resolveCraftPlan(inv map[string]int, rec craftRecipe, times int) (map[strin
 		got := 0
 		for _, itemName := range invKeys {
 			avail := rem[itemName]
-			if avail <= 0 || !matchesRecipeTag(itemName, key) {
+			if avail <= 0 || !matchesRecipeKey(itemName, key) {
 				continue
 			}
 			take := min(avail, need-got)
