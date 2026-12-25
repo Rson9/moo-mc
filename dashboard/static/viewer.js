@@ -5,72 +5,76 @@ const ATLAS_ROWS = 30;
 const WHITE_TILE = 479; // unused bottom-right slot in 16x30 atlas, filled with #fff
 const UV_EPS = 0.0005;
 
-// 6 faces with verified CCW outward winding and upright V (flipY = false: v0=top, v1=bottom)
+// Classic Minecraft smooth-lighting vertex AO curve (0 = 3 occluders, 3 = 0 occluders)
+const AO_CURVE = [0.42, 0.65, 0.84, 1.0];
+
+// 6 faces with verified CCW outward winding, normals, upright V (flipY = false),
+// and tangent axes (uAxis, vAxis) for voxel corner Ambient Occlusion.
 const FACES = [
   {
     name: "top",
     dir: [0, 1, 0],
     shade: 1.0,
     corners: [
-      [0, 1, 0, 0, 0],
-      [0, 1, 1, 0, 1],
-      [1, 1, 1, 1, 1],
-      [1, 1, 0, 1, 0],
+      { p: [0, 1, 0], uv: [0, 0], ao: [[-1, 1, 0], [0, 1, -1], [-1, 1, -1]] },
+      { p: [0, 1, 1], uv: [0, 1], ao: [[-1, 1, 0], [0, 1, 1], [-1, 1, 1]] },
+      { p: [1, 1, 1], uv: [1, 1], ao: [[1, 1, 0], [0, 1, 1], [1, 1, 1]] },
+      { p: [1, 1, 0], uv: [1, 0], ao: [[1, 1, 0], [0, 1, -1], [1, 1, -1]] },
     ],
   },
   {
     name: "bottom",
     dir: [0, -1, 0],
-    shade: 0.56,
+    shade: 0.72,
     corners: [
-      [0, 0, 1, 0, 0],
-      [0, 0, 0, 0, 1],
-      [1, 0, 0, 1, 1],
-      [1, 0, 1, 1, 0],
+      { p: [0, 0, 1], uv: [0, 0], ao: [[-1, -1, 0], [0, -1, 1], [-1, -1, 1]] },
+      { p: [0, 0, 0], uv: [0, 1], ao: [[-1, -1, 0], [0, -1, -1], [-1, -1, -1]] },
+      { p: [1, 0, 0], uv: [1, 1], ao: [[1, -1, 0], [0, -1, -1], [1, -1, -1]] },
+      { p: [1, 0, 1], uv: [1, 0], ao: [[1, -1, 0], [0, -1, 1], [1, -1, 1]] },
     ],
   },
   {
     name: "south",
     dir: [0, 0, 1],
-    shade: 0.86,
+    shade: 0.94,
     corners: [
-      [0, 1, 1, 0, 0],
-      [0, 0, 1, 0, 1],
-      [1, 0, 1, 1, 1],
-      [1, 1, 1, 1, 0],
+      { p: [0, 1, 1], uv: [0, 0], ao: [[-1, 0, 1], [0, 1, 1], [-1, 1, 1]] },
+      { p: [0, 0, 1], uv: [0, 1], ao: [[-1, 0, 1], [0, -1, 1], [-1, -1, 1]] },
+      { p: [1, 0, 1], uv: [1, 1], ao: [[1, 0, 1], [0, -1, 1], [1, -1, 1]] },
+      { p: [1, 1, 1], uv: [1, 0], ao: [[1, 0, 1], [0, 1, 1], [1, 1, 1]] },
     ],
   },
   {
     name: "north",
     dir: [0, 0, -1],
-    shade: 0.86,
+    shade: 0.94,
     corners: [
-      [1, 1, 0, 0, 0],
-      [1, 0, 0, 0, 1],
-      [0, 0, 0, 1, 1],
-      [0, 1, 0, 1, 0],
+      { p: [1, 1, 0], uv: [0, 0], ao: [[1, 0, -1], [0, 1, -1], [1, 1, -1]] },
+      { p: [1, 0, 0], uv: [0, 1], ao: [[1, 0, -1], [0, -1, -1], [1, -1, -1]] },
+      { p: [0, 0, 0], uv: [1, 1], ao: [[-1, 0, -1], [0, -1, -1], [-1, -1, -1]] },
+      { p: [0, 1, 0], uv: [1, 0], ao: [[-1, 0, -1], [0, 1, -1], [-1, 1, -1]] },
     ],
   },
   {
     name: "east",
     dir: [1, 0, 0],
-    shade: 0.74,
+    shade: 0.86,
     corners: [
-      [1, 1, 1, 0, 0],
-      [1, 0, 1, 0, 1],
-      [1, 0, 0, 1, 1],
-      [1, 1, 0, 1, 0],
+      { p: [1, 1, 1], uv: [0, 0], ao: [[1, 0, 1], [1, 1, 0], [1, 1, 1]] },
+      { p: [1, 0, 1], uv: [0, 1], ao: [[1, 0, 1], [1, -1, 0], [1, -1, 1]] },
+      { p: [1, 0, 0], uv: [1, 1], ao: [[1, 0, -1], [1, -1, 0], [1, -1, -1]] },
+      { p: [1, 1, 0], uv: [1, 0], ao: [[1, 0, -1], [1, 1, 0], [1, 1, -1]] },
     ],
   },
   {
     name: "west",
-    dir: [0 - 1, 0, 0],
-    shade: 0.74,
+    dir: [-1, 0, 0],
+    shade: 0.86,
     corners: [
-      [0, 1, 0, 0, 0],
-      [0, 0, 0, 0, 1],
-      [0, 0, 1, 1, 1],
-      [0, 1, 1, 1, 0],
+      { p: [0, 1, 0], uv: [0, 0], ao: [[-1, 0, -1], [-1, 1, 0], [-1, 1, -1]] },
+      { p: [0, 0, 0], uv: [0, 1], ao: [[-1, 0, -1], [-1, -1, 0], [-1, -1, -1]] },
+      { p: [0, 0, 1], uv: [1, 1], ao: [[-1, 0, 1], [-1, -1, 0], [-1, -1, 1]] },
+      { p: [0, 1, 1], uv: [1, 0], ao: [[-1, 0, 1], [-1, 1, 0], [-1, 1, 1]] },
     ],
   },
 ];
@@ -93,44 +97,100 @@ function tileUV(tileIdx) {
   return [u0, v0, u1, v1];
 }
 
-function skyForDimension(dim, dayTime) {
+function atmosphereForDimension(dim, dayTime) {
   if (dim === "the_nether") {
-    return { sky: 0x3a1414, fog: 0x3a1414, fogDensity: 0.018, light: 0.85 };
+    return {
+      sky: 0x3b1212,
+      fog: 0x3b1212,
+      fogDensity: 0.015,
+      sunColor: 0xff9966,
+      sunIntensity: 0.9,
+      hemiSky: 0xd96b43,
+      hemiGround: 0x3d1414,
+      hemiIntensity: 1.05,
+      ambient: 0.35,
+      sunAngle: 0.9,
+      isOverworld: false,
+      torchIntensity: 1.4,
+    };
   }
   if (dim === "the_end") {
-    return { sky: 0x161022, fog: 0x161022, fogDensity: 0.012, light: 0.85 };
+    return {
+      sky: 0x140d20,
+      fog: 0x1a112b,
+      fogDensity: 0.01,
+      sunColor: 0xc4a8ff,
+      sunIntensity: 0.95,
+      hemiSky: 0x8f75cc,
+      hemiGround: 0x261d38,
+      hemiIntensity: 1.0,
+      ambient: 0.4,
+      sunAngle: 1.1,
+      isOverworld: false,
+      torchIntensity: 1.2,
+    };
   }
+
+  // Overworld authentic day/sunset/night/dawn cycle
   const t = ((dayTime % 24000) + 24000) % 24000;
-  // Day: 0..12000, Sunset: 12000..13500, Night: 13500..22500, Dawn: 22500..24000
+  // MC: 0 = sunrise (east), 6000 = noon (zenith), 12000 = sunset (west), 18000 = midnight
+  const sunAngle = (t / 24000) * Math.PI * 2;
+  const sunElev = Math.sin(sunAngle); // +1 at noon, -1 at midnight
+
   let dayFactor = 1.0;
   let warm = 0.0;
-  if (t >= 12000 && t < 13500) {
-    const k = (t - 12000) / 1500;
-    dayFactor = 1 - k * 0.85;
+  if (t >= 11500 && t < 13500) {
+    const k = (t - 11500) / 2000;
+    dayFactor = 1 - k * 0.88;
     warm = Math.sin(k * Math.PI);
   } else if (t >= 13500 && t < 22500) {
-    dayFactor = 0.15;
+    dayFactor = 0.12;
   } else if (t >= 22500) {
     const k = (t - 22500) / 1500;
-    dayFactor = 0.15 + k * 0.85;
+    dayFactor = 0.12 + k * 0.88;
     warm = Math.sin(k * Math.PI);
   }
-  const r = Math.round((18 + 114 * dayFactor + 95 * warm));
-  const g = Math.round((24 + 162 * dayFactor + 35 * warm));
-  const b = Math.round((46 + 205 * dayFactor - 25 * warm));
-  const hex =
-    (Math.min(255, Math.max(0, r)) << 16) |
-    (Math.min(255, Math.max(0, g)) << 8) |
-    Math.min(255, Math.max(0, b));
-  return { sky: hex, fog: hex, fogDensity: 0.011, light: 0.35 + 0.65 * dayFactor };
+
+  const r = Math.min(255, Math.max(0, Math.round(14 + 108 * dayFactor + 115 * warm)));
+  const g = Math.min(255, Math.max(0, Math.round(20 + 160 * dayFactor + 42 * warm)));
+  const b = Math.min(255, Math.max(0, Math.round(42 + 208 * dayFactor - 35 * warm)));
+  const skyHex = (r << 16) | (g << 8) | b;
+
+  // Sun color shifts warm orange at dawn/dusk, crisp warm white at noon, cool blue-white moonlight at night
+  let sunColor = 0xfff7e6;
+  let sunIntensity = 1.65;
+  if (warm > 0.25) {
+    sunColor = 0xff9b54;
+    sunIntensity = 1.3;
+  } else if (sunElev < 0) {
+    sunColor = 0x8fb2ff;
+    sunIntensity = 0.55;
+  }
+
+  return {
+    sky: skyHex,
+    fog: skyHex,
+    fogDensity: 0.0085,
+    sunColor,
+    sunIntensity,
+    hemiSky: dayFactor > 0.35 ? 0xaad4ff : 0x2d3f6b,
+    hemiGround: dayFactor > 0.35 ? 0x5c5346 : 0x161924,
+    hemiIntensity: 0.5 + 0.5 * dayFactor,
+    ambient: 0.18 + 0.14 * dayFactor,
+    sunAngle,
+    sunElev,
+    dayFactor,
+    isOverworld: true,
+    torchIntensity: dayFactor < 0.35 ? 1.1 : 0.25,
+  };
 }
 
-function makeNameTag(text, bg = "rgba(12,14,18,0.75)", fg = "#ffffff") {
+function makeNameTag(text, bg = "rgba(12,14,18,0.72)", fg = "#ffffff") {
   const canvas = document.createElement("canvas");
   canvas.width = 256;
   canvas.height = 64;
   const ctx = canvas.getContext("2d");
-  ctx.font = "bold 28px monospace";
+  ctx.font = "bold 26px monospace";
   const w = Math.min(240, ctx.measureText(text).width + 24);
   ctx.fillStyle = bg;
   ctx.fillRect((256 - w) / 2, 12, w, 40);
@@ -142,26 +202,32 @@ function makeNameTag(text, bg = "rgba(12,14,18,0.75)", fg = "#ffffff") {
   tex.colorSpace = THREE.SRGBColorSpace;
   const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
   const sprite = new THREE.Sprite(mat);
-  sprite.scale.set(1.8, 0.45, 1);
+  sprite.scale.set(1.75, 0.44, 1);
   return sprite;
 }
 
 function createHumanoidMesh(bodyColor, headColor, label) {
   const group = new THREE.Group();
-  const bodyMat = new THREE.MeshBasicMaterial({ color: bodyColor });
-  const headMat = new THREE.MeshBasicMaterial({ color: headColor });
-  const legMat = new THREE.MeshBasicMaterial({ color: 0x2a2f3a });
+  const bodyMat = new THREE.MeshLambertMaterial({ color: bodyColor });
+  const headMat = new THREE.MeshLambertMaterial({ color: headColor });
+  const legMat = new THREE.MeshLambertMaterial({ color: 0x2a2f3a });
 
   const legs = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.72, 0.28), legMat);
   legs.position.y = 0.36;
+  legs.castShadow = true;
+  legs.receiveShadow = true;
   group.add(legs);
 
   const torso = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.68, 0.3), bodyMat);
   torso.position.y = 1.06;
+  torso.castShadow = true;
+  torso.receiveShadow = true;
   group.add(torso);
 
   const head = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.48, 0.48), headMat);
   head.position.y = 1.64;
+  head.castShadow = true;
+  head.receiveShadow = true;
   group.add(head);
 
   if (label) {
@@ -178,10 +244,11 @@ export class MooWebGLViewer {
     this.onHud = opts.onHud || (() => {});
     this.mode = "pov"; // "pov" | "third" | "free"
     this.paused = false;
+    this.shadowsEnabled = true;
 
     // Chunk storage
     this.chunkData = new Map();   // key -> { cx, cz, rev, minY, palette, sections: Map<sy, Uint16Array> }
-    this.chunkMeshes = new Map(); // key -> { group, opaqueMesh, waterMesh }
+    this.chunkMeshes = new Map(); // key -> { group }
     this.pendingChunks = new Set();
     this.fetchingChunks = new Set();
     this.desiredRevs = new Map();
@@ -204,7 +271,7 @@ export class MooWebGLViewer {
     this.lastMouse = { x: 0, y: 0 };
 
     // Entity meshes
-    this.entityMeshes = new Map(); // id -> { group, target: {x,y,z,yaw} }
+    this.entityMeshes = new Map();
 
     // FPS counter
     this.fpsFrames = 0;
@@ -222,21 +289,104 @@ export class MooWebGLViewer {
 
   _initThree() {
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x84b8eb);
-    this.scene.fog = new THREE.FogExp2(0x84b8eb, 0.011);
+    this.scene.background = new THREE.Color(0x7ab4f5);
+    this.scene.fog = new THREE.FogExp2(0x7ab4f5, 0.0085);
 
     const w = Math.max(1, this.container.clientWidth);
     const h = Math.max(1, this.container.clientHeight);
-    this.camera = new THREE.PerspectiveCamera(74, w / h, 0.1, 220);
+    this.camera = new THREE.PerspectiveCamera(74, w / h, 0.1, 280);
 
     this.renderer = new THREE.WebGLRenderer({
-      antialias: false,
+      antialias: true,
       powerPreference: "high-performance",
     });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(w, h);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.06;
+    this.renderer.shadowMap.enabled = this.shadowsEnabled;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.container.appendChild(this.renderer.domElement);
+
+    // Lighting rig: Sun/Moon DirectionalLight (shadows) + Hemisphere sky/ground + Ambient + Soft local torch
+    this.ambientLight = new THREE.AmbientLight(0xffffff, 0.3);
+    this.scene.add(this.ambientLight);
+
+    this.hemiLight = new THREE.HemisphereLight(0xaad4ff, 0x5c5346, 0.9);
+    this.scene.add(this.hemiLight);
+
+    this.sunLight = new THREE.DirectionalLight(0xfff7e6, 1.6);
+    this.sunLight.castShadow = true;
+    this.sunLight.shadow.mapSize.width = 2048;
+    this.sunLight.shadow.mapSize.height = 2048;
+    const d = 56;
+    this.sunLight.shadow.camera.left = -d;
+    this.sunLight.shadow.camera.right = d;
+    this.sunLight.shadow.camera.top = d;
+    this.sunLight.shadow.camera.bottom = -d;
+    this.sunLight.shadow.camera.near = 1;
+    this.sunLight.shadow.camera.far = 220;
+    this.sunLight.shadow.bias = -0.0007;
+    this.sunLight.shadow.normalBias = 0.045;
+    this.scene.add(this.sunLight);
+    this.scene.add(this.sunLight.target);
+
+    // Soft warm local fill light around Moo (helps caves / night / Nether visibility)
+    this.torchLight = new THREE.PointLight(0xffb86c, 0.4, 24, 1.5);
+    this.scene.add(this.torchLight);
+
+    // Celestial group (Sun, Moon, Stars) anchored to camera position so it's infinitely far
+    this.skyGroup = new THREE.Group();
+    const sunGeo = new THREE.PlaneGeometry(18, 18);
+    const sunMat = new THREE.MeshBasicMaterial({ color: 0xfff4c2, fog: false, side: THREE.DoubleSide });
+    this.sunMesh = new THREE.Mesh(sunGeo, sunMat);
+    this.skyGroup.add(this.sunMesh);
+
+    const moonGeo = new THREE.PlaneGeometry(13, 13);
+    const moonMat = new THREE.MeshBasicMaterial({ color: 0xdbeafe, fog: false, side: THREE.DoubleSide });
+    this.moonMesh = new THREE.Mesh(moonGeo, moonMat);
+    this.skyGroup.add(this.moonMesh);
+
+    // Starfield
+    const starPos = [];
+    for (let i = 0; i < 420; i++) {
+      const theta = Math.random() * Math.PI * 2;
+      const phi = Math.acos(2 * Math.random() - 1);
+      const r = 195;
+      starPos.push(
+        r * Math.sin(phi) * Math.cos(theta),
+        Math.abs(r * Math.cos(phi)) + 8,
+        r * Math.sin(phi) * Math.sin(theta)
+      );
+    }
+    const starGeo = new THREE.BufferGeometry();
+    starGeo.setAttribute("position", new THREE.Float32BufferAttribute(starPos, 3));
+    this.starMat = new THREE.PointsMaterial({ color: 0xffffff, size: 1.4, transparent: true, opacity: 0, fog: false });
+    this.starPoints = new THREE.Points(starGeo, this.starMat);
+    this.skyGroup.add(this.starPoints);
+    this.scene.add(this.skyGroup);
+
+    // Blocky Minecraft clouds drifting slowly in Overworld
+    this.cloudGroup = new THREE.Group();
+    const cloudMat = new THREE.MeshLambertMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.78,
+      fog: true,
+    });
+    for (let i = 0; i < 24; i++) {
+      const cw = 12 + Math.floor(Math.random() * 20);
+      const cd = 10 + Math.floor(Math.random() * 16);
+      const cm = new THREE.Mesh(new THREE.BoxGeometry(cw, 3.5, cd), cloudMat);
+      cm.position.set(
+        (Math.random() - 0.5) * 240,
+        155 + (Math.random() - 0.5) * 6,
+        (Math.random() - 0.5) * 240
+      );
+      this.cloudGroup.add(cm);
+    }
+    this.scene.add(this.cloudGroup);
 
     // Moo character avatar (shown in 3rd-person & free-cam)
     this.mooAvatar = createHumanoidMesh(0x3a8f3a, 0xe8c39e, "moo");
@@ -282,23 +432,30 @@ export class MooWebGLViewer {
     tex.flipY = false;
     tex.needsUpdate = true;
 
-    this.opaqueMat = new THREE.MeshBasicMaterial({
+    this.opaqueMat = new THREE.MeshLambertMaterial({
       map: tex,
       vertexColors: true,
       alphaTest: 0.45,
       side: THREE.FrontSide,
     });
-    this.cutoutMat = new THREE.MeshBasicMaterial({
+    this.cutoutMat = new THREE.MeshLambertMaterial({
       map: tex,
       vertexColors: true,
       alphaTest: 0.45,
       side: THREE.DoubleSide,
     });
-    this.waterMat = new THREE.MeshBasicMaterial({
+    this.cutoutDepthMat = new THREE.MeshDepthMaterial({
+      depthPacking: THREE.RGBADepthPacking,
+      map: tex,
+      alphaTest: 0.45,
+    });
+    this.waterMat = new THREE.MeshStandardMaterial({
       map: tex,
       vertexColors: true,
       transparent: true,
-      opacity: 0.72,
+      opacity: 0.74,
+      roughness: 0.16,
+      metalness: 0.08,
       depthWrite: false,
       side: THREE.DoubleSide,
     });
@@ -335,7 +492,7 @@ export class MooWebGLViewer {
       (e) => {
         if (this.mode === "third") {
           e.preventDefault();
-          this.orbitDist = Math.max(2.5, Math.min(32, this.orbitDist + e.deltaY * 0.01));
+          this.orbitDist = Math.max(2.5, Math.min(36, this.orbitDist + e.deltaY * 0.01));
         }
       },
       { passive: false }
@@ -368,6 +525,13 @@ export class MooWebGLViewer {
     this.paused = p;
   }
 
+  setShadows(enabled) {
+    this.shadowsEnabled = !!enabled;
+    this.renderer.shadowMap.enabled = this.shadowsEnabled;
+    this.sunLight.castShadow = this.shadowsEnabled;
+    this.renderer.shadowMap.needsUpdate = true;
+  }
+
   _connectSSE() {
     if (this._es) {
       this._es.close();
@@ -381,9 +545,7 @@ export class MooWebGLViewer {
         this._onWorldState(s);
       } catch (_) {}
     };
-    es.onerror = () => {
-      // EventSource reconnects automatically
-    };
+    es.onerror = () => {};
   }
 
   _onWorldState(s) {
@@ -394,13 +556,11 @@ export class MooWebGLViewer {
     this.worldMeta.food = s.food ?? 20;
     this.worldMeta.online = !!s.online;
 
-    // Dimension change -> flush all cached chunks
     if (this.lastDim && this.lastDim !== this.worldMeta.dim) {
       this._clearAllChunks();
     }
     this.lastDim = this.worldMeta.dim;
 
-    // Update target pose
     const first = !this.targetPose.ready;
     this.targetPose.x = s.x;
     this.targetPose.y = s.y;
@@ -455,7 +615,6 @@ export class MooWebGLViewer {
       }
     }
 
-    // Unload far chunks no longer in desired set
     for (const key of Array.from(this.chunkData.keys())) {
       if (!this.desiredRevs.has(key)) {
         this._removeChunk(key);
@@ -486,15 +645,12 @@ export class MooWebGLViewer {
   _startChunkPump() {
     const pump = async () => {
       if (!this.paused && !document.hidden && this.pendingChunks.size > 0 && this.fetchingChunks.size < 24) {
-        // Prioritize chunks closest to Moo
         const pcx = Math.floor(this.targetPose.x) >> 4;
         const pcz = Math.floor(this.targetPose.z) >> 4;
         const list = Array.from(this.pendingChunks).sort((a, b) => {
           const [ax, az] = a.split(",").map(Number);
           const [bx, bz] = b.split(",").map(Number);
-          const da = (ax - pcx) ** 2 + (az - pcz) ** 2;
-          const db = (bx - pcx) ** 2 + (bz - pcz) ** 2;
-          return da - db;
+          return (ax - pcx) ** 2 + (az - pcz) ** 2 - ((bx - pcx) ** 2 + (bz - pcz) ** 2);
         });
         const batch = list.slice(0, 12);
         for (const k of batch) {
@@ -516,7 +672,6 @@ export class MooWebGLViewer {
             }
           }
         } catch (_) {
-          // Re-queue on transient error
           for (const k of batch) {
             if (this.desiredRevs.has(k)) this.pendingChunks.add(k);
           }
@@ -578,14 +733,19 @@ export class MooWebGLViewer {
     return ch.palette[palIdx] || null;
   }
 
+  _isOccluder(cx, cz, lx, wy, lz) {
+    const v = this._getBlockVisual(cx, cz, lx, wy, lz);
+    return v !== null && (v.a || 0) === 0;
+  }
+
   _rebuildChunkMesh(key) {
     const ch = this.chunkData.get(key);
     if (!ch || !this.opaqueMat) return;
 
     const buckets = {
-      opaque: { pos: [], uv: [], col: [], idx: [] },
-      cutout: { pos: [], uv: [], col: [], idx: [] },
-      water: { pos: [], uv: [], col: [], idx: [] },
+      opaque: { pos: [], norm: [], uv: [], col: [], idx: [] },
+      cutout: { pos: [], norm: [], uv: [], col: [], idx: [] },
+      water: { pos: [], norm: [], uv: [], col: [], idx: [] },
     };
 
     const baseX = ch.cx * 16;
@@ -608,6 +768,7 @@ export class MooWebGLViewer {
             const bucket = alpha === 2 ? buckets.water : alpha === 1 ? buckets.cutout : buckets.opaque;
             const wx = baseX + lx;
             const wz = baseZ + lz;
+            const waterTopDrop = alpha === 2 && !this._getBlockVisual(ch.cx, ch.cz, lx, wy + 1, lz) ? 0.12 : 0;
 
             for (let f = 0; f < 6; f++) {
               const face = FACES[f];
@@ -618,9 +779,9 @@ export class MooWebGLViewer {
               const nvis = this._getBlockVisual(ch.cx, ch.cz, nx, ny, nz);
               if (nvis) {
                 const nAlpha = nvis.a || 0;
-                if (alpha === 0 && nAlpha === 0) continue; // opaque hides opaque
-                if (alpha === 2 && (nAlpha === 2 || nAlpha === 0)) continue; // water hides water & behind opaque
-                if (alpha === 1 && nAlpha === 0) continue; // cutout hidden behind solid
+                if (alpha === 0 && nAlpha === 0) continue;
+                if (alpha === 2 && (nAlpha === 2 || nAlpha === 0)) continue;
+                if (alpha === 1 && nAlpha === 0) continue;
               }
 
               const tile = f === 0 ? vis.t : f === 1 ? vis.b : vis.s;
@@ -632,25 +793,47 @@ export class MooWebGLViewer {
               } else if (vis.c) {
                 tint = parseHexColor(vis.c);
               }
-              const r = tint[0] * face.shade;
-              const g = tint[1] * face.shade;
-              const b = tint[2] * face.shade;
 
               const vStart = bucket.pos.length / 3;
+              const aoVals = [3, 3, 3, 3];
+
               for (let c = 0; c < 4; c++) {
                 const cn = face.corners[c];
-                bucket.pos.push(wx + cn[0], wy + cn[1], wz + cn[2]);
-                bucket.uv.push(cn[3] === 0 ? u0 : u1, cn[4] === 0 ? v0 : v1);
-                bucket.col.push(r, g, b);
+                let py = wy + cn.p[1];
+                if (waterTopDrop > 0 && cn.p[1] === 1) {
+                  py -= waterTopDrop;
+                }
+                bucket.pos.push(wx + cn.p[0], py, wz + cn.p[2]);
+                bucket.norm.push(face.dir[0], face.dir[1], face.dir[2]);
+                bucket.uv.push(cn.uv[0] === 0 ? u0 : u1, cn.uv[1] === 0 ? v0 : v1);
+
+                // Compute Minecraft voxel vertex AO for opaque & cutout faces
+                let aoFactor = 1.0;
+                if (alpha !== 2) {
+                  const s1 = this._isOccluder(ch.cx, ch.cz, lx + cn.ao[0][0], wy + cn.ao[0][1], lz + cn.ao[0][2]) ? 1 : 0;
+                  const s2 = this._isOccluder(ch.cx, ch.cz, lx + cn.ao[1][0], wy + cn.ao[1][1], lz + cn.ao[1][2]) ? 1 : 0;
+                  const cr = this._isOccluder(ch.cx, ch.cz, lx + cn.ao[2][0], wy + cn.ao[2][1], lz + cn.ao[2][2]) ? 1 : 0;
+                  const aoLevel = s1 && s2 ? 0 : 3 - (s1 + s2 + cr);
+                  aoVals[c] = aoLevel;
+                  aoFactor = AO_CURVE[aoLevel];
+                }
+
+                const mult = face.shade * aoFactor;
+                bucket.col.push(tint[0] * mult, tint[1] * mult, tint[2] * mult);
               }
-              bucket.idx.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
+
+              // Flip quad diagonal to prevent AO interpolation artifacts
+              if (aoVals[0] + aoVals[2] > aoVals[1] + aoVals[3]) {
+                bucket.idx.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
+              } else {
+                bucket.idx.push(vStart + 1, vStart + 2, vStart + 3, vStart + 1, vStart + 3, vStart);
+              }
             }
           }
         }
       }
     }
 
-    // Replace existing chunk group
     const prev = this.chunkMeshes.get(key);
     if (prev) {
       this.scene.remove(prev.group);
@@ -660,21 +843,25 @@ export class MooWebGLViewer {
     }
 
     const group = new THREE.Group();
-    const buildMesh = (b, mat) => {
+    const buildMesh = (b, mat, castShadow, receiveShadow, customDepthMat = null) => {
       if (b.idx.length === 0) return null;
       const geo = new THREE.BufferGeometry();
       geo.setAttribute("position", new THREE.Float32BufferAttribute(b.pos, 3));
+      geo.setAttribute("normal", new THREE.Float32BufferAttribute(b.norm, 3));
       geo.setAttribute("uv", new THREE.Float32BufferAttribute(b.uv, 2));
       geo.setAttribute("color", new THREE.Float32BufferAttribute(b.col, 3));
       geo.setIndex(b.idx);
       const mesh = new THREE.Mesh(geo, mat);
+      mesh.castShadow = castShadow;
+      mesh.receiveShadow = receiveShadow;
+      if (customDepthMat) mesh.customDepthMaterial = customDepthMat;
       mesh.frustumCulled = true;
       return mesh;
     };
 
-    const mOpaque = buildMesh(buckets.opaque, this.opaqueMat);
-    const mCutout = buildMesh(buckets.cutout, this.cutoutMat);
-    const mWater = buildMesh(buckets.water, this.waterMat);
+    const mOpaque = buildMesh(buckets.opaque, this.opaqueMat, true, true);
+    const mCutout = buildMesh(buckets.cutout, this.cutoutMat, true, true, this.cutoutDepthMat);
+    const mWater = buildMesh(buckets.water, this.waterMat, false, true);
     if (mOpaque) group.add(mOpaque);
     if (mCutout) group.add(mCutout);
     if (mWater) {
@@ -686,8 +873,77 @@ export class MooWebGLViewer {
     this.chunkMeshes.set(key, { group });
   }
 
+  _updateAtmosphere(dt) {
+    const atm = atmosphereForDimension(this.worldMeta.dim, this.worldMeta.dayTime);
+    this.scene.background.setHex(atm.sky);
+    this.scene.fog.color.setHex(atm.fog);
+    this.scene.fog.density = atm.fogDensity;
+
+    this.ambientLight.intensity = atm.ambient;
+    this.hemiLight.color.setHex(atm.hemiSky);
+    this.hemiLight.groundColor.setHex(atm.hemiGround);
+    this.hemiLight.intensity = atm.hemiIntensity;
+    this.sunLight.color.setHex(atm.sunColor);
+    this.sunLight.intensity = atm.sunIntensity;
+
+    // Anchor shadow camera around Moo (or Free Cam) for crisp shadows everywhere
+    const anchorX = this.mode === "free" ? this.freePos.x : this.curPose.x;
+    const anchorY = this.mode === "free" ? this.freePos.y : this.curPose.y;
+    const anchorZ = this.mode === "free" ? this.freePos.z : this.curPose.z;
+
+    // Snap shadow target to 1-block grid to prevent shadow edge shimmering while walking
+    const sx = Math.floor(anchorX);
+    const sy = Math.floor(anchorY);
+    const sz = Math.floor(anchorZ);
+
+    let lx = Math.cos(atm.sunAngle);
+    let ly = Math.sin(atm.sunAngle);
+    let lz = 0.32;
+    // At night, cast soft moonlight from the moon side above the horizon
+    if (ly < 0.12) {
+      lx = -lx;
+      ly = Math.max(0.28, -ly);
+      lz = -0.32;
+    }
+    const len = Math.hypot(lx, ly, lz);
+    lx /= len;
+    ly /= len;
+    lz /= len;
+
+    this.sunLight.target.position.set(sx, sy, sz);
+    this.sunLight.position.set(sx + lx * 85, sy + ly * 85, sz + lz * 85);
+    this.sunLight.target.updateMatrixWorld();
+
+    // Soft torchlight around Moo
+    this.torchLight.position.set(this.curPose.x, this.curPose.y + 1.8, this.curPose.z);
+    this.torchLight.intensity = atm.torchIntensity;
+
+    // Celestial bodies (Sun, Moon, Stars) & drifting clouds in Overworld
+    this.skyGroup.visible = atm.isOverworld;
+    this.cloudGroup.visible = atm.isOverworld;
+    if (atm.isOverworld) {
+      this.skyGroup.position.copy(this.camera.position);
+      const r = 185;
+      const cx = Math.cos(atm.sunAngle) * r;
+      const cy = Math.sin(atm.sunAngle) * r;
+      const cz = 40;
+      this.sunMesh.position.set(cx, cy, cz);
+      this.sunMesh.lookAt(this.camera.position);
+      this.moonMesh.position.set(-cx, -cy, -cz);
+      this.moonMesh.lookAt(this.camera.position);
+      this.starMat.opacity = Math.max(0, Math.min(0.85, (0.45 - (atm.dayFactor || 0)) * 2.2));
+
+      // Keep clouds centered loosely around Moo and drifting gently
+      this.cloudGroup.position.x = Math.floor(anchorX / 240) * 240;
+      this.cloudGroup.position.z = Math.floor(anchorZ / 240) * 240;
+      for (const c of this.cloudGroup.children) {
+        c.position.x += dt * 1.4;
+        if (c.position.x > 120) c.position.x = -120;
+      }
+    }
+  }
+
   _updateCamera(dt) {
-    // Smooth 60Hz interpolation of Moo's pose
     const alpha = Math.min(1, dt * 12);
     if (this.targetPose.ready) {
       const distSq =
@@ -695,7 +951,6 @@ export class MooWebGLViewer {
         (this.targetPose.y - this.curPose.y) ** 2 +
         (this.targetPose.z - this.curPose.z) ** 2;
       if (distSq > 64) {
-        // Teleport snap
         Object.assign(this.curPose, this.targetPose);
       } else {
         this.curPose.x += (this.targetPose.x - this.curPose.x) * alpha;
@@ -707,11 +962,9 @@ export class MooWebGLViewer {
       }
     }
 
-    // Update Moo avatar
     this.mooAvatar.position.set(this.curPose.x, this.curPose.y, this.curPose.z);
     this.mooAvatar.rotation.y = (-this.curPose.yaw * Math.PI) / 180;
 
-    // Update entities smoothly
     for (const rec of this.entityMeshes.values()) {
       const g = rec.group;
       const t = rec.target;
@@ -775,12 +1028,6 @@ export class MooWebGLViewer {
       this.camera.position.copy(this.freePos);
       this.camera.lookAt(this.freePos.x + fx, this.freePos.y + fy, this.freePos.z + fz);
     }
-
-    // Dynamic sky & fog
-    const sky = skyForDimension(this.worldMeta.dim, this.worldMeta.dayTime);
-    this.scene.background.setHex(sky.sky);
-    this.scene.fog.color.setHex(sky.fog);
-    this.scene.fog.density = sky.fogDensity;
   }
 
   _animate() {
@@ -795,6 +1042,7 @@ export class MooWebGLViewer {
       lastTime = now;
 
       this._updateCamera(dt);
+      this._updateAtmosphere(dt);
       this.renderer.render(this.scene, this.camera);
 
       this.fpsFrames++;
@@ -810,6 +1058,8 @@ export class MooWebGLViewer {
           y: Math.floor(this.curPose.y),
           z: Math.floor(this.curPose.z),
           hp: this.worldMeta.hp,
+          food: this.worldMeta.food,
+          dayTime: this.worldMeta.dayTime,
           mode: this.mode,
         });
       }
