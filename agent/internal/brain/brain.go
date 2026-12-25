@@ -379,36 +379,86 @@ func (b *Brain) recordUsage(u chatUsage, latencyMs int64, action, target string)
 	}
 }
 
-func (b *Brain) findSafeSplitLocked(keepRecent int) int {
-	idx := len(b.history) - keepRecent
-	if idx <= 1 {
-		return -1
+// collectRealUserMessages extracts recent real player/Discord messages (skipping
+// pure heartbeat pulses and prior compaction checkpoints) so user goals survive compaction verbatim.
+func collectRealUserMessages(history []Message, maxRunes int) []string {
+	var collected []string
+	used := 0
+	for i := len(history) - 1; i >= 0; i-- {
+		if history[i].Role != "user" {
+			continue
+		}
+		s, ok := history[i].Content.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			continue
+		}
+		if strings.HasPrefix(s, summaryPrefix) {
+			continue
+		}
+		// Extract only the "收到消息：" section when present; skip pure status heartbeats.
+		idx := strings.Index(s, "收到消息：\n")
+		if idx < 0 {
+			continue
+		}
+		msgPart := strings.TrimSpace(s[idx+len("收到消息：\n"):])
+		if msgPart == "" {
+			continue
+		}
+		msgPart = truncateRunes(msgPart, 240)
+		lr := len([]rune(msgPart))
+		if used+lr > maxRunes && len(collected) > 0 {
+			break
+		}
+		collected = append(collected, msgPart)
+		used += lr
+		if len(collected) >= 12 {
+			break
+		}
 	}
-	for idx < len(b.history) && b.history[idx].Role != "user" {
-		idx++
+	// Reverse back to chronological order.
+	for i, j := 0, len(collected)-1; i < j; i, j = i+1, j-1 {
+		collected[i], collected[j] = collected[j], collected[i]
 	}
-	if idx >= len(b.history) {
-		return -1
+	return collected
+}
+
+// buildCompactedMessage builds a single Codex-style handoff checkpoint message combining
+// verbatim recent user instructions (marked historical to avoid replay) and the LLM summary.
+func buildCompactedMessage(realUserMsgs []string, summary string) Message {
+	var sb strings.Builder
+	sb.WriteString(summaryPrefix)
+	sb.WriteString("\n（以下为系统自动交接的历史背景与未完成目标，不是刚收到的新消息，已回复过的内容无需重复回复。）")
+	if len(realUserMsgs) > 0 {
+		sb.WriteString("\n\n【近期玩家/Discord 原始指示（按时间顺序）】\n")
+		for _, m := range realUserMsgs {
+			sb.WriteString("- ")
+			sb.WriteString(m)
+			sb.WriteByte('\n')
+		}
 	}
-	return idx
+	if strings.TrimSpace(summary) != "" {
+		sb.WriteString("\n【任务交接摘要】\n")
+		sb.WriteString(strings.TrimSpace(summary))
+	}
+	return Message{Role: "user", Content: sb.String()}
 }
 
 // flattenMessagesForSummary converts structured tool_calls/tool history into plain text
 // so the summarization call with tools=nil never violates OpenAI-compatible message schemas.
-func flattenMessagesForSummary(msgs []Message) string {
+func flattenMessagesForSummary(msgs []Message, maxRunes int) string {
 	var sb strings.Builder
 	for _, m := range msgs {
 		switch m.Role {
 		case "user":
 			if s, ok := m.Content.(string); ok && s != "" {
 				sb.WriteString("User: ")
-				sb.WriteString(truncateRunes(s, 300))
+				sb.WriteString(truncateRunes(s, 400))
 				sb.WriteByte('\n')
 			}
 		case "assistant":
 			if s, ok := m.Content.(string); ok && s != "" {
 				sb.WriteString("Assistant: ")
-				sb.WriteString(truncateRunes(s, 200))
+				sb.WriteString(truncateRunes(s, 220))
 				sb.WriteByte('\n')
 			}
 			for _, tc := range m.ToolCalls {
@@ -428,79 +478,70 @@ func flattenMessagesForSummary(msgs []Message) string {
 			}
 		}
 	}
-	return sb.String()
+	full := sb.String()
+	rs := []rune(full)
+	if maxRunes > 0 && len(rs) > maxRunes {
+		// Keep the most recent portion while preserving any leading prior summary block.
+		return "...(earlier truncated)...\n" + string(rs[len(rs)-maxRunes:])
+	}
+	return full
 }
 
-func (b *Brain) compactIfNeeded(ctx context.Context, keepRecent int) {
+// compactIfNeeded performs Codex-style full-history checkpoint compaction when prompt tokens
+// reach 80% of MaxContextTokens: it preserves recent real user instructions verbatim and
+// summarizes the full trajectory into a clean handoff checkpoint without fragile middle-slicing.
+func (b *Brain) compactIfNeeded(ctx context.Context, _ int) {
 	if ctx.Err() != nil {
 		return
 	}
 	b.mu.Lock()
 	threshold := int(math.Round(float64(b.cfg.MaxContextTokens) * 0.8))
-	if b.lastPromptTokens < threshold {
+	if b.lastPromptTokens < threshold || len(b.history) < 6 {
 		b.mu.Unlock()
 		return
 	}
-	var prevSummary *Message
-	if len(b.history) > 0 && b.history[0].Role == "user" {
-		if s, ok := b.history[0].Content.(string); ok && strings.HasPrefix(s, summaryPrefix) {
-			cp := b.history[0]
-			prevSummary = &cp
-		}
-	}
-
-	splitAt := b.findSafeSplitLocked(keepRecent)
-	if splitAt <= 1 {
-		// Single huge turn fallback: drop oldest completed assistant+tool group if possible, else reset.
-		if len(b.history) > keepRecent {
-			b.history = append([]Message(nil), b.history[len(b.history)-keepRecent:]...)
-			for len(b.history) > 0 && b.history[0].Role != "user" {
-				b.history = b.history[1:]
-			}
-		}
-		b.lastPromptTokens = 0
-		b.mu.Unlock()
-		return
-	}
-	earlier := append([]Message(nil), b.history[:splitAt]...)
-	recent := append([]Message(nil), b.history[splitAt:]...)
+	snapshot := append([]Message(nil), b.history...)
 	b.mu.Unlock()
 
-	transcript := flattenMessagesForSummary(earlier)
+	realUserMsgs := collectRealUserMessages(snapshot, 2400)
+	transcript := flattenMessagesForSummary(snapshot, 24000)
+
 	msgs := []Message{
 		{Role: "system", Content: summaryPrompt},
-		{Role: "user", Content: "以下是较早的行动记录，请总结：\n\n" + transcript},
+		{Role: "user", Content: "以下是完整行动与对话记录，请生成给下一阶段接续执行的交接摘要（务必保留玩家/Discord 交代的长期目标与当前进度）：\n\n" + transcript},
 	}
 
-	res, err := b.chat(ctx, msgs, nil, "", 600, 45*time.Second)
+	res, err := b.chat(ctx, msgs, nil, "", 900, 45*time.Second)
 	if err != nil {
 		if ctx.Err() != nil {
 			return
 		}
+		// Never wipe history on transient summarizer error: keep prior summary + recent real user messages.
+		var fallbackSummary string
+		if len(snapshot) > 0 && snapshot[0].Role == "user" {
+			if s, ok := snapshot[0].Content.(string); ok && strings.HasPrefix(s, summaryPrefix) {
+				fallbackSummary = s
+			}
+		}
 		b.mu.Lock()
 		b.lastPromptTokens = 0
-		if prevSummary != nil {
-			b.history = append([]Message{*prevSummary}, recent...)
-		} else {
-			b.history = recent
+		if fallbackSummary != "" || len(realUserMsgs) > 0 {
+			b.history = []Message{buildCompactedMessage(realUserMsgs, fallbackSummary)}
+			b.saveMemoryLocked()
 		}
 		b.mu.Unlock()
-		b.log("WARN", fmt.Sprintf("上下文压缩失败，已保留旧摘要与近期记录: %v", err))
+		b.log("WARN", fmt.Sprintf("上下文压缩摘要请求失败，已保留近期玩家目标与旧摘要: %v", err))
 		return
 	}
 	b.recordUsage(res.Usage, res.LatencyMs, "compact", "context_summary")
 
-	summary := strings.TrimSpace(res.Content)
+	checkpoint := buildCompactedMessage(realUserMsgs, res.Content)
 	b.mu.Lock()
 	b.lastPromptTokens = 0
-	if summary != "" {
-		b.history = append([]Message{{Role: "user", Content: summaryPrefix + "\n" + summary}}, recent...)
-	} else {
-		b.history = recent
-	}
+	b.history = []Message{checkpoint}
 	b.saveMemoryLocked()
 	b.mu.Unlock()
-	b.log("SYS", fmt.Sprintf("上下文触达压缩阈值，已自动摘要压缩 (%d tok)", res.Usage.TotalTokens))
+	b.log("SYS", fmt.Sprintf("上下文触达压缩阈值，已生成交接摘要（保留 %d 条玩家原始指示，%d tok）", len(realUserMsgs), res.Usage.TotalTokens))
 }
 
 func hashOutput(s string) uint64 {

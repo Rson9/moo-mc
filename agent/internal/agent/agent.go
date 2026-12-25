@@ -99,7 +99,7 @@ func (a *MooAgent) enqueueIMMessage(platform, userID, chatID, chatType, displayN
 	a.mu.Lock()
 	a.lastIMAt = time.Now()
 	a.mu.Unlock()
-	a.contacts.RecordInbound(userID, chatID, chatType)
+	a.contacts.RecordInbound(userID, chatID, chatType, displayName)
 	scope := platform + "私聊"
 	if chatType == "group" {
 		scope = platform + "群聊"

@@ -20,12 +20,13 @@ type IMBackend interface {
 
 // Contact maps an external IM user/chat to an in-world player or human name.
 type Contact struct {
-	UserID    string `json:"user_id"`
-	ChatID    string `json:"chat_id"`
-	ChatType  string `json:"chat_type,omitempty"`
-	Name      string `json:"name,omitempty"`
-	Note      string `json:"note,omitempty"`
-	UpdatedAt string `json:"updated_at,omitempty"`
+	UserID      string `json:"user_id"`
+	ChatID      string `json:"chat_id"`
+	ChatType    string `json:"chat_type,omitempty"`
+	Name        string `json:"name,omitempty"`
+	DisplayName string `json:"display_name,omitempty"`
+	Note        string `json:"note,omitempty"`
+	UpdatedAt   string `json:"updated_at,omitempty"`
 }
 
 type contactStoreFile struct {
@@ -74,14 +75,15 @@ func (cs *ContactStore) persistLocked() {
 	}
 }
 
-// RecordInbound tracks the latest inbound IM sender and chat_id.
-func (cs *ContactStore) RecordInbound(userID, chatID, chatType string) {
+// RecordInbound tracks the latest inbound IM sender, displayName, and chat_id.
+func (cs *ContactStore) RecordInbound(userID, chatID, chatType, displayName string) {
 	if cs == nil || (userID == "" && chatID == "") {
 		return
 	}
 	if chatID == "" {
 		chatID = userID
 	}
+	displayName = strings.TrimSpace(displayName)
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	cs.lastChatID = chatID
@@ -97,16 +99,20 @@ func (cs *ContactStore) RecordInbound(userID, chatID, chatType string) {
 			if chatType != "" {
 				cs.contacts[i].ChatType = chatType
 			}
+			if displayName != "" {
+				cs.contacts[i].DisplayName = displayName
+			}
 			cs.contacts[i].UpdatedAt = now
 			cs.persistLocked()
 			return
 		}
 	}
 	cs.contacts = append(cs.contacts, Contact{
-		UserID:    userID,
-		ChatID:    chatID,
-		ChatType:  chatType,
-		UpdatedAt: now,
+		UserID:      userID,
+		ChatID:      chatID,
+		ChatType:    chatType,
+		DisplayName: displayName,
+		UpdatedAt:   now,
 	})
 	cs.persistLocked()
 }
@@ -159,19 +165,35 @@ func (cs *ContactStore) ResolveTarget(to string) (chatID string, label string) {
 
 	low := strings.ToLower(to)
 	for _, c := range cs.contacts {
-		if (c.Name != "" && strings.ToLower(c.Name) == low) || c.UserID == to || c.ChatID == to {
+		if (c.Name != "" && strings.ToLower(c.Name) == low) ||
+			(c.DisplayName != "" && strings.ToLower(c.DisplayName) == low) ||
+			c.UserID == to || c.ChatID == to {
 			cid := c.ChatID
 			if cid == "" {
 				cid = c.UserID
 			}
 			lbl := c.Name
 			if lbl == "" {
+				lbl = c.DisplayName
+			}
+			if lbl == "" {
 				lbl = cid
 			}
 			return cid, lbl
 		}
 	}
-	// Fallback: treat `to` as an explicit chat_id
+	// If `to` looks like a human nickname (not a numeric Discord snowflake ID), avoid sending
+	// an invalid channel_id to Discord: fall back to the latest active channel when available.
+	isNumericID := len(to) >= 15
+	for _, r := range to {
+		if r < '0' || r > '9' {
+			isNumericID = false
+			break
+		}
+	}
+	if !isNumericID && cs.lastChatID != "" {
+		return cs.lastChatID, to
+	}
 	return to, to
 }
 
