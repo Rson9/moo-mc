@@ -288,6 +288,17 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 				}(client)
 			}
 		},
+		OnWinGame: func() {
+			if client != nil {
+				a.Log("SYS", "触发终末之诗（末地返回传送门），自动跳过字幕返回主世界...")
+				go func(c *proto.Client) {
+					time.Sleep(250 * time.Millisecond)
+					_ = c.SendRespawn()
+					time.Sleep(1200 * time.Millisecond)
+					a.applyInvincibleBuffs()
+				}(client)
+			}
+		},
 		OnSystemChat: func(msg string, overlay bool) {
 			if msg == "" {
 				return
