@@ -90,6 +90,7 @@ type worldStateDTO struct {
 	Effects  []worldEffectDTO  `json:"effects,omitempty"`
 	Inv      *worldInvDTO      `json:"inv,omitempty"`
 	Entities []worldEntityDTO  `json:"entities"`
+	Chat     []GameChatMsg     `json:"chat,omitempty"`
 	Chunks   map[string]uint32 `json:"chunks,omitempty"`
 	Dirty    []string          `json:"dirty,omitempty"`
 }
@@ -412,6 +413,7 @@ func (a *MooAgent) handleWorldStream(ctx context.Context, rw http.ResponseWriter
 	var lastChunkHash uint64
 	var lastInvHash uint64
 	var lastDirtySeq uint64
+	var lastChatID uint64
 	var lastEmit time.Time
 
 	emit := func(force bool) bool {
@@ -420,6 +422,10 @@ func (a *MooAgent) handleWorldStream(ctx context.Context, rw http.ResponseWriter
 		invChanged := force || invHash != lastInvHash
 		if (chunksChanged && dto.Chunks == nil) || (invChanged && dto.Inv == nil) {
 			dto, chunkHash, invHash, latestSeq = a.buildWorldStateDTO(chunksChanged, invChanged, lastDirtySeq)
+		}
+		chats, latestChatID := a.gameChatsSince(lastChatID)
+		if len(chats) > 0 {
+			dto.Chat = chats
 		}
 
 		// Compare pose/action/entities/chunks without timestamp to avoid redundant sends when idle
@@ -430,13 +436,14 @@ func (a *MooAgent) handleWorldStream(ctx context.Context, rw http.ResponseWriter
 			return true
 		}
 		coreStr := string(coreBytes)
-		if !force && !chunksChanged && !invChanged && len(dto.Dirty) == 0 && coreStr == lastCore && time.Since(lastEmit) < 1200*time.Millisecond {
+		if !force && !chunksChanged && !invChanged && len(dto.Dirty) == 0 && len(dto.Chat) == 0 && coreStr == lastCore && time.Since(lastEmit) < 1200*time.Millisecond {
 			return true
 		}
 		lastCore = coreStr
 		lastChunkHash = chunkHash
 		lastInvHash = invHash
 		lastDirtySeq = latestSeq
+		lastChatID = latestChatID
 		lastEmit = time.Now()
 
 		dto.TS = savedTS

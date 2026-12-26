@@ -781,7 +781,65 @@
       .hud-box { padding: 4px 7px; font-size: 9px; }
       .btn { padding: 4px 8px; font-size: 10px; }
       .mc-hud { bottom: calc(4px + var(--safe-bottom)); }
+      .mc-chat { bottom: calc(96px + var(--safe-bottom)); max-width: calc(100vw - 20px); font-size: 11px; }
       .logs-panel { padding-top: calc(38px + var(--safe-top)); }
+    }
+
+    /* Vanilla Minecraft bottom-left in-game chat overlay */
+    .mc-chat {
+      position: fixed;
+      left: calc(12px + var(--safe-left));
+      bottom: calc(52px + var(--safe-bottom));
+      z-index: 16;
+      width: min(440px, 42vw);
+      max-height: 220px;
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-end;
+      gap: 1px;
+      pointer-events: auto;
+      font-family: "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+      font-size: 13px;
+      line-height: 1.42;
+      overflow: hidden;
+    }
+    .mc-chat-line {
+      background: rgba(0, 0, 0, 0.52);
+      color: #ffffff;
+      padding: 2px 7px;
+      text-shadow: 1px 1px 0 rgba(0, 0, 0, 0.88);
+      word-break: break-word;
+      opacity: 1;
+      transition: opacity 1.8s ease-out;
+      width: fit-content;
+      max-width: 100%;
+    }
+    .mc-chat-line.faded {
+      opacity: 0;
+      pointer-events: none;
+    }
+    .mc-chat:hover .mc-chat-line.faded {
+      opacity: 0.92;
+      transition: opacity 0.18s ease-in;
+    }
+    .mc-chat-sender {
+      color: #ffffff;
+      font-weight: 600;
+    }
+    .mc-chat-line.self .mc-chat-sender {
+      color: #55ffff;
+    }
+    .mc-chat-line.sys {
+      color: #ffff55;
+    }
+    @media (max-width: 720px) {
+      .mc-chat {
+        left: calc(8px + var(--safe-left));
+        bottom: calc(112px + var(--safe-bottom));
+        width: calc(100vw - 16px);
+        max-height: 140px;
+        font-size: 12px;
+      }
     }
   </style>
 </head>
@@ -825,6 +883,8 @@
   </div>
 
   <div id="viewToast" class="view-toast"></div>
+
+  <div id="mcChat" class="mc-chat" aria-live="polite"></div>
 
   <div id="mcHud" class="mc-hud">
     <div id="heldLabel" class="mc-font held-label"></div>
@@ -882,7 +942,9 @@
   </section>
 
   <script type="module">
-    import { MooWebGLViewer } from "/viewer.js?v=20261226q";
+    import { MooWebGLViewer } from "/viewer.js?v=20261226r";
+
+    const $mcChat = document.getElementById("mcChat");
 
     const $lamp = document.getElementById("lamp");
     const $action = document.getElementById("action");
@@ -1269,8 +1331,41 @@
       }
     }
 
+    const seenChatIds = new Set();
+    function appendGameChat(msgs) {
+      const now = Date.now();
+      for (const m of msgs) {
+        if (!m || !m.id || seenChatIds.has(m.id)) continue;
+        seenChatIds.add(m.id);
+        const line = document.createElement("div");
+        line.className = "mc-chat-line" + (m.kind === "self" ? " self" : m.kind === "sys" ? " sys" : "");
+        if (m.sender) {
+          const sp = document.createElement("span");
+          sp.className = "mc-chat-sender";
+          sp.textContent = `<${m.sender}> `;
+          line.appendChild(sp);
+          line.appendChild(document.createTextNode(m.text || ""));
+        } else {
+          line.textContent = m.text || "";
+        }
+        // Historical messages older than 12s start faded (hover reveals them); fresh ones stay crisp for 12s.
+        const ageMs = m.ts ? Math.max(0, now - m.ts) : 0;
+        const remainMs = 12000 - ageMs;
+        if (remainMs <= 0) {
+          line.classList.add("faded");
+        } else {
+          setTimeout(() => line.classList.add("faded"), remainMs);
+        }
+        $mcChat.appendChild(line);
+        while ($mcChat.children.length > 10) {
+          $mcChat.removeChild($mcChat.firstChild);
+        }
+      }
+    }
+
     const viewer = new MooWebGLViewer($camStage, {
       onHud: renderHud,
+      onChat: appendGameChat,
       onDamage: () => {
         $damageFlash.classList.add("hit");
         setTimeout(() => $damageFlash.classList.remove("hit"), 260);
@@ -1310,6 +1405,7 @@
       $logsPanel.classList.toggle("open", isLogs);
       $hudBottom.style.display = isLogs ? "none" : "flex";
       $mcHud.style.display = isLogs ? "none" : "flex";
+      $mcChat.style.display = isLogs ? "none" : "flex";
       $effectsBar.style.display = isLogs ? "none" : "flex";
       $mobileSubbar.style.visibility = isLogs ? "hidden" : "visible";
       if (isLogs) {

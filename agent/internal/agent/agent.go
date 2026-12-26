@@ -57,6 +57,14 @@ type LogEntry struct {
 	Msg   string `json:"msg"`
 }
 
+type GameChatMsg struct {
+	ID     uint64 `json:"id"`
+	TS     int64  `json:"ts"`
+	Sender string `json:"sender,omitempty"`
+	Text   string `json:"text"`
+	Kind   string `json:"kind,omitempty"` // "chat" | "self" | "sys"
+}
+
 type MooAgent struct {
 	cfg      Config
 	rcon     *rcon.Client
@@ -74,6 +82,8 @@ type MooAgent struct {
 	paused        bool
 	currentAction string
 	logs          []LogEntry
+	gameChats     []GameChatMsg
+	gameChatSeq   uint64
 	pendingInputs []string
 	recentSummary []string
 	telemetry     rcon.Telemetry
@@ -161,6 +171,50 @@ func (a *MooAgent) enqueuePlayerChat(sender, body string) {
 	a.Log("CHAT", fmt.Sprintf("[游戏公屏] <%s> %s", s, body))
 	a.bumpChatSeq()
 	a.enqueueInput(fmt.Sprintf("[游戏公屏] %s：%s", s, body))
+}
+
+func (a *MooAgent) recordGameChat(sender, text, kind string) {
+	text = strings.TrimSpace(text)
+	sender = strings.TrimSpace(sender)
+	if text == "" {
+		return
+	}
+	nowMs := time.Now().UnixMilli()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	// Deduplicate when server echoes both SystemChat and PlayerChat within 800ms.
+	if n := len(a.gameChats); n > 0 {
+		last := a.gameChats[n-1]
+		if last.Sender == sender && last.Text == text && nowMs-last.TS < 800 {
+			return
+		}
+	}
+	a.gameChatSeq++
+	a.gameChats = append(a.gameChats, GameChatMsg{
+		ID:     a.gameChatSeq,
+		TS:     nowMs,
+		Sender: sender,
+		Text:   text,
+		Kind:   kind,
+	})
+	if len(a.gameChats) > 24 {
+		a.gameChats = a.gameChats[len(a.gameChats)-24:]
+	}
+}
+
+func (a *MooAgent) gameChatsSince(sinceID uint64) ([]GameChatMsg, uint64) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.gameChatSeq <= sinceID || len(a.gameChats) == 0 {
+		return nil, a.gameChatSeq
+	}
+	out := make([]GameChatMsg, 0, len(a.gameChats))
+	for _, m := range a.gameChats {
+		if m.ID > sinceID {
+			out = append(out, m)
+		}
+	}
+	return out, a.gameChatSeq
 }
 
 func (a *MooAgent) bumpChatSeq() {
@@ -506,21 +560,36 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 					_ = client.SendCommand(authCmd)
 				}
 			}
-			// Forward player chat "<Player> message" to pendingInputs
+			// Forward player chat "<Player> message" to pendingInputs and record for dashboard HUD chat overlay
+			isAuthNoise := strings.Contains(lower, "/login") || strings.Contains(lower, "/register") ||
+				strings.Contains(lower, "easyauth") || strings.Contains(lower, "password") ||
+				strings.Contains(lower, "registerrequired") || strings.Contains(lower, "loginrequired")
 			if strings.HasPrefix(msg, "<") {
 				if idx := strings.Index(msg, "> "); idx > 1 {
 					sender := strings.TrimSpace(msg[1:idx])
 					body := strings.TrimSpace(msg[idx+2:])
-					if sender != "" && sender != a.cfg.Username && body != "" {
-						a.enqueuePlayerChat(sender, body)
+					if sender != "" && body != "" {
+						if strings.EqualFold(sender, a.cfg.Username) {
+							a.recordGameChat(sender, body, "self")
+						} else {
+							a.recordGameChat(sender, body, "chat")
+							a.enqueuePlayerChat(sender, body)
+						}
 					}
 				}
+			} else if !isAuthNoise && !strings.HasPrefix(msg, "[Rcon") {
+				a.recordGameChat("", msg, "sys")
 			}
 		},
 		OnPlayerChat: func(sender, msg string) {
-			if sender == "" || sender == a.cfg.Username || msg == "" {
+			if sender == "" || msg == "" {
 				return
 			}
+			if strings.EqualFold(sender, a.cfg.Username) {
+				a.recordGameChat(sender, msg, "self")
+				return
+			}
+			a.recordGameChat(sender, msg, "chat")
 			a.enqueuePlayerChat(sender, msg)
 		},
 		OnRawPacket: func(p pk.Packet) {

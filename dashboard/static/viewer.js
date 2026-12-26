@@ -162,6 +162,7 @@ export class MooWebGLViewer {
   constructor(container, opts = {}) {
     this.container = container;
     this.onHud = opts.onHud || (() => {});
+    this.onChat = opts.onChat || (() => {});
     this.onDamage = opts.onDamage || (() => {});
     this.onSleepFade = opts.onSleepFade || (() => {});
     this.sleepFade = 0;
@@ -993,6 +994,9 @@ export class MooWebGLViewer {
       }
     }
 
+    if (Array.isArray(s.chat) && s.chat.length > 0) {
+      this.onChat(s.chat);
+    }
     const snap = {
       ts: serverTs,
       x: s.x,
