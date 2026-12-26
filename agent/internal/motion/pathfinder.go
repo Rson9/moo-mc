@@ -370,10 +370,13 @@ func (m *Movements) getMoveDiagonal(node BlockPos, dir [2]int, neighbors *[]Move
 	cost := math.Sqrt2
 
 	blockC := m.getBlock(node, dir[0], 0, dir[1])
-	y := 0
 	if blockC.physical {
-		y = 1
+		// Mirror upstream mineflayer-pathfinder lib/movements.js:
+		// A diagonal jump can clip the corner of the raised block (or cut across a stairwell opening).
+		// Use the cardinal jump instead, where the executor can approach it head-on.
+		return
 	}
+	y := 0
 	dstBlk := m.getBlock(node, dir[0], y, dir[1])
 	if isPortalShapeBlock(dstBlk.name) {
 		return

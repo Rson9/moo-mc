@@ -39,6 +39,23 @@ func setTestBlock(t *testing.T, w *world.World, x, y, z int, name string) {
 	ch.SetBlockState(x&15, y, z&15, blockStateByName(t, name))
 }
 
+func setTestBlockState(w *world.World, x, y, z int, stateID int32) {
+	cx := int32(x >> 4)
+	cz := int32(z >> 4)
+	key := world.ChunkKey{X: cx, Z: cz}
+	ch, ok := w.Chunks[key]
+	if !ok {
+		ch = &world.Chunk{
+			X:        cx,
+			Z:        cz,
+			MinY:     world.OverworldMinY,
+			Sections: make([]*world.Section, world.OverworldSections),
+		}
+		w.Chunks[key] = ch
+	}
+	ch.SetBlockState(x&15, y, z&15, stateID)
+}
+
 func fillTestBox(t *testing.T, w *world.World, x0, y0, z0, x1, y1, z1 int, name string) {
 	t.Helper()
 	for x := x0; x <= x1; x++ {
@@ -661,5 +678,55 @@ func TestClimbLadderAndExitToTopFloor(t *testing.T) {
 	if !res2.OK {
 		px, py, pz := w2.Pos()
 		t.Fatalf("expected bot to climb ladder and step up onto (4,68,2), got %+v pos=(%.2f,%.2f,%.2f)", res2, px, py, pz)
+	}
+}
+
+func TestStaircaseLTurnNoDiagonalJumpUp(t *testing.T) {
+	// Reproduces the basement L-turn staircase:
+	// Stairs ascend East along Z=5: (3,69,5) -> (4,70,5) -> (5,71,5),
+	// enclosed by walls at X=6 and Z=6, with 1F floor at Y=72 along Z=4 (X=2..5)
+	// and stairwell opening at Z=5 (X=3..5, Y=72).
+	w, ctl := newTestWorldAndCtrl(t, 4.5, 71.0, 5.5)
+	w.OnGround = true
+
+	var eastStair int32 = -1
+	for id := int32(0); id < int32(len(proto.BlockStateToBlock)); id++ {
+		if proto.BlockNameByState(id) == "polished_deepslate_stairs" &&
+			proto.StateFacing(id) == "east" &&
+			proto.StateHalf(id) == "bottom" {
+			eastStair = id
+			break
+		}
+	}
+	if eastStair < 0 {
+		t.Fatal("could not find east bottom polished_deepslate_stairs state")
+	}
+
+	setTestBlockState(w, 3, 69, 5, eastStair)
+	setTestBlockState(w, 4, 70, 5, eastStair)
+	setTestBlockState(w, 5, 71, 5, eastStair)
+	// 1F floor at Y=72 along Z=4 (walkable Y=73) and west of stairwell
+	fillTestBox(t, w, 1, 72, 2, 5, 72, 4, "stone")
+	setTestBlock(t, w, 2, 72, 5, "stone")
+	// East and South walls around stairwell
+	fillTestBox(t, w, 6, 69, 2, 6, 75, 6, "stone")
+	fillTestBox(t, w, 1, 69, 6, 6, 75, 6, "stone")
+
+	// 1. From top stair (5,72,5), pathfinder must NOT emit diagonal jump-up to (4,73,4)
+	for _, nb := range getNeighbors(w, BlockPos{X: 5, Y: 72, Z: 5}) {
+		if nb.pos.X == 4 && nb.pos.Y == 73 && nb.pos.Z == 4 {
+			t.Fatalf("diagonal jump-up (5,72,5)->(4,73,4) must be forbidden (upstream mineflayer-pathfinder rule)")
+		}
+	}
+
+	// 2. Full Goto from (4.5, 71.0, 5.5) up the L-turn staircase to (2.5, 73.0, 4.5) must succeed cleanly
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go ctl.Run(ctx)
+
+	res := ctl.Goto(ctx, 2.5, 73.0, 4.5, 0.8, 6*time.Second)
+	if !res.OK || !res.Arrived {
+		px, py, pz := w.Pos()
+		t.Fatalf("expected bot to climb L-turn staircase to (2.5,73,4.5), got %+v pos=(%.2f,%.2f,%.2f)", res, px, py, pz)
 	}
 }
