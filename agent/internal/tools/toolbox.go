@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	pk "github.com/Tnze/go-mc/net/packet"
@@ -41,8 +42,39 @@ type Toolbox struct {
 	Marks     *MarkStore
 	Contacts  *ContactStore
 	IMBackend IMBackend
-	Username  string
-	OnAction  func(label string)
+	Username      string
+	OnAction      func(label string)
+	droppedMu     sync.Mutex
+	recentDropped map[string]time.Time
+}
+
+func (tb *Toolbox) markDropped(itemName string) {
+	if itemName == "" {
+		return
+	}
+	tb.droppedMu.Lock()
+	if tb.recentDropped == nil {
+		tb.recentDropped = map[string]time.Time{}
+	}
+	tb.recentDropped[itemName] = time.Now()
+	tb.droppedMu.Unlock()
+}
+
+func (tb *Toolbox) isRecentlyDropped(itemName string) bool {
+	if itemName == "" {
+		return false
+	}
+	tb.droppedMu.Lock()
+	defer tb.droppedMu.Unlock()
+	t, ok := tb.recentDropped[itemName]
+	if !ok {
+		return false
+	}
+	if time.Since(t) > 30*time.Second {
+		delete(tb.recentDropped, itemName)
+		return false
+	}
+	return true
 }
 
 func Definitions() []ToolDef {
@@ -1040,7 +1072,16 @@ func (tb *Toolbox) movePlayerSlot(srcIdx, dstIdx int) bool {
 	}
 
 	// Swap using a temporary empty slot so nothing is ever lost or stripped of enchantments.
+	// If all 36 main+hotbar slots are full, borrow weapon.offhand (slot 45) if it is empty.
 	tmpIdx := tb.findEmptyPlayerSlot()
+	if tmpIdx < 0 && srcIdx != 45 && dstIdx != 45 {
+		tb.World.Mu.RLock()
+		offEmpty := tb.World.Inv[45].Count == 0 || tb.World.Inv[45].Name == ""
+		tb.World.Mu.RUnlock()
+		if offEmpty {
+			tmpIdx = 45
+		}
+	}
 	if tmpIdx < 0 {
 		return false
 	}

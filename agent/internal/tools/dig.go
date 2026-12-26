@@ -95,6 +95,9 @@ func (tb *Toolbox) collectNearbyDrops(ctx context.Context, cx, cy, cz, radius fl
 			if e == nil || e.TypeName != "item" || visited[e.ID] {
 				continue
 			}
+			if tb.isRecentlyDropped(e.ItemName) {
+				continue
+			}
 			if dist3(e.X, e.Y, e.Z, cx, cy, cz) > radius {
 				continue
 			}

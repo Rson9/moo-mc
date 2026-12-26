@@ -1043,11 +1043,60 @@ func (tb *Toolbox) useDrop(args map[string]any) map[string]any {
 	return tb.useDropSingle(args)
 }
 
+// aimForDrop turns toward the most open horizontal direction (at least 2-3 blocks clear)
+// with a slight upward pitch so thrown items land 3.5-4.5 blocks away instead of at our feet.
+func (tb *Toolbox) aimForDrop() {
+	if tb.Ctrl == nil || tb.World == nil {
+		return
+	}
+	px, py, pz := tb.World.Pos()
+	bx, by, bz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
+	dirs := [4][2]int{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}
+	bestDX, bestDZ := 1, 0
+	bestClear := -1
+	for _, d := range dirs {
+		clear := 0
+		for step := 1; step <= 3; step++ {
+			foot := tb.World.GetBlockName(bx+d[0]*step, by, bz+d[1]*step)
+			eye := tb.World.GetBlockName(bx+d[0]*step, by+1, bz+d[1]*step)
+			if !world.IsPassable(foot) || !world.IsPassable(eye) {
+				break
+			}
+			clear = step
+		}
+		if clear > bestClear {
+			bestClear = clear
+			bestDX, bestDZ = d[0], d[1]
+		}
+	}
+	// Slight upward throw arc (eyeY + 0.45 at 3 blocks ≈ -8.5° pitch) clears the 1.25-block pickup magnet.
+	tb.Ctrl.LookAt(px+float64(bestDX)*3.0, py+2.07, pz+float64(bestDZ)*3.0)
+	time.Sleep(60 * time.Millisecond)
+}
+
 func (tb *Toolbox) useDropSingle(args map[string]any) map[string]any {
 	if kw := normalizeItemKeyword(strArg(args, "item")); kw != "" {
 		slot := tb.ensureInHotbarByKeyword(kw)
 		if slot < 0 {
-			return map[string]any{"ok": false, "reason": "no_item", "hint": fmt.Sprintf("背包里没有 %s", kw)}
+			// Fallback when all 37 slots (including offhand) are full and target is in main inventory:
+			// directly clear that inventory slot via RCON so a full inventory can never deadlock drop.
+			tb.syncInventoryNow()
+			srcIdx := tb.findAnyPlayerSlotByKeyword(kw)
+			if srcIdx < 0 {
+				return map[string]any{"ok": false, "reason": "no_item", "hint": fmt.Sprintf("背包里没有 %s", kw)}
+			}
+			tb.World.Mu.RLock()
+			sl := tb.World.Inv[srcIdx]
+			tb.World.Mu.RUnlock()
+			slotName := playerInvSlotName(srcIdx)
+			if tb.RCON != nil && tb.RCON.Password != "" && slotName != "" && sl.Count > 0 {
+				if _, err := tb.RCON.ExecBatch([]string{fmt.Sprintf("item replace entity %s %s with air", tb.Username, slotName)}); err == nil {
+					tb.markDropped(sl.Name)
+					tb.syncInventoryNow()
+					return map[string]any{"ok": true, "dropped": sl.Name, "count": int(sl.Count)}
+				}
+			}
+			return map[string]any{"ok": false, "reason": "inv_full_swap_failed", "hint": fmt.Sprintf("背包已满无法将 %s 换入快捷栏丢弃。", kw)}
 		}
 		tb.selectHotbar(slot)
 	}
@@ -1062,6 +1111,7 @@ func (tb *Toolbox) useDropSingle(args map[string]any) map[string]any {
 	if cnt > int(held.Count) {
 		cnt = int(held.Count)
 	}
+	tb.aimForDrop()
 	if cnt >= int(held.Count) {
 		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionDropAllItems), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
 	} else {
@@ -1069,6 +1119,7 @@ func (tb *Toolbox) useDropSingle(args map[string]any) map[string]any {
 			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionDropItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
 		}
 	}
+	tb.markDropped(held.Name)
 	time.Sleep(150 * time.Millisecond)
 	tb.syncInventoryNow()
 	return map[string]any{"ok": true, "dropped": held.Name, "count": cnt}
