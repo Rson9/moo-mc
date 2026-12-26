@@ -1133,7 +1133,11 @@ func (ctl *Controller) step() {
 		}
 
 		if inWater || inLava {
-			if tgt.Y > pos.Y+0.1 || isWaterLike(ctl.world.GetBlockName(int(math.Floor(pos.X)), int(math.Floor(pos.Y+0.8)), int(math.Floor(pos.Z)))) {
+			ctl.world.Mu.RLock()
+			airLeft := ctl.world.Air
+			ctl.world.Mu.RUnlock()
+			wantDive := !inLava && tgt.Y < pos.Y-0.5 && airLeft >= 60
+			if !wantDive && (tgt.Y > pos.Y+0.1 || isWaterLike(ctl.world.GetBlockName(int(math.Floor(pos.X)), int(math.Floor(pos.Y+0.8)), int(math.Floor(pos.Z))))) {
 				ctrl.jump = true
 			}
 		} else if onClimb {

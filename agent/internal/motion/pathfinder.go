@@ -544,7 +544,14 @@ func (m *Movements) getMoveDown(node BlockPos, neighbors *[]Move) {
 	}
 
 	if cur.liquid {
-		return // dont go underwater
+		// Allow controlled 1-block diving descent inside safe water columns (e.g. water shafts).
+		if block0.liquid && block0.safe {
+			*neighbors = append(*neighbors, Move{
+				pos:  block0.pos,
+				cost: 1.0 + m.LiquidCost,
+			})
+		}
+		return
 	}
 
 	blockLand, ok := m.getLandingBlock(node, [2]int{0, 0})
@@ -1097,6 +1104,8 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 	lastNodeTime := time.Now()
 	lastProgressTime := time.Now()
 	lastProgressPos := startPos
+	bestGoalDist := math.Sqrt(distSq3(startPos, goalPos))
+	lastNetProgressTime := time.Now()
 	stuckReplans := 0
 	openedDoors := make(map[[2]int]time.Time)
 
@@ -1135,20 +1144,25 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 			return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "timeout"}
 		}
 
-		// Track meaningful movement progress
+		// Track meaningful movement progress (both local motion and net distance to goal).
 		if math.Sqrt(distSq3(curPos, lastProgressPos)) >= progressMoveThreshold {
 			lastProgressPos = curPos
 			lastProgressTime = now
 			stuckReplans = 0
 		}
+		if distToGoal < bestGoalDist-progressMoveThreshold {
+			bestGoalDist = distToGoal
+			lastNetProgressTime = now
+		}
 
 		// Stuck detection:
-		// - No progress for 4.5s total -> abort early with reason "stuck"
+		// - No local progress for 4.5s -> abort early with reason "stuck"
+		// - No net progress toward goal for 12s (e.g. oscillating in water/loops) -> abort with "stuck"
 		// - No progress for 3.5s -> replan once (giving the replanned path until 4.5s total to recover)
 		// - If still stuck on a node for >3.5s after replanning -> abort with reason "stuck"
 		stuckDur := now.Sub(lastProgressTime)
 		nodeDur := now.Sub(lastNodeTime)
-		if stuckDur >= stuckAbortThreshold {
+		if stuckDur >= stuckAbortThreshold || now.Sub(lastNetProgressTime) >= 12*time.Second {
 			return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "stuck"}
 		}
 		if len(path) > 0 && stuckReplans == 0 && (nodeDur > stuckReplanThreshold || stuckDur >= stuckReplanThreshold) {
