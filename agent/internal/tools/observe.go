@@ -394,20 +394,19 @@ func (tb *Toolbox) observeScan(args map[string]any) map[string]any {
 		entities = entities[:16]
 	}
 
-	timeStr, nextPhase := formatTimePhase(dayTime)
+	clock, _ := formatWorldClock(dayTime)
 	selfInfo := map[string]any{
-		"pos":       selfCell,
-		"yaw":       int(math.Round(float64(yawDeg))),
-		"dir":       yawCardinalName(yawDeg),
-		"region":    selfRegion,
-		"sky":       selfSky,
-		"hp":        math.Round(float64(hp)*10) / 10,
-		"food":      food,
-		"gamemode":  gm,
-		"dim":       dim,
-		"time":      timeStr,
-		"nextPhase": nextPhase,
-		"held":      held.Name,
+		"pos":      selfCell,
+		"yaw":      int(math.Round(float64(yawDeg))),
+		"dir":      yawCardinalName(yawDeg),
+		"region":   selfRegion,
+		"sky":      selfSky,
+		"hp":       math.Round(float64(hp)*10) / 10,
+		"food":     food,
+		"gamemode": gm,
+		"dim":      dim,
+		"time":     clock,
+		"held":     held.Name,
 	}
 
 	out := map[string]any{

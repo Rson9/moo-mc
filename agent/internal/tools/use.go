@@ -717,18 +717,18 @@ func (tb *Toolbox) useSleep(ctx context.Context, args map[string]any) map[string
 				}
 			}
 			tb.World.Mu.RUnlock()
-			timeStr, nextPhase := formatTimePhase(dt)
+			clock, phase := formatWorldClock(dt)
 			hint := "未能躺上床。"
 			if overlayMsg != "" {
 				hint = "服务端拒绝睡觉：" + overlayMsg
 			} else if len(nearbyHostiles) > 0 {
 				hint = fmt.Sprintf("附近 8 格内有敌对生物(%s)，清理后再睡。", strings.Join(nearbyHostiles, ","))
-			} else if timeStr == "day" {
-				hint = "现在是白天（" + nextPhase + "），需要等到夜晚或雷暴才能睡。"
+			} else if phase == "day" {
+				hint = fmt.Sprintf("现在是白天（当前时间 %s），需要等到夜晚或雷暴才能睡。", clock)
 			} else {
 				hint = "未能躺上床（可能是床被占用或有遮挡）。"
 			}
-			res := map[string]any{"ok": false, "reason": "sleep_rejected", "bed": [3]int{bx, by, bz}, "time": timeStr, "nextPhase": nextPhase, "hint": hint}
+			res := map[string]any{"ok": false, "reason": "sleep_rejected", "bed": [3]int{bx, by, bz}, "time": clock, "hint": hint}
 			if overlayMsg != "" {
 				res["serverMsg"] = overlayMsg
 			}

@@ -371,7 +371,7 @@ func (tb *Toolbox) Heartbeat() map[string]any {
 	}
 	tb.World.Mu.RUnlock()
 
-	timeStr, nextPhase := formatTimePhase(dt)
+	clock, _ := formatWorldClock(dt)
 	out := map[string]any{
 		"pos":       [3]int{x, y, z},
 		"dimension": dim,
@@ -379,8 +379,7 @@ func (tb *Toolbox) Heartbeat() map[string]any {
 		"hp":        hp,
 		"food":      food,
 		"held":      held,
-		"time":      timeStr,
-		"nextPhase": nextPhase,
+		"time":      clock,
 	}
 	if usedSlots >= 36 {
 		out["invFull"] = true
@@ -651,10 +650,10 @@ func (tb *Toolbox) ambientEnv() map[string]any {
 	inLava := feetBlk == "lava" || eyeBlk == "lava"
 	inWater := !inLava && (feetBlk == "water" || feetBlk == "bubble_column" || eyeBlk == "water" || eyeBlk == "bubble_column")
 
-	timeStr, nextPhase := formatTimePhase(dt)
+	clock, _ := formatWorldClock(dt)
 	env := map[string]any{
 		"pos":  [3]int{px, py, pz},
-		"time": fmt.Sprintf("%s(%s)", timeStr, nextPhase),
+		"time": clock,
 		"hp":   hp,
 		"food": food,
 	}
@@ -1349,20 +1348,16 @@ func numArg(m map[string]any, k string, def float64) float64 {
 	return f
 }
 
-// formatTimePhase converts Minecraft dayTime (0..23999) into "day"/"night" plus a human-readable countdown.
-func formatTimePhase(dt int64) (string, string) {
+// formatWorldClock converts Minecraft dayTime (0..23999) into a neutral 24h in-world clock ("06:00".."23:59")
+// and phase ("day"/"night") without any suggestive sunset/sunrise countdown.
+func formatWorldClock(dt int64) (string, string) {
 	dt = ((dt % 24000) + 24000) % 24000
+	totalMins := ((dt + 6000) % 24000) * 60 / 1000
+	clock := fmt.Sprintf("%02d:%02d", totalMins/60, totalMins%60)
 	if dt >= 12500 && dt <= 23500 {
-		mins := float64(23500-dt) / 1200.0
-		return "night", fmt.Sprintf("距离天亮约 %.1f 分钟", mins)
+		return clock, "night"
 	}
-	var ticksToNight int64
-	if dt < 12500 {
-		ticksToNight = 12500 - dt
-	} else {
-		ticksToNight = (24000 - dt) + 12500
-	}
-	return "day", fmt.Sprintf("距离天黑约 %.1f 分钟", float64(ticksToNight)/1200.0)
+	return clock, "day"
 }
 
 func truncateRunes(s string, maxRunes int) string {
