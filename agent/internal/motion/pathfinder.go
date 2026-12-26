@@ -18,6 +18,7 @@ const (
 	doorInteractRange       = 3.5
 	doorReopenCooldown      = 1500 * time.Millisecond
 	waypointHorizThreshold  = 0.35
+	doorWayptHorizThreshold = 0.12
 	waypointVertThreshold   = 1.0
 	stuckReplanThreshold    = 3500 * time.Millisecond
 	stuckAbortThreshold     = 4500 * time.Millisecond
@@ -359,12 +360,22 @@ func (m *Movements) getMoveJumpUp(node BlockPos, dir [2]int, neighbors *[]Move) 
 // getMoveDiagonal mirrors Movements.getMoveDiagonal in lib/movements.js,
 // requiring both adjacent corner columns to be clear so the 0.6-wide player AABB never clips.
 func (m *Movements) getMoveDiagonal(node BlockPos, dir [2]int, neighbors *[]Move) {
+	// Never cut diagonally into or out of a door / fence-gate / trapdoor cell:
+	// their 0.1875 leaf and doorframe require cardinal alignment.
+	curBlk := m.getBlock(node, 0, 0, 0)
+	if isPortalShapeBlock(curBlk.name) {
+		return
+	}
 	cost := math.Sqrt2
 
 	blockC := m.getBlock(node, dir[0], 0, dir[1])
 	y := 0
 	if blockC.physical {
 		y = 1
+	}
+	dstBlk := m.getBlock(node, dir[0], y, dir[1])
+	if isPortalShapeBlock(dstBlk.name) {
+		return
 	}
 
 	block0 := m.getBlock(node, 0, -1, 0)
@@ -1024,6 +1035,36 @@ func (ctl *Controller) startBlockForPos(cx, cy, cz float64) BlockPos {
 	return BlockPos{X: px, Y: py, Z: pz}
 }
 
+func isPortalShapeBlock(name string) bool {
+	return world.IsDoor(name) || world.IsFenceGate(name) || strings.HasSuffix(name, "_trapdoor")
+}
+
+func (ctl *Controller) isPortalWaypoint(wp pathWaypoint) bool {
+	st := ctl.world.GetBlockState(wp.block.X, wp.block.Y, wp.block.Z)
+	if isPortalShapeBlock(proto.BlockNameByState(st)) {
+		return true
+	}
+	stHead := ctl.world.GetBlockState(wp.block.X, wp.block.Y+1, wp.block.Z)
+	return isPortalShapeBlock(proto.BlockNameByState(stHead))
+}
+
+func (ctl *Controller) adjustedWaypointTarget(wp pathWaypoint) Vec3 {
+	st := ctl.world.GetBlockState(wp.block.X, wp.block.Y, wp.block.Z)
+	dx, dz := doorClearCenterOffset(st)
+	if dx == 0 && dz == 0 {
+		stHead := ctl.world.GetBlockState(wp.block.X, wp.block.Y+1, wp.block.Z)
+		dx, dz = doorClearCenterOffset(stHead)
+	}
+	return Vec3{X: wp.pos.X + dx, Y: wp.pos.Y, Z: wp.pos.Z + dz}
+}
+
+func waypointReachedTol(cur, target Vec3, horizTol float64) bool {
+	dx := cur.X - target.X
+	dz := cur.Z - target.Z
+	dy := math.Abs(cur.Y - target.Y)
+	return (dx*dx+dz*dz) <= horizTol*horizTol && dy <= waypointVertThreshold
+}
+
 // Goto walks the bot toward (gx, gy, gz) within rangeDist until arrival, stuck early-abort, or timeout.
 // Implements the mineflayer-pathfinder index.js monitorMovement state machine.
 func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist float64, timeout time.Duration) GotoResult {
@@ -1126,9 +1167,15 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 			}
 		}
 
-		// Check waypoint arrival (0.35 horizontal, 1.0 vertical)
+		// Check waypoint arrival (tight 0.12 alignment on/before doorways, 0.35 elsewhere)
 		nextPoint := path[0]
-		if waypointReached(curPos, nextPoint.pos) {
+		nearDoor := ctl.isPortalWaypoint(nextPoint) || (len(path) > 1 && ctl.isPortalWaypoint(path[1]))
+		nextTarget := ctl.adjustedWaypointTarget(nextPoint)
+		horizTol := waypointHorizThreshold
+		if nearDoor {
+			horizTol = doorWayptHorizThreshold
+		}
+		if waypointReachedTol(curPos, nextTarget, horizTol) {
 			lastNodeTime = now
 			path = path[1:]
 			if len(path) == 0 {
@@ -1139,6 +1186,7 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 				continue
 			}
 			nextPoint = path[0]
+			nextTarget = ctl.adjustedWaypointTarget(nextPoint)
 		}
 
 		// Open closed wooden doors / fence gates within 3.5 blocks and wait 1 tick before walking through
@@ -1155,7 +1203,7 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 		}
 
 		// Steer toward next waypoint (physics tick loop handles look + forward + jump/swim/climb)
-		target := nextPoint.pos
+		target := nextTarget
 		ctl.SetTarget(&target)
 
 		select {

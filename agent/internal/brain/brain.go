@@ -295,9 +295,11 @@ func (b *Brain) chat(ctx context.Context, messages []Message, toolDefs []tools.T
 	bodyMap := map[string]any{
 		"model":            model,
 		"temperature":      0.4,
-		"max_tokens":       maxTokens,
 		"reasoning_effort": effort,
 		"messages":         messages,
+	}
+	if maxTokens > 0 {
+		bodyMap["max_tokens"] = maxTokens
 	}
 	if len(toolDefs) > 0 {
 		bodyMap["tools"] = toolDefs
@@ -557,7 +559,7 @@ func (b *Brain) compactIfNeeded(ctx context.Context, _ int) {
 		{Role: "user", Content: "以下是完整行动与对话记录，请生成给下一阶段接续执行的交接摘要（务必保留玩家/Discord 交代的长期目标与当前进度）：\n\n" + transcript},
 	}
 
-	res, err := b.chat(ctx, msgs, nil, "", 900, 45*time.Second)
+	res, err := b.chat(ctx, msgs, nil, "", 0, 60*time.Second)
 	if err != nil {
 		if ctx.Err() != nil {
 			return
@@ -568,7 +570,13 @@ func (b *Brain) compactIfNeeded(ctx context.Context, _ int) {
 	}
 	b.recordUsage(res.Usage, res.LatencyMs, "compact", "context_summary")
 
-	checkpoint := buildCompactedMessage(realUserMsgs, res.Content)
+	summaryText := strings.TrimSpace(res.Content)
+	if summaryText == "" {
+		b.log("WARN", fmt.Sprintf("上下文压缩返回空摘要（finish_reason=%s），保留现有历史待后续重试", res.FinishReason))
+		return
+	}
+
+	checkpoint := buildCompactedMessage(realUserMsgs, summaryText)
 	b.mu.Lock()
 	b.lastPromptTokens = 0
 	b.history = []Message{checkpoint}

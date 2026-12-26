@@ -55,6 +55,7 @@ func TestStatePropsRealMC2641States(t *testing.T) {
 			"powered": false,
 			"facing":  "north",
 			"half":    "lower",
+			"hinge":   "left",
 		}
 		if got := StatePropsMap(openLowerNorth); !reflect.DeepEqual(got, wantOpen) {
 			t.Fatalf("StatePropsMap(open birch_door) = %#v, want %#v", got, wantOpen)
@@ -64,6 +65,7 @@ func TestStatePropsRealMC2641States(t *testing.T) {
 			"powered": false,
 			"facing":  "north",
 			"half":    "lower",
+			"hinge":   "left",
 		}
 		if got := StatePropsMap(closedLowerNorth); !reflect.DeepEqual(got, wantClosed) {
 			t.Fatalf("StatePropsMap(closed birch_door) = %#v, want %#v", got, wantClosed)

@@ -382,6 +382,7 @@ func genStateProps(reportsDir, outDir string) error {
 		partShift             = 16
 		slabTypeShift         = 18
 		chestTypeShift        = 20
+		hingeShift            = 22
 	)
 
 	stateProps := make([]uint32, maxStateID+1)
@@ -462,6 +463,12 @@ func genStateProps(reportsDir, outDir string) error {
 			case "right":
 				bits |= 3 << chestTypeShift
 			}
+			switch s.Properties["hinge"] {
+			case "left":
+				bits |= 1 << hingeShift
+			case "right":
+				bits |= 2 << hingeShift
+			}
 			stateProps[s.ID] = bits
 		}
 	}
@@ -505,6 +512,8 @@ func genStateProps(reportsDir, outDir string) error {
 	statePropSlabDouble     = 3
 	statePropChestTypeShift = 20
 	statePropChestTypeMask  = 0x3
+	statePropHingeShift     = 22
+	statePropHingeMask      = 0x3
 )
 
 var (
@@ -513,6 +522,7 @@ var (
 	statePropPartNames      = [4]string{"", "head", "foot", ""}
 	statePropSlabTypeNames  = [4]string{"", "top", "bottom", "double"}
 	statePropChestTypeNames = [4]string{"", "single", "left", "right"}
+	statePropHingeNames     = [4]string{"", "left", "right", ""}
 )
 
 `)
@@ -589,6 +599,10 @@ func StateChestType(stateID int32) string {
 	return statePropChestTypeNames[(statePropBits(stateID)>>statePropChestTypeShift)&statePropChestTypeMask]
 }
 
+func StateHinge(stateID int32) string {
+	return statePropHingeNames[(statePropBits(stateID)>>statePropHingeShift)&statePropHingeMask]
+}
+
 func StatePropsMap(stateID int32) map[string]any {
 	bits := statePropBits(stateID)
 	crop, hasCrop := stateCropAge[stateID]
@@ -625,6 +639,9 @@ func StatePropsMap(stateID int32) map[string]any {
 	}
 	if c := statePropChestTypeNames[(bits>>statePropChestTypeShift)&statePropChestTypeMask]; c != "" {
 		props["chest_type"] = c
+	}
+	if hg := statePropHingeNames[(bits>>statePropHingeShift)&statePropHingeMask]; hg != "" {
+		props["hinge"] = hg
 	}
 	if hasCrop {
 		props["age"] = int(crop.Age)

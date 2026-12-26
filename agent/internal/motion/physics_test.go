@@ -332,18 +332,18 @@ func TestDoorAndFenceGateTraversal(t *testing.T) {
 		t.Fatalf("expected path to end at (9,64,3), got %v", path[len(path)-1])
 	}
 
-	// 3. Simulate server opening the door & gate, then verify Goto physically traverses and arrives
-	findOpenState := func(name string) int32 {
+	// 3. Simulate server opening the door (facing=east across X corridor) & gate, then verify Goto traverses and arrives
+	findOpenState := func(name, facing string) int32 {
 		for id := int32(0); id <= proto.MaxBlockStateID; id++ {
-			if proto.BlockNameByState(id) == name && proto.IsStateOpen(id) {
+			if proto.BlockNameByState(id) == name && proto.IsStateOpen(id) && (facing == "" || proto.StateFacing(id) == facing) {
 				return id
 			}
 		}
-		t.Fatalf("open state not found for %s", name)
+		t.Fatalf("open state not found for %s (facing=%s)", name, facing)
 		return 0
 	}
-	openDoorSt := findOpenState("oak_door")
-	openGateSt := findOpenState("oak_fence_gate")
+	openDoorSt := findOpenState("oak_door", "east")
+	openGateSt := findOpenState("oak_fence_gate", "east")
 	ch0.SetBlockState(4, 64, 3, openDoorSt)
 	ch0.SetBlockState(4, 65, 3, openDoorSt)
 	ch0.SetBlockState(7, 64, 3, openGateSt)
@@ -367,7 +367,7 @@ func TestDoorAndFenceGateTraversal(t *testing.T) {
 	if p := FindPath(w, BlockPos{X: 3, Y: 64, Z: 3}, BlockPos{X: 5, Y: 64, Z: 3}, 0.5, 1000); len(p) != 0 {
 		t.Fatalf("expected closed iron_door to block pathfinding, got path %v", p)
 	}
-	openIronDoor := findOpenState("iron_door")
+	openIronDoor := findOpenState("iron_door", "east")
 	ch0.SetBlockState(4, 64, 3, openIronDoor)
 	ch0.SetBlockState(4, 65, 3, openIronDoor)
 	if p := FindPath(w, BlockPos{X: 3, Y: 64, Z: 3}, BlockPos{X: 5, Y: 64, Z: 3}, 0.5, 1000); len(p) == 0 {
@@ -487,5 +487,78 @@ func TestClimbStairsToUpperFloor(t *testing.T) {
 	x, y, _ := w.Pos()
 	if x < 3.5 || math.Abs(y-65.0) > 0.05 {
 		t.Fatalf("expected bot to climb oak_stairs onto y=65 floor, got pos=(%.2f, %.2f)", x, y)
+	}
+}
+
+func TestOpenableExactCollisionAndNoDiagonalCut(t *testing.T) {
+	findState := func(name string, pred func(int32) bool) int32 {
+		for st, bi := range proto.BlockStateToBlock {
+			if proto.BlockNames[bi] == name && pred(int32(st)) {
+				return int32(st)
+			}
+		}
+		t.Fatalf("no state found for %s", name)
+		return 0
+	}
+
+	// 1. Open door (facing=east, hinge=left) -> 0.1875 leaf on north edge [0, 0.1875], clear center shifts +Z (+0.09375)
+	openDoorLeft := findState("oak_door", func(st int32) bool {
+		return proto.IsStateOpen(st) && proto.StateFacing(st) == "east" && proto.StateHinge(st) == "left"
+	})
+	bb := doorCollisionBox(10, 64, 10, openDoorLeft)
+	if math.Abs((bb.MaxZ-bb.MinZ)-0.1875) > 1e-6 || bb.MinZ != 10 {
+		t.Fatalf("unexpected open door (east,left) AABB: %+v", bb)
+	}
+	dx, dz := doorClearCenterOffset(openDoorLeft)
+	if dx != 0 || math.Abs(dz-0.09375) > 1e-6 {
+		t.Fatalf("unexpected clear center offset for open door (east,left): dx=%v dz=%v", dx, dz)
+	}
+
+	// 2. Open door (facing=east, hinge=right) -> 0.1875 leaf on south edge [0.8125, 1.0], clear center shifts -Z (-0.09375)
+	openDoorRight := findState("oak_door", func(st int32) bool {
+		return proto.IsStateOpen(st) && proto.StateFacing(st) == "east" && proto.StateHinge(st) == "right"
+	})
+	bbR := doorCollisionBox(10, 64, 10, openDoorRight)
+	if math.Abs((bbR.MaxZ-bbR.MinZ)-0.1875) > 1e-6 || math.Abs(bbR.MinZ-10.8125) > 1e-6 {
+		t.Fatalf("unexpected open door (east,right) AABB: %+v", bbR)
+	}
+	_, dzR := doorClearCenterOffset(openDoorRight)
+	if math.Abs(dzR+0.09375) > 1e-6 {
+		t.Fatalf("unexpected clear center offset for open door (east,right): dz=%v", dzR)
+	}
+
+	// 3. Open trapdoor has 0.1875 vertical leaf; closed bottom trapdoor has 0.1875 horizontal slab
+	openTrap := findState("oak_trapdoor", func(st int32) bool {
+		return proto.IsStateOpen(st) && proto.StateFacing(st) == "north"
+	})
+	tbb := trapdoorCollisionBox(0, 64, 0, openTrap)
+	if math.Abs((tbb.MaxZ-tbb.MinZ)-0.1875) > 1e-6 || math.Abs(tbb.MinZ-0.8125) > 1e-6 {
+		t.Fatalf("unexpected open trapdoor AABB: %+v", tbb)
+	}
+
+	// 4. Fence gate: empty when open, 0.25 centered barrier (1.5 tall) when closed
+	openGate := findState("oak_fence_gate", func(st int32) bool { return proto.IsStateOpen(st) })
+	if _, has := fenceGateCollisionBox(0, 64, 0, openGate); has {
+		t.Fatal("expected open fence gate to have empty collision box")
+	}
+	closedGate := findState("oak_fence_gate", func(st int32) bool {
+		return !proto.IsStateOpen(st) && proto.StateFacing(st) == "north"
+	})
+	gbb, has := fenceGateCollisionBox(0, 64, 0, closedGate)
+	if !has || math.Abs((gbb.MaxZ-gbb.MinZ)-0.25) > 1e-6 || math.Abs((gbb.MaxY-gbb.MinY)-1.5) > 1e-6 {
+		t.Fatalf("unexpected closed fence gate AABB: has=%v bb=%+v", has, gbb)
+	}
+
+	// 5. Pathfinder must never emit a diagonal step into an open door cell
+	w := world.New()
+	fillTestBox(t, w, 0, 63, 0, 6, 63, 6, "stone")
+	ch0 := w.Chunks[world.ChunkKey{X: 0, Z: 0}]
+	ch0.SetBlockState(3, 64, 3, openDoorLeft)
+	ch0.SetBlockState(3, 65, 3, openDoorLeft)
+	neighbors := getNeighbors(w, BlockPos{X: 2, Y: 64, Z: 2})
+	for _, n := range neighbors {
+		if n.pos.X == 3 && n.pos.Z == 3 {
+			t.Fatalf("expected diagonal move into open door cell (3,64,3) to be forbidden")
+		}
 	}
 }

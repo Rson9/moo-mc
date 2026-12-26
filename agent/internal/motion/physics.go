@@ -427,6 +427,138 @@ func blockCollisionBounds(name string, flags uint16) (minY, maxY float64, solid 
 	return 0, 1.0, true
 }
 
+// doorCollisionBox returns the exact 1:1 vanilla Minecraft 3/16 (0.1875) slab AABB
+// for both closed and open doors using facing, open, and hinge block state properties.
+func doorCollisionBox(bx, by, bz int, st int32) AABB {
+	const t = 3.0 / 16.0
+	fx, fy, fz := float64(bx), float64(by), float64(bz)
+	facing := proto.StateFacing(st)
+	open := proto.IsStateOpen(st)
+	hingeRight := proto.StateHinge(st) == "right"
+
+	// Map (facing, open, hinge) to which edge of the 1x1 cell the 0.1875 leaf occupies:
+	// "west"=[0,t], "east"=[1-t,1], "north"=[0,t], "south"=[1-t,1]
+	edge := "south"
+	if !open {
+		switch facing {
+		case "east":
+			edge = "west"
+		case "west":
+			edge = "east"
+		case "south":
+			edge = "north"
+		default: // north
+			edge = "south"
+		}
+	} else {
+		switch facing {
+		case "east":
+			if hingeRight {
+				edge = "south"
+			} else {
+				edge = "north"
+			}
+		case "west":
+			if hingeRight {
+				edge = "north"
+			} else {
+				edge = "south"
+			}
+		case "south":
+			if hingeRight {
+				edge = "west"
+			} else {
+				edge = "east"
+			}
+		default: // north
+			if hingeRight {
+				edge = "east"
+			} else {
+				edge = "west"
+			}
+		}
+	}
+	switch edge {
+	case "west":
+		return AABB{MinX: fx, MinY: fy, MinZ: fz, MaxX: fx + t, MaxY: fy + 1, MaxZ: fz + 1}
+	case "east":
+		return AABB{MinX: fx + 1 - t, MinY: fy, MinZ: fz, MaxX: fx + 1, MaxY: fy + 1, MaxZ: fz + 1}
+	case "north":
+		return AABB{MinX: fx, MinY: fy, MinZ: fz, MaxX: fx + 1, MaxY: fy + 1, MaxZ: fz + t}
+	default: // south
+		return AABB{MinX: fx, MinY: fy, MinZ: fz + 1 - t, MaxX: fx + 1, MaxY: fy + 1, MaxZ: fz + 1}
+	}
+}
+
+// trapdoorCollisionBox returns the exact 1:1 vanilla Minecraft 3/16 (0.1875) slab AABB
+// for both closed (horizontal top/bottom) and open (vertical against facing-opposite edge) trapdoors.
+func trapdoorCollisionBox(bx, by, bz int, st int32) AABB {
+	const t = 3.0 / 16.0
+	fx, fy, fz := float64(bx), float64(by), float64(bz)
+	if !proto.IsStateOpen(st) {
+		if proto.StateHalf(st) == "top" {
+			return AABB{MinX: fx, MinY: fy + 1 - t, MinZ: fz, MaxX: fx + 1, MaxY: fy + 1, MaxZ: fz + 1}
+		}
+		return AABB{MinX: fx, MinY: fy, MinZ: fz, MaxX: fx + 1, MaxY: fy + t, MaxZ: fz + 1}
+	}
+	switch proto.StateFacing(st) {
+	case "east":
+		return AABB{MinX: fx, MinY: fy, MinZ: fz, MaxX: fx + t, MaxY: fy + 1, MaxZ: fz + 1}
+	case "west":
+		return AABB{MinX: fx + 1 - t, MinY: fy, MinZ: fz, MaxX: fx + 1, MaxY: fy + 1, MaxZ: fz + 1}
+	case "south":
+		return AABB{MinX: fx, MinY: fy, MinZ: fz, MaxX: fx + 1, MaxY: fy + 1, MaxZ: fz + t}
+	default: // north
+		return AABB{MinX: fx, MinY: fy, MinZ: fz + 1 - t, MaxX: fx + 1, MaxY: fy + 1, MaxZ: fz + 1}
+	}
+}
+
+// fenceGateCollisionBox returns the exact 1:1 vanilla Minecraft collision box for fence gates:
+// empty when open, and a centered 0.25-thick, 1.5-tall barrier when closed.
+func fenceGateCollisionBox(bx, by, bz int, st int32) (AABB, bool) {
+	if proto.IsStateOpen(st) {
+		return AABB{}, false
+	}
+	fx, fy, fz := float64(bx), float64(by), float64(bz)
+	switch proto.StateFacing(st) {
+	case "east", "west":
+		return AABB{MinX: fx + 0.375, MinY: fy, MinZ: fz, MaxX: fx + 0.625, MaxY: fy + 1.5, MaxZ: fz + 1}, true
+	default: // north, south
+		return AABB{MinX: fx, MinY: fy, MinZ: fz + 0.375, MaxX: fx + 1, MaxY: fy + 1.5, MaxZ: fz + 0.625}, true
+	}
+}
+
+// doorClearCenterOffset returns the XZ offset from block center (+0.5, +0.5) to the true geometric
+// center of the 0.8125-wide clear opening of an open door or open trapdoor (+0.09375 away from the leaf).
+func doorClearCenterOffset(st int32) (float64, float64) {
+	name := proto.BlockNameByState(st)
+	if !proto.IsStateOpen(st) {
+		return 0, 0
+	}
+	var bb AABB
+	if world.IsDoor(name) {
+		bb = doorCollisionBox(0, 0, 0, st)
+	} else if strings.HasSuffix(name, "_trapdoor") {
+		bb = trapdoorCollisionBox(0, 0, 0, st)
+	} else {
+		return 0, 0
+	}
+	const shift = 3.0 / 32.0 // half of 3/16 = 0.09375
+	if bb.MaxX <= 0.25 {
+		return +shift, 0 // leaf on west edge -> shift east
+	}
+	if bb.MinX >= 0.75 {
+		return -shift, 0 // leaf on east edge -> shift west
+	}
+	if bb.MaxZ <= 0.25 {
+		return 0, +shift // leaf on north edge -> shift south
+	}
+	if bb.MinZ >= 0.75 {
+		return 0, -shift // leaf on south edge -> shift north
+	}
+	return 0, 0
+}
+
 // blockCollisionHeight returns the top collision height of a block (state-less helper for pathfinder/tests).
 func blockCollisionHeight(name string) float64 {
 	_, maxY, solid := blockCollisionBounds(name, 0)
@@ -470,6 +602,33 @@ func (ctl *Controller) getSurroundingColliders(queryBB AABB) []blockCollider {
 				st := ctl.world.GetBlockState(bx, by, bz)
 				name := proto.BlockNameByState(st)
 				flags := proto.BlockFlagsByState(st)
+
+				// Exact 1:1 vanilla Minecraft collision shapes for openable thin-slab blocks:
+				// doors (0.1875 thick, open & closed via facing+open+hinge), trapdoors (0.1875 horizontal/vertical),
+				// and fence gates (0.25 centered barrier when closed, empty when open).
+				if world.IsDoor(name) {
+					out = append(out, blockCollider{
+						bb: doorCollisionBox(bx, by, bz, st),
+						bx: bx, by: by, bz: bz,
+					})
+					continue
+				}
+				if strings.HasSuffix(name, "_trapdoor") {
+					out = append(out, blockCollider{
+						bb: trapdoorCollisionBox(bx, by, bz, st),
+						bx: bx, by: by, bz: bz,
+					})
+					continue
+				}
+				if world.IsFenceGate(name) {
+					if bb, has := fenceGateCollisionBox(bx, by, bz, st); has {
+						out = append(out, blockCollider{
+							bb: bb,
+							bx: bx, by: by, bz: bz,
+						})
+					}
+					continue
+				}
 
 				// Exact 2-box vanilla Minecraft / prismarine-physics collision shape for stairs:
 				// Box 1: full 0.5-thick base slab; Box 2: 0.5-deep step on the facing side.
