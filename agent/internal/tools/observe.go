@@ -578,17 +578,57 @@ func (tb *Toolbox) observeRead(args map[string]any) map[string]any {
 
 	switch repr {
 	case "boxes":
-		boxes, unloaded := spatial.DecomposeVisibleBoxes(tb.World, box, vis, includeAir)
+		allBoxes, unloaded := spatial.DecomposeVisibleBoxes(tb.World, box, vis, true)
 		if unloaded > 0 {
 			out["unloaded_voxels"] = unloaded
 		}
+		var boxes []spatial.VoxelBox
+		var airBoxes [][6]int
+		if includeAir {
+			boxes = allBoxes
+		} else {
+			for _, vb := range allBoxes {
+				if world.IsAir(vb.Block) {
+					if vb.Box != nil {
+						airBoxes = append(airBoxes, *vb.Box)
+					} else if vb.Pos != nil {
+						p := *vb.Pos
+						airBoxes = append(airBoxes, [6]int{p[0], p[1], p[2], p[0], p[1], p[2]})
+					}
+					continue
+				}
+				boxes = append(boxes, vb)
+			}
+			if len(airBoxes) > 16 {
+				airBoxes = airBoxes[:16]
+			}
+		}
+
 		kept := boxes
+		keptAir := airBoxes
 		truncated := false
 		omitted := 0
-		for len(kept) > 1 {
+		for {
 			out["boxes"] = kept
+			if len(keptAir) > 0 {
+				out["air_boxes"] = keptAir
+			} else {
+				delete(out, "air_boxes")
+			}
 			b, _ := json.Marshal(out)
 			if len(b) <= budget {
+				break
+			}
+			// Trim air_boxes first so solid structure is never crowded out
+			if len(keptAir) > 0 {
+				cut := len(keptAir) / 2
+				if cut < 1 {
+					cut = 1
+				}
+				keptAir = keptAir[:len(keptAir)-cut]
+				continue
+			}
+			if len(kept) <= 1 {
 				break
 			}
 			// Drop 20% at a time for fast convergence when many tiny boxes exist
@@ -601,6 +641,11 @@ func (tb *Toolbox) observeRead(args map[string]any) map[string]any {
 			omitted += cut
 		}
 		out["boxes"] = kept
+		if len(keptAir) > 0 {
+			out["air_boxes"] = keptAir
+		} else {
+			delete(out, "air_boxes")
+		}
 		if truncated {
 			out["truncated"] = true
 			out["omitted_boxes"] = omitted

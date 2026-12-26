@@ -190,7 +190,7 @@ func TestObserveSpatialModesAndValidation(t *testing.T) {
 		t.Fatalf("match glass failed: %+v", mr)
 	}
 
-	// 2. read mode returns lossless boxes
+	// 2. read mode returns lossless boxes + compact air_boxes for negative space
 	rr := tb.ObserveDispatch(map[string]any{
 		"mode": "read",
 		"box":  []any{float64(1), float64(66), float64(1), float64(5), float64(66), float64(3)},
@@ -198,6 +198,9 @@ func TestObserveSpatialModesAndValidation(t *testing.T) {
 	})
 	if rr["ok"] != true {
 		t.Fatalf("read boxes failed: %+v", rr)
+	}
+	if airBoxes, ok := rr["air_boxes"].([][6]int); !ok || len(airBoxes) == 0 {
+		t.Fatalf("expected non-empty air_boxes in read(repr=boxes), got: %+v", rr["air_boxes"])
 	}
 
 	// 2b. read mode without box/pos/ref defaults to compact local window around self
@@ -213,5 +216,23 @@ func TestObserveSpatialModesAndValidation(t *testing.T) {
 	bad := tb.ObserveDispatch(map[string]any{"x": float64(2), "y": float64(66), "z": float64(2), "z2": float64(5)})
 	if bad["ok"] != false || bad["reason"] != "invalid_params" {
 		t.Fatalf("expected invalid_params for legacy z2, got %+v", bad)
+	}
+}
+
+func TestEntityRefResolution(t *testing.T) {
+	w := world.New()
+	w.EntityID = 1
+	w.X, w.Y, w.Z = 10, 70, 10
+	w.Entities[79288] = &world.Entity{ID: 79288, TypeName: "zombie", X: 11, Y: 70, Z: 10}
+	tb := &Toolbox{World: w}
+
+	if e := tb.findEntityByName("entity:79288", 18); e == nil || e.ID != 79288 {
+		t.Fatalf("findEntityByName(entity:79288) failed: %+v", e)
+	}
+	if e := tb.findNearestHostile(18, "entity:79288"); e == nil || e.ID != 79288 {
+		t.Fatalf("findNearestHostile(entity:79288) failed: %+v", e)
+	}
+	if e := tb.findRangedTarget(64, "entity:79288"); e == nil || e.ID != 79288 {
+		t.Fatalf("findRangedTarget(entity:79288) failed: %+v", e)
 	}
 }

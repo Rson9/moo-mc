@@ -159,6 +159,16 @@ func (tb *Toolbox) findRangedTarget(maxDist float64, wanted string) *world.Entit
 	px, py, pz := tb.World.Pos()
 	tb.World.Mu.RLock()
 	defer tb.World.Mu.RUnlock()
+	if refID, ok := parseEntityRefID(wanted); ok {
+		if e, exists := tb.World.Entities[refID]; exists && e != nil && e.ID != tb.World.EntityID &&
+			e.TypeName != "player" && e.TypeName != "item" && e.TypeName != "experience_orb" {
+			if dist3(e.X, e.Y, e.Z, px, py, pz) <= maxDist {
+				cp := *e
+				return &cp
+			}
+		}
+		return nil
+	}
 	var best *world.Entity
 	bestDist := maxDist
 	for _, e := range tb.World.Entities {

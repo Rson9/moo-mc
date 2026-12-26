@@ -689,6 +689,18 @@ func (tb *Toolbox) findNearestPlayer(maxDist float64) *world.Entity {
 	return best
 }
 
+func parseEntityRefID(kw string) (int32, bool) {
+	s := strings.ToLower(strings.TrimSpace(kw))
+	if !strings.HasPrefix(s, "entity:") {
+		return 0, false
+	}
+	id, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(s, "entity:")))
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+	return int32(id), true
+}
+
 func (tb *Toolbox) findEntityByName(kw string, maxDist float64) *world.Entity {
 	kw = strings.ToLower(strings.TrimSpace(kw))
 	if kw == "" {
@@ -697,6 +709,15 @@ func (tb *Toolbox) findEntityByName(kw string, maxDist float64) *world.Entity {
 	px, py, pz := tb.World.Pos()
 	tb.World.Mu.RLock()
 	defer tb.World.Mu.RUnlock()
+	if refID, ok := parseEntityRefID(kw); ok {
+		if e, exists := tb.World.Entities[refID]; exists && e != nil && e.ID != tb.World.EntityID {
+			if dist3(e.X, e.Y, e.Z, px, py, pz) <= maxDist {
+				cp := *e
+				return &cp
+			}
+		}
+		return nil
+	}
 	var best *world.Entity
 	bestDist := maxDist
 	for _, e := range tb.World.Entities {
@@ -719,6 +740,16 @@ func (tb *Toolbox) findNearestHostile(maxDist float64, wanted string) *world.Ent
 	px, py, pz := tb.World.Pos()
 	tb.World.Mu.RLock()
 	defer tb.World.Mu.RUnlock()
+	if refID, ok := parseEntityRefID(wanted); ok {
+		if e, exists := tb.World.Entities[refID]; exists && e != nil && e.ID != tb.World.EntityID &&
+			e.TypeName != "player" && e.TypeName != "item" && e.TypeName != "experience_orb" {
+			if math.Abs(e.Y-py) <= 5 && dist3(e.X, e.Y, e.Z, px, py, pz) <= maxDist {
+				cp := *e
+				return &cp
+			}
+		}
+		return nil
+	}
 	var best *world.Entity
 	bestDist := maxDist
 	for _, e := range tb.World.Entities {
