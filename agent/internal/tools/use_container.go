@@ -700,7 +700,7 @@ func (tb *Toolbox) useSmelt(ctx context.Context, args map[string]any) map[string
 			return map[string]any{"ok": false, "op": "put", "reason": "missing_item", "hint": "请指定要放入熔炉的物品 item。"}
 		}
 		tb.syncInventoryNow()
-		srcIdx := tb.findAnyPlayerSlot(func(n string) bool { return n == kw || strings.Contains(n, kw) })
+		srcIdx := tb.findAnyPlayerSlotByKeyword(kw)
 		if srcIdx < 0 {
 			return map[string]any{"ok": false, "op": "put", "reason": "no_item", "hint": fmt.Sprintf("背包里没有 %s。", kw)}
 		}

@@ -978,6 +978,38 @@ func (tb *Toolbox) findAnyPlayerSlot(pred func(name string) bool) int {
 	return -1
 }
 
+// normalizeItemKeyword strips an optional "minecraft:" prefix and normalizes case/whitespace.
+func normalizeItemKeyword(raw string) string {
+	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(raw)), "minecraft:")
+}
+
+// findAnyPlayerSlotByKeyword prefers an exact item name match across the entire
+// inventory (hotbar first, then main inventory) before falling back to substring match.
+func (tb *Toolbox) findAnyPlayerSlotByKeyword(raw string) int {
+	kw := normalizeItemKeyword(raw)
+	if kw == "" {
+		return -1
+	}
+	if idx := tb.findAnyPlayerSlot(func(n string) bool { return n == kw }); idx >= 0 {
+		return idx
+	}
+	return tb.findAnyPlayerSlot(func(n string) bool { return strings.Contains(n, kw) })
+}
+
+// ensureInHotbarByKeyword prefers an exact item name match across the entire
+// inventory (moving from main inventory to hotbar if needed) before falling back
+// to a substring match, so e.g. "bucket" never picks "water_bucket" when "bucket" exists.
+func (tb *Toolbox) ensureInHotbarByKeyword(raw string) int {
+	kw := normalizeItemKeyword(raw)
+	if kw == "" {
+		return -1
+	}
+	if slot := tb.ensureInHotbar(func(n string) bool { return n == kw }); slot >= 0 {
+		return slot
+	}
+	return tb.ensureInHotbar(func(n string) bool { return strings.Contains(n, kw) })
+}
+
 // movePlayerSlot moves or swaps srcIdx into dstIdx via atomic RCON `item replace` (preserving all NBT/enchantments).
 func (tb *Toolbox) movePlayerSlot(srcIdx, dstIdx int) bool {
 	if srcIdx == dstIdx {

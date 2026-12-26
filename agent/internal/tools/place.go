@@ -297,7 +297,7 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 		return map[string]any{"ok": false, "reason": "invalid_params", "hint": "half 仅支持 bottom / top。"}
 	}
 
-	slot := tb.ensureInHotbar(func(n string) bool { return n == itemKw || strings.Contains(n, itemKw) })
+	slot := tb.ensureInHotbarByKeyword(itemKw)
 	if slot < 0 {
 		return map[string]any{"ok": false, "reason": "no_item", "item": itemKw, "hint": fmt.Sprintf("背包里没有 %s，先 observe 看背包。", itemKw)}
 	}

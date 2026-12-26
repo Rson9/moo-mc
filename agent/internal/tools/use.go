@@ -104,8 +104,11 @@ func (tb *Toolbox) useEat(ctx context.Context, args map[string]any) map[string]a
 		return map[string]any{"ok": true, "alreadyFull": true, "food": 20, "hint": "饱食度已满，不用再吃了。"}
 	}
 	slot := -1
-	if kw := strings.TrimPrefix(strings.ToLower(strArg(args, "item")), "minecraft:"); kw != "" {
-		slot = tb.ensureInHotbar(func(n string) bool { return world.FoodNames[n] && (n == kw || strings.Contains(n, kw)) })
+	if kw := normalizeItemKeyword(strArg(args, "item")); kw != "" {
+		slot = tb.ensureInHotbar(func(n string) bool { return world.FoodNames[n] && n == kw })
+		if slot < 0 {
+			slot = tb.ensureInHotbar(func(n string) bool { return world.FoodNames[n] && strings.Contains(n, kw) })
+		}
 	}
 	if slot < 0 {
 		if best := tb.bestFoodName(); best != "" {
@@ -733,8 +736,8 @@ func (tb *Toolbox) useSleep(ctx context.Context, args map[string]any) map[string
 
 func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[string]any {
 	var equipped string
-	if kw := strings.ToLower(strArg(args, "item")); kw != "" {
-		slot := tb.ensureInHotbar(func(n string) bool { return n == kw || strings.Contains(n, kw) })
+	if kw := normalizeItemKeyword(strArg(args, "item")); kw != "" {
+		slot := tb.ensureInHotbarByKeyword(kw)
 		if slot < 0 {
 			return map[string]any{"ok": false, "reason": "no_item", "hint": fmt.Sprintf("背包里没有 %s", kw)}
 		}
@@ -864,6 +867,7 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 			"block":        tb.World.GetBlockName(bx, by, bz),
 			"pos":          [3]int{bx, by, bz},
 			"item":         equipped,
+			"heldNow":      heldAfter.Name,
 			"blockChanged": blockChanged,
 			"itemChanged":  itemChanged,
 		}
@@ -959,7 +963,7 @@ func (tb *Toolbox) useEquipSingle(args map[string]any) map[string]any {
 	}
 
 	if targetSlot == "hand" {
-		slot := tb.ensureInHotbar(func(n string) bool { return n == kw || strings.Contains(n, kw) })
+		slot := tb.ensureInHotbarByKeyword(kw)
 		if slot < 0 {
 			return map[string]any{"ok": false, "reason": "no_item", "hint": fmt.Sprintf("背包里没有 %s", kw)}
 		}
@@ -984,7 +988,7 @@ func (tb *Toolbox) useEquipSingle(args map[string]any) map[string]any {
 	}
 
 	tb.syncInventoryNow()
-	srcIdx := tb.findAnyPlayerSlot(func(n string) bool { return n == kw || strings.Contains(n, kw) })
+	srcIdx := tb.findAnyPlayerSlotByKeyword(kw)
 	if srcIdx < 0 {
 		return map[string]any{"ok": false, "reason": "no_item", "hint": fmt.Sprintf("背包里没有 %s", kw)}
 	}
@@ -1030,8 +1034,8 @@ func (tb *Toolbox) useDrop(args map[string]any) map[string]any {
 }
 
 func (tb *Toolbox) useDropSingle(args map[string]any) map[string]any {
-	if kw := strings.ToLower(strArg(args, "item")); kw != "" {
-		slot := tb.ensureInHotbar(func(n string) bool { return n == kw || strings.Contains(n, kw) })
+	if kw := normalizeItemKeyword(strArg(args, "item")); kw != "" {
+		slot := tb.ensureInHotbarByKeyword(kw)
 		if slot < 0 {
 			return map[string]any{"ok": false, "reason": "no_item", "hint": fmt.Sprintf("背包里没有 %s", kw)}
 		}
