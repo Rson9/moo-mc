@@ -222,6 +222,51 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 	if itemKw == "" {
 		return map[string]any{"ok": false, "reason": "missing_item", "hint": "请指定要放置的物品名称。"}
 	}
+
+	if positions := parseBatchPositions(args); len(positions) > 0 {
+		var placed []map[string]any
+		var failed []map[string]any
+		for _, pos := range positions {
+			if ctx.Err() != nil {
+				break
+			}
+			sub := map[string]any{
+				"item": itemKw,
+				"x":    float64(pos[0]),
+				"y":    float64(pos[1]),
+				"z":    float64(pos[2]),
+			}
+			if f := strArg(args, "facing"); f != "" {
+				sub["facing"] = f
+			}
+			if h := strArg(args, "half"); h != "" {
+				sub["half"] = h
+			}
+			r := tb.Place(ctx, sub)
+			if r["ok"] == true {
+				placed = append(placed, map[string]any{"pos": pos, "placed": r["placed"]})
+			} else {
+				failed = append(failed, map[string]any{"pos": pos, "reason": r["reason"]})
+				if r["reason"] == "interrupted_by_damage" || r["reason"] == "no_item" || r["reason"] == "adventure_mode" {
+					break
+				}
+			}
+		}
+		spx, spy, spz := tb.World.Pos()
+		selfPos := [3]int{int(math.Floor(spx)), int(math.Floor(spy)), int(math.Floor(spz))}
+		out := map[string]any{
+			"ok":     len(placed) > 0,
+			"placed": placed,
+			"self": map[string]any{
+				"pos":    selfPos,
+				"around": tb.localAround(selfPos),
+			},
+		}
+		if len(failed) > 0 {
+			out["failed"] = failed
+		}
+		return out
+	}
 	facingArg := strings.ToLower(strings.TrimSpace(strArg(args, "facing")))
 	var explicitYaw float32
 	hasExplicitFacing := false

@@ -118,6 +118,7 @@ func Definitions() []ToolDef {
 						"x":           map[string]any{"type": "number"},
 						"y":           map[string]any{"type": "number"},
 						"z":           map[string]any{"type": "number"},
+						"positions":   map[string]any{"type": "array", "items": map[string]any{"type": "array", "items": map[string]any{"type": "number"}}, "description": "可选：批量挖掘指定坐标序列 [[x,y,z], ...]（最多 16 格）"},
 						"block":       map[string]any{"type": "string", "description": "方块名关键词，如 oak_log / iron_ore / stone"},
 						"count":       map[string]any{"type": "number", "description": "采集数量 1~12"},
 					},
@@ -129,7 +130,7 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "place",
-				Description: "放置背包里的方块或物品（自动从背包调到快捷栏；对当前脚下坐标放置实体方块会自动跳起垫脚）。定向或多格方块（床、门、楼梯、箱子、熔炉、活塞等）可传 facing 指定水平朝向；半砖/倒置楼梯/活板门可传 half。",
+				Description: "放置背包里的方块或物品（自动从背包调到快捷栏；对当前脚下坐标放置实体方块会自动跳起垫脚）。支持单坐标 (x,y,z) 或批量 positions 序列。定向或多格方块（床、门、楼梯、箱子、熔炉、活塞等）可传 facing 指定水平朝向；半砖/倒置楼梯/活板门可传 half。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -138,6 +139,7 @@ func Definitions() []ToolDef {
 						"x":           map[string]any{"type": "number"},
 						"y":           map[string]any{"type": "number"},
 						"z":           map[string]any{"type": "number"},
+						"positions":   map[string]any{"type": "array", "items": map[string]any{"type": "array", "items": map[string]any{"type": "number"}}, "description": "可选：同材质批量放置坐标序列 [[x,y,z], ...]（最多 16 格）"},
 						"facing":      map[string]any{"type": "string", "enum": []string{"north", "south", "east", "west"}, "description": "可选：放置时的水平朝向（north=-Z, south=+Z, east=+X, west=-X），用于控制床/门/楼梯/箱子/熔炉等定向方块朝向"},
 						"half":        map[string]any{"type": "string", "enum": []string{"bottom", "top"}, "description": "可选：放置于方块下半格(bottom)或上半格(top)，用于半砖/倒置楼梯/活板门"},
 					},
@@ -149,7 +151,7 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "use",
-				Description: "全能交互：eat、attack、sleep、chest(inspect/take/put)、craft、smelt(inspect/put/take)、trade(list/buy)、interact(打水/倒水/挤奶/剪羊毛/喂动物/骨粉/开关/上马/钓鱼)、equip(hand/off-hand/head/torso/legs/feet)、drop、dismount。",
+				Description: "全能交互：eat、attack、sleep、chest(inspect/take/put，支持 items 批量存取)、craft、smelt(inspect/put/take，put 支持 items 或同时放原料与燃料)、trade(list/buy)、interact(打水/倒水/挤奶/剪羊毛/喂动物/骨粉/开关/上马/钓鱼)、equip(hand/off-hand/head/torso/legs/feet，支持 items 一次换装)、drop(支持 items 批量丢弃)、dismount。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -160,6 +162,11 @@ func Definitions() []ToolDef {
 						"target":      map[string]any{"type": "string"},
 						"block":       map[string]any{"type": "string"},
 						"item":        map[string]any{"type": "string"},
+						"items": map[string]any{
+							"type":        "array",
+							"description": "可选批量物品列表（适用于 chest put/take、smelt put、drop、equip），元素可为物品名字符串或 {item, count?, slot?}",
+							"items":       map[string]any{"type": "object"},
+						},
 						"slot":        map[string]any{"type": "string", "enum": []string{"hand", "off-hand", "head", "torso", "legs", "feet", "input", "fuel"}},
 						"trade_index": map[string]any{"type": "number"},
 						"count":       map[string]any{"type": "number"},
@@ -412,11 +419,124 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 			if damaged || died {
 				resMap["alert"] = tb.buildCombatAlert(beforeHP, afterHP, died)
 			}
+
+			// Attach lightweight ambient environment state (day/night countdown, vitals, weather)
+			// on action tools so the agent never needs a separate observe call just to check time/HP.
+			if (name == "go" || name == "dig" || name == "place" || name == "use") && resMap["env"] == nil {
+				resMap["env"] = tb.ambientEnv()
+			}
 		}
 	}
 
 	b, _ := json.Marshal(res)
 	return string(b)
+}
+
+func (tb *Toolbox) ambientEnv() map[string]any {
+	tb.World.Mu.RLock()
+	dt := tb.World.DayTime
+	hp := int(math.Round(float64(tb.World.Health)))
+	food := tb.World.Food
+	rain := tb.World.RainLevel
+	thunder := tb.World.ThunderLvl
+	dim := strings.TrimPrefix(strings.TrimSpace(tb.World.Dimension), "minecraft:")
+	tb.World.Mu.RUnlock()
+
+	timeStr, nextPhase := formatTimePhase(dt)
+	env := map[string]any{
+		"time": fmt.Sprintf("%s(%s)", timeStr, nextPhase),
+		"hp":   hp,
+		"food": food,
+	}
+	if thunder > 0.2 {
+		env["weather"] = "thunder"
+	} else if rain > 0.2 {
+		env["weather"] = "rain"
+	}
+	if dim != "" && dim != "overworld" {
+		env["dim"] = dim
+	}
+	return env
+}
+
+type batchItemSpec struct {
+	Item     string
+	Count    int
+	HasCount bool
+	Slot     string
+}
+
+func parseBatchItems(args map[string]any) []batchItemSpec {
+	raw, ok := args["items"].([]any)
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	out := make([]batchItemSpec, 0, len(raw))
+	for _, el := range raw {
+		switch v := el.(type) {
+		case string:
+			name := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(v)), "minecraft:")
+			if name != "" {
+				out = append(out, batchItemSpec{Item: name})
+			}
+		case map[string]any:
+			name := strings.TrimPrefix(strings.ToLower(strArg(v, "item")), "minecraft:")
+			if name == "" {
+				name = strings.TrimPrefix(strings.ToLower(strArg(v, "name")), "minecraft:")
+			}
+			if name == "" {
+				continue
+			}
+			spec := batchItemSpec{
+				Item: name,
+				Slot: strings.ToLower(strArg(v, "slot")),
+			}
+			if _, hasC := v["count"]; hasC {
+				c := int(numArg(v, "count", 0))
+				if c > 0 {
+					spec.Count = c
+					spec.HasCount = true
+				}
+			}
+			out = append(out, spec)
+		}
+		if len(out) >= 16 {
+			break
+		}
+	}
+	return out
+}
+
+func parseBatchPositions(args map[string]any) [][3]int {
+	raw, ok := args["positions"].([]any)
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	out := make([][3]int, 0, len(raw))
+	for _, el := range raw {
+		switch v := el.(type) {
+		case []any:
+			if len(v) < 3 {
+				continue
+			}
+			x := int(math.Floor(numArg(map[string]any{"v": v[0]}, "v", math.NaN())))
+			y := int(math.Floor(numArg(map[string]any{"v": v[1]}, "v", math.NaN())))
+			z := int(math.Floor(numArg(map[string]any{"v": v[2]}, "v", math.NaN())))
+			out = append(out, [3]int{x, y, z})
+		case map[string]any:
+			if hasXYZ(v) {
+				out = append(out, [3]int{
+					int(math.Floor(numArg(v, "x", 0))),
+					int(math.Floor(numArg(v, "y", 0))),
+					int(math.Floor(numArg(v, "z", 0))),
+				})
+			}
+		}
+		if len(out) >= 16 {
+			break
+		}
+	}
+	return out
 }
 
 func (tb *Toolbox) buildCombatAlert(beforeHP, afterHP float32, died bool) map[string]any {

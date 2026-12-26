@@ -236,3 +236,44 @@ func TestEntityRefResolution(t *testing.T) {
 		t.Fatalf("findRangedTarget(entity:79288) failed: %+v", e)
 	}
 }
+
+func TestBatchParsersAndAmbientEnv(t *testing.T) {
+	items := parseBatchItems(map[string]any{
+		"items": []any{
+			"minecraft:dirt",
+			map[string]any{"item": "iron_ore", "count": float64(16), "slot": "input"},
+			map[string]any{"name": "coal", "slot": "fuel"},
+		},
+	})
+	if len(items) != 3 || items[0].Item != "dirt" || items[1].Item != "iron_ore" || items[1].Count != 16 || items[1].Slot != "input" || items[2].Item != "coal" {
+		t.Fatalf("unexpected parseBatchItems: %+v", items)
+	}
+
+	positions := parseBatchPositions(map[string]any{
+		"positions": []any{
+			[]any{float64(10), float64(70), float64(20)},
+			map[string]any{"x": float64(11), "y": float64(70), "z": float64(20)},
+		},
+	})
+	if len(positions) != 2 || positions[0] != [3]int{10, 70, 20} || positions[1] != [3]int{11, 70, 20} {
+		t.Fatalf("unexpected parseBatchPositions: %+v", positions)
+	}
+
+	if inferDefaultEquipSlot("iron_chestplate") != "torso" || inferDefaultEquipSlot("shield") != "off-hand" || inferDefaultEquipSlot("diamond_sword") != "hand" {
+		t.Fatalf("unexpected inferDefaultEquipSlot results")
+	}
+
+	w := world.New()
+	w.DayTime = 14000
+	w.Health = 18
+	w.Food = 16
+	w.RainLevel = 0.8
+	tb := &Toolbox{World: w}
+	env := tb.ambientEnv()
+	if env["hp"] != 18 || env["food"] != int32(16) || env["weather"] != "rain" {
+		t.Fatalf("unexpected ambientEnv: %+v", env)
+	}
+	if ts, _ := env["time"].(string); ts == "" {
+		t.Fatalf("expected non-empty time in ambientEnv: %+v", env)
+	}
+}

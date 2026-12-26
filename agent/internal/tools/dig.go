@@ -261,6 +261,31 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 		return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式，无法破坏方块。"}
 	}
 
+	if positions := parseBatchPositions(args); len(positions) > 0 {
+		var dug []map[string]any
+		var failed []map[string]any
+		for _, pos := range positions {
+			if ctx.Err() != nil {
+				break
+			}
+			sub := map[string]any{"x": float64(pos[0]), "y": float64(pos[1]), "z": float64(pos[2])}
+			r := tb.Dig(ctx, sub)
+			if r["ok"] == true {
+				dug = append(dug, map[string]any{"pos": pos, "dug": r["dug"]})
+			} else {
+				failed = append(failed, map[string]any{"pos": pos, "reason": r["reason"]})
+				if r["reason"] == "interrupted_by_damage" || r["reason"] == "adventure_mode" {
+					break
+				}
+			}
+		}
+		out := map[string]any{"ok": len(dug) > 0, "dug": dug}
+		if len(failed) > 0 {
+			out["failed"] = failed
+		}
+		return out
+	}
+
 	if hasXYZ(args) {
 		bx, by, bz := int(math.Floor(numArg(args, "x", 0))), int(math.Floor(numArg(args, "y", 0))), int(math.Floor(numArg(args, "z", 0)))
 		px, py, pz := tb.World.Pos()

@@ -782,7 +782,51 @@ func isValidForArmorSlot(itemName, slot string) bool {
 	}
 }
 
+func inferDefaultEquipSlot(itemName string) string {
+	switch {
+	case strings.HasSuffix(itemName, "_helmet"), itemName == "turtle_helmet", itemName == "carved_pumpkin":
+		return "head"
+	case strings.HasSuffix(itemName, "_chestplate"), itemName == "elytra":
+		return "torso"
+	case strings.HasSuffix(itemName, "_leggings"):
+		return "legs"
+	case strings.HasSuffix(itemName, "_boots"):
+		return "feet"
+	case itemName == "shield", itemName == "totem_of_undying":
+		return "off-hand"
+	default:
+		return "hand"
+	}
+}
+
 func (tb *Toolbox) useEquip(args map[string]any) map[string]any {
+	if batch := parseBatchItems(args); len(batch) > 0 {
+		var equipped []map[string]any
+		var failed []map[string]any
+		for _, spec := range batch {
+			sub := map[string]any{"item": spec.Item}
+			if spec.Slot != "" {
+				sub["slot"] = spec.Slot
+			} else {
+				sub["slot"] = inferDefaultEquipSlot(spec.Item)
+			}
+			r := tb.useEquipSingle(sub)
+			if r["ok"] == true {
+				equipped = append(equipped, map[string]any{"item": r["equipped"], "slot": r["slot"]})
+			} else {
+				failed = append(failed, map[string]any{"item": spec.Item, "reason": r["reason"]})
+			}
+		}
+		out := map[string]any{"ok": len(equipped) > 0, "equipped": equipped}
+		if len(failed) > 0 {
+			out["failed"] = failed
+		}
+		return out
+	}
+	return tb.useEquipSingle(args)
+}
+
+func (tb *Toolbox) useEquipSingle(args map[string]any) map[string]any {
 	kw := strings.ToLower(strArg(args, "item"))
 	if kw == "" {
 		return map[string]any{"ok": false, "reason": "missing_item", "hint": "请指定要装备的物品名称。"}
@@ -837,6 +881,33 @@ func (tb *Toolbox) useEquip(args map[string]any) map[string]any {
 }
 
 func (tb *Toolbox) useDrop(args map[string]any) map[string]any {
+	if batch := parseBatchItems(args); len(batch) > 0 {
+		var dropped []map[string]any
+		var failed []map[string]any
+		for _, spec := range batch {
+			sub := map[string]any{"item": spec.Item}
+			if spec.HasCount {
+				sub["count"] = float64(spec.Count)
+			} else {
+				sub["count"] = float64(64)
+			}
+			r := tb.useDropSingle(sub)
+			if r["ok"] == true {
+				dropped = append(dropped, map[string]any{"item": r["dropped"], "count": r["count"]})
+			} else {
+				failed = append(failed, map[string]any{"item": spec.Item, "reason": r["reason"]})
+			}
+		}
+		out := map[string]any{"ok": len(dropped) > 0, "dropped": dropped}
+		if len(failed) > 0 {
+			out["failed"] = failed
+		}
+		return out
+	}
+	return tb.useDropSingle(args)
+}
+
+func (tb *Toolbox) useDropSingle(args map[string]any) map[string]any {
 	if kw := strings.ToLower(strArg(args, "item")); kw != "" {
 		slot := tb.ensureInHotbar(func(n string) bool { return n == kw || strings.Contains(n, kw) })
 		if slot < 0 {

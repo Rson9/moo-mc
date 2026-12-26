@@ -151,6 +151,45 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 		op = "inspect"
 	}
 
+	if batch := parseBatchItems(args); len(batch) > 0 && (op == "take" || op == "put") {
+		var okList []map[string]any
+		var failList []map[string]any
+		var lastPos any
+		for _, spec := range batch {
+			sub := map[string]any{"op": op, "item": spec.Item}
+			if hasXYZ(args) {
+				sub["x"], sub["y"], sub["z"] = args["x"], args["y"], args["z"]
+			} else if lastPos != nil {
+				if p, ok := lastPos.([3]int); ok {
+					sub["x"], sub["y"], sub["z"] = float64(p[0]), float64(p[1]), float64(p[2])
+				}
+			}
+			if spec.HasCount {
+				sub["count"] = float64(spec.Count)
+			}
+			r := tb.useChest(ctx, sub)
+			if p, ok := r["pos"]; ok {
+				lastPos = p
+			}
+			if r["ok"] == true {
+				okList = append(okList, map[string]any{"item": r["item"], "count": r["count"]})
+			} else {
+				failList = append(failList, map[string]any{"item": spec.Item, "reason": r["reason"]})
+				if r["reason"] == "interrupted_by_damage" {
+					break
+				}
+			}
+		}
+		out := map[string]any{"ok": len(okList) > 0, "op": op, "transferred": okList}
+		if lastPos != nil {
+			out["pos"] = lastPos
+		}
+		if len(failList) > 0 {
+			out["failed"] = failList
+		}
+		return out
+	}
+
 	var bx, by, bz int
 	found := false
 	if hasXYZ(args) {
@@ -548,6 +587,60 @@ func (tb *Toolbox) useSmelt(ctx context.Context, args map[string]any) map[string
 	op := strings.ToLower(strArg(args, "op"))
 	if op == "" {
 		op = "inspect"
+	}
+	if op == "put" {
+		batch := parseBatchItems(args)
+		if len(batch) == 0 {
+			inItem := strings.TrimPrefix(strings.ToLower(strArg(args, "input")), "minecraft:")
+			fuelItem := strings.TrimPrefix(strings.ToLower(strArg(args, "fuel")), "minecraft:")
+			if inItem != "" && fuelItem != "" {
+				batch = []batchItemSpec{
+					{Item: inItem, Slot: "input"},
+					{Item: fuelItem, Slot: "fuel"},
+				}
+			}
+		}
+		if len(batch) > 0 {
+			var okList []map[string]any
+			var failList []map[string]any
+			var lastPos any
+			for _, spec := range batch {
+				sub := map[string]any{"op": "put", "item": spec.Item}
+				if spec.Slot != "" {
+					sub["slot"] = spec.Slot
+				}
+				if spec.HasCount {
+					sub["count"] = float64(spec.Count)
+				}
+				if hasXYZ(args) {
+					sub["x"], sub["y"], sub["z"] = args["x"], args["y"], args["z"]
+				} else if lastPos != nil {
+					if p, ok := lastPos.([3]int); ok {
+						sub["x"], sub["y"], sub["z"] = float64(p[0]), float64(p[1]), float64(p[2])
+					}
+				}
+				r := tb.useSmelt(ctx, sub)
+				if p, ok := r["pos"]; ok {
+					lastPos = p
+				}
+				if r["ok"] == true {
+					okList = append(okList, map[string]any{"item": r["item"], "count": r["count"], "slot": r["slot"]})
+				} else {
+					failList = append(failList, map[string]any{"item": spec.Item, "reason": r["reason"]})
+					if r["reason"] == "interrupted_by_damage" {
+						break
+					}
+				}
+			}
+			out := map[string]any{"ok": len(okList) > 0, "op": "put", "loaded": okList}
+			if lastPos != nil {
+				out["pos"] = lastPos
+			}
+			if len(failList) > 0 {
+				out["failed"] = failList
+			}
+			return out
+		}
 	}
 	var bx, by, bz int
 	found := false
