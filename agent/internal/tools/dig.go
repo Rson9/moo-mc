@@ -256,16 +256,32 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 	return "", "not_broken"
 }
 
+func (tb *Toolbox) chatSeq() uint64 {
+	if tb.World == nil {
+		return 0
+	}
+	tb.World.Mu.RLock()
+	seq := tb.World.ChatSeq
+	tb.World.Mu.RUnlock()
+	return seq
+}
+
 func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any {
 	if tb.isAdventure() {
 		return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式，无法破坏方块。"}
 	}
 
 	if positions := parseBatchPositions(args); len(positions) > 0 {
+		startChat := tb.chatSeq()
+		interruptedByChat := false
 		var dug []map[string]any
 		var failed []map[string]any
 		for _, pos := range positions {
 			if ctx.Err() != nil {
+				break
+			}
+			if tb.chatSeq() != startChat {
+				interruptedByChat = true
 				break
 			}
 			sub := map[string]any{"x": float64(pos[0]), "y": float64(pos[1]), "z": float64(pos[2])}
@@ -274,6 +290,10 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 				dug = append(dug, map[string]any{"pos": pos, "dug": r["dug"]})
 			} else {
 				failed = append(failed, map[string]any{"pos": pos, "reason": r["reason"]})
+				if r["reason"] == "interrupted_by_chat" {
+					interruptedByChat = true
+					break
+				}
 				if r["reason"] == "interrupted_by_damage" || r["reason"] == "adventure_mode" {
 					break
 				}
@@ -282,6 +302,10 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 		out := map[string]any{"ok": len(dug) > 0, "dug": dug}
 		if len(failed) > 0 {
 			out["failed"] = failed
+		}
+		if interruptedByChat {
+			out["interrupted"] = "chat"
+			out["hint"] = "收到玩家/频道新消息，已提前暂停剩余批量挖掘，请先查看并回应消息。"
 		}
 		return out
 	}
@@ -292,6 +316,8 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 		if dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py+1.62, pz) > 4.4 {
 			if mv := tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 3.0, 0); mv.Reason == "interrupted_by_damage" {
 				return map[string]any{"ok": false, "reason": "interrupted_by_damage", "pos": [3]int{bx, by, bz}, "hint": "走近挖掘点途中受到攻击，已中止。"}
+			} else if mv.Reason == "interrupted_by_chat" {
+				return map[string]any{"ok": false, "reason": "interrupted_by_chat", "pos": [3]int{bx, by, bz}, "hint": "走近挖掘点途中收到玩家/频道新消息，已暂停，请先查看并回应消息。"}
 			}
 		}
 		if tb.isAdventure() {
@@ -378,11 +404,18 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 	}
 
 	beforeInv := tb.World.InvSummary()
+	startChat := tb.chatSeq()
+	interruptedByChat := false
 	dug := 0
 	summary := map[string]int{}
 	lastReason := ""
 	for _, pos := range cands {
 		if dug >= maxCount {
+			break
+		}
+		if tb.chatSeq() != startChat {
+			interruptedByChat = true
+			lastReason = "interrupted_by_chat"
 			break
 		}
 		blk := tb.World.GetBlockName(pos[0], pos[1], pos[2])
@@ -393,6 +426,11 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 		if dist3(float64(pos[0])+0.5, float64(pos[1])+0.5, float64(pos[2])+0.5, px, py+1.62, pz) > 4.4 {
 			res := tb.Ctrl.Goto(ctx, float64(pos[0])+0.5, float64(pos[1]), float64(pos[2])+0.5, 2.8, 0)
 			if res.Reason == "interrupted_by_damage" {
+				lastReason = res.Reason
+				break
+			}
+			if res.Reason == "interrupted_by_chat" {
+				interruptedByChat = true
 				lastReason = res.Reason
 				break
 			}
@@ -418,6 +456,9 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 		}
 	}
 	if dug == 0 {
+		if interruptedByChat {
+			return map[string]any{"ok": false, "reason": "interrupted_by_chat", "hint": "采集中途收到玩家/频道新消息，已暂停，请先查看并回应消息。"}
+		}
 		hint := fmt.Sprintf("附近找到 %d 个 %s 但未能成功采集（最后原因: %s）。", len(cands), kw, lastReason)
 		if lastReason == "" {
 			hint = fmt.Sprintf("附近没找到可采集的 %s。", kw)
@@ -439,6 +480,10 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 	}
 	if drops := tb.nearbyDrops(8.0); len(drops) > 0 {
 		out["drops"] = drops
+	}
+	if interruptedByChat {
+		out["interrupted"] = "chat"
+		out["hint"] = "收到玩家/频道新消息，已提前暂停剩余采集，请先查看并回应消息。"
 	}
 	return out
 }

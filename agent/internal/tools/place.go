@@ -224,10 +224,16 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 	}
 
 	if positions := parseBatchPositions(args); len(positions) > 0 {
+		startChat := tb.chatSeq()
+		interruptedByChat := false
 		var placed []map[string]any
 		var failed []map[string]any
 		for _, pos := range positions {
 			if ctx.Err() != nil {
+				break
+			}
+			if tb.chatSeq() != startChat {
+				interruptedByChat = true
 				break
 			}
 			sub := map[string]any{
@@ -247,6 +253,10 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 				placed = append(placed, map[string]any{"pos": pos, "placed": r["placed"]})
 			} else {
 				failed = append(failed, map[string]any{"pos": pos, "reason": r["reason"]})
+				if r["reason"] == "interrupted_by_chat" {
+					interruptedByChat = true
+					break
+				}
 				if r["reason"] == "interrupted_by_damage" || r["reason"] == "no_item" || r["reason"] == "adventure_mode" {
 					break
 				}
@@ -264,6 +274,10 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 		}
 		if len(failed) > 0 {
 			out["failed"] = failed
+		}
+		if interruptedByChat {
+			out["interrupted"] = "chat"
+			out["hint"] = "收到玩家/频道新消息，已提前暂停剩余批量放置，请先查看并回应消息。"
 		}
 		return out
 	}

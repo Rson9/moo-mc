@@ -694,6 +694,7 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 	}
 
 	interruptedByDamage := false
+	interruptedByChat := false
 	for i, tc := range res.ToolCalls {
 		if ctx.Err() != nil {
 			return "", false, ctx.Err()
@@ -719,12 +720,24 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 			})
 			continue
 		}
+		if interruptedByChat && fn != "chat" && fn != "im" {
+			out := `{"ok":false,"reason":"interrupted_by_chat","hint":"本轮前序动作期间收到玩家/频道新消息，已暂停剩余排队动作，请先查看并回应消息。"}`
+			b.log("ACT", fmt.Sprintf("暂停排队动作 (%s) -> %s", fn, out))
+			stepMsgs = append(stepMsgs, Message{
+				Role:       "tool",
+				ToolCallID: tc.ID,
+				Name:       fn,
+				Content:    out,
+			})
+			continue
+		}
 
-		var beforeDmgSeq, beforeDeathSeq uint64
+		var beforeDmgSeq, beforeDeathSeq, beforeChatSeq uint64
 		if tb.World != nil {
 			tb.World.Mu.RLock()
 			beforeDmgSeq = tb.World.DamageSeq
 			beforeDeathSeq = tb.World.DeathSeq
+			beforeChatSeq = tb.World.ChatSeq
 			tb.World.Mu.RUnlock()
 		}
 
@@ -809,9 +822,12 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 		if tb.World != nil && i+1 < len(res.ToolCalls) {
 			tb.World.Mu.RLock()
 			hurt := tb.World.DamageSeq > beforeDmgSeq || tb.World.DeathSeq > beforeDeathSeq
+			chatted := tb.World.ChatSeq > beforeChatSeq
 			tb.World.Mu.RUnlock()
 			if hurt {
 				interruptedByDamage = true
+			} else if chatted {
+				interruptedByChat = true
 			}
 		}
 	}
