@@ -264,6 +264,7 @@ func TestBatchParsersAndAmbientEnv(t *testing.T) {
 	}
 
 	w := world.New()
+	w.X, w.Y, w.Z = 380.4, 70.0, 455.8
 	w.DayTime = 14000
 	w.Health = 18
 	w.Food = 16
@@ -272,6 +273,9 @@ func TestBatchParsersAndAmbientEnv(t *testing.T) {
 	env := tb.ambientEnv()
 	if env["hp"] != 18 || env["food"] != int32(16) || env["weather"] != "rain" {
 		t.Fatalf("unexpected ambientEnv: %+v", env)
+	}
+	if pos, ok := env["pos"].([3]int); !ok || pos != [3]int{380, 70, 455} {
+		t.Fatalf("unexpected env pos: %+v", env["pos"])
 	}
 	if ts, _ := env["time"].(string); ts == "" {
 		t.Fatalf("expected non-empty time in ambientEnv: %+v", env)

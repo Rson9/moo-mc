@@ -353,11 +353,13 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 	}
 	var beforeHP float32
 	var beforeDmgSeq, beforeDeathSeq uint64
+	var beforePos [3]int
 	if tb.World != nil {
 		tb.World.Mu.RLock()
 		beforeHP = tb.World.Health
 		beforeDmgSeq = tb.World.DamageSeq
 		beforeDeathSeq = tb.World.DeathSeq
+		beforePos = [3]int{int(math.Floor(tb.World.X)), int(math.Floor(tb.World.Y)), int(math.Floor(tb.World.Z))}
 		tb.World.Mu.RUnlock()
 	}
 
@@ -420,10 +422,28 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 				resMap["alert"] = tb.buildCombatAlert(beforeHP, afterHP, died)
 			}
 
-			// Attach lightweight ambient environment state (day/night countdown, vitals, weather)
-			// on action tools so the agent never needs a separate observe call just to check time/HP.
-			if (name == "go" || name == "dig" || name == "place" || name == "use") && resMap["env"] == nil {
+			// Attach lightweight ambient environment state (live pos, day/night countdown, vitals, weather)
+			// on all action/command tools so the agent never needs an extra observe just to check pos/time/HP.
+			isActionTool := name == "go" || name == "dig" || name == "place" || name == "use" || name == "cmd"
+			if isActionTool && resMap["env"] == nil {
 				resMap["env"] = tb.ambientEnv()
+			}
+
+			// Physics-driven spatial surroundings: whenever the agent moved across block boundaries
+			// OR modified local blocks (dig/place/interact), attach 6-neighbor around unless already present.
+			if isActionTool {
+				px, py, pz := tb.World.Pos()
+				afterPos := [3]int{int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))}
+				worldEdited := name == "dig" || name == "place" || (name == "use" && strings.EqualFold(strArg(args, "action"), "interact"))
+				hasAround := resMap["around"] != nil || resMap["near"] != nil
+				if !hasAround {
+					if selfMap, ok := resMap["self"].(map[string]any); ok && selfMap["around"] != nil {
+						hasAround = true
+					}
+				}
+				if !hasAround && (afterPos != beforePos || worldEdited) {
+					resMap["around"] = tb.localAround(afterPos)
+				}
 			}
 		}
 	}
@@ -434,6 +454,7 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 
 func (tb *Toolbox) ambientEnv() map[string]any {
 	tb.World.Mu.RLock()
+	px, py, pz := int(math.Floor(tb.World.X)), int(math.Floor(tb.World.Y)), int(math.Floor(tb.World.Z))
 	dt := tb.World.DayTime
 	hp := int(math.Round(float64(tb.World.Health)))
 	food := tb.World.Food
@@ -444,6 +465,7 @@ func (tb *Toolbox) ambientEnv() map[string]any {
 
 	timeStr, nextPhase := formatTimePhase(dt)
 	env := map[string]any{
+		"pos":  [3]int{px, py, pz},
 		"time": fmt.Sprintf("%s(%s)", timeStr, nextPhase),
 		"hp":   hp,
 		"food": food,
