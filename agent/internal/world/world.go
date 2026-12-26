@@ -1287,6 +1287,10 @@ func (w *World) handleRespawn(data []byte) {
 		w.OnGround = false
 		w.VX, w.VY, w.VZ = 0, 0, 0
 	}
+	w.OnFire = false
+	w.Sleeping = false
+	w.RidingID = 0
+	w.Air = 300
 	w.Effects = make(map[int32]int32)
 	w.Mu.Unlock()
 }

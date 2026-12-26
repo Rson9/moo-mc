@@ -441,6 +441,7 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 	tb.World.Mu.RLock()
 	startHP := tb.World.Health
 	tb.World.Mu.RUnlock()
+	preDrops := tb.snapshotItemDropIDs()
 
 	hits := 0
 	lastHitAt := time.Now()
@@ -533,7 +534,7 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		case <-ctx.Done():
 		case <-time.After(250 * time.Millisecond):
 		}
-		remaining := tb.collectNearbyDrops(ctx, float64(lastTargetPos[0])+0.5, float64(lastTargetPos[1]), float64(lastTargetPos[2])+0.5, 6.0, 5)
+		remaining := tb.collectNearbyDrops(ctx, float64(lastTargetPos[0])+0.5, float64(lastTargetPos[1]), float64(lastTargetPos[2])+0.5, 6.0, 5, preDrops)
 		res["drops"] = remaining
 	}
 	if lowHPStop && stillAlive {

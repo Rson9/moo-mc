@@ -624,6 +624,13 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 		b.log("REMINDER", strings.Join(reminderNames, ","))
 	}
 
+	var preLLMDeathSeq uint64
+	if tb.World != nil {
+		tb.World.Mu.RLock()
+		preLLMDeathSeq = tb.World.DeathSeq
+		tb.World.Mu.RUnlock()
+	}
+
 	res, err := b.chat(ctx, msgs, toolDefs, "auto", 8192, 45*time.Second)
 	if err != nil && ctx.Err() == nil && isRetryableLLMError(err) {
 		b.log("WARN", fmt.Sprintf("LLM 请求异常(%v)，500ms 后重试一次...", truncateRunes(err.Error(), 60)))
@@ -693,6 +700,13 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 		return strings.TrimSpace(res.Content), false, nil
 	}
 
+	diedDuringThink := false
+	if tb.World != nil {
+		tb.World.Mu.RLock()
+		diedDuringThink = tb.World.DeathSeq > preLLMDeathSeq
+		tb.World.Mu.RUnlock()
+	}
+
 	interruptedByDamage := false
 	interruptedByChat := false
 	for i, tc := range res.ToolCalls {
@@ -709,6 +723,22 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 		}
 		_ = json.Unmarshal([]byte(raw), &meta)
 
+		if diedDuringThink {
+			px, py, pz := tb.World.Pos()
+			tb.World.Mu.RLock()
+			rhp := int(math.Round(float64(tb.World.Health)))
+			tb.World.Mu.RUnlock()
+			out := fmt.Sprintf(`{"ok":false,"reason":"stale_after_death","respawnPos":[%d,%d,%d],"hp":%d,"hint":"你在思考期间已经死亡并重生于当前位置，已取消死前计划的动作，请基于重生后的位置重新决策。"}`,
+				int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz)), rhp)
+			b.log("ACT", fmt.Sprintf("取消死前过期动作 (%s) -> %s", fn, out))
+			stepMsgs = append(stepMsgs, Message{
+				Role:       "tool",
+				ToolCallID: tc.ID,
+				Name:       fn,
+				Content:    out,
+			})
+			continue
+		}
 		if interruptedByDamage {
 			out := `{"ok":false,"reason":"interrupted_by_damage","hint":"本轮前序动作执行期间受到攻击或死亡，已中止剩余排队动作，请优先应对威胁。"}`
 			b.log("ACT", fmt.Sprintf("中止排队动作 (%s) -> %s", fn, out))

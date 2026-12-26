@@ -56,9 +56,26 @@ func isDropHazardBlock(name string) bool {
 	return name == "lava" || name == "fire" || name == "soul_fire" || name == "cactus" || name == "magma_block"
 }
 
+// snapshotItemDropIDs records all item entity IDs already on the ground before an action begins,
+// so collectNearbyDrops only sweeps up NEW drops produced by the current action.
+func (tb *Toolbox) snapshotItemDropIDs() map[int32]bool {
+	out := map[int32]bool{}
+	if tb.World == nil {
+		return out
+	}
+	tb.World.Mu.RLock()
+	for _, e := range tb.World.Entities {
+		if e != nil && e.TypeName == "item" {
+			out[e.ID] = true
+		}
+	}
+	tb.World.Mu.RUnlock()
+	return out
+}
+
 // collectNearbyDrops walks over to pick up reachable item entities within radius of (cx, cy, cz),
-// returning any remaining uncollected drops within radius+1 so the caller always has ground truth.
-func (tb *Toolbox) collectNearbyDrops(ctx context.Context, cx, cy, cz, radius float64, maxItems int) []map[string]any {
+// skipping any pre-existing entity IDs in ignoreIDs so we never backtrack into older tunnels.
+func (tb *Toolbox) collectNearbyDrops(ctx context.Context, cx, cy, cz, radius float64, maxItems int, ignoreIDs map[int32]bool) []map[string]any {
 	if tb.Ctrl == nil || maxItems <= 0 {
 		return tb.nearbyDrops(radius + 1.0)
 	}
@@ -92,7 +109,7 @@ func (tb *Toolbox) collectNearbyDrops(ctx context.Context, cx, cy, cz, radius fl
 		tb.World.Mu.RLock()
 		curHP := tb.World.Health
 		for _, e := range tb.World.Entities {
-			if e == nil || e.TypeName != "item" || visited[e.ID] {
+			if e == nil || e.TypeName != "item" || visited[e.ID] || ignoreIDs[e.ID] {
 				continue
 			}
 			if tb.isRecentlyDropped(e.ItemName) {
@@ -395,6 +412,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 		interruptedByChat := false
 		interruptedByDamage := false
 		beforeInv := tb.World.InvSummary()
+		preDrops := tb.snapshotItemDropIDs()
 		var dug []map[string]any
 		var failed []map[string]any
 		for _, pos := range positions {
@@ -431,7 +449,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 			case <-time.After(200 * time.Millisecond):
 			}
 			px, py, pz := tb.World.Pos()
-			drops := tb.collectNearbyDrops(ctx, px, py, pz, 6.0, 6)
+			drops := tb.collectNearbyDrops(ctx, px, py, pz, 6.0, 6, preDrops)
 			tb.syncInventoryNow()
 			afterInv := tb.World.InvSummary()
 			gained := map[string]int{}
@@ -469,6 +487,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 			return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式，无法破坏方块。"}
 		}
 		beforeInv := tb.World.InvSummary()
+		preDrops := tb.snapshotItemDropIDs()
 		dugName, reason := tb.digBlockAt(ctx, bx, by, bz)
 		if reason != "" {
 			px, py, pz = tb.World.Pos()
@@ -509,7 +528,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 		case <-ctx.Done():
 		case <-time.After(200 * time.Millisecond):
 		}
-		drops := tb.collectNearbyDrops(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 4.5, 3)
+		drops := tb.collectNearbyDrops(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 4.5, 3, preDrops)
 		tb.syncInventoryNow()
 		afterInv := tb.World.InvSummary()
 		gained := map[string]int{}
@@ -561,6 +580,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 	}
 
 	beforeInv := tb.World.InvSummary()
+	preDrops := tb.snapshotItemDropIDs()
 	startChat := tb.chatSeq()
 	interruptedByChat := false
 	dug := 0
@@ -629,7 +649,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 	var drops []map[string]any
 	if !interruptedByChat && lastReason != "interrupted_by_damage" {
 		px, py, pz := tb.World.Pos()
-		drops = tb.collectNearbyDrops(ctx, px, py, pz, 7.0, 6)
+		drops = tb.collectNearbyDrops(ctx, px, py, pz, 7.0, 6, preDrops)
 	} else {
 		drops = tb.nearbyDrops(8.0)
 	}
