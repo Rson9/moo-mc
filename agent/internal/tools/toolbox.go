@@ -302,7 +302,11 @@ func (tb *Toolbox) Heartbeat() map[string]any {
 			if name == "" {
 				name = "player"
 			}
-			players = append(players, fmt.Sprintf("%s(%dm)", name, int(math.Round(d))))
+			if e.Sleeping {
+				players = append(players, fmt.Sprintf("%s(%dm,sleeping)", name, int(math.Round(d))))
+			} else {
+				players = append(players, fmt.Sprintf("%s(%dm)", name, int(math.Round(d))))
+			}
 		} else if world.HostileNames[e.TypeName] && d <= 16 && math.Abs(e.Y-py) <= 3.5 && len(hostiles) < 3 {
 			hostiles = append(hostiles, fmt.Sprintf("%s(%dm)", e.TypeName, int(math.Round(d))))
 		}

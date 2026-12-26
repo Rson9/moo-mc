@@ -649,7 +649,40 @@ func (tb *Toolbox) useSleep(ctx context.Context, args map[string]any) map[string
 					}
 					time.Sleep(150 * time.Millisecond)
 				}
-				return map[string]any{"ok": true, "sleeping": !wokeUp, "wokeUp": wokeUp, "bed": [3]int{bx, by, bz}}
+				out := map[string]any{"ok": true, "sleeping": !wokeUp, "wokeUp": wokeUp, "bed": [3]int{bx, by, bz}}
+				if !wokeUp {
+					tb.World.Mu.RLock()
+					sleepingNames := map[string]bool{}
+					for _, e := range tb.World.Entities {
+						if e.TypeName == "player" && e.Sleeping && e.PlayerName != "" {
+							sleepingNames[strings.ToLower(e.PlayerName)] = true
+						}
+					}
+					var waitingFor []string
+					for _, pName := range tb.World.Players {
+						if pName == "" || strings.EqualFold(pName, tb.Username) {
+							continue
+						}
+						if !sleepingNames[strings.ToLower(pName)] {
+							waitingFor = append(waitingFor, pName)
+						}
+					}
+					latestOverlay := ""
+					if tb.World.LastOverlayAt.After(clickAt) {
+						latestOverlay = tb.World.LastOverlayMsg
+					}
+					tb.World.Mu.RUnlock()
+					if latestOverlay != "" {
+						out["serverMsg"] = latestOverlay
+					}
+					if len(waitingFor) > 0 {
+						out["waitingForPlayers"] = waitingFor
+						out["hint"] = fmt.Sprintf("你已成功躺在床上，但还有其他在线玩家未入睡（%s），需要等他们也上床才能跳过夜晚（并非附近有怪）。", strings.Join(waitingFor, ", "))
+					} else {
+						out["hint"] = "你已成功躺在床上，正在等待夜晚跳过。"
+					}
+				}
+				return out
 			}
 			// Not sleeping: return exact server reason + nearby hostiles within 8 blocks!
 			var nearbyHostiles []string
