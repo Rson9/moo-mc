@@ -397,6 +397,20 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 				w.DamageSeq++
 			}
 			px, py, pz := int(math.Floor(w.X)), int(math.Floor(w.Y)), int(math.Floor(w.Z))
+			airNow := w.Air
+			onFireNow := w.OnFire
+			attackerID := w.LastDamageAttackerID
+			dmgRecent := time.Since(w.LastDamageAt) <= 2*time.Second
+			attackerName := ""
+			if dmgRecent && attackerID != 0 {
+				if e, ok := w.Entities[attackerID]; ok && e != nil {
+					if e.PlayerName != "" {
+						attackerName = e.PlayerName
+					} else {
+						attackerName = e.TypeName
+					}
+				}
+			}
 			w.Mu.Unlock()
 			if damaged {
 				a.mu.Lock()
@@ -406,7 +420,22 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 				}
 				a.mu.Unlock()
 				if shouldNotify {
-					a.enqueueInput(fmt.Sprintf("[紧急警报] 你刚刚受到攻击，HP %.0f -> %.0f（-%.0f），位置 (%d,%d,%d)，附近敌对生物：%s。请立即判断反击、吃食物或撤退。", prevHP, h.Health, prevHP-h.Health, px, py, pz, a.nearbyHostilesBrief(w, 12)))
+					feetBlk := w.GetBlockName(px, py, pz)
+					eyeBlk := w.GetBlockName(px, int(math.Floor(float64(py)+1.62)), pz)
+					var causeDesc string
+					switch {
+					case attackerName != "":
+						causeDesc = fmt.Sprintf("被 %s 攻击", attackerName)
+					case airNow <= 0 && (world.IsLiquid(eyeBlk) || world.IsLiquid(feetBlk)):
+						causeDesc = "水中溺水（氧气耗尽，请立刻上浮呼吸）"
+					case feetBlk == "lava" || eyeBlk == "lava":
+						causeDesc = "掉入熔岩灼伤（请立刻离开熔岩或倒水）"
+					case onFireNow:
+						causeDesc = "身体着火灼伤"
+					default:
+						causeDesc = fmt.Sprintf("受到伤害（附近敌对生物：%s）", a.nearbyHostilesBrief(w, 12))
+					}
+					a.enqueueInput(fmt.Sprintf("[紧急警报] %s，HP %.0f -> %.0f（-%.0f），位置 (%d,%d,%d)。请立即应对。", causeDesc, prevHP, h.Health, prevHP-h.Health, px, py, pz))
 				} else {
 					select {
 					case a.triggerCh <- struct{}{}:
@@ -418,9 +447,17 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 				triggerRespawn("生命值归零，250ms 后自动重生...")
 			}
 		},
-		OnCombatKill: func() {
+		OnCombatKill: func(deathMsg string) {
+			w.Mu.Lock()
+			w.LastDeathMsg = deathMsg
+			w.LastDeathAt = time.Now()
+			w.Mu.Unlock()
 			if client != nil {
-				triggerRespawn("收到死亡通知，自动重生...")
+				if deathMsg != "" {
+					triggerRespawn("收到死亡通知（" + deathMsg + "），自动重生...")
+				} else {
+					triggerRespawn("收到死亡通知，自动重生...")
+				}
 			}
 		},
 		OnWinGame: func() {

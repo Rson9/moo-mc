@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Tnze/go-mc/nbt"
 	pk "github.com/Tnze/go-mc/net/packet"
 	"github.com/google/uuid"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
@@ -56,14 +57,26 @@ type World struct {
 	ExpProgress float32
 	ExpLevel    int32
 	Air         int32 // 0..300 (300 = full air / 10 bubbles)
+	OnFire      bool
+	RidingID    int32 // Vehicle entity ID when riding horse/boat/minecart (0 = not riding)
 	RainLevel   float32
 	ThunderLvl  float32
 	Sleeping    bool
 	GameMode    string
-	Dimension  string
-	HeldSlot   int
-	GameTime   int64
-	DayTime    int64
+	Dimension   string
+	HeldSlot    int
+	GameTime    int64
+	DayTime     int64
+
+	// Latest damage & death causality (from S2CPlayDamageEvent & S2CPlayPlayerCombatKill)
+	LastDamageAttackerID int32
+	LastDamageSourcePos  *[3]float64
+	LastDamageAt         time.Time
+	LastDeathMsg         string
+	LastDeathAt          time.Time
+
+	// Sign texts cached from S2CPlayBlockEntityData (keyed by [x,y,z])
+	SignTexts map[[3]int]string
 
 	// World & Entities
 	Chunks      map[ChunkKey]*Chunk
@@ -209,7 +222,18 @@ func New() *World {
 		Players:     make(map[uuid.UUID]string),
 		PlayerSkins: make(map[uuid.UUID]string),
 		Effects:     make(map[int32]int32),
+		SignTexts:   make(map[[3]int]string),
 	}
+}
+
+// SignTextAt returns cached sign text at (x,y,z) if any.
+func (w *World) SignTextAt(x, y, z int) string {
+	w.Mu.RLock()
+	defer w.Mu.RUnlock()
+	if w.SignTexts == nil {
+		return ""
+	}
+	return w.SignTexts[[3]int{x, y, z}]
 }
 
 func (w *World) GetBlockState(x, y, z int) int32 {
@@ -675,7 +699,170 @@ func (w *World) HandlePacket(p pk.Packet) {
 
 	case proto.S2CPlaySetEntityMotion:
 		w.handleEntityMotion(p.Data)
+
+	case proto.S2CPlaySetPassengers:
+		w.handleSetPassengers(p.Data)
+
+	case proto.S2CPlayDamageEvent:
+		w.handleDamageEvent(p.Data)
+
+	case proto.S2CPlayBlockEntityData:
+		w.handleBlockEntityData(p.Data)
 	}
+}
+
+func (w *World) handleSetPassengers(data []byte) {
+	r := bytes.NewReader(data)
+	var vehicleID, count pk.VarInt
+	if _, err := vehicleID.ReadFrom(r); err != nil {
+		return
+	}
+	if _, err := count.ReadFrom(r); err != nil || count < 0 || count > 64 {
+		return
+	}
+	w.Mu.Lock()
+	defer w.Mu.Unlock()
+	selfRiding := false
+	for i := int32(0); i < int32(count); i++ {
+		var pid pk.VarInt
+		if _, err := pid.ReadFrom(r); err != nil {
+			break
+		}
+		if w.EntityID != 0 && int32(pid) == w.EntityID {
+			selfRiding = true
+		}
+	}
+	if selfRiding {
+		w.RidingID = int32(vehicleID)
+	} else if w.RidingID == int32(vehicleID) {
+		w.RidingID = 0
+	}
+}
+
+func (w *World) handleDamageEvent(data []byte) {
+	r := bytes.NewReader(data)
+	var eid, srcType, srcCause, srcDirect pk.VarInt
+	var hasPos pk.Boolean
+	if _, err := eid.ReadFrom(r); err != nil {
+		return
+	}
+	if _, err := srcType.ReadFrom(r); err != nil {
+		return
+	}
+	if _, err := srcCause.ReadFrom(r); err != nil {
+		return
+	}
+	if _, err := srcDirect.ReadFrom(r); err != nil {
+		return
+	}
+	if _, err := hasPos.ReadFrom(r); err != nil {
+		return
+	}
+	var srcPos *[3]float64
+	if bool(hasPos) {
+		var sx, sy, sz pk.Double
+		if _, err := sx.ReadFrom(r); err == nil {
+			if _, err := sy.ReadFrom(r); err == nil {
+				if _, err := sz.ReadFrom(r); err == nil {
+					p := [3]float64{float64(sx), float64(sy), float64(sz)}
+					srcPos = &p
+				}
+			}
+		}
+	}
+	w.Mu.Lock()
+	if w.EntityID != 0 && int32(eid) == w.EntityID {
+		w.LastDamageAt = time.Now()
+		// Protocol encodes entity IDs as (id + 1), where 0 means absent.
+		attacker := int32(0)
+		if srcCause > 0 {
+			attacker = int32(srcCause) - 1
+		} else if srcDirect > 0 {
+			attacker = int32(srcDirect) - 1
+		}
+		w.LastDamageAttackerID = attacker
+		w.LastDamageSourcePos = srcPos
+	}
+	w.Mu.Unlock()
+}
+
+func extractSignMessages(v any) string {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return ""
+	}
+	var lines []string
+	for _, side := range []string{"front_text", "back_text"} {
+		st, ok := m[side].(map[string]any)
+		if !ok {
+			continue
+		}
+		msgs, ok := st["messages"].([]any)
+		if !ok {
+			continue
+		}
+		for _, item := range msgs {
+			var txt string
+			switch x := item.(type) {
+			case string:
+				txt = x
+				if strings.HasPrefix(txt, "{") || strings.HasPrefix(txt, "\"") {
+					var parsed any
+					if json.Unmarshal([]byte(txt), &parsed) == nil {
+						switch p := parsed.(type) {
+						case string:
+							txt = p
+						case map[string]any:
+							if t, ok := p["text"].(string); ok {
+								txt = t
+							}
+						}
+					}
+				}
+			case map[string]any:
+				if t, ok := x["text"].(string); ok {
+					txt = t
+				}
+			}
+			txt = strings.TrimSpace(txt)
+			if txt != "" {
+				lines = append(lines, txt)
+			}
+		}
+		if len(lines) > 0 {
+			break
+		}
+	}
+	return strings.Join(lines, " / ")
+}
+
+func (w *World) handleBlockEntityData(data []byte) {
+	r := bytes.NewReader(data)
+	var posLong pk.Long
+	var beType pk.VarInt
+	if _, err := posLong.ReadFrom(r); err != nil {
+		return
+	}
+	if _, err := beType.ReadFrom(r); err != nil {
+		return
+	}
+	dec := nbt.NewDecoder(r)
+	dec.NetworkFormat(true)
+	var tag any
+	if _, err := dec.Decode(&tag); err != nil {
+		return
+	}
+	txt := extractSignMessages(tag)
+	if txt == "" {
+		return
+	}
+	bx, by, bz := DecodeBlockPos(int64(posLong))
+	w.Mu.Lock()
+	if w.SignTexts == nil {
+		w.SignTexts = make(map[[3]int]string)
+	}
+	w.SignTexts[[3]int{bx, by, bz}] = txt
+	w.Mu.Unlock()
 }
 
 // handleSetEntityData decodes MC 26.4.1 EntityDataSerializers:
@@ -705,6 +892,16 @@ func (w *World) handleSetEntityData(data []byte) {
 		var ser pk.VarInt
 		if _, err := ser.ReadFrom(r); err != nil {
 			return
+		}
+		if isSelf && idx == 0 && ser == 0 { // Entity.DATA_SHARED_FLAGS_ID (bit 0 = ON_FIRE)
+			flags, err := r.ReadByte()
+			if err != nil {
+				return
+			}
+			w.Mu.Lock()
+			w.OnFire = (flags & 0x01) != 0
+			w.Mu.Unlock()
+			continue
 		}
 		if isSelf && idx == 1 && ser == 1 { // Entity.DATA_AIR_SUPPLY_ID (VarInt 0..300)
 			var air pk.VarInt

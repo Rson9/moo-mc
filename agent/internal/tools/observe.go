@@ -731,7 +731,7 @@ func (tb *Toolbox) observeRead(args map[string]any) map[string]any {
 						continue
 					}
 					st := tb.World.GetBlockState(x, y, z)
-					list = append(list, vox{Pos: [3]int{x, y, z}, B: name, Props: proto.StatePropsMap(st)})
+					list = append(list, vox{Pos: [3]int{x, y, z}, B: name, Props: tb.enrichBlockProps(st, name, x, y, z)})
 				}
 			}
 		}
@@ -739,6 +739,30 @@ func (tb *Toolbox) observeRead(args map[string]any) map[string]any {
 		return out
 	}
 	return out
+}
+
+func (tb *Toolbox) enrichBlockProps(st int32, name string, x, y, z int) map[string]any {
+	props := proto.StatePropsMap(st)
+	if name == "bubble_column" {
+		if props == nil {
+			props = map[string]any{}
+		}
+		// Vanilla bubble_column has 2 states in registry order: first is drag=true (magma down), second is drag=false (soul sand up).
+		if proto.BlockNameByState(st-1) == "bubble_column" {
+			props["drag"] = "up"
+		} else {
+			props["drag"] = "down"
+		}
+	}
+	if strings.Contains(name, "sign") {
+		if txt := tb.World.SignTextAt(x, y, z); txt != "" {
+			if props == nil {
+				props = map[string]any{}
+			}
+			props["sign_text"] = txt
+		}
+	}
+	return props
 }
 
 func (tb *Toolbox) readSingleVoxel(p [3]int) map[string]any {
@@ -758,7 +782,7 @@ func (tb *Toolbox) readSingleVoxel(p [3]int) map[string]any {
 	isOpen := false
 	if blk != "unseen" {
 		st := tb.World.GetBlockState(p[0], p[1], p[2])
-		props = proto.StatePropsMap(st)
+		props = tb.enrichBlockProps(st, blk, p[0], p[1], p[2])
 		isOpen = proto.HasStateOpen(st) && proto.IsStateOpen(st)
 	}
 	var col []map[string]any

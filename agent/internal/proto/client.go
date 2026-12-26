@@ -37,7 +37,7 @@ type Handlers struct {
 	OnPlayerPosition func(pos PlayerPos)
 	GetLivePos       func() (x, y, z float64, yaw, pitch float32)
 	OnHealth         func(h HealthState)
-	OnCombatKill     func()
+	OnCombatKill     func(deathMsg string)
 	OnWinGame        func()
 	OnSystemChat     func(msg string, overlay bool)
 	OnPlayerChat     func(sender, msg string)
@@ -398,7 +398,15 @@ func (c *Client) RunPlay(ctx context.Context) error {
 
 		case S2CPlayPlayerCombatKill:
 			if c.Handlers.OnCombatKill != nil {
-				c.Handlers.OnCombatKill()
+				var deathMsg string
+				r := bytes.NewReader(p.Data)
+				var pid pk.VarInt
+				if _, err := pid.ReadFrom(r); err == nil {
+					if s, err := readNBTText(r); err == nil {
+						deathMsg = strings.TrimSpace(s)
+					}
+				}
+				c.Handlers.OnCombatKill(deathMsg)
 			}
 
 		case S2CPlayGameEvent:

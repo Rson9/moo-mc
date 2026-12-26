@@ -283,6 +283,32 @@ func (tb *Toolbox) Heartbeat() map[string]any {
 	}
 	dt := tb.World.DayTime
 	held := tb.World.Inv[36+tb.World.HeldSlot].Name
+	offhand := tb.World.Inv[45].Name
+	expLvl := tb.World.ExpLevel
+	air := tb.World.Air
+	onFire := tb.World.OnFire
+	sleeping := tb.World.Sleeping
+	ridingName := ""
+	if tb.World.RidingID != 0 {
+		if re, ok := tb.World.Entities[tb.World.RidingID]; ok && re != nil {
+			ridingName = re.TypeName
+		}
+	}
+	var effects []string
+	for effID, lvl := range tb.World.Effects {
+		if lvl > 0 {
+			if nm := world.EffectNameByID(effID); nm != "" {
+				effects = append(effects, fmt.Sprintf("%s %d", nm, lvl))
+			}
+		}
+	}
+	sort.Strings(effects)
+	armorCount := 0
+	for _, slotIdx := range []int{5, 6, 7, 8} {
+		if tb.World.Inv[slotIdx].Count > 0 && tb.World.Inv[slotIdx].Name != "" {
+			armorCount++
+		}
+	}
 	usedSlots := 0
 	for i := 9; i <= 44; i++ {
 		if tb.World.Inv[i].Count > 0 && tb.World.Inv[i].Name != "" {
@@ -327,6 +353,34 @@ func (tb *Toolbox) Heartbeat() map[string]any {
 	if usedSlots >= 36 {
 		out["invFull"] = true
 	}
+	if offhand != "" {
+		out["offhand"] = offhand
+	}
+	if armorCount > 0 {
+		out["armorPieces"] = armorCount
+	}
+	if expLvl > 0 {
+		out["expLvl"] = expLvl
+	}
+	if air < 240 {
+		bubbles := (air + 29) / 30
+		if bubbles < 0 {
+			bubbles = 0
+		}
+		out["air"] = fmt.Sprintf("%d/10", bubbles)
+	}
+	if onFire {
+		out["onFire"] = true
+	}
+	if sleeping {
+		out["sleeping"] = true
+	}
+	if ridingName != "" {
+		out["riding"] = ridingName
+	}
+	if len(effects) > 0 {
+		out["effects"] = effects
+	}
 	if len(players) > 0 {
 		out["players"] = players
 	}
@@ -359,11 +413,13 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 	var beforeHP float32
 	var beforeDmgSeq, beforeDeathSeq uint64
 	var beforePos [3]int
+	var beforeOverlayAt time.Time
 	if tb.World != nil {
 		tb.World.Mu.RLock()
 		beforeHP = tb.World.Health
 		beforeDmgSeq = tb.World.DamageSeq
 		beforeDeathSeq = tb.World.DeathSeq
+		beforeOverlayAt = tb.World.LastOverlayAt
 		beforePos = [3]int{int(math.Floor(tb.World.X)), int(math.Floor(tb.World.Y)), int(math.Floor(tb.World.Z))}
 		tb.World.Mu.RUnlock()
 	}
@@ -444,6 +500,20 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 			if (isActionTool || posChanged) && resMap["env"] == nil {
 				resMap["env"] = tb.ambientEnv()
 			}
+			// Universally attach any new server actionbar/overlay message received during tool execution.
+			tb.World.Mu.RLock()
+			newOverlay := ""
+			if tb.World.LastOverlayAt.After(beforeOverlayAt) && tb.World.LastOverlayMsg != "" {
+				newOverlay = tb.World.LastOverlayMsg
+			}
+			tb.World.Mu.RUnlock()
+			if newOverlay != "" && resMap["serverMsg"] == nil {
+				if envMap, ok := resMap["env"].(map[string]any); ok {
+					envMap["overlay"] = newOverlay
+				} else {
+					resMap["overlay"] = newOverlay
+				}
+			}
 
 			if posChanged || worldEdited {
 				hasAround := resMap["around"] != nil || resMap["near"] != nil
@@ -495,13 +565,33 @@ func (tb *Toolbox) settleVerticalPhysics(ctx context.Context, beforeDmgSeq, befo
 
 func (tb *Toolbox) ambientEnv() map[string]any {
 	tb.World.Mu.RLock()
-	px, py, pz := int(math.Floor(tb.World.X)), int(math.Floor(tb.World.Y)), int(math.Floor(tb.World.Z))
+	wx, wy, wz := tb.World.X, tb.World.Y, tb.World.Z
+	px, py, pz := int(math.Floor(wx)), int(math.Floor(wy)), int(math.Floor(wz))
+	eyeY := int(math.Floor(wy + 1.62))
 	dt := tb.World.DayTime
 	hp := int(math.Round(float64(tb.World.Health)))
 	food := tb.World.Food
+	air := tb.World.Air
+	onFire := tb.World.OnFire
+	sleeping := tb.World.Sleeping
 	rain := tb.World.RainLevel
 	thunder := tb.World.ThunderLvl
 	dim := strings.TrimPrefix(strings.TrimSpace(tb.World.Dimension), "minecraft:")
+	ridingName := ""
+	if tb.World.RidingID != 0 {
+		if re, ok := tb.World.Entities[tb.World.RidingID]; ok && re != nil {
+			ridingName = re.TypeName
+		}
+	}
+	var effects []string
+	for effID, lvl := range tb.World.Effects {
+		if lvl > 0 {
+			if nm := world.EffectNameByID(effID); nm != "" {
+				effects = append(effects, fmt.Sprintf("%s %d", nm, lvl))
+			}
+		}
+	}
+	sort.Strings(effects)
 	var lowDur []string
 	checkSlots := []int{36 + tb.World.HeldSlot, 45, 5, 6, 7, 8}
 	for _, idx := range checkSlots {
@@ -524,12 +614,45 @@ func (tb *Toolbox) ambientEnv() map[string]any {
 	}
 	tb.World.Mu.RUnlock()
 
+	feetBlk := tb.World.GetBlockName(px, py, pz)
+	eyeBlk := tb.World.GetBlockName(px, eyeY, pz)
+	inLava := feetBlk == "lava" || eyeBlk == "lava"
+	inWater := !inLava && (feetBlk == "water" || feetBlk == "bubble_column" || eyeBlk == "water" || eyeBlk == "bubble_column")
+
 	timeStr, nextPhase := formatTimePhase(dt)
 	env := map[string]any{
 		"pos":  [3]int{px, py, pz},
 		"time": fmt.Sprintf("%s(%s)", timeStr, nextPhase),
 		"hp":   hp,
 		"food": food,
+	}
+	if air < 240 {
+		bubbles := (air + 29) / 30
+		if bubbles < 0 {
+			bubbles = 0
+		}
+		if air <= 0 {
+			env["air"] = "0/10(溺水中)"
+		} else {
+			env["air"] = fmt.Sprintf("%d/10", bubbles)
+		}
+	}
+	if onFire {
+		env["onFire"] = true
+	}
+	if inLava {
+		env["inLava"] = true
+	} else if inWater {
+		env["inWater"] = true
+	}
+	if sleeping {
+		env["sleeping"] = true
+	}
+	if ridingName != "" {
+		env["riding"] = ridingName
+	}
+	if len(effects) > 0 {
+		env["effects"] = effects
 	}
 	if len(lowDur) > 0 {
 		env["lowDur"] = lowDur
@@ -628,10 +751,34 @@ func parseBatchPositions(args map[string]any) [][3]int {
 func (tb *Toolbox) buildCombatAlert(beforeHP, afterHP float32, died bool) map[string]any {
 	tb.World.Mu.RLock()
 	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+	air := tb.World.Air
+	onFire := tb.World.OnFire
+	food := tb.World.Food
+	onGround := tb.World.OnGround
+	attackerID := tb.World.LastDamageAttackerID
+	dmgRecent := time.Since(tb.World.LastDamageAt) <= 2*time.Second
+	deathMsg := ""
+	if died && time.Since(tb.World.LastDeathAt) <= 5*time.Second {
+		deathMsg = tb.World.LastDeathMsg
+	}
 	type hostileEntry struct {
 		Type string  `json:"type"`
 		Pos  [3]int  `json:"pos"`
 		Dist float64 `json:"dist"`
+	}
+	var attacker *hostileEntry
+	if dmgRecent && attackerID != 0 {
+		if e, ok := tb.World.Entities[attackerID]; ok && e != nil {
+			nm := e.TypeName
+			if e.PlayerName != "" {
+				nm = "player:" + e.PlayerName
+			}
+			attacker = &hostileEntry{
+				Type: nm,
+				Pos:  [3]int{int(math.Floor(e.X)), int(math.Floor(e.Y)), int(math.Floor(e.Z))},
+				Dist: math.Round(dist3(e.X, e.Y, e.Z, px, py, pz)*10) / 10,
+			}
+		}
 	}
 	var hostiles []hostileEntry
 	for _, e := range tb.World.Entities {
@@ -651,6 +798,33 @@ func (tb *Toolbox) buildCombatAlert(beforeHP, afterHP float32, died bool) map[st
 		}
 	}
 	tb.World.Mu.RUnlock()
+
+	bx, by, bz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
+	feetBlk := tb.World.GetBlockName(bx, by, bz)
+	eyeBlk := tb.World.GetBlockName(bx, int(math.Floor(py+1.62)), bz)
+
+	cause := "unknown"
+	switch {
+	case attacker != nil:
+		if strings.HasPrefix(attacker.Type, "player:") {
+			cause = "player_attack"
+		} else {
+			cause = "mob_attack"
+		}
+	case air <= 0 && (world.IsLiquid(eyeBlk) || world.IsLiquid(feetBlk)):
+		cause = "drowning"
+	case feetBlk == "lava" || eyeBlk == "lava":
+		cause = "lava"
+	case onFire:
+		cause = "on_fire"
+	case food <= 0:
+		cause = "starvation"
+	case world.IsSolid(eyeBlk):
+		cause = "suffocation"
+	case !onGround:
+		cause = "fall"
+	}
+
 	sort.Slice(hostiles, func(i, j int) bool { return hostiles[i].Dist < hostiles[j].Dist })
 	if len(hostiles) > 5 {
 		hostiles = hostiles[:5]
@@ -658,11 +832,20 @@ func (tb *Toolbox) buildCombatAlert(beforeHP, afterHP float32, died bool) map[st
 	alert := map[string]any{
 		"hp":      int(math.Round(float64(afterHP))),
 		"hpDelta": int(math.Round(float64(afterHP - beforeHP))),
+		"cause":   cause,
 	}
 	if died {
 		alert["died"] = true
+		if deathMsg != "" {
+			alert["deathMsg"] = deathMsg
+		}
 	}
-	if len(hostiles) > 0 {
+	if attacker != nil {
+		alert["attacker"] = attacker
+	}
+	// Only attach nearby hostiles when cause isn't purely environmental (avoids blaming wall-occluded mobs for drowning).
+	isEnvCause := cause == "drowning" || cause == "lava" || cause == "starvation" || cause == "suffocation"
+	if len(hostiles) > 0 && !isEnvCause {
 		alert["hostiles"] = hostiles
 	}
 	return alert
