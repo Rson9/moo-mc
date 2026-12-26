@@ -423,25 +423,27 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 			}
 
 			// Attach lightweight ambient environment state (live pos, day/night countdown, vitals, weather)
-			// on all action/command tools so the agent never needs an extra observe just to check pos/time/HP.
+			// on all action/command tools AND on ANY tool if the agent's block position changed during execution
+			// (e.g. knockback, water current, fall, or external teleport while calling observe/im/wiki/chat).
+			px, py, pz := tb.World.Pos()
+			afterPos := [3]int{int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))}
+			posChanged := afterPos != beforePos
 			isActionTool := name == "go" || name == "dig" || name == "place" || name == "use" || name == "cmd"
-			if isActionTool && resMap["env"] == nil {
+			if (isActionTool || posChanged) && resMap["env"] == nil {
 				resMap["env"] = tb.ambientEnv()
 			}
 
 			// Physics-driven spatial surroundings: whenever the agent moved across block boundaries
-			// OR modified local blocks (dig/place/interact), attach 6-neighbor around unless already present.
-			if isActionTool {
-				px, py, pz := tb.World.Pos()
-				afterPos := [3]int{int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))}
-				worldEdited := name == "dig" || name == "place" || (name == "use" && strings.EqualFold(strArg(args, "action"), "interact"))
+			// during ANY tool OR modified local blocks (dig/place/interact), attach 6-neighbor around unless already present.
+			worldEdited := name == "dig" || name == "place" || (name == "use" && strings.EqualFold(strArg(args, "action"), "interact"))
+			if posChanged || worldEdited {
 				hasAround := resMap["around"] != nil || resMap["near"] != nil
 				if !hasAround {
 					if selfMap, ok := resMap["self"].(map[string]any); ok && selfMap["around"] != nil {
 						hasAround = true
 					}
 				}
-				if !hasAround && (afterPos != beforePos || worldEdited) {
+				if !hasAround {
 					resMap["around"] = tb.localAround(afterPos)
 				}
 			}
@@ -461,6 +463,26 @@ func (tb *Toolbox) ambientEnv() map[string]any {
 	rain := tb.World.RainLevel
 	thunder := tb.World.ThunderLvl
 	dim := strings.TrimPrefix(strings.TrimSpace(tb.World.Dimension), "minecraft:")
+	var lowDur []string
+	checkSlots := []int{36 + tb.World.HeldSlot, 45, 5, 6, 7, 8}
+	for _, idx := range checkSlots {
+		if idx < 0 || idx >= len(tb.World.Inv) {
+			continue
+		}
+		s := tb.World.Inv[idx]
+		if s.Count <= 0 || s.Name == "" || s.Damage <= 0 {
+			continue
+		}
+		if mx := world.ItemMaxDamage(s.Name); mx > 0 {
+			rem := mx - s.Damage
+			if rem < 0 {
+				rem = 0
+			}
+			if rem*100 <= mx*15 {
+				lowDur = append(lowDur, fmt.Sprintf("%s(%d/%d)", s.Name, rem, mx))
+			}
+		}
+	}
 	tb.World.Mu.RUnlock()
 
 	timeStr, nextPhase := formatTimePhase(dt)
@@ -469,6 +491,9 @@ func (tb *Toolbox) ambientEnv() map[string]any {
 		"time": fmt.Sprintf("%s(%s)", timeStr, nextPhase),
 		"hp":   hp,
 		"food": food,
+	}
+	if len(lowDur) > 0 {
+		env["lowDur"] = lowDur
 	}
 	if thunder > 0.2 {
 		env["weather"] = "thunder"

@@ -41,6 +41,16 @@ func (tb *Toolbox) moveResult(mode string, res motion.GotoResult, target ...[3]i
 			"hint":   "行进途中受到攻击或死亡，已立即停下，请优先应对威胁。",
 		}
 	}
+	if res.Reason == "interrupted_by_message" {
+		return map[string]any{
+			"ok":     false,
+			"mode":   mode,
+			"reason": "interrupted_by_message",
+			"moved":  res.Moved,
+			"pos":    res.Pos,
+			"hint":   "行进途中收到玩家新消息，已停下以便及时响应或调整路线。",
+		}
+	}
 	ways := tb.findWalkableWays()
 	hint := "四周暂无直接可走路径。"
 	blockedReason := ""
@@ -310,7 +320,7 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 		var res motion.GotoResult
 		for {
 			res = tb.Ctrl.Goto(ctx, e.X, e.Y, e.Z, 2.2, 3500*time.Millisecond)
-			if res.Arrived || ctx.Err() != nil || res.Reason == "stuck" || res.Reason == "no_path" || res.Reason == "interrupted_by_damage" {
+			if res.Arrived || ctx.Err() != nil || res.Reason == "stuck" || res.Reason == "no_path" || res.Reason == "interrupted_by_damage" || res.Reason == "interrupted_by_message" {
 				break
 			}
 			tb.World.Mu.RLock()

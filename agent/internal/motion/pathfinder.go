@@ -1082,6 +1082,7 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 	ctl.world.Mu.RLock()
 	startDmgSeq := ctl.world.DamageSeq
 	startDeathSeq := ctl.world.DeathSeq
+	startChatSeq := ctl.world.ChatSeq
 	ctl.world.Mu.RUnlock()
 
 	var deadline time.Time
@@ -1118,9 +1119,13 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 		}
 		ctl.world.Mu.RLock()
 		hurtOrDied := ctl.world.DamageSeq > startDmgSeq || ctl.world.DeathSeq > startDeathSeq
+		newChat := ctl.world.ChatSeq > startChatSeq
 		ctl.world.Mu.RUnlock()
 		if hurtOrDied {
 			return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "interrupted_by_damage"}
+		}
+		if newChat {
+			return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "interrupted_by_message"}
 		}
 		if hasDeadline && now.After(deadline) {
 			if moved >= 6.0 {

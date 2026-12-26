@@ -88,6 +88,7 @@ type World struct {
 	SwingSeq      uint32
 	DamageSeq     uint64
 	DeathSeq      uint64
+	ChatSeq       uint64
 	DigActive     bool
 	DigX          int
 	DigY          int

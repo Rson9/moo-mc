@@ -588,3 +588,25 @@ func TestGotoInterruptsOnDamageWithNoTimeout(t *testing.T) {
 		t.Fatalf("expected prompt damage interrupt, took %v", time.Since(start))
 	}
 }
+
+func TestGotoInterruptsOnPlayerMessage(t *testing.T) {
+	w, ctl := newTestWorldAndCtrl(t, 1.5, 64.0, 2.5)
+	w.OnGround = true
+	fillTestBox(t, w, 0, 63, 0, 12, 63, 5, "stone")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go ctl.Run(ctx)
+
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		w.Mu.Lock()
+		w.ChatSeq++
+		w.Mu.Unlock()
+	}()
+
+	res := ctl.Goto(ctx, 11.5, 64.0, 2.5, 0.5, 0)
+	if res.OK || res.Reason != "interrupted_by_message" {
+		t.Fatalf("expected Goto to interrupt on player message, got %+v", res)
+	}
+}

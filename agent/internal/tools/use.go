@@ -24,7 +24,7 @@ func (tb *Toolbox) Use(ctx context.Context, args map[string]any) map[string]any 
 	act := strArg(args, "action")
 	switch act {
 	case "eat":
-		return tb.useEat(ctx)
+		return tb.useEat(ctx, args)
 	case "attack":
 		return tb.useAttack(ctx, args)
 	case "sleep":
@@ -50,14 +50,71 @@ func (tb *Toolbox) Use(ctx context.Context, args map[string]any) map[string]any 
 	}
 }
 
-func (tb *Toolbox) useEat(ctx context.Context) map[string]any {
+func foodPriority(name string) int {
+	switch name {
+	case "golden_carrot":
+		return 100
+	case "cooked_beef", "cooked_porkchop":
+		return 95
+	case "cooked_mutton", "cooked_salmon":
+		return 90
+	case "bread", "baked_potato", "cooked_chicken", "cooked_cod", "cooked_rabbit":
+		return 80
+	case "pumpkin_pie", "rabbit_stew", "mushroom_stew", "beetroot_soup":
+		return 75
+	case "golden_apple":
+		return 70
+	case "apple", "carrot", "melon_slice", "sweet_berries", "glow_berries", "cookie", "honey_bottle", "dried_kelp":
+		return 50
+	case "beef", "porkchop", "mutton", "cod", "salmon", "potato", "beetroot":
+		return 20
+	case "chicken":
+		return 5
+	default:
+		if world.FoodNames[name] {
+			return 30
+		}
+		return 0
+	}
+}
+
+func (tb *Toolbox) bestFoodName() string {
+	tb.World.Mu.RLock()
+	defer tb.World.Mu.RUnlock()
+	bestName := ""
+	bestScore := 0
+	for i := 9; i <= 44; i++ {
+		s := tb.World.Inv[i]
+		if s.Count <= 0 || s.Name == "" {
+			continue
+		}
+		if sc := foodPriority(s.Name); sc > bestScore {
+			bestScore = sc
+			bestName = s.Name
+		}
+	}
+	return bestName
+}
+
+func (tb *Toolbox) useEat(ctx context.Context, args map[string]any) map[string]any {
 	tb.World.Mu.RLock()
 	oldFood := tb.World.Food
 	tb.World.Mu.RUnlock()
 	if oldFood >= 20 {
 		return map[string]any{"ok": true, "alreadyFull": true, "food": 20, "hint": "饱食度已满，不用再吃了。"}
 	}
-	slot := tb.ensureInHotbar(func(n string) bool { return world.FoodNames[n] })
+	slot := -1
+	if kw := strings.TrimPrefix(strings.ToLower(strArg(args, "item")), "minecraft:"); kw != "" {
+		slot = tb.ensureInHotbar(func(n string) bool { return world.FoodNames[n] && (n == kw || strings.Contains(n, kw)) })
+	}
+	if slot < 0 {
+		if best := tb.bestFoodName(); best != "" {
+			slot = tb.ensureInHotbar(func(n string) bool { return n == best })
+		}
+	}
+	if slot < 0 {
+		slot = tb.ensureInHotbar(func(n string) bool { return world.FoodNames[n] })
+	}
 	if slot < 0 {
 		return map[string]any{"ok": false, "reason": "no_food", "hint": "背包里没有食物。"}
 	}
@@ -567,7 +624,32 @@ func (tb *Toolbox) useSleep(ctx context.Context, args map[string]any) map[string
 	if tb.RCON != nil && tb.RCON.Password != "" {
 		if raw, err := tb.RCON.ExecOne("data get entity " + tb.Username + " sleeping_pos"); err == nil {
 			if strings.Contains(raw, "[I;") {
-				return map[string]any{"ok": true, "sleeping": true, "bed": [3]int{bx, by, bz}}
+				// Naturally wait until dawn wake-up (usually ~5s) or damage interrupt so sleep is a complete action.
+				tb.World.Mu.RLock()
+				startDmgSeq := tb.World.DamageSeq
+				startDeathSeq := tb.World.DeathSeq
+				tb.World.Mu.RUnlock()
+				waitDeadline := time.Now().Add(8 * time.Second)
+				wokeUp := false
+				for time.Now().Before(waitDeadline) {
+					if ctx.Err() != nil {
+						break
+					}
+					tb.World.Mu.RLock()
+					hurt := tb.World.DamageSeq > startDmgSeq || tb.World.DeathSeq > startDeathSeq
+					stillSleeping := tb.World.Sleeping
+					dtNow := ((tb.World.DayTime % 24000) + 24000) % 24000
+					tb.World.Mu.RUnlock()
+					if hurt {
+						return map[string]any{"ok": false, "reason": "interrupted_by_damage", "bed": [3]int{bx, by, bz}, "hint": "睡眠中途受到攻击，已惊醒。"}
+					}
+					if !stillSleeping || dtNow < 12000 {
+						wokeUp = true
+						break
+					}
+					time.Sleep(150 * time.Millisecond)
+				}
+				return map[string]any{"ok": true, "sleeping": !wokeUp, "wokeUp": wokeUp, "bed": [3]int{bx, by, bz}}
 			}
 			// Not sleeping: return exact server reason + nearby hostiles within 8 blocks!
 			var nearbyHostiles []string

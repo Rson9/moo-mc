@@ -158,7 +158,19 @@ func (a *MooAgent) enqueuePlayerChat(sender, body string) {
 		return
 	}
 	a.Log("CHAT", fmt.Sprintf("[游戏公屏] <%s> %s", s, body))
+	a.bumpChatSeq()
 	a.enqueueInput(fmt.Sprintf("[游戏公屏] %s：%s", s, body))
+}
+
+func (a *MooAgent) bumpChatSeq() {
+	a.mu.RLock()
+	w := a.world
+	a.mu.RUnlock()
+	if w != nil {
+		w.Mu.Lock()
+		w.ChatSeq++
+		w.Mu.Unlock()
+	}
 }
 
 func (a *MooAgent) enqueueIMMessage(platform, userID, chatID, chatType, displayName, body string) {
@@ -184,6 +196,7 @@ func (a *MooAgent) enqueueIMMessage(platform, userID, chatID, chatType, displayN
 		header = fmt.Sprintf("[%s | 未绑定用户 (user_id=%s, chat_id=%s)]", scope, userID, chatID)
 	}
 	a.Log("CHAT", fmt.Sprintf("%s %s", header, body))
+	a.bumpChatSeq()
 	a.enqueueInput(fmt.Sprintf("%s：%s", header, body))
 }
 

@@ -280,4 +280,23 @@ func TestBatchParsersAndAmbientEnv(t *testing.T) {
 	if ts, _ := env["time"].(string); ts == "" {
 		t.Fatalf("expected non-empty time in ambientEnv: %+v", env)
 	}
+
+	// Low durability warning (<15% left)
+	w.Inv[36] = world.Slot{Name: "iron_pickaxe", Count: 1, Damage: 230} // max 250 -> 20/250 = 8%
+	envLow := tb.ambientEnv()
+	if ld, ok := envLow["lowDur"].([]string); !ok || len(ld) != 1 {
+		t.Fatalf("expected lowDur warning for iron_pickaxe(20/250), got: %+v", envLow["lowDur"])
+	}
+
+	// Food priority: cooked_mutton & bread must outrank raw mutton/chicken
+	w.Inv[9] = world.Slot{Name: "mutton", Count: 4}
+	w.Inv[10] = world.Slot{Name: "chicken", Count: 4}
+	w.Inv[11] = world.Slot{Name: "bread", Count: 2}
+	if best := tb.bestFoodName(); best != "bread" {
+		t.Fatalf("expected bread over raw meat, got %q", best)
+	}
+	w.Inv[12] = world.Slot{Name: "cooked_mutton", Count: 1}
+	if best := tb.bestFoodName(); best != "cooked_mutton" {
+		t.Fatalf("expected cooked_mutton over bread, got %q", best)
+	}
 }
