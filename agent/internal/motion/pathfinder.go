@@ -544,8 +544,9 @@ func (m *Movements) getMoveDown(node BlockPos, neighbors *[]Move) {
 	}
 
 	if cur.liquid {
-		// Allow controlled 1-block diving descent inside safe water columns (e.g. water shafts).
-		if block0.liquid && block0.safe {
+		// Allow controlled 1-block diving descent inside normal water columns,
+		// but never plan downward through a bubble_column (soul-sand upward lift).
+		if cur.name != "bubble_column" && block0.name != "bubble_column" && block0.liquid && block0.safe {
 			*neighbors = append(*neighbors, Move{
 				pos:  block0.pos,
 				cost: 1.0 + m.LiquidCost,
