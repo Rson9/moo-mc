@@ -95,11 +95,16 @@ func drawDisc(img *image.RGBA, cx, cy, r int, col color.RGBA) {
 // RenderMinimapPNG renders a 512x512 top-down height-shaded minimap centered on Moo_Agent
 // directly from in-memory chunks + entity positions (zero GPU, ~15ms, <2 MiB).
 func RenderMinimapPNG(w *world.World) ([]byte, error) {
-	const (
-		radius = 32 // 64x64 blocks
-		scale  = 8  // 8px per block -> 512x512
-		size   = radius * 2 * scale
-	)
+	return renderTopDownMap(w, 32, 8, false)
+}
+
+// RenderMap renders a 1024x1024 HD top-down orthographic terrain map (128x128 blocks, subtle chunk grid).
+func RenderMap(w *world.World) ([]byte, error) {
+	return renderTopDownMap(w, 64, 8, true)
+}
+
+func renderTopDownMap(w *world.World, radius, scale int, chunkGrid bool) ([]byte, error) {
+	size := radius * 2 * scale
 	img := image.NewRGBA(image.Rect(0, 0, size, size))
 	if w == nil {
 		var buf bytes.Buffer
@@ -120,15 +125,16 @@ func RenderMinimapPNG(w *world.World) ([]byte, error) {
 	w.Mu.RUnlock()
 
 	cx, cy, cz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
-	topY := make([]int, (radius*2)*(radius*2))
-	topName := make([]string, (radius*2)*(radius*2))
+	span := radius * 2
+	topY := make([]int, span*span)
+	topName := make([]string, span*span)
 
 	for dz := -radius; dz < radius; dz++ {
 		for dx := -radius; dx < radius; dx++ {
 			wx, wz := cx+dx, cz+dz
-			bestY := cy - 12
+			bestY := cy - 20
 			bestName := "air"
-			for y := cy + 16; y >= cy-12; y-- {
+			for y := cy + 32; y >= cy-20; y-- {
 				n := w.GetBlockName(wx, y, wz)
 				if !world.IsAir(n) {
 					bestY = y
@@ -136,23 +142,36 @@ func RenderMinimapPNG(w *world.World) ([]byte, error) {
 					break
 				}
 			}
-			idx := (dz+radius)*(radius*2) + (dx + radius)
+			idx := (dz+radius)*span + (dx + radius)
 			topY[idx] = bestY
 			topName[idx] = bestName
 		}
 	}
 
-	for dz := 0; dz < radius*2; dz++ {
-		for dx := 0; dx < radius*2; dx++ {
-			idx := dz*(radius*2) + dx
+	for dz := 0; dz < span; dz++ {
+		wz := cz + dz - radius
+		isChunkZ := chunkGrid && (wz&15 == 0)
+		for dx := 0; dx < span; dx++ {
+			wx := cx + dx - radius
+			isChunkX := chunkGrid && (wx&15 == 0)
+			idx := dz*span + dx
 			dy := 0
 			if dz > 0 {
-				dy = topY[idx] - topY[(dz-1)*(radius*2)+dx]
+				dy = topY[idx] - topY[(dz-1)*span+dx]
 			}
 			col := shade(blockColor(topName[idx]), dy)
 			for sy := 0; sy < scale; sy++ {
 				for sx := 0; sx < scale; sx++ {
-					img.SetRGBA(dx*scale+sx, dz*scale+sy, col)
+					c := col
+					if (isChunkZ && sy == 0) || (isChunkX && sx == 0) {
+						c = color.RGBA{
+							R: uint8(float64(c.R)*0.82 + 255*0.18),
+							G: uint8(float64(c.G)*0.82 + 255*0.18),
+							B: uint8(float64(c.B)*0.82 + 255*0.18),
+							A: 255,
+						}
+					}
+					img.SetRGBA(dx*scale+sx, dz*scale+sy, c)
 				}
 			}
 		}

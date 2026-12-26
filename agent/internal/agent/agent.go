@@ -999,7 +999,12 @@ func (a *MooAgent) startAPIServer(ctx context.Context) {
 			return
 		}
 		mode := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("mode")))
-		if mode != "iso" {
+		switch mode {
+		case "third", "aerial", "iso", "map":
+			if mode == "iso" {
+				mode = "aerial"
+			}
+		default:
 			mode = "pov"
 		}
 		a.mu.RLock()
@@ -1025,9 +1030,14 @@ func (a *MooAgent) startAPIServer(ctx context.Context) {
 		}
 		var pngBytes []byte
 		var err error
-		if mode == "iso" {
-			pngBytes, err = maprender.RenderIso(worldRef)
-		} else {
+		switch mode {
+		case "third":
+			pngBytes, err = maprender.RenderThird(worldRef)
+		case "aerial":
+			pngBytes, err = maprender.RenderAerial(worldRef)
+		case "map":
+			pngBytes, err = maprender.RenderMap(worldRef)
+		default:
 			pngBytes, err = maprender.RenderPOV(worldRef)
 		}
 		if err == nil && len(pngBytes) > 0 {

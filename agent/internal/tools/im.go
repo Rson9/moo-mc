@@ -300,7 +300,7 @@ func (tb *Toolbox) IM(args map[string]any) map[string]any {
 			attachMap = true
 		}
 		if msg == "" && !attachMap {
-			return map[string]any{"ok": false, "reason": "empty", "hint": "请提供 message 或设置 image_mode (pov/iso) / attach_map=true"}
+			return map[string]any{"ok": false, "reason": "empty", "hint": "请提供 message 或设置 image_mode (pov/third/aerial/map) / attach_map=true"}
 		}
 		chatID, label := tb.Contacts.ResolveTarget(strArg(args, "to"))
 		if chatID == "" {
@@ -316,13 +316,21 @@ func (tb *Toolbox) IM(args map[string]any) map[string]any {
 		if attachMap && tb.World != nil {
 			var pngBytes []byte
 			var err error
-			fname := "moo_iso.png"
-			if imgMode == "pov" {
+			var fname string
+			switch imgMode {
+			case "pov":
 				fname = "moo_pov.png"
 				pngBytes, err = maprender.RenderPOV(tb.World)
-			} else {
-				imgMode = "iso"
-				pngBytes, err = maprender.RenderIso(tb.World)
+			case "third":
+				fname = "moo_third.png"
+				pngBytes, err = maprender.RenderThird(tb.World)
+			case "map":
+				fname = "moo_map.png"
+				pngBytes, err = maprender.RenderMap(tb.World)
+			default:
+				imgMode = "aerial"
+				fname = "moo_aerial.png"
+				pngBytes, err = maprender.RenderAerial(tb.World)
 			}
 			if err != nil {
 				out["map_sent"] = false

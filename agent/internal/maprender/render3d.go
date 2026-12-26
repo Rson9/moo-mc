@@ -9,6 +9,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"math"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -369,18 +370,208 @@ func dimensionSky(dim string, dayTime int64, dy float64) (float64, float64, floa
 	return 185*(1-t) + 92*t, 222*(1-t) + 158*t, 252*(1-t) + 245*t, 1.0
 }
 
-func renderPOVImage(w *world.World, W, H int, shadows bool) *image.NRGBA {
+type camera3D struct {
+	camX, camY, camZ float64
+	yawDeg, pitchDeg float64
+	vFovDeg          float64
+	maxDist          float64
+	maxIter          int
+	fogStart         float64
+	fogRange         float64
+	shadows          bool
+	showSelf         bool
+}
+
+type entityBox struct {
+	minX, minY, minZ float64
+	maxX, maxY, maxZ float64
+	bodyCol          color.NRGBA
+	headMinY         float64
+	headCol          color.NRGBA
+}
+
+func entityColors(typeName string) (body, head color.NRGBA, w, h float64) {
+	switch typeName {
+	case "player":
+		return color.NRGBA{42, 168, 198, 255}, color.NRGBA{218, 174, 136, 255}, 0.6, 1.8
+	case "villager", "wandering_trader":
+		return color.NRGBA{128, 86, 56, 255}, color.NRGBA{206, 162, 126, 255}, 0.6, 1.95
+	case "iron_golem":
+		return color.NRGBA{212, 206, 198, 255}, color.NRGBA{196, 190, 182, 255}, 1.3, 2.7
+	case "sheep":
+		return color.NRGBA{238, 236, 230, 255}, color.NRGBA{218, 196, 174, 255}, 0.9, 1.3
+	case "cow", "mooshroom":
+		return color.NRGBA{96, 68, 48, 255}, color.NRGBA{76, 54, 38, 255}, 0.9, 1.4
+	case "pig":
+		return color.NRGBA{236, 158, 158, 255}, color.NRGBA{242, 170, 170, 255}, 0.9, 0.9
+	case "chicken":
+		return color.NRGBA{244, 244, 240, 255}, color.NRGBA{220, 62, 54, 255}, 0.45, 0.7
+	case "horse", "donkey", "mule", "llama", "trader_llama":
+		return color.NRGBA{166, 122, 82, 255}, color.NRGBA{148, 106, 68, 255}, 1.2, 1.6
+	case "zombie", "husk", "drowned", "zombie_villager":
+		return color.NRGBA{52, 126, 128, 255}, color.NRGBA{82, 132, 66, 255}, 0.6, 1.95
+	case "skeleton", "stray", "bogged":
+		return color.NRGBA{208, 208, 202, 255}, color.NRGBA{222, 222, 216, 255}, 0.6, 1.95
+	case "creeper":
+		return color.NRGBA{68, 176, 64, 255}, color.NRGBA{56, 156, 52, 255}, 0.6, 1.7
+	case "spider", "cave_spider":
+		return color.NRGBA{54, 46, 48, 255}, color.NRGBA{160, 32, 32, 255}, 1.2, 0.9
+	case "enderman":
+		return color.NRGBA{26, 24, 30, 255}, color.NRGBA{188, 66, 232, 255}, 0.6, 2.9
+	default:
+		if world.HostileNames[typeName] {
+			return color.NRGBA{185, 58, 52, 255}, color.NRGBA{220, 76, 64, 255}, 0.7, 1.6
+		}
+		return color.NRGBA{180, 176, 164, 255}, color.NRGBA{200, 196, 184, 255}, 0.6, 1.1
+	}
+}
+
+func collectEntityBoxes(w *world.World, camX, camY, camZ, maxDist float64, showSelf bool) []entityBox {
 	w.Mu.RLock()
-	camX, camY, camZ := w.X, w.Y+1.62, w.Z
-	yawDeg, pitchDeg := float64(w.Yaw), float64(w.Pitch)
+	selfX, selfY, selfZ := w.X, w.Y, w.Z
+	selfID := w.EntityID
+	boxes := make([]entityBox, 0, 32)
+	if showSelf {
+		// Moo humanoid: denim legs, cyan shirt torso, skin/hair head.
+		boxes = append(boxes,
+			entityBox{
+				minX: selfX - 0.28, minY: selfY, minZ: selfZ - 0.24,
+				maxX: selfX + 0.28, maxY: selfY + 0.75, maxZ: selfZ + 0.24,
+				bodyCol: color.NRGBA{46, 74, 156, 255},
+				headMinY: selfY + 99,
+			},
+			entityBox{
+				minX: selfX - 0.34, minY: selfY + 0.75, minZ: selfZ - 0.24,
+				maxX: selfX + 0.34, maxY: selfY + 1.42, maxZ: selfZ + 0.24,
+				bodyCol: color.NRGBA{44, 186, 206, 255},
+				headMinY: selfY + 99,
+			},
+			entityBox{
+				minX: selfX - 0.26, minY: selfY + 1.42, minZ: selfZ - 0.26,
+				maxX: selfX + 0.26, maxY: selfY + 1.92, maxZ: selfZ + 0.26,
+				bodyCol:  color.NRGBA{222, 178, 140, 255},
+				headMinY: selfY + 1.76,
+				headCol:  color.NRGBA{56, 38, 28, 255},
+			},
+		)
+	}
+	maxD2 := maxDist * maxDist
+	for _, e := range w.Entities {
+		if e.ID == selfID || e.TypeName == "item" || e.TypeName == "experience_orb" || e.TypeName == "arrow" {
+			continue
+		}
+		ddx, ddy, ddz := e.X-camX, e.Y-camY, e.Z-camZ
+		if ddx*ddx+ddy*ddy+ddz*ddz > maxD2 {
+			continue
+		}
+		bodyCol, headCol, ew, eh := entityColors(e.TypeName)
+		hw := ew * 0.5
+		boxes = append(boxes, entityBox{
+			minX: e.X - hw, minY: e.Y, minZ: e.Z - hw,
+			maxX: e.X + hw, maxY: e.Y + eh, maxZ: e.Z + hw,
+			bodyCol:  bodyCol,
+			headMinY: e.Y + eh*0.72,
+			headCol:  headCol,
+		})
+	}
+	w.Mu.RUnlock()
+	return boxes
+}
+
+// rayHitEntities tests a ray against all collected entity AABBs closer than maxT.
+func rayHitEntities(ox, oy, oz, invDx, invDy, invDz, maxT float64, boxes []entityBox) (hit bool, bestT float64, hitAxis int, hitStep int, col color.NRGBA) {
+	bestT = maxT
+	for i := range boxes {
+		b := &boxes[i]
+		tx1 := (b.minX - ox) * invDx
+		tx2 := (b.maxX - ox) * invDx
+		tmin := math.Min(tx1, tx2)
+		tmax := math.Max(tx1, tx2)
+		axis := 0
+		step := 1
+		if tx1 > tx2 {
+			step = -1
+		}
+
+		ty1 := (b.minY - oy) * invDy
+		ty2 := (b.maxY - oy) * invDy
+		tyMin := math.Min(ty1, ty2)
+		tyMax := math.Max(ty1, ty2)
+		if tyMin > tmin {
+			tmin = tyMin
+			axis = 1
+			step = 1
+			if ty1 > ty2 {
+				step = -1
+			}
+		}
+		if tyMax < tmax {
+			tmax = tyMax
+		}
+		if tmax < tmin || tmax < 0.05 || tmin >= bestT {
+			continue
+		}
+
+		tz1 := (b.minZ - oz) * invDz
+		tz2 := (b.maxZ - oz) * invDz
+		tzMin := math.Min(tz1, tz2)
+		tzMax := math.Max(tz1, tz2)
+		if tzMin > tmin {
+			tmin = tzMin
+			axis = 2
+			step = 1
+			if tz1 > tz2 {
+				step = -1
+			}
+		}
+		if tzMax < tmax {
+			tmax = tzMax
+		}
+		if tmax < tmin || tmin < 0.05 || tmin >= bestT {
+			continue
+		}
+
+		hit = true
+		bestT = tmin
+		hitAxis = axis
+		hitStep = step
+		hy := oy + (1.0/invDy)*tmin
+		if hy >= b.headMinY {
+			col = b.headCol
+		} else {
+			col = b.bodyCol
+		}
+	}
+	return
+}
+
+func pullbackCamera(vol *localVolume, tx, ty, tz, dirX, dirY, dirZ, maxPull float64) (float64, float64, float64) {
+	const step = 0.25
+	best := 0.0
+	for d := step; d <= maxPull; d += step {
+		x := tx + dirX*d
+		y := ty + dirY*d
+		z := tz + dirZ*d
+		id := vol.at(int(math.Floor(x)), int(math.Floor(y)), int(math.Floor(z)))
+		if id != 0 && !vol.mats[id].water && !vol.mats[id].cutout {
+			best = math.Max(0.4, d-0.35)
+			return tx + dirX*best, ty + dirY*best, tz + dirZ*best
+		}
+		best = d
+	}
+	return tx + dirX*best, ty + dirY*best, tz + dirZ*best
+}
+
+func render3DCamera(w *world.World, vol *localVolume, W, H int, cfg camera3D) *image.NRGBA {
+	w.Mu.RLock()
 	dim, dayTime := w.Dimension, w.DayTime
 	w.Mu.RUnlock()
 
-	vol := snapshotVolume(w, int(math.Floor(camX)), int(math.Floor(camY)), int(math.Floor(camZ)), 52, 24, 32, 52)
+	boxes := collectEntityBoxes(w, cfg.camX, cfg.camY, cfg.camZ, cfg.maxDist, cfg.showSelf)
 	img := image.NewNRGBA(image.Rect(0, 0, W, H))
 
-	yaw := yawDeg * math.Pi / 180.0
-	pitch := pitchDeg * math.Pi / 180.0
+	yaw := cfg.yawDeg * math.Pi / 180.0
+	pitch := cfg.pitchDeg * math.Pi / 180.0
 
 	fx := -math.Sin(yaw) * math.Cos(pitch)
 	fy := -math.Sin(pitch)
@@ -391,13 +582,23 @@ func renderPOVImage(w *world.World, W, H int, shadows bool) *image.NRGBA {
 	uy := rz*fx - rx*fz
 	uz := rx * fy
 
-	fov := 72.0 * math.Pi / 180.0
-	halfW := math.Tan(fov / 2.0)
-	halfH := halfW * float64(H) / float64(W)
+	// True vertical FOV (matches vanilla Minecraft camera projection; fixes zoomed-in POV).
+	vFov := cfg.vFovDeg * math.Pi / 180.0
+	halfH := math.Tan(vFov / 2.0)
+	halfW := halfH * float64(W) / float64(H)
+
 	sunDirX, sunDirY, sunDirZ := 0.45, 0.80, 0.39
+	sunLen := math.Sqrt(sunDirX*sunDirX + sunDirY*sunDirY + sunDirZ*sunDirZ)
+	sunDirX, sunDirY, sunDirZ = sunDirX/sunLen, sunDirY/sunLen, sunDirZ/sunLen
 	isOverworld := strings.TrimPrefix(dim, "minecraft:") == "" || strings.TrimPrefix(dim, "minecraft:") == "overworld"
 
-	const workers = 2
+	workers := runtime.NumCPU()
+	if workers < 2 {
+		workers = 2
+	}
+	if workers > 16 {
+		workers = 16
+	}
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for wi := 0; wi < workers; wi++ {
@@ -406,6 +607,11 @@ func renderPOVImage(w *world.World, W, H int, shadows bool) *image.NRGBA {
 		go func(y0, y1 int) {
 			defer wg.Done()
 			mats := vol.mats
+			camX, camY, camZ := cfg.camX, cfg.camY, cfg.camZ
+			maxDist, maxIter := cfg.maxDist, cfg.maxIter
+			fogStart, fogRange := cfg.fogStart, cfg.fogRange
+			hasBoxes := len(boxes) > 0
+
 			for py := y0; py < y1; py++ {
 				ndcY := 1.0 - 2.0*(float64(py)+0.5)/float64(H)
 				rowOff := py * img.Stride
@@ -431,9 +637,12 @@ func renderPOVImage(w *world.World, W, H int, shadows bool) *image.NRGBA {
 					if dz < 0 {
 						stepZ = -1
 					}
-					tDeltaX := math.Abs(1.0 / (dx + 1e-12))
-					tDeltaY := math.Abs(1.0 / (dy + 1e-12))
-					tDeltaZ := math.Abs(1.0 / (dz + 1e-12))
+					invDx := 1.0 / (dx + 1e-12)
+					invDy := 1.0 / (dy + 1e-12)
+					invDz := 1.0 / (dz + 1e-12)
+					tDeltaX := math.Abs(invDx)
+					tDeltaY := math.Abs(invDy)
+					tDeltaZ := math.Abs(invDz)
 
 					var tMaxX, tMaxY, tMaxZ float64
 					if dx >= 0 {
@@ -453,29 +662,40 @@ func renderPOVImage(w *world.World, W, H int, shadows bool) *image.NRGBA {
 					}
 
 					sr, sg, sb, ambient := dimensionSky(dim, dayTime, dy)
+					if isOverworld && ambient >= 0.7 {
+						sunDot := dx*sunDirX + dy*sunDirY + dz*sunDirZ
+						if sunDot > 0.94 {
+							glow := math.Pow((sunDot-0.94)/0.06, 2.0)
+							sr = sr*(1-glow) + 255*glow
+							sg = sg*(1-glow) + 246*glow
+							sb = sb*(1-glow) + 205*glow
+						}
+					}
+
 					var hitID uint16
-					var hitDist float64
+					hitDist := maxDist
 					var hitAxis int
 					waterTint := false
 
-					for iter := 0; iter < 84; iter++ {
+					for iter := 0; iter < maxIter; iter++ {
+						var t float64
 						if tMaxX < tMaxY && tMaxX < tMaxZ {
-							hitDist = tMaxX
+							t = tMaxX
 							ix += stepX
 							tMaxX += tDeltaX
 							hitAxis = 0
 						} else if tMaxY < tMaxZ {
-							hitDist = tMaxY
+							t = tMaxY
 							iy += stepY
 							tMaxY += tDeltaY
 							hitAxis = 1
 						} else {
-							hitDist = tMaxZ
+							t = tMaxZ
 							iz += stepZ
 							tMaxZ += tDeltaZ
 							hitAxis = 2
 						}
-						if hitDist > 50 {
+						if t > maxDist {
 							break
 						}
 						id := vol.at(ix, iy, iz)
@@ -488,9 +708,9 @@ func renderPOVImage(w *world.World, W, H int, shadows bool) *image.NRGBA {
 							continue
 						}
 						if m.cutout {
-							hx := camX + dx*hitDist
-							hy := camY + dy*hitDist
-							hz := camZ + dz*hitDist
+							hx := camX + dx*t
+							hy := camY + dy*t
+							hz := camZ + dz*t
 							var u, vv float64
 							if hitAxis == 1 {
 								u, vv = hx-math.Floor(hx), hz-math.Floor(hz)
@@ -504,11 +724,26 @@ func renderPOVImage(w *world.World, W, H int, shadows bool) *image.NRGBA {
 							}
 						}
 						hitID = id
+						hitDist = t
 						break
 					}
 
+					// Check analytical entity hit closer than voxel hit.
+					entHit := false
+					var entCol color.NRGBA
+					var entAxis, entStep int
+					if hasBoxes {
+						if eh, et, ea, es, ec := rayHitEntities(camX, camY, camZ, invDx, invDy, invDz, hitDist, boxes); eh {
+							entHit = true
+							hitDist = et
+							entAxis = ea
+							entStep = es
+							entCol = ec
+						}
+					}
+
 					pixOff := rowOff + px*4
-					if hitID == 0 {
+					if !entHit && hitID == 0 {
 						if waterTint {
 							sr = sr*0.45 + 40*0.55
 							sg = sg*0.45 + 105*0.55
@@ -524,37 +759,56 @@ func renderPOVImage(w *world.World, W, H int, shadows bool) *image.NRGBA {
 					hx := camX + dx*hitDist
 					hy := camY + dy*hitDist
 					hz := camZ + dz*hitDist
-					m := &mats[hitID]
-					var u, vv float64
-					var tex *tex16
+					var c color.NRGBA
 					var shade float64
-					switch hitAxis {
-					case 1:
-						u = hx - math.Floor(hx)
-						vv = hz - math.Floor(hz)
-						if stepY > 0 {
-							tex = m.bottom
-							shade = 0.55
-						} else {
-							tex = m.top
-							shade = 1.0
+
+					if entHit {
+						c = entCol
+						switch entAxis {
+						case 1:
+							if entStep > 0 {
+								shade = 0.62
+							} else {
+								shade = 1.0
+							}
+						case 0:
+							shade = 0.86
+						default:
+							shade = 0.76
 						}
-					case 0:
-						u = hz - math.Floor(hz)
-						vv = 1.0 - (hy - math.Floor(hy))
-						tex = m.side
-						shade = 0.84
-					default:
-						u = hx - math.Floor(hx)
-						vv = 1.0 - (hy - math.Floor(hy))
-						tex = m.side
-						shade = 0.72
+					} else {
+						m := &mats[hitID]
+						var u, vv float64
+						var tex *tex16
+						switch hitAxis {
+						case 1:
+							u = hx - math.Floor(hx)
+							vv = hz - math.Floor(hz)
+							if stepY > 0 {
+								tex = m.bottom
+								shade = 0.55
+							} else {
+								tex = m.top
+								shade = 1.0
+							}
+						case 0:
+							u = hz - math.Floor(hz)
+							vv = 1.0 - (hy - math.Floor(hy))
+							tex = m.side
+							shade = 0.84
+						default:
+							u = hx - math.Floor(hx)
+							vv = 1.0 - (hy - math.Floor(hy))
+							tex = m.side
+							shade = 0.72
+						}
+						c = tex[int(vv*16)&15][int(u*16)&15]
 					}
 					shade *= ambient
 
-					if shadows && isOverworld && ambient >= 0.8 {
+					if cfg.shadows && isOverworld && ambient >= 0.8 {
 						nx, ny, nz := hx-dx*0.02, hy-dy*0.02, hz-dz*0.02
-						for s := 1; s <= 12; s++ {
+						for s := 1; s <= 14; s++ {
 							t := float64(s) * 0.95
 							sid := vol.at(int(math.Floor(nx+sunDirX*t)), int(math.Floor(ny+sunDirY*t)), int(math.Floor(nz+sunDirZ*t)))
 							if sid != 0 && !mats[sid].water && !mats[sid].cutout {
@@ -564,17 +818,16 @@ func renderPOVImage(w *world.World, W, H int, shadows bool) *image.NRGBA {
 						}
 					}
 
-					c := tex[int(vv*16)&15][int(u*16)&15]
 					r := float64(c.R) * shade
 					g := float64(c.G) * shade
 					b := float64(c.B) * shade
 
-					if waterTint {
+					if waterTint && !entHit {
 						r = r*0.55 + 36*0.45
 						g = g*0.55 + 100*0.45
 						b = b*0.55 + 190*0.45
 					}
-					fog := math.Max(0, math.Min(1, (hitDist-26.0)/24.0))
+					fog := math.Max(0, math.Min(1, (hitDist-fogStart)/fogRange))
 					r = r*(1-fog) + sr*fog
 					g = g*(1-fog) + sg*fog
 					b = b*(1-fog) + sb*fog
@@ -600,126 +853,87 @@ func renderPOVImage(w *world.World, W, H int, shadows bool) *image.NRGBA {
 	return img
 }
 
-func renderIsoImage(w *world.World, W, H, radius int) *image.NRGBA {
-	const hw, hh, bh = 7, 4, 8
-
+func renderPOVImage(w *world.World, W, H int, shadows bool) *image.NRGBA {
 	w.Mu.RLock()
-	midX, midY, midZ := int(math.Floor(w.X)), int(math.Floor(w.Y)), int(math.Floor(w.Z))
-	dim := strings.TrimPrefix(w.Dimension, "minecraft:")
+	camX, camY, camZ := w.X, w.Y+1.62, w.Z
+	yawDeg, pitchDeg := float64(w.Yaw), float64(w.Pitch)
 	w.Mu.RUnlock()
 
-	vol := snapshotVolume(w, midX, midY, midZ, radius+1, 10, 18, radius+1)
-	img := image.NewNRGBA(image.Rect(0, 0, W, H))
-	for y := 0; y < H; y++ {
-		t := float64(y) / float64(H)
-		var c color.NRGBA
-		switch dim {
-		case "the_nether":
-			c = color.NRGBA{uint8(42 + 16*t), uint8(16 + 10*t), uint8(18 + 10*t), 255}
-		case "the_end":
-			c = color.NRGBA{uint8(18 + 10*t), uint8(14 + 8*t), uint8(34 + 18*t), 255}
-		default:
-			c = color.NRGBA{uint8(28 + 18*t), uint8(38 + 26*t), uint8(58 + 38*t), 255}
-		}
-		for x := 0; x < W; x++ {
-			img.SetNRGBA(x, y, c)
-		}
-	}
-
-	cx0, cy0 := W/2, H/2+46
-	xMin, xMax := midX-radius, midX+radius
-	zMin, zMax := midZ-radius, midZ+radius
-	yMin, yMax := max(-60, midY-10), min(318, midY+18)
-	mats := vol.mats
-
-	for sum := xMin + zMin; sum <= xMax+zMax; sum++ {
-		for wx := xMin; wx <= xMax; wx++ {
-			wz := sum - wx
-			if wz < zMin || wz > zMax {
-				continue
-			}
-			for wy := yMin; wy <= yMax; wy++ {
-				id := vol.at(wx, wy, wz)
-				if id == 0 {
-					continue
-				}
-				if mats[vol.at(wx, wy+1, wz)].isoOpaque &&
-					mats[vol.at(wx+1, wy, wz)].isoOpaque &&
-					mats[vol.at(wx, wy, wz+1)].isoOpaque {
-					continue
-				}
-				rx, ry, rz := wx-midX, wy-midY, wz-midZ
-				sx := cx0 + (rx-rz)*hw
-				sy := cy0 + (rx+rz)*hh - ry*bh
-				if sx < -hw || sx > W+hw || sy < -bh || sy > H+bh {
-					continue
-				}
-
-				m := &mats[id]
-				topTex := m.top
-				sideTex := m.side
-				alpha := 1.0
-				if m.water {
-					alpha = 0.65
-				}
-				blend := func(px, py int, c color.NRGBA, shade float64) {
-					if px < 0 || py < 0 || px >= W || py >= H || c.A < 32 {
-						return
-					}
-					r := float64(c.R) * shade
-					g := float64(c.G) * shade
-					b := float64(c.B) * shade
-					if alpha < 0.99 {
-						old := img.NRGBAAt(px, py)
-						r = r*alpha + float64(old.R)*(1-alpha)
-						g = g*alpha + float64(old.G)*(1-alpha)
-						b = b*alpha + float64(old.B)*(1-alpha)
-					}
-					img.SetNRGBA(px, py, color.NRGBA{uint8(r), uint8(g), uint8(b), 255})
-				}
-				for dy := -hh; dy <= hh; dy++ {
-					span := hw * (hh - int(math.Abs(float64(dy)))) / hh
-					for dx := -span; dx <= span; dx++ {
-						tx := ((dx + hw) * 16 / (2*hw + 1)) & 15
-						ty := ((dy + hh) * 16 / (2*hh + 1)) & 15
-						blend(sx+dx, sy+dy, topTex[ty][tx], 1.0)
-					}
-				}
-				for dx := -hw; dx < 0; dx++ {
-					yTop := sy + hh*(dx+hw)/hw
-					tx := ((dx + hw) * 16 / hw) & 15
-					for dy := 0; dy < bh; dy++ {
-						ty := (dy * 16 / bh) & 15
-						blend(sx+dx, yTop+dy, sideTex[ty][tx], 0.72)
-					}
-				}
-				for dx := 0; dx <= hw; dx++ {
-					yTop := sy + hh*(hw-dx)/hw
-					tx := (dx * 16 / (hw + 1)) & 15
-					for dy := 0; dy < bh; dy++ {
-						ty := (dy * 16 / bh) & 15
-						blend(sx+dx, yTop+dy, sideTex[ty][tx], 0.86)
-					}
-				}
-			}
-		}
-	}
-
-	for dy := -16; dy <= -2; dy++ {
-		for dx := -2; dx <= 2; dx++ {
-			c := color.NRGBA{40, 235, 255, 255}
-			if dx == -2 || dx == 2 || dy == -16 || dy == -2 {
-				c = color.NRGBA{255, 255, 255, 255}
-			}
-			img.SetNRGBA(cx0+dx, cy0+dy, c)
-		}
-	}
-	return img
+	vol := snapshotVolume(w, int(math.Floor(camX)), int(math.Floor(camY)), int(math.Floor(camZ)), 66, 28, 36, 66)
+	return render3DCamera(w, vol, W, H, camera3D{
+		camX: camX, camY: camY, camZ: camZ,
+		yawDeg: yawDeg, pitchDeg: pitchDeg,
+		vFovDeg:  74.0,
+		maxDist:  64.0,
+		maxIter:  110,
+		fogStart: 36.0,
+		fogRange: 28.0,
+		shadows:  shadows,
+		showSelf: false,
+	})
 }
 
-// RenderPOV renders an 800x450 PNG first-person screenshot (for Discord / snapshots).
+func renderThirdImage(w *world.World, W, H int, shadows bool) *image.NRGBA {
+	w.Mu.RLock()
+	px, py, pz := w.X, w.Y, w.Z
+	yawDeg, pitchDeg := float64(w.Yaw), float64(w.Pitch)
+	w.Mu.RUnlock()
+
+	targetX, targetY, targetZ := px, py+1.55, pz
+	// Clamp pitch slightly so F5 camera stays natural over the shoulder.
+	camPitch := math.Max(-25, math.Min(45, pitchDeg+10))
+	yaw := yawDeg * math.Pi / 180.0
+	pitch := camPitch * math.Pi / 180.0
+	fx := -math.Sin(yaw) * math.Cos(pitch)
+	fy := -math.Sin(pitch)
+	fz := math.Cos(yaw) * math.Cos(pitch)
+
+	vol := snapshotVolume(w, int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz)), 66, 28, 36, 66)
+	camX, camY, camZ := pullbackCamera(vol, targetX, targetY, targetZ, -fx, -fy, -fz, 4.8)
+
+	return render3DCamera(w, vol, W, H, camera3D{
+		camX: camX, camY: camY, camZ: camZ,
+		yawDeg: yawDeg, pitchDeg: camPitch,
+		vFovDeg:  74.0,
+		maxDist:  64.0,
+		maxIter:  110,
+		fogStart: 38.0,
+		fogRange: 26.0,
+		shadows:  shadows,
+		showSelf: true,
+	})
+}
+
+func renderAerialImage(w *world.World, W, H int, shadows bool) *image.NRGBA {
+	w.Mu.RLock()
+	px, py, pz := w.X, w.Y, w.Z
+	w.Mu.RUnlock()
+
+	// True 3D high-angle architectural perspective (NW looking SE at 42° pitch).
+	const offX, offY, offZ = -22.0, 26.0, -22.0
+	camX, camY, camZ := px+offX, py+offY, pz+offZ
+	dx, dy, dz := -offX, -(offY - 1.5), -offZ
+	horiz := math.Sqrt(dx*dx + dz*dz)
+	yawDeg := math.Atan2(-dx, dz) * 180.0 / math.Pi
+	pitchDeg := -math.Atan2(dy, horiz) * 180.0 / math.Pi
+
+	vol := snapshotVolume(w, int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz)), 52, 22, 38, 52)
+	return render3DCamera(w, vol, W, H, camera3D{
+		camX: camX, camY: camY, camZ: camZ,
+		yawDeg: yawDeg, pitchDeg: pitchDeg,
+		vFovDeg:  52.0,
+		maxDist:  96.0,
+		maxIter:  160,
+		fogStart: 56.0,
+		fogRange: 40.0,
+		shadows:  shadows,
+		showSelf: true,
+	})
+}
+
+// RenderPOV renders a 1280x720 HD PNG first-person screenshot with vanilla vertical FOV.
 func RenderPOV(w *world.World) ([]byte, error) {
-	img := renderPOVImage(w, 800, 450, true)
+	img := renderPOVImage(w, 1280, 720, true)
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, img); err != nil {
 		return nil, err
@@ -727,17 +941,32 @@ func RenderPOV(w *world.World) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// RenderIso renders an 800x560 PNG 2.5D isometric aerial view (for Discord / snapshots).
+// RenderThird renders a 1280x720 HD PNG F5 third-person over-the-shoulder screenshot showing Moo.
+func RenderThird(w *world.World) ([]byte, error) {
+	img := renderThirdImage(w, 1280, 720, true)
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// RenderAerial renders a 1280x720 HD PNG true 3D high-angle architectural aerial perspective screenshot.
+func RenderAerial(w *world.World) ([]byte, error) {
+	img := renderAerialImage(w, 1280, 720, true)
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// RenderIso aliases RenderAerial so existing callers get the upgraded true 3D aerial view.
 func RenderIso(w *world.World) ([]byte, error) {
-	img := renderIsoImage(w, 800, 560, 24)
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	return RenderAerial(w)
 }
 
-// RenderPOVJPEG renders a fast 640x360 JPEG frame for live MJPEG video streaming (~25-40ms).
+// RenderPOVJPEG renders a fast 640x360 JPEG frame for live MJPEG video streaming.
 func RenderPOVJPEG(w *world.World) ([]byte, error) {
 	img := renderPOVImage(w, 640, 360, true)
 	var buf bytes.Buffer
@@ -747,9 +976,9 @@ func RenderPOVJPEG(w *world.World) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// RenderIsoJPEG renders a fast 640x448 JPEG 2.5D isometric frame for live MJPEG video streaming (~15ms).
+// RenderIsoJPEG renders a fast 640x360 JPEG 3D aerial frame for live MJPEG video streaming.
 func RenderIsoJPEG(w *world.World) ([]byte, error) {
-	img := renderIsoImage(w, 640, 448, 22)
+	img := renderAerialImage(w, 640, 360, false)
 	var buf bytes.Buffer
 	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 82}); err != nil {
 		return nil, err

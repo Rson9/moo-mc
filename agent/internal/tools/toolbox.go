@@ -232,7 +232,7 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "im",
-				Description: "世界外通信工具（Discord / IM）：与不在游戏内或通过外部 IM 联系你的玩家交流。支持 action=send(发消息/附带第一人称 3D 截图或 2.5D 立体鸟瞰图)、contacts(查看联系人列表)、bind(将外部 user_id 绑定到玩家名)。",
+				Description: "世界外通信工具（Discord / IM）：与不在游戏内或通过外部 IM 联系你的玩家交流。支持 action=send(发消息/附带 4 种高清实时渲染截图)、contacts(查看联系人列表)、bind(将外部 user_id 绑定到玩家名)。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -240,8 +240,8 @@ func Definitions() []ToolDef {
 						"action":      map[string]any{"type": "string", "enum": []string{"send", "contacts", "bind"}, "description": "默认 send"},
 						"to":          map[string]any{"type": "string", "description": "目标联系人名或 chat_id，省略则发给最近联系的会话"},
 						"message":     map[string]any{"type": "string", "description": "要发送的 Markdown 消息内容"},
-						"image_mode":  map[string]any{"type": "string", "enum": []string{"pov", "iso"}, "description": "可选：附带实时渲染图片——pov 为当前视线第一人称 3D 截图，iso 为 2.5D 立体鸟瞰图"},
-						"attach_map":  map[string]any{"type": "boolean", "description": "可选：兼容开关，true 默认附带 2.5D 立体鸟瞰图"},
+						"image_mode":  map[string]any{"type": "string", "enum": []string{"pov", "third", "aerial", "map", "iso"}, "description": "可选：附带实时渲染图片——pov=第一人称广角 3D 截图(1280x720)，third=F5 第三人称过肩视角(可见 Moo 自身)，aerial=真 3D 高空斜视角建筑航拍(iso 为兼容别名)，map=128×128 区块高清俯视地形地图"},
+						"attach_map":  map[string]any{"type": "boolean", "description": "可选：兼容开关，true 默认附带 aerial 高空 3D 航拍图"},
 						"user_id":     map[string]any{"type": "string", "description": "bind 时指定的外部 user_id（省略则绑定最近发消息的用户）"},
 						"name":        map[string]any{"type": "string", "description": "bind 时绑定的玩家名或称呼"},
 						"note":        map[string]any{"type": "string", "description": "bind 时的备注"},
