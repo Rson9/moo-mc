@@ -265,7 +265,9 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 		bx, by, bz := int(math.Floor(numArg(args, "x", 0))), int(math.Floor(numArg(args, "y", 0))), int(math.Floor(numArg(args, "z", 0)))
 		px, py, pz := tb.World.Pos()
 		if dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py+1.62, pz) > 4.4 {
-			tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 3.0, 9*time.Second)
+			if mv := tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 3.0, 0); mv.Reason == "interrupted_by_damage" {
+				return map[string]any{"ok": false, "reason": "interrupted_by_damage", "pos": [3]int{bx, by, bz}, "hint": "走近挖掘点途中受到攻击，已中止。"}
+			}
 		}
 		if tb.isAdventure() {
 			return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式，无法破坏方块。"}
@@ -364,7 +366,11 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 		}
 		px, py, pz := tb.World.Pos()
 		if dist3(float64(pos[0])+0.5, float64(pos[1])+0.5, float64(pos[2])+0.5, px, py+1.62, pz) > 4.4 {
-			res := tb.Ctrl.Goto(ctx, float64(pos[0])+0.5, float64(pos[1]), float64(pos[2])+0.5, 2.8, 7*time.Second)
+			res := tb.Ctrl.Goto(ctx, float64(pos[0])+0.5, float64(pos[1]), float64(pos[2])+0.5, 2.8, 0)
+			if res.Reason == "interrupted_by_damage" {
+				lastReason = res.Reason
+				break
+			}
 			if !res.OK {
 				lastReason = res.Reason
 				continue

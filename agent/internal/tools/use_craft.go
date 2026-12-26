@@ -7,7 +7,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 )
 
 type craftRecipe struct {
@@ -155,7 +154,9 @@ func (tb *Toolbox) useCraft(ctx context.Context, args map[string]any) map[string
 		if len(tables) == 0 {
 			return map[string]any{"ok": false, "reason": "no_crafting_table", "item": chosen.Output, "hint": "合成该物品需要工作台，附近 12 格内没有 crafting_table。"}
 		}
-		tb.Ctrl.Goto(ctx, float64(tables[0][0])+0.5, float64(tables[0][1]), float64(tables[0][2])+0.5, 2.5, 9*time.Second)
+		if mv := tb.Ctrl.Goto(ctx, float64(tables[0][0])+0.5, float64(tables[0][1]), float64(tables[0][2])+0.5, 2.5, 0); mv.Reason == "interrupted_by_damage" {
+			return map[string]any{"ok": false, "reason": "interrupted_by_damage", "item": chosen.Output, "hint": "走近工作台途中受到攻击，已中止。"}
+		}
 		px, py, pz := tb.World.Pos()
 		if dist3(float64(tables[0][0])+0.5, float64(tables[0][1])+0.5, float64(tables[0][2])+0.5, px, py+1.62, pz) > 4.6 {
 			return map[string]any{"ok": false, "reason": "too_far_from_table", "hint": "走不到工作台旁。"}

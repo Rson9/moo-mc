@@ -1065,14 +1065,12 @@ func waypointReachedTol(cur, target Vec3, horizTol float64) bool {
 	return (dx*dx+dz*dz) <= horizTol*horizTol && dy <= waypointVertThreshold
 }
 
-// Goto walks the bot toward (gx, gy, gz) within rangeDist until arrival, stuck early-abort, or timeout.
-// Implements the mineflayer-pathfinder index.js monitorMovement state machine.
+// Goto walks the bot toward (gx, gy, gz) within rangeDist until arrival, stuck early-abort,
+// damage/death interrupt, context cancellation, or optional positive timeout.
+// Passing timeout <= 0 disables wall-clock timeout and relies purely on natural termination.
 func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist float64, timeout time.Duration) GotoResult {
 	if rangeDist <= 0 {
 		rangeDist = 1.2
-	}
-	if timeout <= 0 {
-		timeout = 15 * time.Second
 	}
 
 	sx, sy, sz := ctl.world.Pos()
@@ -1081,7 +1079,16 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 	goal := newGoalNear(gx, gy, gz, rangeDist)
 	movements := newDefaultMovements(ctl.world)
 
-	deadline := time.Now().Add(timeout)
+	ctl.world.Mu.RLock()
+	startDmgSeq := ctl.world.DamageSeq
+	startDeathSeq := ctl.world.DeathSeq
+	ctl.world.Mu.RUnlock()
+
+	var deadline time.Time
+	hasDeadline := timeout > 0
+	if hasDeadline {
+		deadline = time.Now().Add(timeout)
+	}
 	defer ctl.fullStop()
 
 	var path []pathWaypoint
@@ -1109,7 +1116,13 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 		if ctx.Err() != nil {
 			return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "cancelled"}
 		}
-		if now.After(deadline) {
+		ctl.world.Mu.RLock()
+		hurtOrDied := ctl.world.DamageSeq > startDmgSeq || ctl.world.DeathSeq > startDeathSeq
+		ctl.world.Mu.RUnlock()
+		if hurtOrDied {
+			return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "interrupted_by_damage"}
+		}
+		if hasDeadline && now.After(deadline) {
 			if moved >= 6.0 {
 				return GotoResult{OK: true, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "progress_timeout"}
 			}

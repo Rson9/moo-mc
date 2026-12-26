@@ -7,7 +7,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
@@ -257,7 +256,9 @@ func (tb *Toolbox) useTrade(ctx context.Context, args map[string]any) map[string
 	if v == nil {
 		return map[string]any{"ok": false, "reason": "no_villager", "hint": "附近 14 格内没有村民或流浪商人。"}
 	}
-	tb.Ctrl.Goto(ctx, v.X, v.Y, v.Z, 2.5, 9*time.Second)
+	if mv := tb.Ctrl.Goto(ctx, v.X, v.Y, v.Z, 2.5, 0); mv.Reason == "interrupted_by_damage" {
+		return map[string]any{"ok": false, "reason": "interrupted_by_damage", "hint": "走近村民途中受到攻击，已中止。"}
+	}
 
 	// Re-read live trader coordinates after Goto!
 	tb.World.Mu.RLock()

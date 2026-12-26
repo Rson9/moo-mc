@@ -31,6 +31,16 @@ func (tb *Toolbox) moveResult(mode string, res motion.GotoResult, target ...[3]i
 		}
 		return out
 	}
+	if res.Reason == "interrupted_by_damage" {
+		return map[string]any{
+			"ok":     false,
+			"mode":   mode,
+			"reason": "interrupted_by_damage",
+			"moved":  res.Moved,
+			"pos":    res.Pos,
+			"hint":   "行进途中受到攻击或死亡，已立即停下，请优先应对威胁。",
+		}
+	}
 	ways := tb.findWalkableWays()
 	hint := "四周暂无直接可走路径。"
 	blockedReason := ""
@@ -296,11 +306,11 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 		if e == nil {
 			return map[string]any{"ok": false, "reason": "target_not_found", "hint": "附近 36 格内没找到目标，先 observe 看看。"}
 		}
-		// Re-track moving targets in 4s legs so we don't walk to a 14s-old position.
+		// Continuously re-track moving targets in 3.5s legs until arrival, target lost, stuck, or damage interrupt.
 		var res motion.GotoResult
-		for leg := 0; leg < 3; leg++ {
-			res = tb.Ctrl.Goto(ctx, e.X, e.Y, e.Z, 2.2, 4500*time.Millisecond)
-			if res.Arrived || ctx.Err() != nil {
+		for {
+			res = tb.Ctrl.Goto(ctx, e.X, e.Y, e.Z, 2.2, 3500*time.Millisecond)
+			if res.Arrived || ctx.Err() != nil || res.Reason == "stuck" || res.Reason == "no_path" || res.Reason == "interrupted_by_damage" {
 				break
 			}
 			tb.World.Mu.RLock()
@@ -318,11 +328,11 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 		return tb.moveResult("target", res)
 
 	case "wander":
-		rad := numArg(args, "radius", 12)
+		rad := numArg(args, "radius", 16)
 		if rad < 6 {
 			rad = 6
-		} else if rad > 20 {
-			rad = 20
+		} else if rad > 48 {
+			rad = 48
 		}
 		ways := tb.findWalkableWays()
 		var tx, tz float64
@@ -338,7 +348,7 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 			tz = math.Round(pz + (rand.Float64()*2-1)*rad)
 		}
 		ty := tb.surfaceY(int(math.Floor(tx)), int(math.Floor(py)), int(math.Floor(tz)))
-		res := tb.Ctrl.Goto(ctx, tx, float64(ty), tz, 2.0, 14*time.Second)
+		res := tb.Ctrl.Goto(ctx, tx, float64(ty), tz, 2.0, 0)
 		return tb.moveResult("wander", res)
 
 	default: // point
@@ -364,7 +374,7 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 				ty = float64(tb.surfaceY(int(math.Floor(tx)), int(math.Floor(py)), int(math.Floor(tz))))
 			}
 		}
-		res := tb.Ctrl.Goto(ctx, tx, ty, tz, 0.45, 15*time.Second)
+		res := tb.Ctrl.Goto(ctx, tx, ty, tz, 0.45, 0)
 		return tb.moveResult("point", res, [3]int{int(math.Floor(tx)), int(math.Floor(ty)), int(math.Floor(tz))})
 	}
 }

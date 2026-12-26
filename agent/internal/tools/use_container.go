@@ -7,7 +7,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
@@ -156,7 +155,9 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 	found := false
 	if hasXYZ(args) {
 		rx, ry, rz := int(math.Round(numArg(args, "x", 0))), int(math.Round(numArg(args, "y", 0))), int(math.Round(numArg(args, "z", 0)))
-		tb.Ctrl.Goto(ctx, float64(rx)+0.5, float64(ry), float64(rz)+0.5, 2.5, 9*time.Second)
+		if mv := tb.Ctrl.Goto(ctx, float64(rx)+0.5, float64(ry), float64(rz)+0.5, 2.5, 0); mv.Reason == "interrupted_by_damage" {
+			return map[string]any{"ok": false, "reason": "interrupted_by_damage", "pos": [3]int{rx, ry, rz}, "hint": "走近容器途中受到攻击，已中止。"}
+		}
 		if world.IsContainer(tb.World.GetBlockName(rx, ry, rz)) {
 			bx, by, bz = rx, ry, rz
 			found = true
@@ -167,7 +168,9 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 		if len(cands) > 0 {
 			bx, by, bz = cands[0][0], cands[0][1], cands[0][2]
 			found = true
-			tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 2.5, 9*time.Second)
+			if mv := tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 2.5, 0); mv.Reason == "interrupted_by_damage" {
+				return map[string]any{"ok": false, "reason": "interrupted_by_damage", "pos": [3]int{bx, by, bz}, "hint": "走近容器途中受到攻击，已中止。"}
+			}
 		}
 	}
 	if !found {
@@ -569,7 +572,9 @@ func (tb *Toolbox) useSmelt(ctx context.Context, args map[string]any) map[string
 		return map[string]any{"ok": false, "reason": "rcon_unavailable", "hint": "RCON 未配置，无法操作熔炉。"}
 	}
 
-	tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 2.5, 9*time.Second)
+	if mv := tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 2.5, 0); mv.Reason == "interrupted_by_damage" {
+		return map[string]any{"ok": false, "reason": "interrupted_by_damage", "pos": [3]int{bx, by, bz}, "hint": "走近熔炉途中受到攻击，已中止。"}
+	}
 	px, py, pz := tb.World.Pos()
 	if dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py+1.62, pz) > 4.6 {
 		return map[string]any{"ok": false, "reason": "too_far", "pos": [3]int{bx, by, bz}, "hint": "走不到熔炉旁。"}

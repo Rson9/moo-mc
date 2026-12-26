@@ -562,3 +562,29 @@ func TestOpenableExactCollisionAndNoDiagonalCut(t *testing.T) {
 		}
 	}
 }
+
+func TestGotoInterruptsOnDamageWithNoTimeout(t *testing.T) {
+	w, ctl := newTestWorldAndCtrl(t, 1.5, 64.0, 2.5)
+	w.OnGround = true
+	fillTestBox(t, w, 0, 63, 0, 12, 63, 5, "stone")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go ctl.Run(ctx)
+
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		w.Mu.Lock()
+		w.DamageSeq++
+		w.Mu.Unlock()
+	}()
+
+	start := time.Now()
+	res := ctl.Goto(ctx, 11.5, 64.0, 2.5, 0.5, 0)
+	if res.OK || res.Reason != "interrupted_by_damage" {
+		t.Fatalf("expected Goto(timeout=0) to interrupt on damage, got %+v", res)
+	}
+	if time.Since(start) > 1*time.Second {
+		t.Fatalf("expected prompt damage interrupt, took %v", time.Since(start))
+	}
+}

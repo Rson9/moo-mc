@@ -378,19 +378,20 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 
 	swingDelay := weaponAttackCooldown(tb.World.HeldItem().Name) + 25*time.Millisecond
 
-	maxSec := numArg(args, "count", 5)
-	if maxSec < 3 {
-		maxSec = 3
-	} else if maxSec > 10 {
-		maxSec = 10
-	}
-	deadline := time.Now().Add(time.Duration(maxSec*1000) * time.Millisecond)
+	tb.World.Mu.RLock()
+	startHP := tb.World.Health
+	tb.World.Mu.RUnlock()
 
 	hits := 0
+	lastHitAt := time.Now()
 	lastDist := initDist
 	lastTargetPos := [3]int{int(math.Floor(target.X)), int(math.Floor(target.Y)), int(math.Floor(target.Z))}
 	lastMoveBlocked := false
-	for time.Now().Before(deadline) {
+	lowHPStop := false
+
+	// Natural combat termination: target defeated, target escaped, self low HP (<=6),
+	// or unable to land a hit for 4.5s continuously (no arbitrary 5s stop mid-fight).
+	for {
 		if ctx.Err() != nil {
 			break
 		}
@@ -401,8 +402,16 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 			ex, ey, ez = e.X, e.Y, e.Z
 		}
 		px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+		curHP := tb.World.Health
 		tb.World.Mu.RUnlock()
 		if !exists {
+			break
+		}
+		if curHP <= 6 && curHP < startHP && hits > 0 {
+			lowHPStop = true
+			break
+		}
+		if time.Since(lastHitAt) >= 4500*time.Millisecond {
 			break
 		}
 		d := dist3(ex, ey, ez, px, py, pz)
@@ -413,7 +422,7 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		}
 		if d > 3.0 {
 			mv := tb.Ctrl.Goto(ctx, ex, ey, ez, 2.4, 2500*time.Millisecond)
-			lastMoveBlocked = !mv.OK
+			lastMoveBlocked = !mv.OK && mv.Reason != "interrupted_by_damage"
 			// Re-read live entity & self position after Goto before swinging!
 			tb.World.Mu.RLock()
 			e, exists = tb.World.Entities[target.ID]
@@ -438,6 +447,7 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
 		tb.World.RecordSwing()
 		hits++
+		lastHitAt = time.Now()
 		select {
 		case <-ctx.Done():
 			break
@@ -456,7 +466,12 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		"defeated": !stillAlive,
 		"hp":       hp,
 	}
-	if hits == 0 && stillAlive {
+	if lowHPStop && stillAlive {
+		res["reason"] = "low_hp"
+		res["dist"] = math.Round(lastDist*10) / 10
+		res["targetPos"] = lastTargetPos
+		res["hint"] = "血量降至危险线（≤6），已暂停攻击，请优先吃食物、举盾或撤退。"
+	} else if hits == 0 && stillAlive {
 		res["dist"] = math.Round(lastDist*10) / 10
 		res["targetPos"] = lastTargetPos
 		if lastMoveBlocked {
@@ -518,7 +533,9 @@ func (tb *Toolbox) useSleep(ctx context.Context, args map[string]any) map[string
 		return map[string]any{"ok": false, "reason": "not_a_bed", "hint": "附近 14 格内没有空床。"}
 	}
 
-	tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 2.2, 9*time.Second)
+	if mv := tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 2.2, 0); mv.Reason == "interrupted_by_damage" {
+		return map[string]any{"ok": false, "reason": "interrupted_by_damage", "bed": [3]int{bx, by, bz}, "hint": "走去床边途中受到攻击，已中止。"}
+	}
 	tb.Ctrl.Stop()
 
 	px, py, pz := tb.World.Pos()
@@ -608,7 +625,9 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 		if e == nil {
 			return map[string]any{"ok": false, "reason": "entity_not_found", "hint": fmt.Sprintf("附近 14 格内没找到 %s", tgt)}
 		}
-		tb.Ctrl.Goto(ctx, e.X, e.Y, e.Z, 2.5, 9*time.Second)
+		if mv := tb.Ctrl.Goto(ctx, e.X, e.Y, e.Z, 2.5, 0); mv.Reason == "interrupted_by_damage" {
+			return map[string]any{"ok": false, "reason": "interrupted_by_damage", "target": e.TypeName, "hint": "走近目标途中受到攻击，已中止。"}
+		}
 		tb.World.Mu.RLock()
 		if cur, ok := tb.World.Entities[e.ID]; ok {
 			cp := *cur
@@ -654,7 +673,9 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 	}
 
 	if hasBlock {
-		tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 3.0, 9*time.Second)
+		if mv := tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 3.0, 0); mv.Reason == "interrupted_by_damage" {
+			return map[string]any{"ok": false, "reason": "interrupted_by_damage", "pos": [3]int{bx, by, bz}, "hint": "走近方块途中受到攻击，已中止。"}
+		}
 		px, py, pz := tb.World.Pos()
 		if dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py+1.62, pz) > 4.6 {
 			return map[string]any{"ok": false, "reason": "too_far", "pos": [3]int{bx, by, bz}, "hint": "距离方块太远够不到。"}
