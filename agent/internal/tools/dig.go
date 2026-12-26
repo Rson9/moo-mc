@@ -358,12 +358,39 @@ func (tb *Toolbox) chatSeq() uint64 {
 	return seq
 }
 
+// sortBatchDigPositions orders batch dig coordinates nearest-(x,z)-column-first,
+// and top-to-bottom (higher Y first) within each column so tunnels, walls, and columns
+// open progressively from the player outward instead of hitting blocked far blocks first.
+func sortBatchDigPositions(positions [][3]int, px, pz float64) {
+	colDistSq := func(p [3]int) float64 {
+		dx := float64(p[0]) + 0.5 - px
+		dz := float64(p[2]) + 0.5 - pz
+		return dx*dx + dz*dz
+	}
+	sort.SliceStable(positions, func(i, j int) bool {
+		a, b := positions[i], positions[j]
+		if a[0] == b[0] && a[2] == b[2] {
+			return a[1] > b[1]
+		}
+		da, db := colDistSq(a), colDistSq(b)
+		if math.Abs(da-db) > 1e-6 {
+			return da < db
+		}
+		if a[0] != b[0] {
+			return a[0] < b[0]
+		}
+		return a[2] < b[2]
+	})
+}
+
 func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any {
 	if tb.isAdventure() {
 		return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式，无法破坏方块。"}
 	}
 
 	if positions := parseBatchPositions(args); len(positions) > 0 {
+		px, _, pz := tb.World.Pos()
+		sortBatchDigPositions(positions, px, pz)
 		startChat := tb.chatSeq()
 		interruptedByChat := false
 		interruptedByDamage := false
