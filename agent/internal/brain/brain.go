@@ -728,7 +728,7 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 			tb.World.Mu.RLock()
 			rhp := int(math.Round(float64(tb.World.Health)))
 			tb.World.Mu.RUnlock()
-			out := fmt.Sprintf(`{"ok":false,"reason":"stale_after_death","respawnPos":[%d,%d,%d],"hp":%d,"hint":"你在思考期间已经死亡并重生于当前位置，已取消死前计划的动作，请基于重生后的位置重新决策。"}`,
+			out := fmt.Sprintf(`{"ok":false,"reason":"respawned","respawnPos":[%d,%d,%d],"hp":%d,"hint":"你已死亡并重生于当前位置，已取消先前的动作。"}`,
 				int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz)), rhp)
 			b.log("ACT", fmt.Sprintf("取消死前过期动作 (%s) -> %s", fn, out))
 			stepMsgs = append(stepMsgs, Message{
