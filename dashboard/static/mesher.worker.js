@@ -974,78 +974,106 @@ function ingestChunk(raw, singleSectionMode = false) {
   }
 }
 
+let fetchBackoffUntil = 0;
+
+function fetchJsonWithTimeout(url, timeoutMs = 12000) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  return fetch(url, { credentials: "same-origin", signal: ac.signal })
+    .then((res) => {
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.json();
+    })
+    .finally(() => clearTimeout(timer));
+}
+
 async function pumpLoop() {
-  if (!bundle || paused) {
-    setTimeout(pumpLoop, 80);
-    return;
-  }
-
-  // 1a. Fine-grained single-section updates first (?s=cx,sy,cz) — ~200B per block edit!
-  if (pendingFetchSections.size > 0 && inFlight.size < 20) {
-    const batch = Array.from(pendingFetchSections).slice(0, 16);
-    for (const k of batch) {
-      pendingFetchSections.delete(k);
-      inFlight.add("s:" + k);
+  try {
+    if (!bundle || paused) {
+      return;
     }
-    fetch(`/api/world/chunks?s=${encodeURIComponent(batch.join(";"))}`, { credentials: "same-origin" })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (data && Array.isArray(data.chunks)) {
-          for (const ch of data.chunks) ingestChunk(ch, true);
-        }
-      })
-      .finally(() => {
-        for (const k of batch) inFlight.delete("s:" + k);
+
+    const now = Date.now();
+
+    // 1a. Fine-grained single-section updates first (?s=cx,sy,cz) — ~200B per block edit!
+    if (now >= fetchBackoffUntil && pendingFetchSections.size > 0 && inFlight.size < 20) {
+      const batch = Array.from(pendingFetchSections).slice(0, 16);
+      for (const k of batch) {
+        pendingFetchSections.delete(k);
+        inFlight.add("s:" + k);
+      }
+      fetchJsonWithTimeout(`/api/world/chunks?s=${encodeURIComponent(batch.join(";"))}`)
+        .then((data) => {
+          if (data && Array.isArray(data.chunks)) {
+            for (const ch of data.chunks) ingestChunk(ch, true);
+          }
+        })
+        .catch(() => {
+          fetchBackoffUntil = Date.now() + 1200;
+          for (const k of batch) {
+            const [cx, , cz] = k.split(",");
+            if (desiredRevs.has(`${cx},${cz}`)) pendingFetchSections.add(k);
+          }
+        })
+        .finally(() => {
+          for (const k of batch) inFlight.delete("s:" + k);
+        });
+    }
+
+    // 1b. Full chunk fetches for newly entered chunks (?c=cx,cz)
+    if (now >= fetchBackoffUntil && pendingFetchChunks.size > 0 && inFlight.size < 20) {
+      const list = Array.from(pendingFetchChunks).sort((a, b) => {
+        const [ax, az] = a.split(",").map(Number);
+        const [bx, bz] = b.split(",").map(Number);
+        return (ax - playerCX) ** 2 + (az - playerCZ) ** 2 - ((bx - playerCX) ** 2 + (bz - playerCZ) ** 2);
       });
-  }
-
-  // 1b. Full chunk fetches for newly entered chunks (?c=cx,cz)
-  if (pendingFetchChunks.size > 0 && inFlight.size < 20) {
-    const list = Array.from(pendingFetchChunks).sort((a, b) => {
-      const [ax, az] = a.split(",").map(Number);
-      const [bx, bz] = b.split(",").map(Number);
-      return (ax - playerCX) ** 2 + (az - playerCZ) ** 2 - ((bx - playerCX) ** 2 + (bz - playerCZ) ** 2);
-    });
-    const batch = list.slice(0, 12);
-    for (const k of batch) {
-      pendingFetchChunks.delete(k);
-      inFlight.add("c:" + k);
+      const batch = list.slice(0, 12);
+      for (const k of batch) {
+        pendingFetchChunks.delete(k);
+        inFlight.add("c:" + k);
+      }
+      fetchJsonWithTimeout(`/api/world/chunks?c=${encodeURIComponent(batch.join(";"))}`)
+        .then((data) => {
+          if (data && Array.isArray(data.chunks)) {
+            for (const ch of data.chunks) ingestChunk(ch, false);
+          }
+        })
+        .catch(() => {
+          fetchBackoffUntil = Date.now() + 1200;
+          for (const k of batch) {
+            if (desiredRevs.has(k)) pendingFetchChunks.add(k);
+          }
+        })
+        .finally(() => {
+          for (const k of batch) inFlight.delete("c:" + k);
+        });
     }
-    fetch(`/api/world/chunks?c=${encodeURIComponent(batch.join(";"))}`, { credentials: "same-origin" })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (data && Array.isArray(data.chunks)) {
-          for (const ch of data.chunks) ingestChunk(ch, false);
-        }
-      })
-      .catch(() => {
-        for (const k of batch) {
-          if (desiredRevs.has(k)) pendingFetchChunks.add(k);
-        }
-      })
-      .finally(() => {
-        for (const k of batch) inFlight.delete("c:" + k);
+
+    // 2. Mesh dirty 16x16x16 sections (closest to player first)
+    if (dirtySections.size > 0) {
+      const list = Array.from(dirtySections);
+      list.sort((a, b) => {
+        const [ax, , az] = a.split(",").map(Number);
+        const [bx, , bz] = b.split(",").map(Number);
+        return (ax - playerCX) ** 2 + (az - playerCZ) ** 2 - ((bx - playerCX) ** 2 + (bz - playerCZ) ** 2);
       });
-  }
-
-  // 2. Mesh dirty 16x16x16 sections (closest to player first)
-  if (dirtySections.size > 0) {
-    const list = Array.from(dirtySections);
-    list.sort((a, b) => {
-      const [ax, , az] = a.split(",").map(Number);
-      const [bx, , bz] = b.split(",").map(Number);
-      return (ax - playerCX) ** 2 + (az - playerCZ) ** 2 - ((bx - playerCX) ** 2 + (bz - playerCZ) ** 2);
-    });
-    const count = Math.min(10, list.length);
-    for (let i = 0; i < count; i++) {
-      const sk = list[i];
-      dirtySections.delete(sk);
-      const [cx, sy, cz] = sk.split(",").map(Number);
-      buildSection(cx, sy, cz);
+      const count = Math.min(10, list.length);
+      for (let i = 0; i < count; i++) {
+        const sk = list[i];
+        dirtySections.delete(sk);
+        const [cx, sy, cz] = sk.split(",").map(Number);
+        try {
+          buildSection(cx, sy, cz);
+        } catch (err) {
+          console.error("[mesher] buildSection failed:", sk, err);
+        }
+      }
     }
+  } catch (err) {
+    console.error("[mesher] pumpLoop error:", err);
+  } finally {
+    setTimeout(pumpLoop, !bundle || paused ? 80 : dirtySections.size > 0 ? 10 : 40);
   }
-
-  setTimeout(pumpLoop, dirtySections.size > 0 ? 10 : 40);
 }
 
 let pumpStarted = false;

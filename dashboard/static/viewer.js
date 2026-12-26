@@ -483,7 +483,7 @@ export class MooWebGLViewer {
   }
 
   async _initAtlasAndWorker() {
-    this.worker = new Worker("/mesher.worker.js?v=20261226q");
+    this.worker = new Worker("/mesher.worker.js?v=20261226s");
     let atlasCols = 32;
     let atlasRows = 36;
     const workerReady = new Promise((resolve, reject) => {
@@ -1139,9 +1139,20 @@ export class MooWebGLViewer {
 
     if (this.sectionMeshes.size === 0) return;
 
-    // BFS over loaded 16x16x16 grid bounded within [-6..+6] chunks and [-4..+20] sections
+    // BFS over loaded 16x16x16 grid seeded from BOTH camera section and Moo's own section
+    // so a third-person camera near a cave ceiling/wall never occludes Moo's surrounding world!
     const reachable = new Set([camKey]);
     const queue = [{ cx: camCX, sy: camSY, cz: camCZ, fromFace: -1, dirsUsed: 0 }];
+    if (this.curPose.ready) {
+      const pCX = Math.floor(this.curPose.x) >> 4;
+      const pSY = Math.floor(this.curPose.y + 1.0) >> 4;
+      const pCZ = Math.floor(this.curPose.z) >> 4;
+      const pKey = `${pCX},${pSY},${pCZ}`;
+      if (!reachable.has(pKey)) {
+        reachable.add(pKey);
+        queue.push({ cx: pCX, sy: pSY, cz: pCZ, fromFace: -1, dirsUsed: 0 });
+      }
+    }
     let qHead = 0;
 
     while (qHead < queue.length) {
