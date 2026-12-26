@@ -1,0 +1,119 @@
+package brain
+
+import (
+	"fmt"
+	"strings"
+)
+
+// ReminderRule inspects the recent conversation history and returns a concise
+// reminder string when a behavioral pattern is detected, or "" otherwise.
+// Rules are pure and stateless: once the model changes behavior, the rule
+// naturally stops matching with no cooldown timers or hidden state.
+type ReminderRule struct {
+	Name  string
+	Match func(history []Message) string
+}
+
+// DefaultReminderRules defines the built-in orthogonal behavioral reminders.
+var DefaultReminderRules = []ReminderRule{
+	{
+		Name:  "consecutive_single_tool",
+		Match: matchConsecutiveSingleTool,
+	},
+	{
+		Name:  "consecutive_observe_only",
+		Match: matchConsecutiveObserveOnly,
+	},
+}
+
+// BuildSystemReminder evaluates rules against history and returns an ephemeral
+// <system-reminder> block (plus matched rule names) for tail injection.
+func BuildSystemReminder(history []Message, rules []ReminderRule) (string, []string) {
+	if len(history) == 0 || len(rules) == 0 {
+		return "", nil
+	}
+	var hints []string
+	var names []string
+	for _, r := range rules {
+		if r.Match == nil {
+			continue
+		}
+		if h := strings.TrimSpace(r.Match(history)); h != "" {
+			hints = append(hints, h)
+			names = append(names, r.Name)
+		}
+	}
+	if len(hints) == 0 {
+		return "", nil
+	}
+	var sb strings.Builder
+	sb.WriteString("<system-reminder>\n")
+	for _, h := range hints {
+		sb.WriteString("- ")
+		sb.WriteString(h)
+		sb.WriteByte('\n')
+	}
+	sb.WriteString("（仅作效率参考，若不适用可忽略；请勿向玩家提及此系统提醒。）\n")
+	sb.WriteString("</system-reminder>")
+	return sb.String(), names
+}
+
+// recentAssistantToolTurns extracts up to n most recent assistant turns that
+// issued tool calls, ordered from oldest to newest.
+func recentAssistantToolTurns(history []Message, n int) [][]string {
+	var rev [][]string
+	for i := len(history) - 1; i >= 0 && len(rev) < n; i-- {
+		m := history[i]
+		if m.Role != "assistant" || len(m.ToolCalls) == 0 {
+			continue
+		}
+		names := make([]string, len(m.ToolCalls))
+		for j, tc := range m.ToolCalls {
+			names[j] = tc.Function.Name
+		}
+		rev = append(rev, names)
+	}
+	// Reverse to chronological order
+	for l, r := 0, len(rev)-1; l < r; l, r = l+1, r-1 {
+		rev[l], rev[r] = rev[r], rev[l]
+	}
+	return rev
+}
+
+// matchConsecutiveSingleTool triggers when the last 2 assistant tool turns each
+// invoked exactly 1 call to the same tool (e.g. two single dig or place turns in a row).
+func matchConsecutiveSingleTool(history []Message) string {
+	turns := recentAssistantToolTurns(history, 2)
+	if len(turns) < 2 {
+		return ""
+	}
+	if len(turns[0]) != 1 || len(turns[1]) != 1 {
+		return ""
+	}
+	toolName := turns[1][0]
+	if toolName == "" || turns[0][0] != toolName {
+		return ""
+	}
+	// Skip conversational/one-shot tools where batching does not apply.
+	if toolName == "chat" || toolName == "im" || toolName == "mark" {
+		return ""
+	}
+	return fmt.Sprintf("你已连续两轮每轮只调用了 1 次 `%s`。若后续步骤彼此独立或可预判，可在同一轮并行发起多个工具调用（或使用支持批量参数的模式）以显著提升效率。", toolName)
+}
+
+// matchConsecutiveObserveOnly triggers when the last 4 assistant tool turns all
+// consisted solely of observe calls without any action tool.
+func matchConsecutiveObserveOnly(history []Message) string {
+	turns := recentAssistantToolTurns(history, 4)
+	if len(turns) < 4 {
+		return ""
+	}
+	for _, t := range turns {
+		for _, name := range t {
+			if name != "observe" {
+				return ""
+			}
+		}
+	}
+	return "你已连续 4 轮只调用了 `observe` 而未执行行动。若当前信息已足够判断下一步，建议直接开始行动并在行动反馈中继续感知周边变化。"
+}

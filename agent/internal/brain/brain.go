@@ -602,16 +602,26 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 	toolDefs := tools.Definitions()
 
 	b.mu.Lock()
-	msgs := make([]Message, 0, 2+len(b.history))
+	msgs := make([]Message, 0, 3+len(b.history))
 	msgs = append(msgs, systemMsg)
 	msgs = append(msgs, b.history...)
+	reminderText, reminderNames := BuildSystemReminder(b.history, DefaultReminderRules)
 	b.mu.Unlock()
 
 	var pendingUser *Message
 	if strings.TrimSpace(userInput) != "" {
 		um := Message{Role: "user", Content: userInput}
 		pendingUser = &um
-		msgs = append(msgs, um)
+		if reminderText != "" {
+			msgs = append(msgs, Message{Role: "user", Content: userInput + "\n\n" + reminderText})
+		} else {
+			msgs = append(msgs, um)
+		}
+	} else if reminderText != "" {
+		msgs = append(msgs, Message{Role: "user", Content: reminderText})
+	}
+	if len(reminderNames) > 0 {
+		b.log("REMINDER", strings.Join(reminderNames, ","))
 	}
 
 	res, err := b.chat(ctx, msgs, toolDefs, "auto", 8192, 45*time.Second)
