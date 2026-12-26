@@ -526,6 +526,16 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		"defeated": !stillAlive,
 		"hp":       hp,
 	}
+	if !stillAlive && !lowHPStop {
+		// Wait briefly for Minecraft death drops to spawn, then sweep reachable drops around the kill site
+		// so invDelta reflects everything collected and drops:[] confirms nothing was left behind.
+		select {
+		case <-ctx.Done():
+		case <-time.After(250 * time.Millisecond):
+		}
+		remaining := tb.collectNearbyDrops(ctx, float64(lastTargetPos[0])+0.5, float64(lastTargetPos[1]), float64(lastTargetPos[2])+0.5, 6.0, 5)
+		res["drops"] = remaining
+	}
 	if lowHPStop && stillAlive {
 		res["reason"] = "low_hp"
 		res["dist"] = math.Round(lastDist*10) / 10

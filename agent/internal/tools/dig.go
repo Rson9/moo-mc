@@ -52,6 +52,95 @@ func (tb *Toolbox) nearbyDrops(radius float64) []map[string]any {
 	return out
 }
 
+func isDropHazardBlock(name string) bool {
+	return name == "lava" || name == "fire" || name == "soul_fire" || name == "cactus" || name == "magma_block"
+}
+
+// collectNearbyDrops walks over to pick up reachable item entities within radius of (cx, cy, cz),
+// returning any remaining uncollected drops within radius+1 so the caller always has ground truth.
+func (tb *Toolbox) collectNearbyDrops(ctx context.Context, cx, cy, cz, radius float64, maxItems int) []map[string]any {
+	if tb.Ctrl == nil || maxItems <= 0 {
+		return tb.nearbyDrops(radius + 1.0)
+	}
+	startChat := tb.chatSeq()
+
+	// Skip walking if inventory is completely full (36/36) or HP is critically low.
+	tb.World.Mu.RLock()
+	hp := tb.World.Health
+	usedSlots := 0
+	for i := 9; i <= 44; i++ {
+		if tb.World.Inv[i].Count > 0 && tb.World.Inv[i].Name != "" {
+			usedSlots++
+		}
+	}
+	tb.World.Mu.RUnlock()
+	if usedSlots >= 36 || hp <= 6 {
+		return tb.nearbyDrops(radius + 1.0)
+	}
+
+	visited := map[int32]bool{}
+	movedAny := false
+	for step := 0; step < maxItems; step++ {
+		if ctx.Err() != nil || tb.chatSeq() != startChat {
+			break
+		}
+		px, py, pz := tb.World.Pos()
+		var bestID int32
+		var bestX, bestY, bestZ float64
+		bestDist := math.MaxFloat64
+
+		tb.World.Mu.RLock()
+		curHP := tb.World.Health
+		for _, e := range tb.World.Entities {
+			if e == nil || e.TypeName != "item" || visited[e.ID] {
+				continue
+			}
+			if dist3(e.X, e.Y, e.Z, cx, cy, cz) > radius {
+				continue
+			}
+			if math.Abs(e.Y-py) > 2.5 {
+				continue
+			}
+			d := dist3(e.X, e.Y, e.Z, px, py, pz)
+			if d < bestDist {
+				bestDist = d
+				bestID = e.ID
+				bestX, bestY, bestZ = e.X, e.Y, e.Z
+			}
+		}
+		tb.World.Mu.RUnlock()
+
+		if curHP <= 6 || bestID == 0 {
+			break
+		}
+		visited[bestID] = true
+
+		// Never walk into lava/fire/cactus to chase a drop.
+		bx, by, bz := int(math.Floor(bestX)), int(math.Floor(bestY)), int(math.Floor(bestZ))
+		if isDropHazardBlock(tb.World.GetBlockName(bx, by, bz)) || isDropHazardBlock(tb.World.GetBlockName(bx, by-1, bz)) {
+			continue
+		}
+		// Already within vanilla pickup magnet range (~1.25 blocks): just let server vacuum it.
+		if bestDist <= 1.25 {
+			movedAny = true
+			continue
+		}
+		mv := tb.Ctrl.Goto(ctx, bestX, bestY, bestZ, 0.85, 2*time.Second)
+		movedAny = true
+		if mv.Reason == "interrupted_by_damage" || mv.Reason == "interrupted_by_message" || mv.Reason == "cancelled" {
+			break
+		}
+	}
+	if movedAny {
+		select {
+		case <-ctx.Done():
+		case <-time.After(150 * time.Millisecond):
+		}
+		tb.syncInventoryNow()
+	}
+	return tb.nearbyDrops(radius + 1.0)
+}
+
 // MC 26.4.1 ServerboundPlayerActionPacket$Action enum ordinals
 // (26.4 inserted CHANGE_DESTROY_DIRECTION at 1, shifting ABORT..STAB by +1).
 const (
@@ -274,6 +363,8 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 	if positions := parseBatchPositions(args); len(positions) > 0 {
 		startChat := tb.chatSeq()
 		interruptedByChat := false
+		interruptedByDamage := false
+		beforeInv := tb.World.InvSummary()
 		var dug []map[string]any
 		var failed []map[string]any
 		for _, pos := range positions {
@@ -284,7 +375,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 				interruptedByChat = true
 				break
 			}
-			sub := map[string]any{"x": float64(pos[0]), "y": float64(pos[1]), "z": float64(pos[2])}
+			sub := map[string]any{"x": float64(pos[0]), "y": float64(pos[1]), "z": float64(pos[2]), "_batch": true}
 			r := tb.Dig(ctx, sub)
 			if r["ok"] == true {
 				dug = append(dug, map[string]any{"pos": pos, "dug": r["dug"]})
@@ -294,12 +385,36 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 					interruptedByChat = true
 					break
 				}
-				if r["reason"] == "interrupted_by_damage" || r["reason"] == "adventure_mode" {
+				if r["reason"] == "interrupted_by_damage" {
+					interruptedByDamage = true
+					break
+				}
+				if r["reason"] == "adventure_mode" {
 					break
 				}
 			}
 		}
 		out := map[string]any{"ok": len(dug) > 0, "dug": dug}
+		if len(dug) > 0 && !interruptedByChat && !interruptedByDamage {
+			select {
+			case <-ctx.Done():
+			case <-time.After(200 * time.Millisecond):
+			}
+			px, py, pz := tb.World.Pos()
+			drops := tb.collectNearbyDrops(ctx, px, py, pz, 6.0, 6)
+			tb.syncInventoryNow()
+			afterInv := tb.World.InvSummary()
+			gained := map[string]int{}
+			for k, v := range afterInv {
+				if diff := v - beforeInv[k]; diff > 0 {
+					gained[k] = diff
+				}
+			}
+			if len(gained) > 0 {
+				out["gained"] = gained
+			}
+			out["drops"] = drops
+		}
 		if len(failed) > 0 {
 			out["failed"] = failed
 		}
@@ -351,8 +466,20 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 				"hint":    hint,
 			}
 		}
-		// Give nearby drop 200ms to spawn/be picked up, then report both real inventory delta and any unpicked ground drops.
-		time.Sleep(200 * time.Millisecond)
+		// Batch mode skips per-block sleep & drop collection; batch caller collects once at the end.
+		if isBatch, _ := args["_batch"].(bool); isBatch {
+			out := map[string]any{"ok": true, "dug": dugName, "pos": [3]int{bx, by, bz}}
+			if rev := tb.revealedNeighbors(bx, by, bz); len(rev) > 0 {
+				out["revealed"] = rev
+			}
+			return out
+		}
+		// Give nearby drop 200ms to spawn, sweep reachable drops automatically, then report real delta & remaining drops.
+		select {
+		case <-ctx.Done():
+		case <-time.After(200 * time.Millisecond):
+		}
+		drops := tb.collectNearbyDrops(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 4.5, 3)
 		tb.syncInventoryNow()
 		afterInv := tb.World.InvSummary()
 		gained := map[string]int{}
@@ -378,7 +505,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 				out["lootHint"] = fmt.Sprintf("背包已满(36/36)，掉落物留在 (%d,%d,%d) 地上未捡起。", bx, by, bz)
 			}
 		}
-		if drops := tb.nearbyDrops(6.0); len(drops) > 0 {
+		if len(drops) > 0 {
 			out["drops"] = drops
 		}
 		if rev := tb.revealedNeighbors(bx, by, bz); len(rev) > 0 {
@@ -465,7 +592,17 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 		}
 		return map[string]any{"ok": false, "reason": "none_dug", "last_reason": lastReason, "hint": hint}
 	}
-	time.Sleep(200 * time.Millisecond)
+	select {
+	case <-ctx.Done():
+	case <-time.After(200 * time.Millisecond):
+	}
+	var drops []map[string]any
+	if !interruptedByChat && lastReason != "interrupted_by_damage" {
+		px, py, pz := tb.World.Pos()
+		drops = tb.collectNearbyDrops(ctx, px, py, pz, 7.0, 6)
+	} else {
+		drops = tb.nearbyDrops(8.0)
+	}
 	tb.syncInventoryNow()
 	afterInv := tb.World.InvSummary()
 	gained := map[string]int{}
@@ -478,9 +615,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 	if len(gained) > 0 {
 		out["gained"] = gained
 	}
-	if drops := tb.nearbyDrops(8.0); len(drops) > 0 {
-		out["drops"] = drops
-	}
+	out["drops"] = drops
 	if interruptedByChat {
 		out["interrupted"] = "chat"
 		out["hint"] = "收到玩家/频道新消息，已提前暂停剩余采集，请先查看并回应消息。"
