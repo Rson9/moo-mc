@@ -40,6 +40,7 @@ type Toolbox struct {
 	Spatial   *spatial.Engine
 	RCON      *rcon.Client
 	Marks     *MarkStore
+	Todos     *TodoStore
 	Contacts  *ContactStore
 	IMBackend IMBackend
 	Username      string
@@ -225,6 +226,32 @@ func Definitions() []ToolDef {
 						"note":        map[string]any{"type": "string"},
 					},
 					"required": []string{"description", "action"},
+				},
+			},
+		},
+		{
+			Type: "function",
+			Function: ToolFunction{
+				Name:        "todo",
+				Description: fmt.Sprintf("管理多步任务的待办清单（全量覆盖，最多%d条）。3步以上的复杂目标用于拆解与追踪进度；同时最多仅1项为 in_progress；传空数组 [] 清空；不传 items 查看当前清单。", TodoLimit),
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"description": desc,
+						"items": map[string]any{
+							"type":        "array",
+							"description": "完整待办列表（全量覆盖）；传 [] 清空，省略则查看当前清单",
+							"items": map[string]any{
+								"type": "object",
+								"properties": map[string]any{
+									"text":   map[string]any{"type": "string", "description": "简明具体的步骤描述"},
+									"status": map[string]any{"type": "string", "enum": []string{"pending", "in_progress", "completed", "blocked"}},
+								},
+								"required": []string{"text", "status"},
+							},
+						},
+					},
+					"required": []string{"description"},
 				},
 			},
 		},
@@ -469,6 +496,8 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 		res = tb.Use(ctx, args)
 	case "mark":
 		res = tb.Mark(args)
+	case "todo":
+		res = tb.Todo(args)
 	case "cmd":
 		res = tb.RunAdminCmd(args)
 	case "chat":

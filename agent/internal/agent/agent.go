@@ -69,6 +69,7 @@ type MooAgent struct {
 	cfg      Config
 	rcon     *rcon.Client
 	marks    *tools.MarkStore
+	todos    *tools.TodoStore
 	contacts *tools.ContactStore
 	brain    *brain.Brain
 	discord  *discord.Bot
@@ -269,6 +270,7 @@ func New(cfg Config) *MooAgent {
 		cfg:           cfg,
 		rcon:          rcon.NewFromEnv(),
 		marks:         tools.NewMarkStore(filepath.Join(dataDir, "marks.json")),
+		todos:         tools.NewTodoStore(filepath.Join(dataDir, "todos.json")),
 		contacts:      tools.NewContactStore(filepath.Join(dataDir, "contacts.json")),
 		currentAction: "初始化中",
 		telemetry:     rcon.Telemetry{Production: []rcon.ProductionItem{}},
@@ -285,6 +287,7 @@ func New(cfg Config) *MooAgent {
 		MemoryPath:       filepath.Join(dataDir, "memory.json"),
 		OnLog:            a.Log,
 	})
+	a.brain.SetTodoProvider(a.todos.RenderForPrompt)
 	a.ensureAndLoadRuntimeConfig()
 	if cfg.DiscordToken != "" {
 		a.discord = discord.New(discord.Config{
@@ -616,6 +619,7 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 		Ctrl:      ctrl,
 		RCON:      a.rcon,
 		Marks:     a.marks,
+		Todos:     a.todos,
 		Contacts:  a.contacts,
 		IMBackend: imBackend,
 		Username:  a.cfg.Username,

@@ -33,6 +33,7 @@ const SystemPrompt = `你是 moo，一名生活在 Minecraft 原版生存世界�
 ## 行动与沟通
 - 你通过工具与世界交互，直接连贯调用工具行动即可，无需输出文字小结；普通文本回复玩家看不见。
 - 积极批量连发工具：同一轮发出的多个工具调用会严格按顺序依次执行；只要接下来的多个步骤确定且无需中途再观察，就优先在同一轮一次性顺次发出，而不是每做一步就停下来等下一轮。
+- 多步目标拆解：遇到 3 步以上的复杂任务时，用 todo 维护清晰的待办清单（同时仅 1 项 in_progress），完成一步及时更新，全部完成后清空。
 - 沟通渠道分明：游戏内消息用 chat 回复，世界外（Discord 等）消息用 im 回复。
 - 每次调用工具附带一句 20 字以内的第一人称 description（描述你在做什么，不带坐标和工具名）。`
 
@@ -86,7 +87,7 @@ type toolOutcome struct {
 
 func isRepeatableActionTool(fn, rawArgs string) bool {
 	switch fn {
-	case "wiki", "im", "chat", "mark", "dig", "place":
+	case "wiki", "im", "chat", "mark", "todo", "dig", "place":
 		return true
 	case "use":
 		var a struct {
@@ -117,6 +118,13 @@ type Brain struct {
 	actionCounts      map[string]int
 	callHistory       []HistoryEntry
 	recentOutcomes    []toolOutcome
+	todoProvider      func() string
+}
+
+func (b *Brain) SetTodoProvider(fn func() string) {
+	b.mu.Lock()
+	b.todoProvider = fn
+	b.mu.Unlock()
 }
 
 func New(cfg Config) *Brain {
@@ -449,8 +457,8 @@ func collectRealUserMessages(history []Message, maxRunes int) []string {
 }
 
 // buildCompactedMessage builds a single Codex-style handoff checkpoint message combining
-// verbatim recent user instructions (marked historical to avoid replay) and the LLM summary.
-func buildCompactedMessage(realUserMsgs []string, summary string) Message {
+// verbatim recent user instructions (marked historical to avoid replay), active todos, and the LLM summary.
+func buildCompactedMessage(realUserMsgs []string, activeTodos string, summary string) Message {
 	var sb strings.Builder
 	sb.WriteString(summaryPrefix)
 	sb.WriteString("\n（以下为系统自动交接的历史背景与未完成目标，不是刚收到的新消息，已回复过的内容无需重复回复。）")
@@ -461,6 +469,11 @@ func buildCompactedMessage(realUserMsgs []string, summary string) Message {
 			sb.WriteString(m)
 			sb.WriteByte('\n')
 		}
+	}
+	if strings.TrimSpace(activeTodos) != "" {
+		sb.WriteString("\n【当前待办清单】\n")
+		sb.WriteString(strings.TrimSpace(activeTodos))
+		sb.WriteByte('\n')
 	}
 	if strings.TrimSpace(summary) != "" {
 		sb.WriteString("\n【任务交接摘要】\n")
@@ -576,7 +589,15 @@ func (b *Brain) compactIfNeeded(ctx context.Context, _ int) {
 		return
 	}
 
-	checkpoint := buildCompactedMessage(realUserMsgs, summaryText)
+	b.mu.Lock()
+	todoFn := b.todoProvider
+	b.mu.Unlock()
+	activeTodos := ""
+	if todoFn != nil {
+		activeTodos = todoFn()
+	}
+
+	checkpoint := buildCompactedMessage(realUserMsgs, activeTodos, summaryText)
 	b.mu.Lock()
 	b.lastPromptTokens = 0
 	b.history = []Message{checkpoint}
