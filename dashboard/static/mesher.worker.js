@@ -875,9 +875,13 @@ function buildSection(cx, sy, cz) {
             continue; // already emitted in greedy pass!
           }
           if (cullDir >= 0) {
-            const nOcc = padOcc[pIdx + PAD_OFF[cullDir]];
+            const nIdx = pIdx + PAD_OFF[cullDir];
+            const nOcc = padOcc[nIdx];
             if (nOcc === 1) continue;
             if (alpha === 2 && nOcc === 2) continue;
+            // Cull internal shared faces between adjacent identical glass/stained_glass blocks
+            // (tint === -1 excludes tinted foliage/leaves so trees keep lush vanilla depth)
+            if (alpha > 0 && fd[1] === -1 && stateModel[padState[nIdx]] === mIdx) continue;
           }
           const doAO = model.ao && !isEmissive && cullDir >= 0;
           emitNonGreedyFace(bucket, fd, wx, wy, wz, pIdx, isEmissive, doAO, fillFluidTop);

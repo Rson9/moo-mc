@@ -12,7 +12,7 @@ import {
   setEntityDamageFlash,
   createSpeechBubble,
   updateSpeechBubble,
-} from "/entities.js?v=20261226p";
+} from "/entities.js?v=20261226q";
 
 // 6-face connectivity BFS helpers (matching mesher.worker.js PAIR_BIT)
 const BFS_DIRS = [
@@ -482,7 +482,7 @@ export class MooWebGLViewer {
   }
 
   async _initAtlasAndWorker() {
-    this.worker = new Worker("/mesher.worker.js?v=20261226k");
+    this.worker = new Worker("/mesher.worker.js?v=20261226q");
     let atlasCols = 32;
     let atlasRows = 36;
     const workerReady = new Promise((resolve, reject) => {
@@ -500,7 +500,7 @@ export class MooWebGLViewer {
         }
       };
     });
-    this.worker.postMessage({ type: "init", modelsUrl: "/mc/vanilla_models.json?v=20261226e" });
+    this.worker.postMessage({ type: "init", modelsUrl: "/mc/vanilla_models.json?v=20261226q" });
 
     const atlasBlob = await fetch("/mc/vanilla_atlas.png?v=20261226e", { credentials: "same-origin" }).then((r) => {
       if (!r.ok) throw new Error(`atlas HTTP ${r.status}`);
@@ -630,7 +630,7 @@ export class MooWebGLViewer {
       map: tex,
       vertexColors: true,
       alphaTest: 0.45,
-      side: THREE.DoubleSide,
+      side: THREE.FrontSide,
     });
     this.cutoutDepthMat = new THREE.MeshDepthMaterial({
       depthPacking: THREE.RGBADepthPacking,
@@ -641,7 +641,7 @@ export class MooWebGLViewer {
       map: tex,
       vertexColors: true,
       alphaTest: 0.45,
-      side: THREE.DoubleSide,
+      side: THREE.FrontSide,
     });
     this.waterMat = new THREE.MeshStandardMaterial({
       map: tex,
