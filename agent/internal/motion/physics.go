@@ -1139,7 +1139,9 @@ func (ctl *Controller) step() {
 		} else if onClimb {
 			if tgt.Y > pos.Y+0.1 {
 				ctrl.jump = true
-			} else if tgt.Y >= pos.Y-0.1 {
+			} else if tgt.Y >= pos.Y-0.1 && dist <= 0.25 {
+				// Only sneak-hold when stationary on the ladder; sneaking while exiting
+				// horizontally triggers cliff-edge clamping and locks the player in the ladder.
 				ctrl.sneak = true
 			}
 		} else if onGround && !turningInPlace {
@@ -1281,7 +1283,7 @@ func (ctl *Controller) step() {
 				vel.Y = LadderClimbSpeed
 			} else {
 				minVY := -LadderMaxSpeed
-				if ctrl.sneak {
+				if ctrl.sneak || (tgt != nil && tgt.Y >= pos.Y-0.1) {
 					minVY = 0
 				}
 				if vel.Y < minVY {

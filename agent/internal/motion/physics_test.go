@@ -610,3 +610,56 @@ func TestGotoInterruptsOnPlayerMessage(t *testing.T) {
 		t.Fatalf("expected Goto to interrupt on player message, got %+v", res)
 	}
 }
+
+func TestClimbLadderAndExitToTopFloor(t *testing.T) {
+	// 1. Climb 4-block vertical ladder (Y=64..67) and exit sideways at top ladder level (Y=67 -> floor at Y=66)
+	w, ctl := newTestWorldAndCtrl(t, 2.5, 64.0, 2.5)
+	w.OnGround = true
+	fillTestBox(t, w, 0, 63, 0, 6, 63, 6, "stone")
+	// Shaft wall at X=1, ladder at X=2 Y=64..67, top platform at X=3..5 Y=66 (walkable Y=67)
+	fillTestBox(t, w, 1, 64, 1, 1, 68, 4, "stone")
+	for y := 64; y <= 67; y++ {
+		setTestBlock(t, w, 2, y, 2, "ladder")
+	}
+	fillTestBox(t, w, 3, 66, 1, 5, 66, 4, "stone")
+
+	pathSameY := FindPath(w, BlockPos{X: 2, Y: 64, Z: 2}, BlockPos{X: 4, Y: 67, Z: 2}, 0.5, 500)
+	if len(pathSameY) == 0 {
+		t.Fatal("expected ladder path to same-Y exit (4,67,2)")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go ctl.Run(ctx)
+
+	res := ctl.Goto(ctx, 4.5, 67.0, 2.5, 0.8, 6*time.Second)
+	if !res.OK {
+		px, py, pz := w.Pos()
+		t.Fatalf("expected bot to climb ladder and exit at (4,67,2), got %+v pos=(%.2f,%.2f,%.2f)", res, px, py, pz)
+	}
+
+	// 2. Climb ladder (Y=64..67) and step UP +1 onto top ledge (floor at Y=67, walkable Y=68)
+	w2, ctl2 := newTestWorldAndCtrl(t, 2.5, 64.0, 2.5)
+	w2.OnGround = true
+	fillTestBox(t, w2, 0, 63, 0, 6, 63, 6, "stone")
+	fillTestBox(t, w2, 1, 64, 1, 1, 68, 4, "stone")
+	for y := 64; y <= 67; y++ {
+		setTestBlock(t, w2, 2, y, 2, "ladder")
+	}
+	fillTestBox(t, w2, 3, 67, 1, 5, 67, 4, "stone")
+
+	pathUpLedge := FindPath(w2, BlockPos{X: 2, Y: 64, Z: 2}, BlockPos{X: 4, Y: 68, Z: 2}, 0.5, 500)
+	if len(pathUpLedge) == 0 {
+		t.Fatal("expected ladder path to +1 top-ledge exit (4,68,2)")
+	}
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	go ctl2.Run(ctx2)
+
+	res2 := ctl2.Goto(ctx2, 4.5, 68.0, 2.5, 0.8, 6*time.Second)
+	if !res2.OK {
+		px, py, pz := w2.Pos()
+		t.Fatalf("expected bot to climb ladder and step up onto (4,68,2), got %+v pos=(%.2f,%.2f,%.2f)", res2, px, py, pz)
+	}
+}

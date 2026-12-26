@@ -271,9 +271,10 @@ func (m *Movements) passOrOpen(b blockInfo, toPlace *[]placeAction) float64 {
 	return 100
 }
 
-// effectiveStandingHeight returns the standing surface Y for node, accounting for water buoyancy.
+// effectiveStandingHeight returns the standing surface Y for node, accounting for water buoyancy and ladders.
 func (m *Movements) effectiveStandingHeight(node BlockPos, block0 blockInfo) float64 {
-	if m.getBlock(node, 0, 0, 0).liquid && !block0.physical {
+	cur := m.getBlock(node, 0, 0, 0)
+	if (cur.liquid || cur.climbable) && !block0.physical {
 		return float64(node.Y)
 	}
 	return block0.height
