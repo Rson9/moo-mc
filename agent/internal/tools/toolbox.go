@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	pk "github.com/Tnze/go-mc/net/packet"
 	"github.com/minorcell/moo-mc/agent/internal/motion"
@@ -422,6 +423,13 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 				resMap["alert"] = tb.buildCombatAlert(beforeHP, afterHP, died)
 			}
 
+			// Physics-driven spatial surroundings: whenever the agent modified local blocks (dig/place/interact),
+			// wait briefly for any induced vertical fall/jump to settle on the ground before snapshotting env.pos & around.
+			worldEdited := name == "dig" || name == "place" || (name == "use" && strings.EqualFold(strArg(args, "action"), "interact"))
+			if worldEdited {
+				tb.settleVerticalPhysics(ctx, beforeDmgSeq, beforeDeathSeq, 600*time.Millisecond)
+			}
+
 			// Attach lightweight ambient environment state (live pos, day/night countdown, vitals, weather)
 			// on all action/command tools AND on ANY tool if the agent's block position changed during execution
 			// (e.g. knockback, water current, fall, or external teleport while calling observe/im/wiki/chat).
@@ -433,9 +441,6 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 				resMap["env"] = tb.ambientEnv()
 			}
 
-			// Physics-driven spatial surroundings: whenever the agent moved across block boundaries
-			// during ANY tool OR modified local blocks (dig/place/interact), attach 6-neighbor around unless already present.
-			worldEdited := name == "dig" || name == "place" || (name == "use" && strings.EqualFold(strArg(args, "action"), "interact"))
 			if posChanged || worldEdited {
 				hasAround := resMap["around"] != nil || resMap["near"] != nil
 				if !hasAround {
@@ -452,6 +457,36 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 
 	b, _ := json.Marshal(res)
 	return string(b)
+}
+
+// settleVerticalPhysics waits briefly after terrain-modifying actions (e.g. breaking the block
+// under one's feet or pillar-jumping) until gravity settles OnGround so post-action env.pos and
+// around reflect the true landed state rather than a mid-air snapshot.
+func (tb *Toolbox) settleVerticalPhysics(ctx context.Context, beforeDmgSeq, beforeDeathSeq uint64, maxWait time.Duration) {
+	if tb.World == nil || tb.Ctrl == nil || maxWait <= 0 {
+		return
+	}
+	deadline := time.Now().Add(maxWait)
+	for {
+		tb.World.Mu.RLock()
+		ready := tb.World.PositionReady
+		onGround := tb.World.OnGround
+		dmgOrDeath := tb.World.DamageSeq > beforeDmgSeq || tb.World.DeathSeq > beforeDeathSeq
+		px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+		tb.World.Mu.RUnlock()
+		if !ready || onGround || dmgOrDeath || ctx.Err() != nil || !time.Now().Before(deadline) {
+			return
+		}
+		feetBlk := tb.World.GetBlockName(int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz)))
+		if world.IsLiquid(feetBlk) || world.IsClimbable(feetBlk) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
 }
 
 func (tb *Toolbox) ambientEnv() map[string]any {
