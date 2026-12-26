@@ -624,11 +624,14 @@ func (tb *Toolbox) useSleep(ctx context.Context, args map[string]any) map[string
 	if tb.RCON != nil && tb.RCON.Password != "" {
 		if raw, err := tb.RCON.ExecOne("data get entity " + tb.Username + " sleeping_pos"); err == nil {
 			if strings.Contains(raw, "[I;") {
-				// Naturally wait until dawn wake-up (usually ~5s) or damage interrupt so sleep is a complete action.
-				tb.World.Mu.RLock()
+				// Mark local sleeping state immediately so the wait loop never falsely trips on
+				// stale pre-metadata Sleeping==false before the server's pose packet arrives.
+				tb.World.Mu.Lock()
+				tb.World.Sleeping = true
 				startDmgSeq := tb.World.DamageSeq
 				startDeathSeq := tb.World.DeathSeq
-				tb.World.Mu.RUnlock()
+				startChatSeq := tb.World.ChatSeq
+				tb.World.Mu.Unlock()
 				waitDeadline := time.Now().Add(8 * time.Second)
 				wokeUp := false
 				for time.Now().Before(waitDeadline) {
@@ -637,6 +640,7 @@ func (tb *Toolbox) useSleep(ctx context.Context, args map[string]any) map[string
 					}
 					tb.World.Mu.RLock()
 					hurt := tb.World.DamageSeq > startDmgSeq || tb.World.DeathSeq > startDeathSeq
+					chatted := tb.World.ChatSeq > startChatSeq
 					stillSleeping := tb.World.Sleeping
 					dtNow := ((tb.World.DayTime % 24000) + 24000) % 24000
 					tb.World.Mu.RUnlock()
@@ -645,6 +649,9 @@ func (tb *Toolbox) useSleep(ctx context.Context, args map[string]any) map[string
 					}
 					if !stillSleeping || dtNow < 12000 {
 						wokeUp = true
+						break
+					}
+					if chatted {
 						break
 					}
 					time.Sleep(150 * time.Millisecond)

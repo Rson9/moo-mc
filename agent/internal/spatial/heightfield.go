@@ -24,10 +24,9 @@ func BuildHeightfield(w *world.World, box Box) *Heightfield {
 	w.Mu.RLock()
 	defer w.Mu.RUnlock()
 
-	skyScanTop := box.MaxY + 32
-	if skyScanTop > 319 {
-		skyScanTop = 319
-	}
+	// Scan all the way up to world height (319) so underground caves never falsely report sky=true.
+	// Chunk.GetBlockState skips nil/empty sections in O(1), keeping this fast.
+	const skyScanTop = 319
 
 	for z := box.MinZ; z <= box.MaxZ; z++ {
 		cz := int32(z >> 4)

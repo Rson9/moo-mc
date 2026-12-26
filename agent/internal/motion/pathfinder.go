@@ -1073,10 +1073,36 @@ func waypointReachedTol(cur, target Vec3, horizTol float64) bool {
 	return (dx*dx+dz*dz) <= horizTol*horizTol && dy <= waypointVertThreshold
 }
 
+// WakeUp sends MC 26.4.1 ServerboundPlayerCommand(STOP_SLEEPING=0) if the bot is currently
+// lying in bed so subsequent movement packets are accepted by the server.
+func (ctl *Controller) WakeUp() {
+	if ctl.world == nil {
+		return
+	}
+	ctl.world.Mu.Lock()
+	wasSleeping := ctl.world.Sleeping
+	eid := ctl.world.EntityID
+	if wasSleeping {
+		ctl.world.Sleeping = false
+	}
+	ctl.world.Mu.Unlock()
+	if !wasSleeping || ctl.client == nil {
+		return
+	}
+	_ = ctl.client.WritePacket(pk.Marshal(
+		proto.C2SPlayPlayerCommand,
+		pk.VarInt(eid),
+		pk.VarInt(0), // MC 1.21.6+ / 26.4.1 STOP_SLEEPING
+		pk.VarInt(0),
+	))
+	time.Sleep(120 * time.Millisecond)
+}
+
 // Goto walks the bot toward (gx, gy, gz) within rangeDist until arrival, stuck early-abort,
 // damage/death interrupt, context cancellation, or optional positive timeout.
 // Passing timeout <= 0 disables wall-clock timeout and relies purely on natural termination.
 func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist float64, timeout time.Duration) GotoResult {
+	ctl.WakeUp()
 	if rangeDist <= 0 {
 		rangeDist = 1.2
 	}

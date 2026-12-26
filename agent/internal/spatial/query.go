@@ -30,8 +30,9 @@ type MatchCandidate struct {
 	Pos   *[3]int `json:"pos,omitempty"`
 	Box   *[6]int `json:"box,omitempty"`
 	Dist  float64 `json:"dist"`
+	Block string  `json:"block,omitempty"`
 	Floor string  `json:"floor,omitempty"`
-	Sky   bool    `json:"sky"`
+	Sky   *bool   `json:"sky,omitempty"`
 }
 
 // Match evaluates all predicates over req.Scope and returns candidates sorted by distance from Origin.
@@ -92,8 +93,9 @@ func (e *Engine) Match(req MatchRequest) ([]MatchCandidate, int) {
 	type rawHit struct {
 		x, y, z int
 		dist    float64
+		block   string
 		floor   string
-		sky     bool
+		sky     *bool
 	}
 	var hits []rawHit
 
@@ -180,6 +182,7 @@ func (e *Engine) Match(req MatchRequest) ([]MatchCandidate, int) {
 				}
 
 				// 2. Check Volume predicate across dx x dy x dz
+				volBlock := ""
 				if req.Volume != "" && req.Volume != "any" {
 					ok := true
 					for vy := 0; vy < dy && ok; vy++ {
@@ -190,6 +193,9 @@ func (e *Engine) Match(req MatchRequest) ([]MatchCandidate, int) {
 									ok = false
 									break
 								}
+								if vx == 0 && vy == 0 && vz == 0 && !world.IsAir(vb) {
+									volBlock = vb
+								}
 							}
 						}
 					}
@@ -199,7 +205,7 @@ func (e *Engine) Match(req MatchRequest) ([]MatchCandidate, int) {
 				}
 
 				// 3. Check Sky predicate across footprint
-				skyVal := true
+				var skyPtr *bool
 				if req.Sky != nil {
 					ok := true
 					for fx := 0; fx < dx && ok; fx++ {
@@ -214,7 +220,8 @@ func (e *Engine) Match(req MatchRequest) ([]MatchCandidate, int) {
 					if !ok {
 						continue
 					}
-					skyVal = *req.Sky
+					sv := *req.Sky
+					skyPtr = &sv
 				}
 
 				// 4. Check Reachable (at least one cell in or adjacent to footprint is reachable)
@@ -240,7 +247,7 @@ func (e *Engine) Match(req MatchRequest) ([]MatchCandidate, int) {
 						(y-req.Origin[1])*(y-req.Origin[1]) +
 						(z-req.Origin[2])*(z-req.Origin[2])),
 				)
-				hits = append(hits, rawHit{x: x, y: y, z: z, dist: d, floor: floorName, sky: skyVal})
+				hits = append(hits, rawHit{x: x, y: y, z: z, dist: d, block: volBlock, floor: floorName, sky: skyPtr})
 			}
 		}
 	}
@@ -261,6 +268,7 @@ func (e *Engine) Match(req MatchRequest) ([]MatchCandidate, int) {
 	for _, h := range hits {
 		mc := MatchCandidate{
 			Dist:  math.Round(h.dist*10) / 10,
+			Block: h.block,
 			Floor: h.floor,
 			Sky:   h.sky,
 		}
