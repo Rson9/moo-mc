@@ -20,6 +20,7 @@ type RuntimeConfig struct {
 	ReasoningEffort  string `json:"reasoning_effort"`
 	MaxContextTokens int    `json:"max_context_tokens"`
 	ThinkIntervalSec int    `json:"think_interval_sec"`
+	IdleThrottle     *bool  `json:"idle_throttle"`
 	IdleMinSec       int    `json:"idle_min_sec"`
 	IdleMaxSec       int    `json:"idle_max_sec"`
 	InvincibleBuffs  bool   `json:"invincible_buffs"`
@@ -38,11 +39,13 @@ func (a *MooAgent) configFilePath() string {
 func (a *MooAgent) ensureAndLoadRuntimeConfig() {
 	p := a.configFilePath()
 	if _, err := os.Stat(p); os.IsNotExist(err) {
+		idleThrottle := a.cfg.IdleThrottle
 		initial := RuntimeConfig{
 			Model:            a.cfg.Model,
 			ReasoningEffort:  a.cfg.ReasoningEffort,
 			MaxContextTokens: a.cfg.MaxContextTokens,
 			ThinkIntervalSec: a.cfg.ThinkIntervalSec,
+			IdleThrottle:     &idleThrottle,
 			IdleMinSec:       a.cfg.IdleMinSec,
 			IdleMaxSec:       a.cfg.IdleMaxSec,
 			InvincibleBuffs:  a.cfg.InvincibleBuffs,
@@ -86,6 +89,7 @@ func (a *MooAgent) reloadRuntimeConfigIfChanged() {
 
 	a.mu.Lock()
 	wasFirst := a.configModTime.IsZero()
+	prevIdleThrottle := a.cfg.IdleThrottle
 	a.configModTime = mtime
 	if rc.Model != "" {
 		a.cfg.Model = rc.Model
@@ -99,6 +103,9 @@ func (a *MooAgent) reloadRuntimeConfigIfChanged() {
 	if rc.ThinkIntervalSec >= 0 {
 		a.cfg.ThinkIntervalSec = rc.ThinkIntervalSec
 	}
+	if rc.IdleThrottle != nil {
+		a.cfg.IdleThrottle = *rc.IdleThrottle
+	}
 	if rc.IdleMinSec >= 0 {
 		a.cfg.IdleMinSec = rc.IdleMinSec
 	}
@@ -109,16 +116,111 @@ func (a *MooAgent) reloadRuntimeConfigIfChanged() {
 	a.cfg.RespawnInPlace = rc.RespawnInPlace
 	a.cfg.Goal = strings.TrimSpace(rc.Goal)
 	model, effort, maxCtx, goal := a.cfg.Model, a.cfg.ReasoningEffort, a.cfg.MaxContextTokens, a.cfg.Goal
-	idleMin, idleMax := a.cfg.IdleMinSec, a.cfg.IdleMaxSec
+	idleThrottle, idleMin, idleMax := a.cfg.IdleThrottle, a.cfg.IdleMinSec, a.cfg.IdleMaxSec
 	a.mu.Unlock()
 
 	if a.brain != nil {
 		a.brain.UpdateRuntimeConfig(model, effort, maxCtx, goal)
 	}
-	if !wasFirst {
-		a.Log("SYS", fmt.Sprintf("已热加载 config.json: model=%s reasoning=%s maxCtx=%d idle=%d..%ds goal=%q",
-			model, effort, maxCtx, idleMin, idleMax, goal))
+	if prevIdleThrottle && !idleThrottle {
+		select {
+		case a.triggerCh <- struct{}{}:
+		default:
+		}
 	}
+	if !wasFirst {
+		a.Log("SYS", fmt.Sprintf("已热加载 config.json: model=%s reasoning=%s maxCtx=%d idleThrottle=%v idle=%d..%ds goal=%q",
+			model, effort, maxCtx, idleThrottle, idleMin, idleMax, goal))
+	}
+}
+
+// handleIdleThrottle exposes a hot runtime toggle (no restart) for idle slow-down on internal API port 18081:
+// GET  /api/config/idle-throttle -> {"idle_throttle": bool}
+// POST /api/config/idle-throttle {"enabled": false} (or {"idle_throttle": false}) -> persists to config.json & wakes immediately.
+func (a *MooAgent) handleIdleThrottle(rw http.ResponseWriter, r *http.Request) {
+	setCORS(rw)
+	if r.Method == http.MethodOptions {
+		rw.WriteHeader(http.StatusNoContent)
+		return
+	}
+	rw.Header().Set("Content-Type", "application/json")
+	if r.Method == http.MethodGet {
+		_ = json.NewEncoder(rw).Encode(map[string]any{
+			"ok":            true,
+			"idle_throttle": a.idleThrottleEnabled(),
+		})
+		return
+	}
+	if r.Method != http.MethodPost {
+		rw.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Enabled      *bool `json:"enabled"`
+		IdleThrottle *bool `json:"idle_throttle"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		rw.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(rw).Encode(map[string]any{"ok": false, "error": "invalid json"})
+		return
+	}
+	val := req.Enabled
+	if val == nil {
+		val = req.IdleThrottle
+	}
+	if val == nil {
+		rw.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(rw).Encode(map[string]any{"ok": false, "error": "missing enabled/idle_throttle boolean"})
+		return
+	}
+	enabled := *val
+
+	// Persist to config.json so it survives restarts and stays in sync with hot-reload.
+	p := a.configFilePath()
+	var rc RuntimeConfig
+	if raw, err := os.ReadFile(p); err == nil {
+		_ = json.Unmarshal(raw, &rc)
+	}
+	a.mu.Lock()
+	if rc.Model == "" {
+		rc.Model = a.cfg.Model
+	}
+	if rc.ReasoningEffort == "" {
+		rc.ReasoningEffort = a.cfg.ReasoningEffort
+	}
+	if rc.MaxContextTokens <= 0 {
+		rc.MaxContextTokens = a.cfg.MaxContextTokens
+	}
+	rc.ThinkIntervalSec = a.cfg.ThinkIntervalSec
+	rc.IdleThrottle = &enabled
+	rc.IdleMinSec = a.cfg.IdleMinSec
+	rc.IdleMaxSec = a.cfg.IdleMaxSec
+	rc.InvincibleBuffs = a.cfg.InvincibleBuffs
+	rc.RespawnInPlace = a.cfg.RespawnInPlace
+	rc.Goal = a.cfg.Goal
+	a.cfg.IdleThrottle = enabled
+	a.mu.Unlock()
+
+	if out, err := json.MarshalIndent(rc, "", "  "); err == nil {
+		if err := os.WriteFile(p, append(out, '\n'), 0644); err == nil {
+			if st, err := os.Stat(p); err == nil {
+				a.mu.Lock()
+				a.configModTime = st.ModTime()
+				a.mu.Unlock()
+			}
+		}
+	}
+	if !enabled {
+		select {
+		case a.triggerCh <- struct{}{}:
+		default:
+		}
+	}
+	a.Log("SYS", fmt.Sprintf("闲时降速开关已切换: idle_throttle=%v（%s）", enabled, map[bool]string{true: "省 token 闲时降速", false: "全速运行"}[enabled]))
+	_ = json.NewEncoder(rw).Encode(map[string]any{
+		"ok":            true,
+		"idle_throttle": enabled,
+	})
 }
 
 var (

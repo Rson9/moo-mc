@@ -38,6 +38,7 @@ type Config struct {
 	APIKey           string
 	SessionID        string
 	ThinkIntervalSec int
+	IdleThrottle     bool
 	IdleMinSec       int
 	IdleMaxSec       int
 	MaxContextTokens int
@@ -209,6 +210,7 @@ func New(cfg Config) *MooAgent {
 		dataDir = "/tmp"
 	}
 	cfg.DataDir = dataDir
+	cfg.IdleThrottle = true
 	a := &MooAgent{
 		cfg:           cfg,
 		rcon:          rcon.NewFromEnv(),
@@ -754,14 +756,16 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 		if hasPending {
 			continue
 		}
-		if !a.hasActivePresence(tb.World) {
+		if a.idleThrottleEnabled() && !a.hasActivePresence(tb.World) {
 			if calledTools {
 				// Finish multi-step tasks fluidly even when unmonitored (brief 3-5s pacing, never 40s mid-action).
 				waitSec := 3 + rand.Intn(3)
 				a.sleepOrWake(ctx, tb.World, time.Duration(waitSec)*time.Second)
 			} else {
 				// Between tasks (after concluding reply), enter longer idle cruise sleep to conserve tokens.
+				a.mu.RLock()
 				minS, maxS := a.cfg.IdleMinSec, a.cfg.IdleMaxSec
+				a.mu.RUnlock()
 				if minS < 30 {
 					minS = 30
 				}
@@ -838,7 +842,14 @@ func (a *MooAgent) hasActivePresence(w *world.World) bool {
 	return false
 }
 
-// sleepOrWake waits up to dur, waking immediately on triggerCh (chat/IM) or within 5s if a player joins MC.
+// idleThrottleEnabled returns whether idle slow-down is currently active (hot-reloadable without restart).
+func (a *MooAgent) idleThrottleEnabled() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.cfg.IdleThrottle
+}
+
+// sleepOrWake waits up to dur, waking immediately on triggerCh (chat/IM/config toggle) or within 5s if a player joins MC.
 func (a *MooAgent) sleepOrWake(ctx context.Context, w *world.World, dur time.Duration) {
 	deadline := time.Now().Add(dur)
 	for {
@@ -856,7 +867,8 @@ func (a *MooAgent) sleepOrWake(ctx context.Context, w *world.World, dur time.Dur
 		case <-a.triggerCh:
 			return
 		case <-time.After(step):
-			if a.hasActivePresence(w) {
+			a.reloadRuntimeConfigIfChanged()
+			if !a.idleThrottleEnabled() || a.hasActivePresence(w) {
 				return
 			}
 		}
@@ -997,6 +1009,7 @@ func (a *MooAgent) snapshot() map[string]any {
 
 func (a *MooAgent) startAPIServer(ctx context.Context) {
 	mux := http.NewServeMux()
+	mux.HandleFunc("/api/config/idle-throttle", a.handleIdleThrottle)
 	mux.HandleFunc("/api/overview", func(w http.ResponseWriter, r *http.Request) {
 		setCORS(w)
 		if r.Method == http.MethodOptions {
