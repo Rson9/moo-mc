@@ -12,7 +12,7 @@ import {
   setEntityDamageFlash,
   createSpeechBubble,
   updateSpeechBubble,
-} from "/entities.js?v=20261226o";
+} from "/entities.js?v=20261226p";
 
 // 6-face connectivity BFS helpers (matching mesher.worker.js PAIR_BIT)
 const BFS_DIRS = [
@@ -943,11 +943,14 @@ export class MooWebGLViewer {
       let group = this.entityMeshes.get(e.id);
       if (!group) {
         group = createVanillaEntity(e.t, e.name);
-        if (e.t === "item" && e.name && this.itemManifest) {
+        if ((e.t === "item" || e.t === "item_frame" || e.t === "glow_item_frame") && e.name && this.itemManifest) {
           updateDroppedItemVisual(group, e.name, this.itemManifest, this.atlasTex);
         }
         group.position.set(e.x, e.y, e.z);
         group.rotation.y = (-e.yaw * Math.PI) / 180;
+        if (group.userData.isItemFrame && e.pitch) {
+          group.rotation.x = (e.pitch * Math.PI) / 180;
+        }
         group.userData.smooth = {
           x: e.x,
           y: e.y,
@@ -967,7 +970,7 @@ export class MooWebGLViewer {
         this.entityMeshes.set(e.id, group);
         this.shadowDirty = true;
       } else {
-        if (e.t === "item" && e.name && this.itemManifest) {
+        if ((e.t === "item" || e.t === "item_frame" || e.t === "glow_item_frame") && e.name && this.itemManifest) {
           updateDroppedItemVisual(group, e.name, this.itemManifest, this.atlasTex);
         }
         const sm = group.userData.smooth;
@@ -1334,6 +1337,9 @@ export class MooWebGLViewer {
       if (sm.speed > 0.25) this.shadowDirty = true;
       group.position.set(sm.x, sm.y, sm.z);
       group.rotation.y = (-sm.yaw * Math.PI) / 180;
+      if (group.userData.isItemFrame) {
+        group.rotation.x = (sm.pitch * Math.PI) / 180;
+      }
       animateEntityRig(group, sm.speed, sm.pitch, safeDt, 0, !!sm.sleeping, sm.sleepFacing || "");
     }
 

@@ -430,6 +430,26 @@ func (w *World) HandlePacket(p pk.Packet) {
 			_ = pitch
 			_ = yaw
 			tName := proto.EntityTypeNameByID(int32(typeID))
+			var initYaw, initPitch float32
+			if tName == "item_frame" || tName == "glow_item_frame" || tName == "painting" {
+				fx := float64(x) - math.Floor(float64(x))
+				fy := float64(y) - math.Floor(float64(y))
+				fz := float64(z) - math.Floor(float64(z))
+				switch {
+				case fz < 0.1:
+					initYaw = 0 // attached to north block, faces south (+Z)
+				case fz > 0.9:
+					initYaw = 180 // attached to south block, faces north (-Z)
+				case fx < 0.1:
+					initYaw = -90 // attached to west block, faces east (+X)
+				case fx > 0.9:
+					initYaw = 90 // attached to east block, faces west (-X)
+				case fy < 0.1:
+					initPitch = -90 // floor, faces up
+				case fy > 0.9:
+					initPitch = 90 // ceiling, faces down
+				}
+			}
 			w.Mu.Lock()
 			pName := w.Players[uuid.UUID(u)]
 			w.Entities[int32(id)] = &Entity{
@@ -441,6 +461,8 @@ func (w *World) HandlePacket(p pk.Packet) {
 				X:          float64(x),
 				Y:          float64(y),
 				Z:          float64(z),
+				Yaw:        initYaw,
+				Pitch:      initPitch,
 			}
 			w.Mu.Unlock()
 		}
@@ -879,6 +901,7 @@ func (w *World) handleSetEntityData(data []byte) {
 	isSelf := w.EntityID != 0 && int32(eid) == w.EntityID
 	e, ok := w.Entities[int32(eid)]
 	isItem := ok && e != nil && e.TypeName == "item"
+	isFrame := ok && e != nil && (e.TypeName == "item_frame" || e.TypeName == "glow_item_frame")
 	hasEnt := ok && e != nil
 	w.Mu.RUnlock()
 	if !isSelf && !hasEnt {
@@ -951,9 +974,47 @@ func (w *World) handleSetEntityData(data []byte) {
 			w.Mu.Unlock()
 			continue
 		}
-		if isItem && idx == 8 && ser == 7 { // ItemEntity.DATA_ITEM + EntityDataSerializers.ITEM_STACK
+		if isFrame && idx == 8 && ser == 16 { // HangingEntity.DATA_DIRECTION (0=down,1=up,2=north,3=south,4=west,5=east)
+			var dir pk.VarInt
+			if _, err := dir.ReadFrom(r); err != nil {
+				return
+			}
+			var fyaw, fpitch float32
+			switch int32(dir) {
+			case 0:
+				fpitch = 90
+			case 1:
+				fpitch = -90
+			case 2:
+				fyaw = 180
+			case 3:
+				fyaw = 0
+			case 4:
+				fyaw = 90
+			case 5:
+				fyaw = -90
+			}
+			w.Mu.Lock()
+			if ent, ok := w.Entities[int32(eid)]; ok && ent != nil {
+				ent.Yaw = fyaw
+				ent.Pitch = fpitch
+			}
+			w.Mu.Unlock()
+			continue
+		}
+		if (isItem && idx == 8 && ser == 7) || (isFrame && idx == 9 && ser == 7) { // DATA_ITEM + EntityDataSerializers.ITEM_STACK
 			var count pk.VarInt
-			if _, err := count.ReadFrom(r); err != nil || count <= 0 {
+			if _, err := count.ReadFrom(r); err != nil {
+				return
+			}
+			if count <= 0 {
+				if isFrame {
+					w.Mu.Lock()
+					if ent, ok := w.Entities[int32(eid)]; ok && ent != nil {
+						ent.ItemName = ""
+					}
+					w.Mu.Unlock()
+				}
 				return
 			}
 			var itemID pk.VarInt

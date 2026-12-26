@@ -301,7 +301,7 @@ func (a *MooAgent) buildWorldStateDTO(includeChunks bool, includeInv bool, since
 			continue
 		}
 		entName := e.PlayerName
-		if e.TypeName == "item" && e.ItemName != "" {
+		if (e.TypeName == "item" || e.TypeName == "item_frame" || e.TypeName == "glow_item_frame") && e.ItemName != "" {
 			entName = e.ItemName
 		}
 		entSleepFacing := ""
