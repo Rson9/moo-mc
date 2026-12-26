@@ -152,7 +152,9 @@ func (tb *Toolbox) RunAdminCmd(args map[string]any) map[string]any {
 			"command": cmds[0],
 			"output":  truncateRunes(strings.TrimSpace(resp), 1200),
 		}
-		if unstuckPos != nil {
+		if strings.Contains(resp, "No entity was found") && (strings.Contains(cmds[0], "@s") || strings.Contains(cmds[0], "@p")) {
+			out["hint"] = fmt.Sprintf("RCON 为服务端控制台上下文，没有 @s；请直接指定玩家名 %s（不要用 @s 或 @p）。", tb.Username)
+		} else if unstuckPos != nil {
 			out["unstuckTo"] = *unstuckPos
 			out["hint"] = "目标坐标卡在实心方块内，已自动微调到附近最近安全空位。"
 		}

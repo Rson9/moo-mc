@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -76,8 +77,9 @@ type MooAgent struct {
 	recentSummary []string
 	telemetry     rcon.Telemetry
 	triggerCh     chan struct{}
-	lastIMAt      time.Time
-	viewMu        sync.Mutex
+	lastIMAt        time.Time
+	lastHurtEventAt time.Time
+	viewMu          sync.Mutex
 	viewCache     map[string]cachedView
 	streams       *streamHub
 	webViewers    atomic.Int32
@@ -87,6 +89,48 @@ type MooAgent struct {
 type cachedView struct {
 	png []byte
 	at  time.Time
+}
+
+func (a *MooAgent) nearbyHostilesBrief(w *world.World, radius float64) string {
+	if w == nil {
+		return "无"
+	}
+	w.Mu.RLock()
+	defer w.Mu.RUnlock()
+	px, py, pz := w.X, w.Y, w.Z
+	type hItem struct {
+		desc string
+		d    float64
+	}
+	var list []hItem
+	for _, e := range w.Entities {
+		if e == nil || e.ID == w.EntityID {
+			continue
+		}
+		if !world.HostileNames[e.TypeName] && e.TypeName != "ender_dragon" {
+			continue
+		}
+		dx, dy, dz := e.X-px, e.Y-py, e.Z-pz
+		d := math.Sqrt(dx*dx + dy*dy + dz*dz)
+		if d <= radius {
+			list = append(list, hItem{
+				desc: fmt.Sprintf("%s@[%d,%d,%d](%.1fm)", e.TypeName, int(math.Floor(e.X)), int(math.Floor(e.Y)), int(math.Floor(e.Z)), d),
+				d:    d,
+			})
+		}
+	}
+	if len(list) == 0 {
+		return "附近12格未见近身敌对生物（可能是远程箭矢/坠落/窒息/火焰伤害）"
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].d < list[j].d })
+	if len(list) > 5 {
+		list = list[:5]
+	}
+	parts := make([]string, len(list))
+	for i, it := range list {
+		parts[i] = it.desc
+	}
+	return strings.Join(parts, ", ")
 }
 
 func (a *MooAgent) enqueueInput(line string) {
@@ -249,12 +293,13 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 		lastRespawnAt = time.Now()
 		authMu.Unlock()
 		a.Log("WARN", reason)
-		w.Mu.RLock()
+		w.Mu.Lock()
+		w.DeathSeq++
 		deathX, deathY, deathZ := w.X, w.Y, w.Z
 		deathDim := w.Dimension
 		deathBlk := w.GetBlockNameLocked(int(math.Floor(deathX)), int(math.Floor(deathY)), int(math.Floor(deathZ)))
 		deathBelow := w.GetBlockNameLocked(int(math.Floor(deathX)), int(math.Floor(deathY))-1, int(math.Floor(deathZ)))
-		w.Mu.RUnlock()
+		w.Mu.Unlock()
 		if deathDim == "" {
 			deathDim = "minecraft:overworld"
 		} else if !strings.Contains(deathDim, ":") {
@@ -286,6 +331,12 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			}
 			time.Sleep(300 * time.Millisecond)
 			a.applyInvincibleBuffs()
+			w.Mu.RLock()
+			rx, ry, rz := int(math.Floor(w.X)), int(math.Floor(w.Y)), int(math.Floor(w.Z))
+			rdim := strings.TrimPrefix(w.Dimension, "minecraft:")
+			rhp := int(math.Round(float64(w.Health)))
+			w.Mu.RUnlock()
+			a.enqueueInput(fmt.Sprintf("[紧急警报] 你刚才已死亡并重生于 %s (%d,%d,%d)，当前 HP=%d，附近敌对生物：%s。请先确认周围安全或反击/撤退。", rdim, rx, ry, rz, rhp, a.nearbyHostilesBrief(w, 12)))
 		}(client)
 	}
 
@@ -328,11 +379,26 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			w.Health = h.Health
 			w.Food = h.Food
 			w.Saturation = h.Saturation
+			damaged := h.Health < prevHP && h.Health > 0
+			if damaged {
+				w.DamageSeq++
+			}
+			px, py, pz := int(math.Floor(w.X)), int(math.Floor(w.Y)), int(math.Floor(w.Z))
 			w.Mu.Unlock()
-			if h.Health < prevHP && h.Health > 0 {
-				select {
-				case a.triggerCh <- struct{}{}:
-				default:
+			if damaged {
+				a.mu.Lock()
+				shouldNotify := time.Since(a.lastHurtEventAt) >= 1500*time.Millisecond || h.Health <= 6
+				if shouldNotify {
+					a.lastHurtEventAt = time.Now()
+				}
+				a.mu.Unlock()
+				if shouldNotify {
+					a.enqueueInput(fmt.Sprintf("[紧急警报] 你刚刚受到攻击，HP %.0f -> %.0f（-%.0f），位置 (%d,%d,%d)，附近敌对生物：%s。请立即判断反击、吃食物或撤退。", prevHP, h.Health, prevHP-h.Health, px, py, pz, a.nearbyHostilesBrief(w, 12)))
+				} else {
+					select {
+					case a.triggerCh <- struct{}{}:
+					default:
+					}
 				}
 			}
 			if h.Health <= 0 && prevHP > 0 && client != nil {

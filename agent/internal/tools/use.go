@@ -377,6 +377,9 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 	deadline := time.Now().Add(time.Duration(maxSec*1000) * time.Millisecond)
 
 	hits := 0
+	lastDist := initDist
+	lastTargetPos := [3]int{int(math.Floor(target.X)), int(math.Floor(target.Y)), int(math.Floor(target.Z))}
+	lastMoveBlocked := false
 	for time.Now().Before(deadline) {
 		if ctx.Err() != nil {
 			break
@@ -393,11 +396,14 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 			break
 		}
 		d := dist3(ex, ey, ez, px, py, pz)
+		lastDist = d
+		lastTargetPos = [3]int{int(math.Floor(ex)), int(math.Floor(ey)), int(math.Floor(ez))}
 		if d > 20 || math.Abs(ey-py) > 5 {
 			break
 		}
 		if d > 3.0 {
-			tb.Ctrl.Goto(ctx, ex, ey, ez, 2.4, 2500*time.Millisecond)
+			mv := tb.Ctrl.Goto(ctx, ex, ey, ez, 2.4, 2500*time.Millisecond)
+			lastMoveBlocked = !mv.OK
 			// Re-read live entity & self position after Goto before swinging!
 			tb.World.Mu.RLock()
 			e, exists = tb.World.Entities[target.ID]
@@ -410,10 +416,13 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 				break
 			}
 			d = dist3(ex, ey, ez, px, py, pz)
+			lastDist = d
+			lastTargetPos = [3]int{int(math.Floor(ex)), int(math.Floor(ey)), int(math.Floor(ez))}
 		}
 		if d > 3.6 {
 			continue
 		}
+		lastMoveBlocked = false
 		tb.Ctrl.LookAt(ex, ey+1.0, ez)
 		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(target.ID)))
 		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
@@ -430,13 +439,25 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 	_, stillAlive := tb.World.Entities[target.ID]
 	hp := int(math.Round(float64(tb.World.Health)))
 	tb.World.Mu.RUnlock()
-	return map[string]any{
+	res := map[string]any{
 		"ok":       hits > 0 || !stillAlive,
 		"target":   target.TypeName,
 		"hits":     hits,
 		"defeated": !stillAlive,
 		"hp":       hp,
 	}
+	if hits == 0 && stillAlive {
+		res["dist"] = math.Round(lastDist*10) / 10
+		res["targetPos"] = lastTargetPos
+		if lastMoveBlocked {
+			res["reason"] = "blocked_by_terrain"
+			res["hint"] = "追击路径被地形挡住，未能进入近战范围；请绕路、挖开障碍或改用弓箭。"
+		} else {
+			res["reason"] = "out_of_melee_reach"
+			res["hint"] = "目标保持在近战范围外（如边退边射），可继续贴近、利用掩体或改用弓箭。"
+		}
+	}
+	return res
 }
 
 func (tb *Toolbox) useSleep(ctx context.Context, args map[string]any) map[string]any {

@@ -86,6 +86,8 @@ type World struct {
 
 	// Live player action telemetry for real-time 3D WebGL viewer
 	SwingSeq      uint32
+	DamageSeq     uint64
+	DeathSeq      uint64
 	DigActive     bool
 	DigX          int
 	DigY          int

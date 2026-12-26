@@ -675,7 +675,8 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 		return strings.TrimSpace(res.Content), false, nil
 	}
 
-	for _, tc := range res.ToolCalls {
+	interruptedByDamage := false
+	for i, tc := range res.ToolCalls {
 		if ctx.Err() != nil {
 			return "", false, ctx.Err()
 		}
@@ -688,6 +689,26 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 			Description string `json:"description"`
 		}
 		_ = json.Unmarshal([]byte(raw), &meta)
+
+		if interruptedByDamage {
+			out := `{"ok":false,"reason":"interrupted_by_damage","hint":"本轮前序动作执行期间受到攻击或死亡，已中止剩余排队动作，请优先应对威胁。"}`
+			b.log("ACT", fmt.Sprintf("中止排队动作 (%s) -> %s", fn, out))
+			stepMsgs = append(stepMsgs, Message{
+				Role:       "tool",
+				ToolCallID: tc.ID,
+				Name:       fn,
+				Content:    out,
+			})
+			continue
+		}
+
+		var beforeDmgSeq, beforeDeathSeq uint64
+		if tb.World != nil {
+			tb.World.Mu.RLock()
+			beforeDmgSeq = tb.World.DamageSeq
+			beforeDeathSeq = tb.World.DeathSeq
+			tb.World.Mu.RUnlock()
+		}
 
 		px, py, pz := tb.World.Pos()
 		posBucket := [3]int{int(math.Round(px)), int(math.Round(py)), int(math.Round(pz))}
@@ -766,6 +787,15 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 			Name:       fn,
 			Content:    out,
 		})
+
+		if tb.World != nil && i+1 < len(res.ToolCalls) {
+			tb.World.Mu.RLock()
+			hurt := tb.World.DamageSeq > beforeDmgSeq || tb.World.DeathSeq > beforeDeathSeq
+			tb.World.Mu.RUnlock()
+			if hurt {
+				interruptedByDamage = true
+			}
+		}
 	}
 
 	b.mu.Lock()

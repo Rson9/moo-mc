@@ -344,6 +344,15 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 	if trackInv {
 		beforeInv = tb.World.InvSummary()
 	}
+	var beforeHP float32
+	var beforeDmgSeq, beforeDeathSeq uint64
+	if tb.World != nil {
+		tb.World.Mu.RLock()
+		beforeHP = tb.World.Health
+		beforeDmgSeq = tb.World.DamageSeq
+		beforeDeathSeq = tb.World.DeathSeq
+		tb.World.Mu.RUnlock()
+	}
 
 	var res any
 	switch name {
@@ -378,18 +387,79 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 		res = map[string]any{"ok": false, "reason": "unknown_tool:" + name}
 	}
 
-	if trackInv {
-		if resMap, ok := res.(map[string]any); ok && resMap != nil {
+	if resMap, ok := res.(map[string]any); ok && resMap != nil {
+		if trackInv {
 			if _, hasGained := resMap["gained"]; !hasGained {
 				if delta := diffInvSummary(beforeInv, tb.World.InvSummary()); len(delta) > 0 {
 					resMap["invDelta"] = delta
 				}
 			}
 		}
+		if tb.World != nil {
+			// On no_item or invFull, include current inventory summary so the LLM never guesses blindly.
+			reasonStr, _ := resMap["reason"].(string)
+			invFull, _ := resMap["invFull"].(bool)
+			if (reasonStr == "no_item" || invFull) && resMap["inv"] == nil {
+				resMap["inv"] = tb.World.InvSummary()
+			}
+
+			// Attach combat/damage alert whenever HP dropped or death occurred during tool execution.
+			tb.World.Mu.RLock()
+			afterHP := tb.World.Health
+			damaged := tb.World.DamageSeq > beforeDmgSeq || afterHP < beforeHP
+			died := tb.World.DeathSeq > beforeDeathSeq
+			tb.World.Mu.RUnlock()
+			if damaged || died {
+				resMap["alert"] = tb.buildCombatAlert(beforeHP, afterHP, died)
+			}
+		}
 	}
 
 	b, _ := json.Marshal(res)
 	return string(b)
+}
+
+func (tb *Toolbox) buildCombatAlert(beforeHP, afterHP float32, died bool) map[string]any {
+	tb.World.Mu.RLock()
+	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+	type hostileEntry struct {
+		Type string  `json:"type"`
+		Pos  [3]int  `json:"pos"`
+		Dist float64 `json:"dist"`
+	}
+	var hostiles []hostileEntry
+	for _, e := range tb.World.Entities {
+		if e == nil || e.ID == tb.World.EntityID {
+			continue
+		}
+		if !world.HostileNames[e.TypeName] && e.TypeName != "ender_dragon" {
+			continue
+		}
+		d := dist3(e.X, e.Y, e.Z, px, py, pz)
+		if d <= 12 {
+			hostiles = append(hostiles, hostileEntry{
+				Type: e.TypeName,
+				Pos:  [3]int{int(math.Floor(e.X)), int(math.Floor(e.Y)), int(math.Floor(e.Z))},
+				Dist: math.Round(d*10) / 10,
+			})
+		}
+	}
+	tb.World.Mu.RUnlock()
+	sort.Slice(hostiles, func(i, j int) bool { return hostiles[i].Dist < hostiles[j].Dist })
+	if len(hostiles) > 5 {
+		hostiles = hostiles[:5]
+	}
+	alert := map[string]any{
+		"hp":      int(math.Round(float64(afterHP))),
+		"hpDelta": int(math.Round(float64(afterHP - beforeHP))),
+	}
+	if died {
+		alert["died"] = true
+	}
+	if len(hostiles) > 0 {
+		alert["hostiles"] = hostiles
+	}
+	return alert
 }
 
 func diffInvSummary(before, after map[string]int) map[string]int {

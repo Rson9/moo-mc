@@ -399,7 +399,18 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 	for i := 0; i < 6; i++ {
 		time.Sleep(50 * time.Millisecond)
 		if cur := tb.World.GetBlockName(tx, ty, tz); cur != prevBlk {
-			return map[string]any{"ok": true, "placed": cur, "pos": [3]int{tx, ty, tz}, "facing": usedFacing}
+			spx, spy, spz := tb.World.Pos()
+			selfPos := [3]int{int(math.Floor(spx)), int(math.Floor(spy)), int(math.Floor(spz))}
+			return map[string]any{
+				"ok":     true,
+				"placed": cur,
+				"pos":    [3]int{tx, ty, tz},
+				"facing": usedFacing,
+				"self": map[string]any{
+					"pos":    selfPos,
+					"around": tb.localAround(selfPos),
+				},
+			}
 		}
 	}
 	return tb.diagnoseNotPlaced(tx, ty, tz, usedFacing, fdx, fdz, sup, supName)
