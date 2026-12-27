@@ -279,9 +279,12 @@ func diffFlat(before, after []string, outBox Box) *DiffResult {
 		if before[i] == after[i] {
 			continue
 		}
-		total++
 		bAir := world.IsAir(before[i])
 		aAir := world.IsAir(after[i])
+		if bAir && aAir {
+			continue
+		}
+		total++
 		switch {
 		case bAir && !aAir:
 			addFlat[i] = after[i]

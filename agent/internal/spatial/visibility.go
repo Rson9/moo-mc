@@ -182,8 +182,8 @@ func BuildVisibilityMask(w *world.World, box Box, eye [3]int) *VisibilityMask {
 
 	getState := func(x, y, z int) int32 {
 		ch := chunks[int(int32(z>>4)-minCZ)*ncx+int(int32(x>>4)-minCX)]
-		if ch == nil {
-			return 0
+		if ch == nil || y < ch.MinY || y >= ch.MinY+16*len(ch.Sections) {
+			return 1 // opaque sentinel (stone) so unloaded chunks & out-of-world Y never X-ray leak!
 		}
 		return ch.GetBlockState(x&15, y, z&15)
 	}

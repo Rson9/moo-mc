@@ -406,7 +406,7 @@ func (w *World) HandlePacket(p pk.Packet) {
 		if err != nil {
 			w.ChunkParseErrors++
 		}
-		if ch != nil {
+		if err == nil && ch != nil {
 			w.chunkRevSeq++
 			ch.Rev = w.chunkRevSeq
 			key := ChunkKey{X: ch.X, Z: ch.Z}
@@ -579,11 +579,13 @@ func (w *World) HandlePacket(p pk.Packet) {
 		w.handleMoveEntity(p.Data, true)
 
 	case proto.S2CPlayMoveEntityRot:
+		// MC 26.4.1 ClientboundMoveEntityPacket$Rot: entityId (VarInt), onGround (Bool), yRot (Byte), xRot (Byte).
 		var (
-			id        pk.VarInt
+			id         pk.VarInt
+			onGround   pk.Boolean
 			yRot, xRot pk.Byte
 		)
-		if err := p.Scan(&id, &yRot, &xRot); err == nil {
+		if err := p.Scan(&id, &onGround, &yRot, &xRot); err == nil {
 			w.Mu.Lock()
 			if e, ok := w.Entities[int32(id)]; ok {
 				e.Yaw = float32(yRot) * 360.0 / 256.0
@@ -708,7 +710,9 @@ func (w *World) HandlePacket(p pk.Packet) {
 			}
 		}
 		w.Mu.Lock()
-		w.WindowStateID = int32(stateID)
+		if (w.OpenWindowID > 0 && int32(winID) == w.OpenWindowID) || (w.OpenWindowID == 0 && winID == 0) {
+			w.WindowStateID = int32(stateID)
+		}
 		if winID == 0 && slotIdx >= 0 && int(slotIdx) < len(w.Inv) {
 			w.Inv[slotIdx] = slot
 		} else if winID == -2 {
@@ -1577,13 +1581,29 @@ func (w *World) handleRespawn(data []byte) {
 	if gm != "" {
 		w.GameMode = gm
 	}
+	// Always reset transient container/action/combat state on respawn or dimension transit.
+	w.OpenWindowID = 0
+	w.OpenWindowType = 0
+	w.OpenSlots = nil
+	w.OpenWindowProps = nil
+	w.PositionReady = false
+	w.OnGround = false
+	w.VX, w.VY, w.VZ = 0, 0, 0
+	w.DigActive = false
+	w.EatingUntilMs = 0
+	w.UsingMainHand = false
+	w.ReflexShieldUp = false
+	w.AggroUntil = nil
+	w.LastDamageAttackerID = 0
+	w.LastDamageSourcePos = nil
 	if dimChanged {
 		w.Chunks = make(map[ChunkKey]*Chunk)
-		w.ChunksLoaded = 0
 		w.Entities = make(map[int32]*Entity)
-		w.PositionReady = false
-		w.OnGround = false
-		w.VX, w.VY, w.VZ = 0, 0, 0
+		w.SignTexts = make(map[[3]int]string)
+		w.DirtySections = nil
+		w.RainLevel = 0
+		w.ThunderLvl = 0
+		w.ChunksLoaded = 0
 	}
 	w.OnFire = false
 	w.Sleeping = false

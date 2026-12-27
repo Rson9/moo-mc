@@ -317,6 +317,7 @@ func (c *Client) RunPlay(ctx context.Context) error {
 			_ = c.WritePacket(pk.Marshal(C2SPlayChunkBatchReceived, pk.Float(20.0)))
 
 		case S2CPlayLogin:
+			c.playerLoadedSent = false
 			var entityID pk.Int
 			if err := p.Scan(&entityID); err == nil && c.Handlers.OnLogin != nil {
 				c.Handlers.OnLogin(int32(entityID))
@@ -380,6 +381,36 @@ func (c *Client) RunPlay(ctx context.Context) error {
 						Flags: f,
 					})
 				}
+			}
+
+		case S2CPlayStartConfiguration:
+			// MC 26.4.1 server-initiated reconfiguration: acknowledge and re-run Configuration phase.
+			_ = c.WritePacket(pk.Marshal(C2SPlayConfigurationAcknowledged))
+			c.playerLoadedSent = false
+			if err := c.configure(); err != nil {
+				return fmt.Errorf("reconfigure: %w", err)
+			}
+
+		case S2CPlayResourcePackPush:
+			var (
+				packID   pk.UUID
+				url      pk.String
+				hash     pk.String
+				required pk.Boolean
+			)
+			if err := p.Scan(&packID, &url, &hash, &required); err == nil {
+				if bool(required) {
+					_ = c.WritePacket(pk.Marshal(C2SPlayResourcePack, packID, pk.VarInt(3))) // ACCEPTED
+					_ = c.WritePacket(pk.Marshal(C2SPlayResourcePack, packID, pk.VarInt(0))) // SUCCESSFULLY_LOADED
+				} else {
+					_ = c.WritePacket(pk.Marshal(C2SPlayResourcePack, packID, pk.VarInt(1))) // DECLINED
+				}
+			}
+
+		case S2CPlayRespawn:
+			c.playerLoadedSent = false
+			if c.Handlers.OnRawPacket != nil {
+				c.Handlers.OnRawPacket(p)
 			}
 
 		case S2CPlaySetHealth:

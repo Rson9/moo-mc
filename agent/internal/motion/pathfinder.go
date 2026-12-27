@@ -276,7 +276,8 @@ func isSafeDiggableTerrain(name string) bool {
 		"andesite", "diorite", "granite", "tuff", "calcite", "dripstone_block",
 		"sandstone", "red_sandstone", "terracotta",
 		"nether_bricks", "red_nether_bricks", "end_stone",
-		"crimson_nylium", "warped_nylium", "snow_block":
+		"crimson_nylium", "warped_nylium", "warped_wart_block", "nether_wart_block",
+		"warped_stem", "crimson_stem", "shroomlight", "snow_block":
 		return true
 	}
 	return false

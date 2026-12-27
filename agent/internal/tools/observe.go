@@ -321,6 +321,9 @@ func (tb *Toolbox) observeScan(args map[string]any) map[string]any {
 				if winMinY > winMaxY {
 					winMinY, winMaxY = winMaxY, winMinY
 				}
+				if winMaxY-winMinY > 40 {
+					winMaxY = winMinY + 40
+				}
 				yDown = center[1] - winMinY
 				yUp = winMaxY - center[1]
 				if yDown < 0 {
@@ -639,6 +642,9 @@ func (tb *Toolbox) observeRead(args map[string]any) map[string]any {
 						p := *vb.Pos
 						airBoxes = append(airBoxes, [6]int{p[0], p[1], p[2], p[0], p[1], p[2]})
 					}
+					continue
+				}
+				if vb.Block == "unseen" && !includeAir {
 					continue
 				}
 				boxes = append(boxes, vb)
