@@ -86,8 +86,8 @@ func BuildHeightfield(w *world.World, box Box) *Heightfield {
 					continue
 				}
 
-				// Standable solid surface span (including portal blocks sitting on a solid floor)
-				if world.IsSolid(below) && ((world.IsPassable(cur) && !world.IsLiquid(cur)) || IsPortalBlock(cur)) {
+				// Standable solid surface span (excluding 1.5-tall fences/walls)
+				if world.IsSolid(below) && !world.IsFenceOrWall(below) && ((world.IsPassable(cur) && !world.IsLiquid(cur)) || IsPortalBlock(cur)) {
 					hr, ceilY := measureHeadroomChunk(ch, lx, y, lz, skyScanTop)
 					spans = append(spans, Span{
 						YFloor:     y,

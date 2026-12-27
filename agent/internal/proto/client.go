@@ -230,6 +230,7 @@ func (c *Client) configure() error {
 
 	var p pk.Packet
 	for {
+		_ = c.conn.Socket.SetReadDeadline(time.Now().Add(45 * time.Second))
 		if err := c.conn.ReadPacket(&p); err != nil {
 			return fmt.Errorf("config read: %w", err)
 		}
@@ -256,10 +257,19 @@ func (c *Client) configure() error {
 			}
 
 		case S2CConfigurationResourcePackPush:
-			var packID pk.UUID
-			if err := p.Scan(&packID); err == nil {
-				// 1 = DECLINED
-				_ = c.WritePacket(pk.Marshal(C2SConfigurationResourcePack, packID, pk.VarInt(1)))
+			var (
+				packID   pk.UUID
+				url      pk.String
+				hash     pk.String
+				required pk.Boolean
+			)
+			if err := p.Scan(&packID, &url, &hash, &required); err == nil {
+				if bool(required) {
+					_ = c.WritePacket(pk.Marshal(C2SConfigurationResourcePack, packID, pk.VarInt(3))) // ACCEPTED
+					_ = c.WritePacket(pk.Marshal(C2SConfigurationResourcePack, packID, pk.VarInt(0))) // SUCCESSFULLY_LOADED
+				} else {
+					_ = c.WritePacket(pk.Marshal(C2SConfigurationResourcePack, packID, pk.VarInt(1))) // DECLINED
+				}
 			}
 
 		case S2CConfigurationCodeOfConduct:
@@ -293,6 +303,7 @@ func (c *Client) RunPlay(ctx context.Context) error {
 
 	var p pk.Packet
 	for {
+		_ = c.conn.Socket.SetReadDeadline(time.Now().Add(45 * time.Second))
 		if err := c.conn.ReadPacket(&p); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()

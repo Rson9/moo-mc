@@ -292,9 +292,9 @@ func columnSkyExposedLocked(w *world.World, hf *Heightfield, x, y, z int) bool {
 			}
 		}
 	}
-	top := y + 32
-	if top > 319 {
-		top = 319
+	top := 319
+	if y >= top {
+		return true
 	}
 	for cy := y + 1; cy <= top; cy++ {
 		b := w.GetBlockNameLocked(x, cy, z)
@@ -454,7 +454,7 @@ func (e *Engine) isWalkableCellLocked(x, y, z int) bool {
 	headSt := e.World.GetBlockStateLocked(x, y+1, z)
 	feet := proto.BlockNameByState(feetSt)
 	head := proto.BlockNameByState(headSt)
-	if !world.IsSolid(below) || IsHazardBlock(below) || IsHazardBlock(feet) {
+	if !world.IsSolid(below) || world.IsFenceOrWall(below) || IsHazardBlock(below) || IsHazardBlock(feet) {
 		return false
 	}
 	if proto.IsStateWaterlogged(feetSt) || proto.IsStateWaterlogged(headSt) {
@@ -465,7 +465,7 @@ func (e *Engine) isWalkableCellLocked(x, y, z int) bool {
 			return proto.IsStateOpen(st)
 		}
 		if name == "snow" {
-			return (proto.BlockFlagsByState(st) & proto.BlockFlagSnowMask) <= 1
+			return ((proto.BlockFlagsByState(st) & proto.BlockFlagSnowMask) >> proto.BlockFlagSnowShift) <= 1
 		}
 		return (world.IsPassable(name) && !world.IsLiquid(name)) || IsPortalBlock(name)
 	}
