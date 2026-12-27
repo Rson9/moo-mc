@@ -25,6 +25,7 @@ func (a *MooAgent) reflexLoop(ctx context.Context, tb *tools.Toolbox) {
 	var lastSwingAt time.Time
 	var lastDefenseLogAt time.Time
 	var lastHazardLogAt time.Time
+	var lastPreemptAt time.Time
 
 	for {
 		select {
@@ -40,14 +41,46 @@ func (a *MooAgent) reflexLoop(ctx context.Context, tb *tools.Toolbox) {
 			continue
 		}
 
-		// Never contend with an actively executing tool.
+		// If a tool is currently running, only preempt on immediate lethal hazard (lava / drowning / critical HP).
 		if !tb.ActionMu.TryLock() {
+			if time.Since(lastPreemptAt) >= 2*time.Second && isLethalHazardNow(tb.World) {
+				if tb.CancelActiveTool() {
+					lastPreemptAt = time.Now()
+					a.Log("WARN", "[REFLEX] 检测到致命危机（岩浆/溺水/濒死），已抢占中断当前工具执行自救")
+					tb.RecordReflexEvent("检测到致命危机，已中断当前动作进行自救")
+				}
+			}
 			continue
 		}
 
 		a.runReflexTick(ctx, tb, &lastEatAt, &lastSwingAt, &lastDefenseLogAt, &lastHazardLogAt)
 		tb.ActionMu.Unlock()
 	}
+}
+
+func isLethalHazardNow(w *world.World) bool {
+	if w == nil {
+		return false
+	}
+	w.Mu.RLock()
+	ready := w.PositionReady
+	hp := w.Health
+	air := w.Air
+	px, py, pz := w.X, w.Y, w.Z
+	w.Mu.RUnlock()
+	if !ready || hp <= 0 {
+		return false
+	}
+	ix, iy, iz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
+	feet := w.GetBlockName(ix, iy, iz)
+	head := w.GetBlockName(ix, iy+1, iz)
+	if feet == "lava" || head == "lava" {
+		return true
+	}
+	if air <= 45 && (feet == "water" || head == "water") {
+		return true
+	}
+	return false
 }
 
 func (a *MooAgent) runReflexTick(
@@ -97,7 +130,9 @@ func (a *MooAgent) runReflexTick(
 	if inFireOrLava {
 		if safeTarget, ok := findNearestSafeEscape(w, ix, iy, iz); ok {
 			if time.Since(*lastHazardLogAt) > 3*time.Second {
-				a.Log("SYS", fmt.Sprintf("[REFLEX] 脚下处于 %s，自动脱离至 [%d,%d,%d]", feetBlk, int(math.Floor(safeTarget.X)), int(math.Floor(safeTarget.Y)), int(math.Floor(safeTarget.Z))))
+				msg := fmt.Sprintf("脚下处于 %s，自动脱离至 [%d,%d,%d]", feetBlk, int(math.Floor(safeTarget.X)), int(math.Floor(safeTarget.Y)), int(math.Floor(safeTarget.Z)))
+				a.Log("SYS", "[REFLEX] "+msg)
+				tb.RecordReflexEvent(msg)
 				*lastHazardLogAt = time.Now()
 			}
 			tb.Ctrl.SetTarget(&safeTarget)
@@ -152,7 +187,9 @@ func (a *MooAgent) runReflexTick(
 		res := tb.Use(ctx, map[string]any{"action": "eat"})
 		if ok, _ := res["ok"].(bool); ok {
 			if already, _ := res["alreadyFull"].(bool); !already {
-				a.Log("SYS", fmt.Sprintf("[REFLEX] 自动进食回血: %v (HP=%.0f, food=%v)", res["ate"], hp, res["food"]))
+				msg := fmt.Sprintf("自动进食回血: %v (HP=%.0f, food=%v)", res["ate"], hp, res["food"])
+				a.Log("SYS", "[REFLEX] "+msg)
+				tb.RecordReflexEvent(msg)
 			}
 		}
 	}
@@ -246,20 +283,20 @@ func isIncomingProjectileType(name string) bool {
 	return false
 }
 
-// newTickReflex returns a lightweight 20Hz zero-lock reflex callback executed on every physics tick,
-// even while go/dig/place/use tools are active:
+// newTickReflex returns a lightweight 20Hz zero-lock reflex callback executed on every physics tick
+// BEFORE C2SPlayMovePlayerPosRot so look changes share the single per-tick movement packet:
 // 1. Bat incoming ghast fireballs back toward the ghast
-// 2. Raise offhand shield briefly against incoming arrows/fireballs
+// 2. Raise offhand shield facing incoming MOVING projectiles (arrows / blaze fireballs),
+//    strictly coordinated with main-hand eat/bow/dig via World.UsingMainHand & ReflexShieldUp
 // 3. Jump out of hollow trap blocks (hopper/composter/cauldron)
 func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 	var (
 		lastFireballSwingAt time.Time
 		lastHollowJumpAt    time.Time
 		shieldUpUntil       time.Time
-		shieldRaised        bool
 		lastShieldLogAt     time.Time
+		prevProjPos         = make(map[int32][3]float64)
 	)
-	const actionReleaseUseItem = 5
 
 	return func() {
 		if tb == nil || tb.World == nil || tb.Client == nil || tb.Ctrl == nil {
@@ -282,15 +319,17 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 		px, py, pz := w.X, w.Y, w.Z
 		eyeY := py + 1.62
 		yaw, pitch := w.Yaw, w.Pitch
+		usingMainHand := w.UsingMainHand || w.DigActive
+		shieldRaised := w.ReflexShieldUp
 		hasOffhandShield := w.Inv[45].Count > 0 && w.Inv[45].Name == "shield"
-		onGround := w.OnGround
 
 		var nearFireball *world.Entity
 		bestFBDist := 7.5
 		var nearestGhast *world.Entity
 		bestGhastDist := 40.0
 		var nearProj *world.Entity
-		bestProjDist := 9.5
+		bestProjDist := 12.0
+		seenProj := make(map[int32]bool, len(prevProjPos))
 
 		for _, e := range w.Entities {
 			if e == nil || e.ID == w.EntityID {
@@ -308,12 +347,39 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 				nearestGhast = &cp
 			}
 			if hasOffhandShield && isIncomingProjectileType(e.TypeName) && d < bestProjDist {
-				bestProjDist = d
-				cp := *e
-				nearProj = &cp
+				seenProj[e.ID] = true
+				curPos := [3]float64{e.X, e.Y, e.Z}
+				approaching := true
+				if prev, existed := prevProjPos[e.ID]; existed {
+					vx, vy, vz := curPos[0]-prev[0], curPos[1]-prev[1], curPos[2]-prev[2]
+					speedSq := vx*vx + vy*vy + vz*vz
+					// Ignore stationary arrows stuck in blocks or projectiles moving away from us.
+					if speedSq < 0.0025 {
+						approaching = false
+					} else {
+						// Vector from projectile to player is (-dx, -dy, -dz).
+						dot := vx*(-dx) + vy*(-dy) + vz*(-dz)
+						if dot <= 0 {
+							approaching = false
+						}
+					}
+				}
+				prevProjPos[e.ID] = curPos
+				if approaching {
+					bestProjDist = d
+					cp := *e
+					nearProj = &cp
+				}
 			}
 		}
 		w.Mu.RUnlock()
+
+		// Prune vanished projectiles from tracking map.
+		for id := range prevProjPos {
+			if !seenProj[id] {
+				delete(prevProjPos, id)
+			}
+		}
 
 		// 1. Bat incoming ghast fireball back!
 		if nearFireball != nil && now.Sub(lastFireballSwingAt) >= 150*time.Millisecond {
@@ -325,34 +391,50 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 			horiz := math.Hypot(dx, dz)
 			tYaw := float32(-math.Atan2(dx, dz) * 180.0 / math.Pi)
 			tPitch := float32(-math.Atan2(dy, horiz) * 180.0 / math.Pi)
-			var flags byte
-			if onGround {
-				flags = 1
-			}
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayMovePlayerRot, pk.Float(tYaw), pk.Float(tPitch), pk.Byte(flags)))
+			w.Mu.Lock()
+			w.Yaw, w.Pitch = tYaw, tPitch
+			w.Mu.Unlock()
 			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(nearFireball.ID)))
 			lastFireballSwingAt = now
 			if now.Sub(lastShieldLogAt) > 2*time.Second {
-				a.Log("SYS", fmt.Sprintf("[REFLEX] 反弹来袭火球 (%.1fm)", bestFBDist))
+				msg := fmt.Sprintf("反弹来袭火球 (%.1fm)", bestFBDist)
+				a.Log("SYS", "[REFLEX] "+msg)
+				tb.RecordReflexEvent(msg)
 				lastShieldLogAt = now
 			}
 			return
 		}
 
-		// 2. Raise offhand shield against incoming projectiles (arrows / blaze fireballs).
-		if nearProj != nil && hasOffhandShield {
+		// 2. Raise offhand shield facing incoming moving projectiles (never interfere while main hand is busy).
+		if nearProj != nil && hasOffhandShield && !usingMainHand {
+			dx, dy, dz := nearProj.X-px, nearProj.Y-eyeY, nearProj.Z-pz
+			horiz := math.Hypot(dx, dz)
+			tYaw := float32(-math.Atan2(dx, dz) * 180.0 / math.Pi)
+			tPitch := float32(-math.Atan2(dy, horiz) * 180.0 / math.Pi)
+			w.Mu.Lock()
+			w.Yaw, w.Pitch = tYaw, tPitch
+			w.Mu.Unlock()
 			if !shieldRaised {
-				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(1), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(yaw), pk.Float(pitch)))
-				shieldRaised = true
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(1), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(tYaw), pk.Float(tPitch)))
+				w.Mu.Lock()
+				w.ReflexShieldUp = true
+				w.Mu.Unlock()
 				if now.Sub(lastShieldLogAt) > 3*time.Second {
-					a.Log("SYS", fmt.Sprintf("[REFLEX] 检测到 %s 来袭 (%.1fm)，自动举盾格挡", nearProj.TypeName, bestProjDist))
+					msg := fmt.Sprintf("检测到 %s 来袭 (%.1fm)，自动转身举盾格挡", nearProj.TypeName, bestProjDist)
+					a.Log("SYS", "[REFLEX] "+msg)
+					tb.RecordReflexEvent(msg)
 					lastShieldLogAt = now
 				}
 			}
 			shieldUpUntil = now.Add(650 * time.Millisecond)
-		} else if shieldRaised && now.After(shieldUpUntil) {
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
-			shieldRaised = false
+		} else if shieldRaised && !usingMainHand && now.After(shieldUpUntil) {
+			// MC 26.4.1 RELEASE_USE_ITEM = 6 (proto.PlayerActionReleaseUseItem).
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(proto.PlayerActionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+			w.Mu.Lock()
+			w.ReflexShieldUp = false
+			w.Mu.Unlock()
+			_ = yaw
+			_ = pitch
 		}
 
 		// 3. Escape hollow trap blocks (hopper/composter/cauldron).

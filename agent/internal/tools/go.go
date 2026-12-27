@@ -432,6 +432,45 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 			}
 		}
 		res := tb.Ctrl.Goto(ctx, tx, ty, tz, 0.45, 0)
+		// If we arrived inside a nether_portal / end_portal, dwell up to 5.2s for vanilla 80-tick transit
+		// so crossing a portal completes in one go() call instead of requiring 3 manual retries.
+		if res.OK && res.Arrived && tb.World != nil {
+			feetBlk := tb.World.GetBlockName(res.Pos[0], res.Pos[1], res.Pos[2])
+			headBlk := tb.World.GetBlockName(res.Pos[0], res.Pos[1]+1, res.Pos[2])
+			if feetBlk == "nether_portal" || headBlk == "nether_portal" || feetBlk == "end_portal" {
+				tb.World.Mu.RLock()
+				startDim := tb.World.Dimension
+				startDmg := tb.World.DamageSeq
+				startChat := tb.World.ChatSeq
+				tb.World.Mu.RUnlock()
+				deadline := time.Now().Add(5200 * time.Millisecond)
+				dimChanged := false
+				for time.Now().Before(deadline) && ctx.Err() == nil {
+					tb.World.Mu.RLock()
+					curDim := tb.World.Dimension
+					dmg := tb.World.DamageSeq
+					chat := tb.World.ChatSeq
+					curReady := tb.World.PositionReady
+					nx, ny, nz := tb.World.X, tb.World.Y, tb.World.Z
+					tb.World.Mu.RUnlock()
+					if curDim != startDim && curReady {
+						dimChanged = true
+						res.Pos = [3]int{int(math.Floor(nx)), int(math.Floor(ny)), int(math.Floor(nz))}
+						break
+					}
+					if dmg > startDmg || chat > startChat {
+						break
+					}
+					time.Sleep(150 * time.Millisecond)
+				}
+				out := tb.moveResult("point", res, [3]int{int(math.Floor(tx)), int(math.Floor(ty)), int(math.Floor(tz))})
+				if dimChanged {
+					out["dimensionChanged"] = true
+					out["dimension"] = strings.TrimPrefix(tb.currentDimension(), "minecraft:")
+				}
+				return out
+			}
+		}
 		return tb.moveResult("point", res, [3]int{int(math.Floor(tx)), int(math.Floor(ty)), int(math.Floor(tz))})
 	}
 }

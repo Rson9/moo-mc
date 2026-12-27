@@ -696,6 +696,15 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 		}
 	}
 	syncInvOnce()
+	// EasyAuth may hide inventory briefly until /login completes; retry briefly before thinkLoop starts.
+	for i := 0; i < 5 && len(w.InvSummary()) == 0; i++ {
+		select {
+		case <-sessionCtx.Done():
+			break
+		case <-time.After(500 * time.Millisecond):
+		}
+		syncInvOnce()
+	}
 
 	wg.Add(1)
 	go func() {

@@ -118,6 +118,8 @@ type World struct {
 
 	LastOverlayMsg string
 	LastOverlayAt  time.Time
+	UsingMainHand  bool
+	ReflexShieldUp bool
 }
 
 type DirtySectionEntry struct {

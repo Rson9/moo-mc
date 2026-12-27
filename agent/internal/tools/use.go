@@ -143,6 +143,22 @@ func (tb *Toolbox) useEat(ctx context.Context, args map[string]any) map[string]a
 		maxWait = 1050 * time.Millisecond
 	}
 
+	// Lower reflex offhand shield if raised, and mark main hand busy so 20Hz tick reflex never cancels eating.
+	tb.World.Mu.Lock()
+	wasShield := tb.World.ReflexShieldUp
+	tb.World.ReflexShieldUp = false
+	tb.World.UsingMainHand = true
+	tb.World.Mu.Unlock()
+	if wasShield {
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(proto.PlayerActionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+		time.Sleep(40 * time.Millisecond)
+	}
+	defer func() {
+		tb.World.Mu.Lock()
+		tb.World.UsingMainHand = false
+		tb.World.Mu.Unlock()
+	}()
+
 	tb.World.SetEating(int(maxWait.Milliseconds()))
 	defer tb.World.ClearEating()
 	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(yaw), pk.Float(pitch)))
@@ -273,6 +289,20 @@ func (tb *Toolbox) hasArrowsInInv() bool {
 
 func (tb *Toolbox) useBowAttack(ctx context.Context, target *world.Entity, bowSlot int, maxShots int) map[string]any {
 	preDrops := tb.snapshotItemDropIDs()
+	tb.World.Mu.Lock()
+	wasShield := tb.World.ReflexShieldUp
+	tb.World.ReflexShieldUp = false
+	tb.World.UsingMainHand = true
+	tb.World.Mu.Unlock()
+	if wasShield && tb.Client != nil && tb.Ctrl != nil {
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(proto.PlayerActionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+		time.Sleep(40 * time.Millisecond)
+	}
+	defer func() {
+		tb.World.Mu.Lock()
+		tb.World.UsingMainHand = false
+		tb.World.Mu.Unlock()
+	}()
 	shots := 0
 	var lastDist float64
 	lastEX, lastEY, lastEZ := target.X, target.Y, target.Z

@@ -168,8 +168,8 @@ const (
 	actionAbortDestroyBlock = 2
 	actionStopDestroyBlock  = 3
 	actionDropAllItems      = 4
-	actionDropItem          = 5
-	actionReleaseUseItem    = 6
+	actionDropItem       = proto.PlayerActionDropItem
+	actionReleaseUseItem = proto.PlayerActionReleaseUseItem
 )
 
 func (tb *Toolbox) equipBestToolFor(blockName string) {

@@ -1351,6 +1351,18 @@ func (ctl *Controller) step() {
 		return
 	}
 
+	// Run 20Hz tick reflex BEFORE sending this tick's MovePlayerPosRot so any reflex look/shield
+	// updates share the single per-tick movement packet (no duplicate MovePlayer packets).
+	ctl.mu.Lock()
+	reflexFn := ctl.onTickReflex
+	ctl.mu.Unlock()
+	if reflexFn != nil {
+		reflexFn()
+		ctl.world.Mu.RLock()
+		yaw, pitch = ctl.world.Yaw, ctl.world.Pitch
+		ctl.world.Mu.RUnlock()
+	}
+
 	moved := math.Abs(pos.X-ctl.lastSent.X) > 1e-4 || math.Abs(pos.Y-ctl.lastSent.Y) > 1e-4 || math.Abs(pos.Z-ctl.lastSent.Z) > 1e-4
 	rotated := math.Abs(float64(yaw-ctl.lastYaw)) > 0.5 || math.Abs(float64(pitch-ctl.lastPit)) > 0.5
 	groundChanged := onGround != ctl.lastOnGround
@@ -1378,12 +1390,6 @@ func (ctl *Controller) step() {
 			pk.Byte(flags),
 		))
 		ctl.lastOnGround = onGround
-	}
-	ctl.mu.Lock()
-	reflexFn := ctl.onTickReflex
-	ctl.mu.Unlock()
-	if reflexFn != nil {
-		reflexFn()
 	}
 
 	// MC 26.4.1 resets receivedPositionThisTick ONLY on client_tick_end (0x0D).

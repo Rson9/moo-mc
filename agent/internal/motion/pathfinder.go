@@ -661,10 +661,11 @@ func (m *Movements) getMoveUp(node BlockPos, neighbors *[]Move) {
 		return
 	}
 
-	// Water swim-up: allow rising 1 block when submerged in safe water.
+	// Water swim-up: ONLY rise 1 block when submerged AND the cell above is also water
+	// (never generate a floating air node above the water surface; shore exits use getMoveWaterExit).
 	if block1.liquid && block1.safe {
 		blockAbove := m.getBlock(node, 0, 1, 0)
-		if !blockAbove.safe {
+		if !blockAbove.safe || !blockAbove.liquid {
 			return
 		}
 		*neighbors = append(*neighbors, Move{
@@ -699,6 +700,42 @@ func (m *Movements) getMoveUp(node BlockPos, neighbors *[]Move) {
 	}
 }
 
+// getMoveWaterExit allows stepping directly from a water surface cell (x,y,z)
+// onto an adjacent shore block (x+dx, y+1, z+dz) without generating a floating air node.
+func (m *Movements) getMoveWaterExit(node BlockPos, dir [2]int, neighbors *[]Move) {
+	cur := m.getBlock(node, 0, 0, 0)
+	if !cur.liquid || !cur.safe {
+		return
+	}
+	blockAbove := m.getBlock(node, 0, 1, 0)
+	if !blockAbove.safe || blockAbove.liquid {
+		return
+	}
+	blockC := m.getBlock(node, dir[0], 0, dir[1])
+	if !blockC.physical {
+		return
+	}
+	blockB := m.getBlock(node, dir[0], 1, dir[1])
+	blockH := m.getBlock(node, dir[0], 2, dir[1])
+	var toPlace []placeAction
+	var toBreak []BlockPos
+	cost := 2.0 + m.LiquidCost
+	cost += m.passOrOpen(blockB, &toPlace, &toBreak)
+	if cost > 100 {
+		return
+	}
+	cost += m.passOrOpen(blockH, &toPlace, &toBreak)
+	if cost > 100 {
+		return
+	}
+	*neighbors = append(*neighbors, Move{
+		pos:     blockB.pos,
+		cost:    cost,
+		toBreak: toBreak,
+		toPlace: toPlace,
+	})
+}
+
 // GetNeighbors mirrors Movements.getNeighbors in lib/movements.js.
 func (m *Movements) GetNeighbors(node BlockPos) []Move {
 	neighbors := make([]Move, 0, 16)
@@ -707,6 +744,7 @@ func (m *Movements) GetNeighbors(node BlockPos) []Move {
 		m.getMoveForward(node, dir, &neighbors)
 		m.getMoveJumpUp(node, dir, &neighbors)
 		m.getMoveDropDown(node, dir, &neighbors)
+		m.getMoveWaterExit(node, dir, &neighbors)
 	}
 
 	for _, dir := range diagonalDirections {

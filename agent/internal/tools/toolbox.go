@@ -43,11 +43,52 @@ type Toolbox struct {
 	Todos     *TodoStore
 	Contacts  *ContactStore
 	IMBackend IMBackend
-	Username      string
-	OnAction      func(label string)
-	ActionMu      sync.Mutex
-	droppedMu     sync.Mutex
-	recentDropped map[string]time.Time
+	Username       string
+	OnAction       func(label string)
+	ActionMu       sync.Mutex
+	activeCancelMu sync.Mutex
+	activeCancel   context.CancelFunc
+	reflexMu       sync.Mutex
+	reflexEvents   []string
+	droppedMu      sync.Mutex
+	recentDropped  map[string]time.Time
+}
+
+// CancelActiveTool preempts any currently executing tool (used by survival reflex on lethal hazard).
+func (tb *Toolbox) CancelActiveTool() bool {
+	tb.activeCancelMu.Lock()
+	fn := tb.activeCancel
+	tb.activeCancelMu.Unlock()
+	if fn != nil {
+		fn()
+		return true
+	}
+	return false
+}
+
+// RecordReflexEvent appends a short survival reflex event to be surfaced in the next Heartbeat.
+func (tb *Toolbox) RecordReflexEvent(msg string) {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return
+	}
+	tb.reflexMu.Lock()
+	tb.reflexEvents = append(tb.reflexEvents, msg)
+	if len(tb.reflexEvents) > 6 {
+		tb.reflexEvents = tb.reflexEvents[len(tb.reflexEvents)-6:]
+	}
+	tb.reflexMu.Unlock()
+}
+
+func (tb *Toolbox) drainReflexEvents() []string {
+	tb.reflexMu.Lock()
+	defer tb.reflexMu.Unlock()
+	if len(tb.reflexEvents) == 0 {
+		return nil
+	}
+	out := tb.reflexEvents
+	tb.reflexEvents = nil
+	return out
 }
 
 func (tb *Toolbox) markDropped(itemName string) {
@@ -446,12 +487,27 @@ func (tb *Toolbox) Heartbeat() map[string]any {
 	if len(hostiles) > 0 {
 		out["hostiles"] = hostiles
 	}
+	if evs := tb.drainReflexEvents(); len(evs) > 0 {
+		out["reflex"] = evs
+	}
 	return out
 }
 
 func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) string {
 	tb.ActionMu.Lock()
 	defer tb.ActionMu.Unlock()
+
+	toolCtx, cancelTool := context.WithCancel(ctx)
+	tb.activeCancelMu.Lock()
+	tb.activeCancel = cancelTool
+	tb.activeCancelMu.Unlock()
+	defer func() {
+		tb.activeCancelMu.Lock()
+		tb.activeCancel = nil
+		tb.activeCancelMu.Unlock()
+		cancelTool()
+	}()
+	ctx = toolCtx
 
 	var args map[string]any
 	if strings.TrimSpace(rawArgs) != "" {
