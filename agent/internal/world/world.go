@@ -95,6 +95,7 @@ type World struct {
 	LastDamageAttackerID int32
 	LastDamageSourcePos  *[3]float64
 	LastDamageAt         time.Time
+	AggroUntil           map[int32]time.Time
 	LastDeathMsg         string
 	LastDeathAt          time.Time
 
@@ -863,8 +864,30 @@ func (w *World) handleDamageEvent(data []byte) {
 		}
 		w.LastDamageAttackerID = attacker
 		w.LastDamageSourcePos = srcPos
+		if attacker != 0 && attacker != w.EntityID {
+			if w.AggroUntil == nil {
+				w.AggroUntil = make(map[int32]time.Time)
+			}
+			w.AggroUntil[attacker] = w.LastDamageAt.Add(60 * time.Second)
+		}
 	}
 	w.Mu.Unlock()
+}
+
+// IsHostileEntityLocked reports whether entity e is currently hostile to the player:
+// either inherently hostile (HostileNames / ender_dragon) or any non-player entity
+// that damaged us within the last 60 seconds.
+func (w *World) IsHostileEntityLocked(e *Entity, now time.Time) bool {
+	if e == nil || e.ID == w.EntityID || e.TypeName == "player" || e.TypeName == "item" || e.TypeName == "experience_orb" {
+		return false
+	}
+	if HostileNames[e.TypeName] || e.TypeName == "ender_dragon" {
+		return true
+	}
+	if until, ok := w.AggroUntil[e.ID]; ok && now.Before(until) {
+		return true
+	}
+	return false
 }
 
 func extractSignMessages(v any) string {

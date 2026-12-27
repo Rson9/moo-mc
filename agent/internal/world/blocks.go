@@ -18,11 +18,11 @@ var HostileNames = map[string]bool{
 var FoodNames = map[string]bool{
 	"cooked_beef": true, "cooked_porkchop": true, "cooked_mutton": true, "cooked_chicken": true,
 	"cooked_salmon": true, "cooked_cod": true, "cooked_rabbit": true, "golden_carrot": true,
-	"golden_apple": true, "bread": true, "baked_potato": true, "apple": true, "carrot": true,
+	"golden_apple": true, "enchanted_golden_apple": true, "bread": true, "baked_potato": true, "apple": true, "carrot": true,
 	"melon_slice": true, "sweet_berries": true, "glow_berries": true, "pumpkin_pie": true,
 	"cookie": true, "dried_kelp": true, "mushroom_stew": true, "beetroot_soup": true,
 	"rabbit_stew": true, "honey_bottle": true, "beef": true, "porkchop": true, "chicken": true,
-	"mutton": true, "cod": true, "salmon": true, "potato": true, "beetroot": true,
+	"mutton": true, "cod": true, "salmon": true, "potato": true, "beetroot": true, "rotten_flesh": true,
 }
 
 var FuelNames = map[string]bool{

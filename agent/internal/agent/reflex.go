@@ -45,7 +45,7 @@ func (a *MooAgent) reflexLoop(ctx context.Context, tb *tools.Toolbox) {
 		// If a tool is currently running, preempt immediately on lethal hazard or imminent combat threat.
 		if !tb.ActionMu.TryLock() {
 			if time.Since(lastPreemptAt) >= 2*time.Second {
-				if reason := lethalHazardReason(tb.World); reason != "" {
+				if reason := lethalHazardReason(tb.World, tb.ActiveToolName()); reason != "" {
 					if tb.CancelActiveTool() {
 						lastPreemptAt = time.Now()
 						msg := fmt.Sprintf("检测到危机（%s），已抢占中断当前动作自救", reason)
@@ -62,7 +62,7 @@ func (a *MooAgent) reflexLoop(ctx context.Context, tb *tools.Toolbox) {
 	}
 }
 
-func lethalHazardReason(w *world.World) string {
+func lethalHazardReason(w *world.World, activeTool string) string {
 	if w == nil {
 		return ""
 	}
@@ -100,7 +100,8 @@ func lethalHazardReason(w *world.World) string {
 	if closeCreeper {
 		return "近身苦力怕"
 	}
-	if hp <= 8 && recentDmg {
+	// Never cancel an active go() on low-HP damage (the agent may already be retreating via go!).
+	if hp <= 8 && recentDmg && activeTool != "go" {
 		return "残血受击"
 	}
 	return ""
@@ -135,16 +136,13 @@ func (a *MooAgent) runReflexTick(
 	air := w.Air
 	sleeping := w.Sleeping
 	px, py, pz := w.X, w.Y, w.Z
-	selfID := w.EntityID
 	recentDmg := !w.LastDamageAt.IsZero() && time.Since(w.LastDamageAt) < 4*time.Second
 	hasOffhandShield := w.Inv[45].Count > 0 && w.Inv[45].Name == "shield"
 
+	now := time.Now()
 	var nearbyHostiles []world.Entity
 	for _, e := range w.Entities {
-		if e == nil || e.ID == selfID {
-			continue
-		}
-		if !world.HostileNames[e.TypeName] && e.TypeName != "ender_dragon" {
+		if !w.IsHostileEntityLocked(e, now) {
 			continue
 		}
 		dx, dy, dz := e.X-px, e.Y-py, e.Z-pz
@@ -510,7 +508,7 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 					nearProj = &cp
 				}
 			}
-			if !usingMainHand && world.HostileNames[e.TypeName] && e.TypeName != "creeper" {
+			if !usingMainHand && w.IsHostileEntityLocked(e, now) && e.TypeName != "creeper" {
 				hd := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
 				if hd < bestDriveByDist {
 					bestDriveByDist = hd

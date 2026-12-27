@@ -72,6 +72,8 @@ func foodPriority(name string) int {
 		return 20
 	case "chicken":
 		return 5
+	case "rotten_flesh":
+		return 1
 	default:
 		if world.FoodNames[name] {
 			return 30

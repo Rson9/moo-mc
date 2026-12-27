@@ -48,10 +48,18 @@ type Toolbox struct {
 	ActionMu       sync.Mutex
 	activeCancelMu sync.Mutex
 	activeCancel   context.CancelFunc
+	activeToolName string
 	reflexMu       sync.Mutex
 	reflexEvents   []string
 	droppedMu      sync.Mutex
 	recentDropped  map[string]time.Time
+}
+
+// ActiveToolName returns the name of the currently executing tool (or "" if idle).
+func (tb *Toolbox) ActiveToolName() string {
+	tb.activeCancelMu.Lock()
+	defer tb.activeCancelMu.Unlock()
+	return tb.activeToolName
 }
 
 // CancelActiveTool preempts any currently executing tool (used by survival reflex on lethal hazard).
@@ -500,10 +508,12 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 	toolCtx, cancelTool := context.WithCancel(ctx)
 	tb.activeCancelMu.Lock()
 	tb.activeCancel = cancelTool
+	tb.activeToolName = name
 	tb.activeCancelMu.Unlock()
 	defer func() {
 		tb.activeCancelMu.Lock()
 		tb.activeCancel = nil
+		tb.activeToolName = ""
 		tb.activeCancelMu.Unlock()
 		cancelTool()
 	}()

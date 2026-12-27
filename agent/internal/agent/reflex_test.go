@@ -27,22 +27,39 @@ func TestLethalHazardReason(t *testing.T) {
 	w.Health = 20
 	w.Air = 300
 
-	if r := lethalHazardReason(w); r != "" {
+	if r := lethalHazardReason(w, "dig"); r != "" {
 		t.Fatalf("expected no hazard initially, got %q", r)
 	}
 
-	// Close creeper triggers immediate preemption.
+	// Close creeper triggers immediate preemption even during go.
 	w.Entities[10] = &world.Entity{ID: 10, TypeName: "creeper", X: 7.0, Y: 64.0, Z: 5.5}
-	if r := lethalHazardReason(w); r != "近身苦力怕" {
+	if r := lethalHazardReason(w, "go"); r != "近身苦力怕" {
 		t.Fatalf("expected 近身苦力怕, got %q", r)
 	}
 	delete(w.Entities, 10)
 
-	// Low HP under recent damage triggers preemption.
+	// Low HP under recent damage preempts stationary tools (dig) but NEVER cancels an active go() retreat.
 	w.Health = 7
 	w.LastDamageAt = time.Now()
-	if r := lethalHazardReason(w); r != "残血受击" {
-		t.Fatalf("expected 残血受击, got %q", r)
+	if r := lethalHazardReason(w, "dig"); r != "残血受击" {
+		t.Fatalf("expected 残血受击 for dig, got %q", r)
+	}
+	if r := lethalHazardReason(w, "go"); r != "" {
+		t.Fatalf("expected go NOT to be preempted on low-HP damage, got %q", r)
+	}
+
+	// Dynamic 60s aggro: any neutral mob (e.g. piglin) that damaged us within 60s is treated as hostile.
+	piglin := &world.Entity{ID: 99, TypeName: "piglin", X: 6.5, Y: 64.0, Z: 5.5}
+	now := time.Now()
+	if w.IsHostileEntityLocked(piglin, now) {
+		t.Fatal("unprovoked piglin should not be hostile before aggro")
+	}
+	w.AggroUntil = map[int32]time.Time{99: now.Add(60 * time.Second)}
+	if !w.IsHostileEntityLocked(piglin, now) {
+		t.Fatal("piglin that damaged us within 60s must be treated as hostile")
+	}
+	if w.IsHostileEntityLocked(piglin, now.Add(61*time.Second)) {
+		t.Fatal("aggro should expire after 60s")
 	}
 }
 
