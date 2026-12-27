@@ -302,6 +302,8 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 	tb.World.Mu.RLock()
 	isCreative := tb.World.GameMode == "creative"
 	onGround := tb.World.OnGround
+	startDmgSeq := tb.World.DamageSeq
+	startDeathSeq := tb.World.DeathSeq
 	hasteLvl := int(tb.World.Effects[world.EffectHaste])
 	if conduit := int(tb.World.Effects[world.EffectConduitPower]); conduit > hasteLvl {
 		hasteLvl = conduit
@@ -344,6 +346,13 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionAbortDestroyBlock), packedPos, pk.Byte(1), pk.VarInt(tb.Ctrl.NextSeq())))
 				return "", "cancelled"
 			case <-swingTicker.C:
+				tb.World.Mu.RLock()
+				underAttack := tb.World.DamageSeq > startDmgSeq || tb.World.DeathSeq > startDeathSeq
+				tb.World.Mu.RUnlock()
+				if underAttack {
+					_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionAbortDestroyBlock), packedPos, pk.Byte(1), pk.VarInt(tb.Ctrl.NextSeq())))
+					return "", "interrupted_by_damage"
+				}
 				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
 				tb.World.RecordSwing()
 				// Stop early if server already confirmed block broken

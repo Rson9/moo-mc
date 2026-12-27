@@ -10,20 +10,21 @@ import (
 	pk "github.com/Tnze/go-mc/net/packet"
 	"github.com/minorcell/moo-mc/agent/internal/motion"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/spatial"
 	"github.com/minorcell/moo-mc/agent/internal/tools"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
-// reflexLoop runs a lightweight, LLM-independent survival reflex daemon at 4Hz.
-// It ONLY acts when Toolbox.ActionMu.TryLock() succeeds (i.e. while the LLM is thinking
-// or idle between turns), so it never interferes with active tool executions.
+// reflexLoop runs a lightweight, LLM-independent survival & autonomous combat daemon at 4Hz.
+// - On lethal hazard (lava / drowning / low HP under attack / close creeper), it preempts any running tool.
+// - When no tool is holding ActionMu, it runs hazard escape, low-HP retreat, autonomous self-defense, and auto-eat.
 func (a *MooAgent) reflexLoop(ctx context.Context, tb *tools.Toolbox) {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 
 	var lastEatAt time.Time
-	var lastSwingAt time.Time
-	var lastDefenseLogAt time.Time
+	var lastDefendAt time.Time
+	var lastRetreatAt time.Time
 	var lastHazardLogAt time.Time
 	var lastPreemptAt time.Time
 
@@ -41,52 +42,90 @@ func (a *MooAgent) reflexLoop(ctx context.Context, tb *tools.Toolbox) {
 			continue
 		}
 
-		// If a tool is currently running, only preempt on immediate lethal hazard (lava / drowning / critical HP).
+		// If a tool is currently running, preempt immediately on lethal hazard or imminent combat threat.
 		if !tb.ActionMu.TryLock() {
-			if time.Since(lastPreemptAt) >= 2*time.Second && isLethalHazardNow(tb.World) {
-				if tb.CancelActiveTool() {
-					lastPreemptAt = time.Now()
-					a.Log("WARN", "[REFLEX] 检测到致命危机（岩浆/溺水/濒死），已抢占中断当前工具执行自救")
-					tb.RecordReflexEvent("检测到致命危机，已中断当前动作进行自救")
+			if time.Since(lastPreemptAt) >= 2*time.Second {
+				if reason := lethalHazardReason(tb.World); reason != "" {
+					if tb.CancelActiveTool() {
+						lastPreemptAt = time.Now()
+						msg := fmt.Sprintf("检测到危机（%s），已抢占中断当前动作自救", reason)
+						a.Log("WARN", "[REFLEX] "+msg)
+						tb.RecordReflexEvent(msg)
+					}
 				}
 			}
 			continue
 		}
 
-		a.runReflexTick(ctx, tb, &lastEatAt, &lastSwingAt, &lastDefenseLogAt, &lastHazardLogAt)
+		a.runReflexTick(ctx, tb, &lastEatAt, &lastDefendAt, &lastRetreatAt, &lastHazardLogAt)
 		tb.ActionMu.Unlock()
 	}
 }
 
-func isLethalHazardNow(w *world.World) bool {
+func lethalHazardReason(w *world.World) string {
 	if w == nil {
-		return false
+		return ""
 	}
 	w.Mu.RLock()
 	ready := w.PositionReady
 	hp := w.Health
 	air := w.Air
 	px, py, pz := w.X, w.Y, w.Z
+	selfID := w.EntityID
+	recentDmg := !w.LastDamageAt.IsZero() && time.Since(w.LastDamageAt) < 3*time.Second
+	closeCreeper := false
+	for _, e := range w.Entities {
+		if e == nil || e.ID == selfID || e.TypeName != "creeper" {
+			continue
+		}
+		dx, dy, dz := e.X-px, e.Y-py, e.Z-pz
+		if dx*dx+dy*dy+dz*dz <= 4.5*4.5 {
+			closeCreeper = true
+			break
+		}
+	}
 	w.Mu.RUnlock()
 	if !ready || hp <= 0 {
-		return false
+		return ""
 	}
 	ix, iy, iz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
 	feet := w.GetBlockName(ix, iy, iz)
 	head := w.GetBlockName(ix, iy+1, iz)
 	if feet == "lava" || head == "lava" {
-		return true
+		return "岩浆"
 	}
 	if air <= 45 && (feet == "water" || head == "water") {
-		return true
+		return "溺水"
 	}
-	return false
+	if closeCreeper {
+		return "近身苦力怕"
+	}
+	if hp <= 8 && recentDmg {
+		return "残血受击"
+	}
+	return ""
+}
+
+func hasCombatWeapon(tb *tools.Toolbox) bool {
+	if tb == nil || tb.World == nil {
+		return false
+	}
+	inv := tb.World.InvSummary()
+	for name, cnt := range inv {
+		if cnt <= 0 {
+			continue
+		}
+		if strings.HasSuffix(name, "_sword") || (strings.HasSuffix(name, "_axe") && !strings.HasSuffix(name, "_pickaxe")) || name == "trident" || name == "mace" {
+			return true
+		}
+	}
+	return inv["bow"] > 0 && (inv["arrow"]+inv["spectral_arrow"]+inv["tipped_arrow"]) > 0
 }
 
 func (a *MooAgent) runReflexTick(
 	ctx context.Context,
 	tb *tools.Toolbox,
-	lastEatAt, lastSwingAt, lastDefenseLogAt, lastHazardLogAt *time.Time,
+	lastEatAt, lastDefendAt, lastRetreatAt, lastHazardLogAt *time.Time,
 ) {
 	w := tb.World
 	w.Mu.RLock()
@@ -97,10 +136,10 @@ func (a *MooAgent) runReflexTick(
 	sleeping := w.Sleeping
 	px, py, pz := w.X, w.Y, w.Z
 	selfID := w.EntityID
+	recentDmg := !w.LastDamageAt.IsZero() && time.Since(w.LastDamageAt) < 4*time.Second
+	hasOffhandShield := w.Inv[45].Count > 0 && w.Inv[45].Name == "shield"
 
-	// Find closest melee-range hostile (within 3.4 blocks).
-	var closeHostile *world.Entity
-	bestHostileDist := 3.4
+	var nearbyHostiles []world.Entity
 	for _, e := range w.Entities {
 		if e == nil || e.ID == selfID {
 			continue
@@ -108,11 +147,9 @@ func (a *MooAgent) runReflexTick(
 		if !world.HostileNames[e.TypeName] && e.TypeName != "ender_dragon" {
 			continue
 		}
-		d := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
-		if d < bestHostileDist {
-			bestHostileDist = d
-			cp := *e
-			closeHostile = &cp
+		dx, dy, dz := e.X-px, e.Y-py, e.Z-pz
+		if dx*dx+dy*dy+dz*dz <= 12.0*12.0 {
+			nearbyHostiles = append(nearbyHostiles, *e)
 		}
 	}
 	w.Mu.RUnlock()
@@ -162,27 +199,77 @@ func (a *MooAgent) runReflexTick(
 		return
 	}
 
-	// 2. Close-range self-defense while LLM is thinking (instant single knockback swing, never blocks long).
-	// Skip creepers (meleeing them point-blank without kiting triggers detonation).
-	swingCD := 650 * time.Millisecond
-	if strings.Contains(tb.World.HeldItem().Name, "_axe") {
-		swingCD = 1100 * time.Millisecond
+	// Find closest visible hostile (strict LOS check so we never break out of a safe house).
+	eng := tb.Spatial
+	if eng == nil {
+		eng = spatial.NewEngine(w)
+		tb.Spatial = eng
 	}
-	if closeHostile != nil && closeHostile.TypeName != "creeper" && time.Since(*lastSwingAt) >= swingCD {
-		equipBestMeleeForReflex(tb)
-		tb.Ctrl.LookAt(closeHostile.X, closeHostile.Y+1.0, closeHostile.Z)
-		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(closeHostile.ID)))
-		*lastSwingAt = time.Now()
-		if time.Since(*lastDefenseLogAt) > 3*time.Second {
-			a.Log("SYS", fmt.Sprintf("[REFLEX] 遭遇近身 %s (%.1fm)，自动挥剑击退", closeHostile.TypeName, bestHostileDist))
-			*lastDefenseLogAt = time.Now()
+	var closestThreat *world.Entity
+	closestDist := 999.0
+	hasCloseCreeper := false
+	for i := range nearbyHostiles {
+		e := &nearbyHostiles[i]
+		d := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
+		if e.TypeName == "creeper" && d <= 5.0 {
+			hasCloseCreeper = true
 		}
+		if d < closestDist {
+			los := eng.RaycastLOS(px, py+1.62, pz, int(math.Floor(e.X)), int(math.Floor(e.Y+1.0)), int(math.Floor(e.Z)))
+			if los.Clear {
+				closestDist = d
+				closestThreat = e
+			}
+		}
+	}
+
+	// 2. Low-HP / outmatched / close-creeper-without-shield retreat.
+	armed := hasCombatWeapon(tb)
+	shouldRetreat := closestThreat != nil &&
+		((hp < 8 && closestDist <= 10.0) ||
+			(!armed && (recentDmg || closestDist <= 6.0)) ||
+			(hasCloseCreeper && !hasOffhandShield && hp < 14))
+	if shouldRetreat && time.Since(*lastRetreatAt) >= 4*time.Second {
+		*lastRetreatAt = time.Now()
+		if rx, ry, rz, ok := findRetreatTarget(w, px, py, pz, nearbyHostiles); ok {
+			msg := fmt.Sprintf("面对 %s (HP=%.0f)，自动撤退至 [%d,%d,%d] 脱离险境", closestThreat.TypeName, hp, int(math.Floor(rx)), int(math.Floor(ry)), int(math.Floor(rz)))
+			a.Log("SYS", "[REFLEX] "+msg)
+			tb.RecordReflexEvent(msg)
+			_ = tb.Ctrl.Goto(ctx, rx, ry, rz, 2.0, 3200*time.Millisecond)
+			return
+		}
+	}
+
+	// 3. Autonomous self-defense: actively clear immediate visible threats without waiting for an LLM turn.
+	engageRadius := 5.5
+	if recentDmg {
+		engageRadius = 8.5
+	}
+	if closestThreat != nil && closestDist <= engageRadius && hp >= 8 && armed && time.Since(*lastDefendAt) >= 2*time.Second {
+		*lastDefendAt = time.Now()
+		res := tb.Use(ctx, map[string]any{
+			"action": "attack",
+			"target": fmt.Sprintf("entity:%d", closestThreat.ID),
+		})
+		defeated, _ := res["defeated"].(bool)
+		mode, _ := res["mode"].(string)
+		if mode == "" {
+			mode = "melee"
+		}
+		var msg string
+		if defeated {
+			msg = fmt.Sprintf("自主反击并击杀 %s (%s)", closestThreat.TypeName, mode)
+		} else {
+			msg = fmt.Sprintf("自主反击 %s (%s, 距离 %.1fm)", closestThreat.TypeName, mode, closestDist)
+		}
+		a.Log("SYS", "[REFLEX] "+msg)
+		tb.RecordReflexEvent(msg)
 		return
 	}
 
-	// 3. Auto-eat to heal when hurt or hungry and not immediately in melee danger.
+	// 4. Auto-eat to heal when hurt or hungry and no melee-range hostile is right on top of us.
 	needEat := (hp <= 15 && food < 20) || food <= 12
-	if needEat && closeHostile == nil && time.Since(*lastEatAt) >= 6*time.Second {
+	if needEat && (closestThreat == nil || closestDist > 3.5) && time.Since(*lastEatAt) >= 6*time.Second {
 		*lastEatAt = time.Now()
 		res := tb.Use(ctx, map[string]any{"action": "eat"})
 		if ok, _ := res["ok"].(bool); ok {
@@ -193,6 +280,56 @@ func (a *MooAgent) runReflexTick(
 			}
 		}
 	}
+}
+
+func findRetreatTarget(w *world.World, px, py, pz float64, hostiles []world.Entity) (float64, float64, float64, bool) {
+	if len(hostiles) == 0 {
+		return 0, 0, 0, false
+	}
+	var ax, az float64
+	for _, e := range hostiles {
+		dx, dz := px-e.X, pz-e.Z
+		d := math.Hypot(dx, dz)
+		if d < 0.1 {
+			d = 0.1
+		}
+		ax += dx / (d * d)
+		az += dz / (d * d)
+	}
+	norm := math.Hypot(ax, az)
+	if norm < 1e-4 {
+		ax, az = 1, 0
+	} else {
+		ax /= norm
+		az /= norm
+	}
+	baseAngle := math.Atan2(az, ax)
+	baseY := int(math.Floor(py))
+
+	for _, dist := range []float64{12, 9, 6} {
+		for _, degOff := range []float64{0, 30, -30, 60, -60, 90, -90} {
+			ang := baseAngle + degOff*math.Pi/180.0
+			tx := int(math.Floor(px + math.Cos(ang)*dist))
+			tz := int(math.Floor(pz + math.Sin(ang)*dist))
+			for dy := 0; dy <= 3; dy++ {
+				for _, sign := range []int{1, -1} {
+					if dy == 0 && sign == -1 {
+						continue
+					}
+					ty := baseY + dy*sign
+					below := w.GetBlockName(tx, ty-1, tz)
+					feet := w.GetBlockName(tx, ty, tz)
+					head := w.GetBlockName(tx, ty+1, tz)
+					if world.IsSolid(below) && below != "lava" && below != "magma_block" && below != "cactus" && below != "fire" &&
+						world.IsPassable(feet) && feet != "lava" && feet != "fire" && feet != "soul_fire" &&
+						world.IsPassable(head) && head != "lava" && head != "fire" {
+						return float64(tx) + 0.5, float64(ty), float64(tz) + 0.5, true
+					}
+				}
+			}
+		}
+	}
+	return 0, 0, 0, false
 }
 
 func findNearestSafeEscape(w *world.World, ix, iy, iz int) (motion.Vec3, bool) {
@@ -288,10 +425,12 @@ func isIncomingProjectileType(name string) bool {
 // 1. Bat incoming ghast fireballs back toward the ghast
 // 2. Raise offhand shield facing incoming MOVING projectiles (arrows / blaze fireballs),
 //    strictly coordinated with main-hand eat/bow/dig via World.UsingMainHand & ReflexShieldUp
-// 3. Jump out of hollow trap blocks (hopper/composter/cauldron)
+// 3. Drive-by melee strike on non-creeper hostiles within 3.2m without stopping travel
+// 4. Jump out of hollow trap blocks (hopper/composter/cauldron)
 func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 	var (
 		lastFireballSwingAt time.Time
+		lastDriveByAt       time.Time
 		lastHollowJumpAt    time.Time
 		shieldUpUntil       time.Time
 		lastShieldLogAt     time.Time
@@ -318,10 +457,10 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 		}
 		px, py, pz := w.X, w.Y, w.Z
 		eyeY := py + 1.62
-		yaw, pitch := w.Yaw, w.Pitch
 		usingMainHand := w.UsingMainHand || w.DigActive
 		shieldRaised := w.ReflexShieldUp
 		hasOffhandShield := w.Inv[45].Count > 0 && w.Inv[45].Name == "shield"
+		heldName := w.Inv[36+w.HeldSlot].Name
 
 		var nearFireball *world.Entity
 		bestFBDist := 7.5
@@ -329,6 +468,8 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 		bestGhastDist := 40.0
 		var nearProj *world.Entity
 		bestProjDist := 12.0
+		var driveByHostile *world.Entity
+		bestDriveByDist := 3.2
 		seenProj := make(map[int32]bool, len(prevProjPos))
 
 		for _, e := range w.Entities {
@@ -353,11 +494,9 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 				if prev, existed := prevProjPos[e.ID]; existed {
 					vx, vy, vz := curPos[0]-prev[0], curPos[1]-prev[1], curPos[2]-prev[2]
 					speedSq := vx*vx + vy*vy + vz*vz
-					// Ignore stationary arrows stuck in blocks or projectiles moving away from us.
 					if speedSq < 0.0025 {
 						approaching = false
 					} else {
-						// Vector from projectile to player is (-dx, -dy, -dz).
 						dot := vx*(-dx) + vy*(-dy) + vz*(-dz)
 						if dot <= 0 {
 							approaching = false
@@ -371,10 +510,17 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 					nearProj = &cp
 				}
 			}
+			if !usingMainHand && world.HostileNames[e.TypeName] && e.TypeName != "creeper" {
+				hd := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
+				if hd < bestDriveByDist {
+					bestDriveByDist = hd
+					cp := *e
+					driveByHostile = &cp
+				}
+			}
 		}
 		w.Mu.RUnlock()
 
-		// Prune vanished projectiles from tracking map.
 		for id := range prevProjPos {
 			if !seenProj[id] {
 				delete(prevProjPos, id)
@@ -428,16 +574,26 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 			}
 			shieldUpUntil = now.Add(650 * time.Millisecond)
 		} else if shieldRaised && !usingMainHand && now.After(shieldUpUntil) {
-			// MC 26.4.1 RELEASE_USE_ITEM = 6 (proto.PlayerActionReleaseUseItem).
 			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(proto.PlayerActionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
 			w.Mu.Lock()
 			w.ReflexShieldUp = false
 			w.Mu.Unlock()
-			_ = yaw
-			_ = pitch
 		}
 
-		// 3. Escape hollow trap blocks (hopper/composter/cauldron).
+		// 3. Drive-by melee knockback strike during travel/idle without stopping movement.
+		driveByCD := 650 * time.Millisecond
+		if strings.Contains(heldName, "_axe") {
+			driveByCD = 1100 * time.Millisecond
+		}
+		if driveByHostile != nil && !usingMainHand && !shieldRaised && now.Sub(lastDriveByAt) >= driveByCD {
+			equipBestMeleeForReflex(tb)
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(driveByHostile.ID)))
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+			w.RecordSwing()
+			lastDriveByAt = now
+		}
+
+		// 4. Escape hollow trap blocks (hopper/composter/cauldron).
 		if now.Sub(lastHollowJumpAt) >= 400*time.Millisecond {
 			feetBlk := w.GetBlockName(int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz)))
 			if isHollowTrapBlock(feetBlk) {
