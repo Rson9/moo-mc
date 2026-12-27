@@ -439,6 +439,19 @@ func (tb *Toolbox) observeScan(args map[string]any) map[string]any {
 		entities = entities[:16]
 	}
 
+	tb.World.Mu.RLock()
+	offhand := tb.World.Inv[45]
+	tb.World.Mu.RUnlock()
+
+	heldLabel := held.Name
+	if d := world.FormatSlotDetail(held); d != "" {
+		heldLabel = d
+	}
+	offhandLabel := offhand.Name
+	if d := world.FormatSlotDetail(offhand); d != "" {
+		offhandLabel = d
+	}
+
 	clock, _ := formatWorldClock(dayTime)
 	selfInfo := map[string]any{
 		"pos":      selfCell,
@@ -451,7 +464,10 @@ func (tb *Toolbox) observeScan(args map[string]any) map[string]any {
 		"gamemode": gm,
 		"dim":      dim,
 		"time":     clock,
-		"held":     held.Name,
+		"held":     heldLabel,
+	}
+	if offhandLabel != "" {
+		selfInfo["offhand"] = offhandLabel
 	}
 
 	out := map[string]any{

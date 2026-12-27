@@ -1700,7 +1700,12 @@ func (tb *Toolbox) useEquipSingle(args map[string]any) map[string]any {
 			return map[string]any{"ok": false, "reason": "no_item", "hint": fmt.Sprintf("背包里没有 %s", kw)}
 		}
 		tb.selectHotbar(slot)
-		return map[string]any{"ok": true, "equipped": tb.World.HeldItem().Name, "slot": "hand"}
+		held := tb.World.HeldItem()
+		out := map[string]any{"ok": true, "equipped": held.Name, "slot": "hand"}
+		if d := world.FormatSlotDetail(held); d != "" {
+			out["detail"] = d
+		}
+		return out
 	}
 
 	dstIdx := -1
@@ -1735,7 +1740,14 @@ func (tb *Toolbox) useEquipSingle(args map[string]any) map[string]any {
 	if !tb.movePlayerSlot(srcIdx, dstIdx) {
 		return map[string]any{"ok": false, "reason": "equip_failed", "hint": "背包已满或 RCON 不可用，无法交换装备槽位。"}
 	}
-	return map[string]any{"ok": true, "equipped": itemName, "slot": targetSlot}
+	tb.World.Mu.RLock()
+	eqSlot := tb.World.Inv[dstIdx]
+	tb.World.Mu.RUnlock()
+	out := map[string]any{"ok": true, "equipped": itemName, "slot": targetSlot}
+	if d := world.FormatSlotDetail(eqSlot); d != "" {
+		out["detail"] = d
+	}
+	return out
 }
 
 func (tb *Toolbox) useDrop(args map[string]any) map[string]any {

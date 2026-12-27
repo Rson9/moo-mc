@@ -290,6 +290,14 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 			return map[string]any{"ok": false, "op": "take", "reason": "item_not_in_chest", "pos": [3]int{bx, by, bz}, "items": items, "hint": fmt.Sprintf("箱子里没有 %s。", kw)}
 		}
 
+		// Prefer taking enchanted/custom-component items (HasComps) before plain duplicates.
+		sort.SliceStable(slots, func(i, j int) bool {
+			if slots[i].HasComps != slots[j].HasComps {
+				return slots[i].HasComps
+			}
+			return false
+		})
+
 		taken := 0
 		var takenName string
 		var batch []string
