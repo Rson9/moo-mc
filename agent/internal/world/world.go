@@ -2343,24 +2343,33 @@ func parseSNBTDamage(obj string) int32 {
 	return 0
 }
 
+const tieredToolTags = proto.ItemTagPickaxe |
+	proto.ItemTagAxe |
+	proto.ItemTagShovel |
+	proto.ItemTagHoe |
+	proto.ItemTagSword |
+	proto.ItemTagSpear
+
 // ItemMaxDamage returns exact vanilla MC 26.4.1 max durability for damageable tools, weapons, and armor.
 func ItemMaxDamage(name string) int32 {
 	n := strings.TrimPrefix(strings.ToLower(name), "minecraft:")
-	switch {
-	case strings.HasPrefix(n, "wooden_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword") || strings.HasSuffix(n, "_spear")):
-		return 59
-	case strings.HasPrefix(n, "stone_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword") || strings.HasSuffix(n, "_spear")):
-		return 131
-	case strings.HasPrefix(n, "copper_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword") || strings.HasSuffix(n, "_spear")):
-		return 190
-	case strings.HasPrefix(n, "iron_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword") || strings.HasSuffix(n, "_spear")):
-		return 250
-	case strings.HasPrefix(n, "golden_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword") || strings.HasSuffix(n, "_spear")):
-		return 32
-	case strings.HasPrefix(n, "diamond_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword") || strings.HasSuffix(n, "_spear")):
-		return 1561
-	case strings.HasPrefix(n, "netherite_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword") || strings.HasSuffix(n, "_spear")):
-		return 2031
+	if proto.ItemHasTag(n, tieredToolTags) {
+		switch {
+		case strings.HasPrefix(n, "wooden_"):
+			return 59
+		case strings.HasPrefix(n, "stone_"):
+			return 131
+		case strings.HasPrefix(n, "copper_"):
+			return 190
+		case strings.HasPrefix(n, "iron_"):
+			return 250
+		case strings.HasPrefix(n, "golden_"):
+			return 32
+		case strings.HasPrefix(n, "diamond_"):
+			return 1561
+		case strings.HasPrefix(n, "netherite_"):
+			return 2031
+		}
 	}
 	switch n {
 	case "bow":

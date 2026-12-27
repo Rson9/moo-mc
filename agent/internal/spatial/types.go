@@ -272,17 +272,18 @@ func IsNotableFunctionalBlock(name string) bool {
 	if world.IsContainer(name) || world.IsFurnace(name) || world.IsBed(name) || IsPortalBlock(name) {
 		return true
 	}
-	switch name {
-	case "crafting_table", "enchanting_table", "anvil", "chipped_anvil", "damaged_anvil",
-		"grindstone", "smithing_table", "stonecutter", "loom", "cartography_table",
-		"brewing_stand", "bell", "composter", "lectern", "cauldron", "water_cauldron",
-		"lava_cauldron", "beacon", "respawn_anchor", "lodestone", "nether_portal",
-		"end_portal", "end_portal_frame", "spawner", "trial_spawner", "vault",
-		"torch", "wall_torch", "lantern", "soul_lantern", "campfire", "soul_campfire":
+	if proto.BlockHasTag(name, proto.BlockTagCauldron|proto.BlockTagCampfire|proto.BlockTagButton|proto.BlockTagPressurePlate|proto.BlockTagSign|proto.BlockTagAnvil|proto.BlockTagLantern) {
 		return true
 	}
-	return strings.HasSuffix(name, "_button") || strings.HasSuffix(name, "_pressure_plate") ||
-		name == "lever" || strings.HasSuffix(name, "_sign") || strings.HasSuffix(name, "_hanging_sign")
+	switch name {
+	case "crafting_table", "enchanting_table", "grindstone", "smithing_table", "stonecutter",
+		"loom", "cartography_table", "brewing_stand", "bell", "composter", "lectern",
+		"beacon", "respawn_anchor", "lodestone", "nether_portal", "end_portal",
+		"end_portal_frame", "spawner", "trial_spawner", "vault",
+		"torch", "wall_torch", "lever":
+		return true
+	}
+	return false
 }
 
 // MatchesPredicate evaluates a purely physical or block-name predicate against blockName.

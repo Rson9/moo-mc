@@ -224,15 +224,15 @@ func ParseToolInfo(heldItem string) (toolKind uint8, tier uint8, mult float64) {
 		return ToolNone, TierAny, 1.0
 	}
 	switch {
-	case strings.HasSuffix(item, "_pickaxe"):
+	case proto.ItemHasTag(item, proto.ItemTagPickaxe):
 		return ToolPickaxe, tier, mult
-	case strings.HasSuffix(item, "_axe"):
+	case proto.ItemHasTag(item, proto.ItemTagAxe):
 		return ToolAxe, tier, mult
-	case strings.HasSuffix(item, "_shovel"):
+	case proto.ItemHasTag(item, proto.ItemTagShovel):
 		return ToolShovel, tier, mult
-	case strings.HasSuffix(item, "_hoe"):
+	case proto.ItemHasTag(item, proto.ItemTagHoe):
 		return ToolHoe, tier, mult
-	case strings.HasSuffix(item, "_sword"):
+	case proto.ItemHasTag(item, proto.ItemTagSword):
 		return ToolSword, tier, 1.5
 	default:
 		return ToolNone, TierAny, 1.0
@@ -262,10 +262,10 @@ func DigTimeMs(blockName, heldItem string, effLevel, hasteLevel, fatigueLevel in
 
 	if toolKind == ToolShears {
 		switch {
-		case blockName == "cobweb" || strings.Contains(blockName, "leaves"):
+		case blockName == "cobweb" || proto.BlockHasTag(blockName, proto.BlockTagLeaves):
 			speed = 15.0
 			isBestTool = true
-		case strings.Contains(blockName, "wool"):
+		case proto.BlockHasTag(blockName, proto.BlockTagWool):
 			speed = 5.0
 			isBestTool = true
 		case blockName == "vine" || blockName == "glow_lichen":
@@ -276,9 +276,9 @@ func DigTimeMs(blockName, heldItem string, effLevel, hasteLevel, fatigueLevel in
 		if blockName == "cobweb" {
 			speed = 15.0
 			isBestTool = true
-		} else if blockName == "bamboo" || blockName == "bamboo_sapling" {
-			return 0 // sword instant-breaks bamboo
-		} else if spec.Tool == ToolNone {
+		} else if proto.BlockHasTag(blockName, proto.BlockTagSwordInstant) {
+			return 0 // sword instant-breaks bamboo / bamboo_sapling
+		} else if proto.BlockHasTag(blockName, proto.BlockTagSwordEfficient) {
 			speed = 1.5
 		}
 	} else if toolKind != ToolNone && toolKind == spec.Tool {

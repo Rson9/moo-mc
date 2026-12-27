@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -519,6 +520,18 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 	}
 }
 
+const singleStackItemTags = proto.ItemTagPickaxe |
+	proto.ItemTagAxe |
+	proto.ItemTagShovel |
+	proto.ItemTagHoe |
+	proto.ItemTagSword |
+	proto.ItemTagSpear |
+	proto.ItemTagHeadArmor |
+	proto.ItemTagChestArmor |
+	proto.ItemTagLegArmor |
+	proto.ItemTagFootArmor |
+	proto.ItemTagBoat
+
 func maxStackSize(name string) int {
 	switch name {
 	case "ender_pearl", "egg", "snowball", "bucket", "honey_bottle", "armor_stand", "writable_book", "written_book":
@@ -526,48 +539,23 @@ func maxStackSize(name string) int {
 	case "saddle", "shears", "flint_and_steel", "fishing_rod", "bow", "crossbow", "trident", "shield",
 		"elytra", "totem_of_undying", "spyglass", "brush", "mace", "carrot_on_a_stick", "warped_fungus_on_a_stick",
 		"enchanted_book", "potion", "splash_potion", "lingering_potion", "milk_bucket", "water_bucket", "lava_bucket",
-		"powder_snow_bucket", "mushroom_stew", "rabbit_stew", "beetroot_soup", "suspicious_stew", "cake":
+		"powder_snow_bucket", "mushroom_stew", "rabbit_stew", "beetroot_soup", "suspicious_stew", "cake", "minecart":
 		return 1
 	}
-	if strings.HasSuffix(name, "_sign") || strings.HasSuffix(name, "_hanging_sign") || strings.HasSuffix(name, "_banner") {
+	if proto.BlockHasTag(name, proto.BlockTagSign|proto.BlockTagBanner) {
 		return 16
 	}
-	for _, suf := range []string{
-		"_sword", "_pickaxe", "_axe", "_shovel", "_hoe",
-		"_helmet", "_chestplate", "_leggings", "_boots", "_horse_armor",
-		"_bed", "_boat", "_raft", "_minecart", "_bucket", "_shulker_box",
-	} {
-		if strings.HasSuffix(name, suf) || name == "minecart" || name == "shulker_box" {
-			return 1
-		}
+	if proto.ItemHasTag(name, singleStackItemTags) || proto.BlockHasTag(name, proto.BlockTagBed|proto.BlockTagShulkerBox) {
+		return 1
+	}
+	if strings.HasSuffix(name, "_horse_armor") || strings.HasSuffix(name, "_minecart") || strings.HasSuffix(name, "_bucket") {
+		return 1
 	}
 	return 64
 }
 
-func isWoodenBlock(name string) bool {
-	for _, pre := range []string{"oak_", "spruce_", "birch_", "jungle_", "acacia_", "dark_oak_", "mangrove_", "cherry_", "pale_oak_", "bamboo_"} {
-		if strings.HasPrefix(name, pre) {
-			return true
-		}
-	}
-	return false
-}
-
 func isFuelItem(name string) bool {
-	if world.FuelNames[name] {
-		return true
-	}
-	if strings.HasPrefix(name, "crimson_") || strings.HasPrefix(name, "warped_") {
-		return false
-	}
-	if strings.HasSuffix(name, "_planks") || strings.HasSuffix(name, "_log") || strings.HasSuffix(name, "_wood") ||
-		name == "dried_kelp_block" || name == "bamboo" || name == "scaffolding" {
-		return true
-	}
-	if isWoodenBlock(name) && (strings.HasSuffix(name, "_slab") || strings.HasSuffix(name, "_fence") || strings.HasSuffix(name, "_stairs") || strings.HasSuffix(name, "_fence_gate") || strings.HasSuffix(name, "_trapdoor") || strings.HasSuffix(name, "_door")) {
-		return true
-	}
-	return false
+	return proto.ItemHasTag(name, proto.ItemTagFurnaceFuel)
 }
 
 func parseFurnaceSNBT(raw string) (input, fuel, output any) {

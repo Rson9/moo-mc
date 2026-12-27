@@ -156,15 +156,19 @@ func hasCombatWeapon(tb *tools.Toolbox) bool {
 		return false
 	}
 	inv := tb.World.InvSummary()
+	hasArrows := false
 	for name, cnt := range inv {
 		if cnt <= 0 {
 			continue
 		}
-		if strings.HasSuffix(name, "_sword") || (strings.HasSuffix(name, "_axe") && !strings.HasSuffix(name, "_pickaxe")) || name == "trident" || name == "mace" {
+		if proto.ItemHasTag(name, proto.ItemTagSword|proto.ItemTagAxe|proto.ItemTagSpear) || name == "trident" || name == "mace" {
 			return true
 		}
+		if proto.ItemHasTag(name, proto.ItemTagArrow) {
+			hasArrows = true
+		}
 	}
-	return inv["bow"] > 0 && (inv["arrow"]+inv["spectral_arrow"]+inv["tipped_arrow"]) > 0
+	return inv["bow"] > 0 && hasArrows
 }
 
 func (a *MooAgent) runReflexTick(
@@ -547,15 +551,17 @@ func equipBestMeleeForReflex(tb *tools.Toolbox) {
 		}
 		sc := 0
 		switch {
-		case strings.Contains(name, "netherite_sword"):
+		case name == "netherite_sword":
 			sc = 100
-		case strings.Contains(name, "diamond_sword"):
+		case name == "diamond_sword":
 			sc = 90
-		case strings.Contains(name, "iron_sword"):
+		case name == "iron_sword" || name == "trident" || name == "mace":
 			sc = 80
-		case strings.Contains(name, "sword"):
+		case proto.ItemHasTag(name, proto.ItemTagSword):
 			sc = 70
-		case strings.Contains(name, "axe") && !strings.Contains(name, "pickaxe"):
+		case proto.ItemHasTag(name, proto.ItemTagSpear):
+			sc = 65
+		case proto.ItemHasTag(name, proto.ItemTagAxe):
 			sc = 60
 		}
 		if sc > bestScore {
@@ -641,7 +647,7 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 			}
 			dx, dy, dz := e.X-px, e.Y-eyeY, e.Z-pz
 			d := math.Sqrt(dx*dx + dy*dy + dz*dz)
-			if e.TypeName == "fireball" && d < bestFBDist {
+			if proto.EntityHasTag(e.TypeName, proto.EntityTagRedirectableProjectile) && d < bestFBDist {
 				bestFBDist = d
 				cp := *e
 				nearFireball = &cp
@@ -813,8 +819,11 @@ func findHotbarSlotByName(w *world.World, name string) int {
 }
 
 func isRangedAimerType(t string) bool {
+	if proto.EntityHasTag(t, proto.EntityTagSkeleton) {
+		return true
+	}
 	switch t {
-	case "skeleton", "stray", "bogged", "pillager", "blaze", "piglin", "drowned":
+	case "pillager", "illusioner", "blaze", "piglin", "drowned":
 		return true
 	default:
 		return false

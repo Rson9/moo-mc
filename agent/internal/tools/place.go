@@ -410,11 +410,10 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 
 	supName := tb.World.GetBlockName(sup.refX, sup.refY, sup.refZ)
 	needSneak := world.IsContainer(supName) || world.IsFurnace(supName) || world.IsDoor(supName) ||
-		world.IsBed(supName) || world.IsFenceGate(supName) || strings.HasSuffix(supName, "_trapdoor") ||
-		strings.HasSuffix(supName, "_button") || supName == "lever" || supName == "bell" ||
-		supName == "crafting_table" || supName == "anvil" || supName == "chipped_anvil" || supName == "damaged_anvil" ||
-		supName == "enchanting_table" || supName == "lectern" || supName == "hopper" ||
-		supName == "dispenser" || supName == "dropper" || supName == "brewing_stand" ||
+		world.IsBed(supName) || world.IsFenceGate(supName) ||
+		proto.BlockHasTag(supName, proto.BlockTagTrapdoor|proto.BlockTagButton|proto.BlockTagSign|proto.BlockTagCauldron|proto.BlockTagAnvil) ||
+		supName == "lever" || supName == "bell" || supName == "crafting_table" ||
+		supName == "enchanting_table" || supName == "lectern" || supName == "brewing_stand" ||
 		supName == "stonecutter" || supName == "grindstone" || supName == "smithing_table" ||
 		supName == "loom" || supName == "cartography_table" || supName == "repeater" ||
 		supName == "comparator" || supName == "note_block"
@@ -466,11 +465,12 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 		time.Sleep(80 * time.Millisecond)
 	}
 
-	isEntityItem := strings.HasSuffix(heldName, "_boat") || strings.HasSuffix(heldName, "_raft") ||
+	isBoatItem := proto.ItemHasTag(heldName, proto.ItemTagBoat)
+	isEntityItem := isBoatItem ||
 		strings.Contains(heldName, "minecart") || heldName == "armor_stand" ||
 		heldName == "item_frame" || heldName == "glow_item_frame" || heldName == "painting"
 	heldCountBefore := tb.World.HeldItem().Count
-	if isEntityItem && (strings.HasSuffix(heldName, "_boat") || strings.HasSuffix(heldName, "_raft")) && tb.World.GetBlockName(tx, ty-1, tz) == "water" {
+	if isBoatItem && tb.World.GetBlockName(tx, ty-1, tz) == "water" {
 		// Boats are placed by activating on water surface via C2SPlayUseItem.
 		tb.Ctrl.LookAt(float64(tx)+0.5, float64(ty)-0.2, float64(tz)+0.5)
 		time.Sleep(60 * time.Millisecond)

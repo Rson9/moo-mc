@@ -765,91 +765,123 @@ func genTags(jarPath, outDir string) error {
 	type tagSpec struct {
 		constName string
 		tags      []string
+		excludes  []string
 		extras    []string
 	}
 
 	blockSpecs := []tagSpec{
-		{"BlockTagAir", []string{"air"}, nil},
-		{"BlockTagClimbable", []string{"climbable"}, nil},
-		{"BlockTagDoor", []string{"doors"}, nil},
-		{"BlockTagInteractableDoor", []string{"mob_interactable_doors"}, nil},
-		{"BlockTagFenceGate", []string{"fence_gates"}, nil},
-		{"BlockTagFence", []string{"fences"}, nil},
-		{"BlockTagWall", []string{"walls"}, nil},
-		{"BlockTagTrapdoor", []string{"trapdoors"}, nil},
-		{"BlockTagBed", []string{"beds"}, nil},
-		{"BlockTagSlab", []string{"slabs"}, nil},
-		{"BlockTagStairs", []string{"stairs"}, nil},
-		{"BlockTagLeaves", []string{"leaves"}, nil},
-		{"BlockTagWartBlock", []string{"wart_blocks"}, nil},
-		{"BlockTagLog", []string{"logs"}, nil},
-		{"BlockTagShulkerBox", []string{"shulker_boxes"}, nil},
-		{"BlockTagCauldron", []string{"cauldrons"}, nil},
-		{"BlockTagFire", []string{"fire"}, nil},
-		{"BlockTagCampfire", []string{"campfires"}, nil},
-		{"BlockTagIce", []string{"ice"}, nil},
-		{"BlockTagReplaceable", []string{"replaceable"}, nil},
-		{"BlockTagCrop", []string{"crops"}, nil},
-		{"BlockTagOre", []string{"ores"}, nil},
-		{"BlockTagDamaging", []string{"pathfinding/damaging", "pathfinding/damage_cautious", "fire", "campfires"}, []string{"lava", "lava_cauldron", "magma_block"}},
-		{"BlockTagRail", []string{"rails"}, nil},
-		{"BlockTagSign", []string{"all_signs", "all_hanging_signs"}, nil},
-		{"BlockTagButton", []string{"buttons"}, nil},
-		{"BlockTagPressurePlate", []string{"pressure_plates"}, nil},
-		{"BlockTagBanner", []string{"banners"}, nil},
-		{"BlockTagSapling", []string{"saplings"}, nil},
-		{"BlockTagFlower", []string{"flowers"}, nil},
-		{"BlockTagCarpet", []string{"wool_carpets"}, []string{"moss_carpet", "pale_moss_carpet"}},
-		{"BlockTagCandle", []string{"candles"}, nil},
-		{"BlockTagCoralPlant", []string{"corals", "coral_plants", "wall_corals"}, nil},
-		{"BlockTagCopperChest", []string{"copper_chests"}, nil},
-		{"BlockTagMineablePickaxe", []string{"mineable/pickaxe"}, nil},
-		{"BlockTagMineableAxe", []string{"mineable/axe"}, nil},
-		{"BlockTagMineableShovel", []string{"mineable/shovel"}, nil},
-		{"BlockTagMineableHoe", []string{"mineable/hoe"}, nil},
-		{"BlockTagNeedsStoneTool", []string{"needs_stone_tool"}, nil},
-		{"BlockTagNeedsIronTool", []string{"needs_iron_tool"}, nil},
-		{"BlockTagNeedsDiamondTool", []string{"needs_diamond_tool"}, nil},
-		{"BlockTagFalling", []string{"sand", "concrete_powders", "anvil"}, []string{"gravel", "suspicious_gravel", "dragon_egg", "pointed_dripstone", "icicle"}},
+		{"BlockTagAir", []string{"air"}, nil, nil},
+		{"BlockTagClimbable", []string{"climbable"}, nil, nil},
+		{"BlockTagDoor", []string{"doors"}, nil, nil},
+		{"BlockTagInteractableDoor", []string{"mob_interactable_doors"}, nil, nil},
+		{"BlockTagFenceGate", []string{"fence_gates"}, nil, nil},
+		{"BlockTagFence", []string{"fences"}, nil, nil},
+		{"BlockTagWall", []string{"walls"}, nil, nil},
+		{"BlockTagTrapdoor", []string{"trapdoors"}, nil, nil},
+		{"BlockTagBed", []string{"beds"}, nil, nil},
+		{"BlockTagSlab", []string{"slabs"}, nil, nil},
+		{"BlockTagStairs", []string{"stairs"}, nil, nil},
+		{"BlockTagLeaves", []string{"leaves"}, nil, nil},
+		{"BlockTagWartBlock", []string{"wart_blocks"}, nil, nil},
+		{"BlockTagLog", []string{"logs"}, nil, nil},
+		{"BlockTagShulkerBox", []string{"shulker_boxes"}, nil, nil},
+		{"BlockTagCauldron", []string{"cauldrons"}, nil, nil},
+		{"BlockTagFire", []string{"fire"}, nil, nil},
+		{"BlockTagCampfire", []string{"campfires"}, nil, nil},
+		{"BlockTagIce", []string{"ice"}, nil, nil},
+		{"BlockTagReplaceable", []string{"replaceable"}, nil, nil},
+		{"BlockTagCrop", []string{"crops"}, nil, nil},
+		{"BlockTagOre", []string{"ores"}, nil, nil},
+		{"BlockTagDamaging", []string{"pathfinding/damaging", "pathfinding/damage_cautious", "fire", "campfires"}, nil, []string{"lava", "lava_cauldron", "magma_block"}},
+		{"BlockTagRail", []string{"rails"}, nil, nil},
+		{"BlockTagSign", []string{"all_signs", "all_hanging_signs"}, nil, nil},
+		{"BlockTagButton", []string{"buttons"}, nil, nil},
+		{"BlockTagPressurePlate", []string{"pressure_plates"}, nil, nil},
+		{"BlockTagBanner", []string{"banners"}, nil, nil},
+		{"BlockTagSapling", []string{"saplings"}, nil, nil},
+		{"BlockTagFlower", []string{"flowers"}, nil, nil},
+		{"BlockTagCarpet", []string{"wool_carpets"}, nil, []string{"moss_carpet", "pale_moss_carpet"}},
+		{"BlockTagCandle", []string{"candles"}, nil, nil},
+		{"BlockTagCoralPlant", []string{"corals", "coral_plants", "wall_corals"}, nil, nil},
+		{"BlockTagCopperChest", []string{"copper_chests"}, nil, nil},
+		{"BlockTagMineablePickaxe", []string{"mineable/pickaxe"}, nil, nil},
+		{"BlockTagMineableAxe", []string{"mineable/axe"}, nil, nil},
+		{"BlockTagMineableShovel", []string{"mineable/shovel"}, nil, nil},
+		{"BlockTagMineableHoe", []string{"mineable/hoe"}, nil, nil},
+		{"BlockTagNeedsStoneTool", []string{"needs_stone_tool"}, nil, nil},
+		{"BlockTagNeedsIronTool", []string{"needs_iron_tool"}, nil, nil},
+		{"BlockTagNeedsDiamondTool", []string{"needs_diamond_tool"}, nil, nil},
+		{"BlockTagFalling", []string{"sand", "concrete_powders", "anvil"}, nil, []string{"gravel", "suspicious_gravel", "dragon_egg", "pointed_dripstone", "icicle"}},
+		{"BlockTagWool", []string{"wool"}, nil, nil},
+		{"BlockTagSwordEfficient", []string{"sword_efficient"}, nil, nil},
+		{"BlockTagSwordInstant", []string{"sword_instantly_mines"}, nil, nil},
+		{"BlockTagAnvil", []string{"anvil"}, nil, nil},
+		{"BlockTagFlowerPot", []string{"flower_pots"}, nil, nil},
+		{"BlockTagLantern", []string{"lanterns"}, nil, nil},
 	}
 
 	itemSpecs := []tagSpec{
-		{"ItemTagPickaxe", []string{"pickaxes"}, nil},
-		{"ItemTagAxe", []string{"axes"}, nil},
-		{"ItemTagShovel", []string{"shovels"}, nil},
-		{"ItemTagHoe", []string{"hoes"}, nil},
-		{"ItemTagSword", []string{"swords"}, nil},
-		{"ItemTagSpear", []string{"spears"}, nil},
-		{"ItemTagHeadArmor", []string{"head_armor"}, nil},
-		{"ItemTagChestArmor", []string{"chest_armor"}, nil},
-		{"ItemTagLegArmor", []string{"leg_armor"}, nil},
-		{"ItemTagFootArmor", []string{"foot_armor"}, nil},
-		{"ItemTagArrow", []string{"arrows"}, nil},
+		{"ItemTagPickaxe", []string{"pickaxes"}, nil, nil},
+		{"ItemTagAxe", []string{"axes"}, nil, nil},
+		{"ItemTagShovel", []string{"shovels"}, nil, nil},
+		{"ItemTagHoe", []string{"hoes"}, nil, nil},
+		{"ItemTagSword", []string{"swords"}, nil, nil},
+		{"ItemTagSpear", []string{"spears"}, nil, nil},
+		{"ItemTagHeadArmor", []string{"head_armor"}, nil, nil},
+		{"ItemTagChestArmor", []string{"chest_armor"}, nil, nil},
+		{"ItemTagLegArmor", []string{"leg_armor"}, nil, nil},
+		{"ItemTagFootArmor", []string{"foot_armor"}, nil, nil},
+		{"ItemTagArrow", []string{"arrows"}, nil, nil},
+		{"ItemTagSkull", []string{"skulls"}, nil, nil},
+		{"ItemTagBoat", []string{"boats", "chest_boats"}, nil, nil},
+		{"ItemTagFurnaceFuel", []string{
+			"logs_that_burn", "planks", "wooden_slabs", "wooden_stairs", "wooden_fences",
+			"fence_gates", "wooden_doors", "wooden_trapdoors", "wooden_buttons",
+			"wooden_pressure_plates", "wooden_shelves", "boats", "chest_boats",
+			"wool", "wool_carpets", "banners", "saplings", "signs", "hanging_signs",
+		}, []string{"non_flammable_wood"}, []string{
+			"coal", "charcoal", "coal_block", "blaze_rod", "lava_bucket",
+			"dried_kelp_block", "stick", "bamboo", "scaffolding", "bowl", "ladder",
+			"wooden_pickaxe", "wooden_axe", "wooden_shovel", "wooden_hoe", "wooden_sword", "wooden_spear",
+			"bow", "crossbow", "fishing_rod", "crafting_table", "chest", "trapped_chest", "barrel",
+			"bookshelf", "chiseled_bookshelf", "lectern", "composter", "loom",
+			"cartography_table", "fletching_table", "smithing_table", "jukebox", "note_block", "daylight_detector",
+		}},
 	}
 
 	entitySpecs := []tagSpec{
-		{"EntityTagImpactProjectile", []string{"impact_projectiles"}, nil},
-		{"EntityTagRedirectableProjectile", []string{"redirectable_projectile"}, nil},
-		{"EntityTagBoat", []string{"boat"}, nil},
-		{"EntityTagRaider", []string{"raiders"}, nil},
-		{"EntityTagUndead", []string{"undead"}, nil},
-		{"EntityTagSkeleton", []string{"skeletons"}, nil},
-		{"EntityTagZombie", []string{"zombies"}, nil},
-		{"EntityTagArthropod", []string{"arthropod"}, nil},
-		{"EntityTagAquatic", []string{"aquatic"}, nil},
+		{"EntityTagImpactProjectile", []string{"impact_projectiles"}, nil, nil},
+		{"EntityTagRedirectableProjectile", []string{"redirectable_projectile"}, nil, nil},
+		{"EntityTagBoat", []string{"boat"}, nil, nil},
+		{"EntityTagRaider", []string{"raiders"}, nil, nil},
+		{"EntityTagUndead", []string{"undead"}, nil, nil},
+		{"EntityTagSkeleton", []string{"skeletons"}, nil, nil},
+		{"EntityTagZombie", []string{"zombies"}, nil, nil},
+		{"EntityTagArthropod", []string{"arthropod"}, nil, nil},
+		{"EntityTagAquatic", []string{"aquatic"}, nil, nil},
 	}
 
 	buildBits := func(kind string, specs []tagSpec) map[string]uint64 {
 		out := map[string]uint64{}
 		for i, sp := range specs {
 			bit := uint64(1) << uint(i)
+			excluded := map[string]bool{}
+			for _, ex := range sp.excludes {
+				for name := range resolved[kind][ex] {
+					excluded[name] = true
+				}
+			}
 			for _, t := range sp.tags {
 				for name := range resolved[kind][t] {
-					out[name] |= bit
+					if !excluded[name] {
+						out[name] |= bit
+					}
 				}
 			}
 			for _, name := range sp.extras {
-				out[name] |= bit
+				if !excluded[name] {
+					out[name] |= bit
+				}
 			}
 		}
 		return out

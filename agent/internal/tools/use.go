@@ -945,17 +945,19 @@ doneBow:
 func weaponAttackCooldown(held string) time.Duration {
 	h := strings.TrimPrefix(strings.ToLower(held), "minecraft:")
 	switch {
-	case strings.HasSuffix(h, "_sword"):
+	case proto.ItemHasTag(h, proto.ItemTagSword):
 		return 625 * time.Millisecond // 1.6 attacks/sec
+	case proto.ItemHasTag(h, proto.ItemTagSpear):
+		return 909 * time.Millisecond // ~1.1 attacks/sec
 	case h == "wooden_axe" || h == "stone_axe":
 		return 1250 * time.Millisecond // 0.8 attacks/sec
-	case h == "iron_axe":
+	case h == "iron_axe" || h == "copper_axe":
 		return 1111 * time.Millisecond // 0.9 attacks/sec
-	case strings.HasSuffix(h, "_axe"):
+	case proto.ItemHasTag(h, proto.ItemTagAxe):
 		return 1000 * time.Millisecond // 1.0 attacks/sec (diamond/netherite/golden)
-	case strings.HasSuffix(h, "_pickaxe"):
+	case proto.ItemHasTag(h, proto.ItemTagPickaxe):
 		return 833 * time.Millisecond // 1.2 attacks/sec
-	case strings.HasSuffix(h, "_shovel"):
+	case proto.ItemHasTag(h, proto.ItemTagShovel):
 		return 1000 * time.Millisecond // 1.0 attacks/sec
 	case h == "trident":
 		return 909 * time.Millisecond // 1.1 attacks/sec
@@ -963,7 +965,7 @@ func weaponAttackCooldown(held string) time.Duration {
 		return 1667 * time.Millisecond // 0.6 attacks/sec
 	case h == "wooden_hoe" || h == "golden_hoe":
 		return 1000 * time.Millisecond
-	case h == "stone_hoe":
+	case h == "stone_hoe" || h == "copper_hoe":
 		return 500 * time.Millisecond
 	case h == "iron_hoe":
 		return 333 * time.Millisecond
@@ -1048,11 +1050,13 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		return tb.useBowAttack(ctx, target, bowSlot, shots)
 	}
 
-	if sword := tb.ensureInHotbar(func(n string) bool { return strings.Contains(n, "netherite_sword") || strings.Contains(n, "diamond_sword") }); sword >= 0 {
+	if sword := tb.ensureInHotbar(func(n string) bool { return n == "netherite_sword" || n == "diamond_sword" }); sword >= 0 {
 		tb.selectHotbar(sword)
-	} else if sword := tb.ensureInHotbar(func(n string) bool { return strings.Contains(n, "sword") }); sword >= 0 {
+	} else if sword := tb.ensureInHotbar(func(n string) bool { return proto.ItemHasTag(n, proto.ItemTagSword) || n == "trident" || n == "mace" }); sword >= 0 {
 		tb.selectHotbar(sword)
-	} else if axe := tb.ensureInHotbar(func(n string) bool { return strings.Contains(n, "axe") && !strings.Contains(n, "pickaxe") }); axe >= 0 {
+	} else if spear := tb.ensureInHotbar(func(n string) bool { return proto.ItemHasTag(n, proto.ItemTagSpear) }); spear >= 0 {
+		tb.selectHotbar(spear)
+	} else if axe := tb.ensureInHotbar(func(n string) bool { return proto.ItemHasTag(n, proto.ItemTagAxe) }); axe >= 0 {
 		tb.selectHotbar(axe)
 	}
 
@@ -1496,9 +1500,9 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 			}
 		}
 		isBlockSwitch := world.IsDoor(fresh) || world.IsFenceGate(fresh) ||
-			(strings.HasSuffix(fresh, "_trapdoor") && fresh != "iron_trapdoor") ||
-			strings.HasSuffix(fresh, "_button") || fresh == "lever" || fresh == "bell" ||
-			strings.HasSuffix(fresh, "cauldron") || fresh == "note_block"
+			(proto.BlockHasTag(fresh, proto.BlockTagTrapdoor) && fresh != "iron_trapdoor") ||
+			proto.BlockHasTag(fresh, proto.BlockTagButton|proto.BlockTagCauldron) ||
+			fresh == "lever" || fresh == "bell" || fresh == "note_block"
 		if tb.isAdventure() && !isBlockSwitch && (held == "bucket" || held == "water_bucket" || held == "lava_bucket") {
 			return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式，不能用桶打水或倒水。"}
 		}
@@ -1532,7 +1536,7 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 			pk.Boolean(false), pk.Boolean(false), pk.VarInt(tb.Ctrl.NextSeq()),
 		))
 		time.Sleep(250 * time.Millisecond)
-		if text := strArg(args, "text"); text != "" && strings.Contains(fresh, "sign") {
+		if text := strArg(args, "text"); text != "" && proto.BlockHasTag(fresh, proto.BlockTagSign) {
 			tb.writeSignLines(bx, by, bz, text)
 		}
 		stateAfter := tb.World.GetBlockState(bx, by, bz)
@@ -1636,14 +1640,13 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 func isValidForArmorSlot(itemName, slot string) bool {
 	switch slot {
 	case "head":
-		return strings.HasSuffix(itemName, "_helmet") || strings.HasSuffix(itemName, "_head") ||
-			strings.HasSuffix(itemName, "_skull") || itemName == "carved_pumpkin" || itemName == "turtle_helmet"
+		return proto.ItemHasTag(itemName, proto.ItemTagHeadArmor|proto.ItemTagSkull) || itemName == "carved_pumpkin"
 	case "torso", "chest":
-		return strings.HasSuffix(itemName, "_chestplate") || itemName == "elytra"
+		return proto.ItemHasTag(itemName, proto.ItemTagChestArmor) || itemName == "elytra"
 	case "legs":
-		return strings.HasSuffix(itemName, "_leggings")
+		return proto.ItemHasTag(itemName, proto.ItemTagLegArmor)
 	case "feet":
-		return strings.HasSuffix(itemName, "_boots")
+		return proto.ItemHasTag(itemName, proto.ItemTagFootArmor)
 	default:
 		return true
 	}
@@ -1651,13 +1654,13 @@ func isValidForArmorSlot(itemName, slot string) bool {
 
 func inferDefaultEquipSlot(itemName string) string {
 	switch {
-	case strings.HasSuffix(itemName, "_helmet"), itemName == "turtle_helmet", itemName == "carved_pumpkin":
+	case proto.ItemHasTag(itemName, proto.ItemTagHeadArmor|proto.ItemTagSkull), itemName == "carved_pumpkin":
 		return "head"
-	case strings.HasSuffix(itemName, "_chestplate"), itemName == "elytra":
+	case proto.ItemHasTag(itemName, proto.ItemTagChestArmor), itemName == "elytra":
 		return "torso"
-	case strings.HasSuffix(itemName, "_leggings"):
+	case proto.ItemHasTag(itemName, proto.ItemTagLegArmor):
 		return "legs"
-	case strings.HasSuffix(itemName, "_boots"):
+	case proto.ItemHasTag(itemName, proto.ItemTagFootArmor):
 		return "feet"
 	case itemName == "shield", itemName == "totem_of_undying":
 		return "off-hand"
