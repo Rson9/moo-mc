@@ -2,9 +2,13 @@ package world
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -190,4 +194,111 @@ func IsNearlyBroken(s Slot) bool {
 		return false
 	}
 	return (maxDur - s.Damage) <= 5
+}
+
+var (
+	reSNBTEnchantEntry = regexp.MustCompile(`"minecraft:([a-z0-9_]+)"\s*:\s*(\d+)`)
+	reSNBTPotionName   = regexp.MustCompile(`potion\s*:\s*"(?:minecraft:)?([a-z0-9_]+)"`)
+	reSNBTEnchBlock    = regexp.MustCompile(`"minecraft:(?:stored_)?enchantments"\s*:\s*\{([^}]*)\}`)
+)
+
+func parseSNBTEnchants(obj string) map[string]int {
+	matches := reSNBTEnchBlock.FindAllStringSubmatch(obj, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	out := make(map[string]int)
+	for _, m := range matches {
+		for _, em := range reSNBTEnchantEntry.FindAllStringSubmatch(m[1], -1) {
+			if lvl, err := strconv.Atoi(em[2]); err == nil && lvl > 0 {
+				out[em[1]] = lvl
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func parseSNBTPotion(obj string) string {
+	idx := strings.Index(obj, `"minecraft:potion_contents"`)
+	if idx < 0 {
+		return ""
+	}
+	sub := obj[idx:]
+	if len(sub) > 240 {
+		sub = sub[:240]
+	}
+	if m := reSNBTPotionName.FindStringSubmatch(sub); len(m) >= 2 {
+		return m[1]
+	}
+	return ""
+}
+
+// FormatSlotDetail formats a single non-trivial slot (enchanted gear/books, potions, damaged tools)
+// into a compact string for LLM visibility, or "" for ordinary unenchanted items.
+func FormatSlotDetail(s Slot) string {
+	if s.Name == "" || s.Count <= 0 {
+		return ""
+	}
+	maxDur := ToolMaxDurability(s.Name)
+	hasEnch := len(s.Enchants) > 0
+	hasPotion := s.Potion != ""
+	isDamaged := maxDur > 0 && s.Damage > 0
+	if !hasEnch && !hasPotion && !isDamaged {
+		return ""
+	}
+	var meta []string
+	if hasPotion {
+		meta = append(meta, s.Potion)
+	}
+	if hasEnch {
+		keys := make([]string, 0, len(s.Enchants))
+		for k := range s.Enchants {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			meta = append(meta, fmt.Sprintf("%s:%d", k, s.Enchants[k]))
+		}
+	}
+	if isDamaged {
+		rem := maxDur - s.Damage
+		if rem < 0 {
+			rem = 0
+		}
+		meta = append(meta, fmt.Sprintf("dur:%d/%d", rem, maxDur))
+	}
+	base := s.Name + "[" + strings.Join(meta, ",") + "]"
+	if s.Count > 1 {
+		base += fmt.Sprintf("×%d", s.Count)
+	}
+	return base
+}
+
+// InvDetails returns compact detail strings for all enchanted gear, enchanted books, potions,
+// and damaged tools across worn armor, offhand, and main inventory.
+func (w *World) InvDetails() []string {
+	w.Mu.RLock()
+	defer w.Mu.RUnlock()
+	counts := make(map[string]int)
+	var order []string
+	for i := 5; i <= 45; i++ {
+		if d := FormatSlotDetail(w.Inv[i]); d != "" {
+			if counts[d] == 0 {
+				order = append(order, d)
+			}
+			counts[d]++
+		}
+	}
+	out := make([]string, 0, len(order))
+	for _, d := range order {
+		if counts[d] > 1 {
+			out = append(out, fmt.Sprintf("%s (×%d)", d, counts[d]))
+		} else {
+			out = append(out, d)
+		}
+	}
+	return out
 }

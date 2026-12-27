@@ -462,6 +462,9 @@ func (tb *Toolbox) observeScan(args map[string]any) map[string]any {
 			out["inv_syncing"] = true
 		} else {
 			out["inv"] = tb.World.InvSummary()
+			if details := tb.World.InvDetails(); len(details) > 0 {
+				out["invDetails"] = details
+			}
 		}
 		if tb.Marks != nil {
 			if ms := tb.Marks.List(); len(ms) > 0 {

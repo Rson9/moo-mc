@@ -176,8 +176,24 @@ func (a *MooAgent) runReflexTick(
 	hasOffhandShield := w.Inv[45].Count > 0 && w.Inv[45].Name == "shield"
 
 	now := time.Now()
+	hasOffhandTotem := w.Inv[45].Count > 0 && w.Inv[45].Name == "totem_of_undying"
+	hasTotemInInv := false
+	for i := 9; i <= 44; i++ {
+		if w.Inv[i].Count > 0 && w.Inv[i].Name == "totem_of_undying" {
+			hasTotemInInv = true
+			break
+		}
+	}
 	var nearbyHostiles []world.Entity
+	var nearbyCloud *world.Entity
 	for _, e := range w.Entities {
+		if e != nil && e.TypeName == "area_effect_cloud" {
+			dx, dy, dz := e.X-px, e.Y-py, e.Z-pz
+			if dx*dx+dz*dz <= 3.5*3.5 && math.Abs(dy) <= 2.2 {
+				cp := *e
+				nearbyCloud = &cp
+			}
+		}
 		if !w.IsHostileEntityLocked(e, now) {
 			continue
 		}
@@ -189,6 +205,24 @@ func (a *MooAgent) runReflexTick(
 	w.Mu.RUnlock()
 
 	if !ready || hp <= 0 || sleeping {
+		return
+	}
+
+	// 0. Emergency totem_of_undying auto-swap to offhand when HP <= 8 (no ActionMu re-lock).
+	if hp <= 8 && !hasOffhandTotem && hasTotemInInv {
+		if tb.EquipOffhandForReflex("totem_of_undying") {
+			a.Log("SYS", "[REFLEX] 血量危急，自动将不死图腾切换至副手保命")
+			tb.RecordReflexEvent("血量危急，已自动切换不死图腾至副手")
+		}
+	}
+
+	// 0b. Escape dragon breath / lingering area_effect_cloud immediately!
+	if nearbyCloud != nil && time.Since(*lastHazardLogAt) > 2*time.Second {
+		*lastHazardLogAt = time.Now()
+		a.Log("SYS", "[REFLEX] 检测到龙息/滞留药水云，自动撤离伤害区域")
+		tb.RecordReflexEvent("脚下有龙息/滞留伤害云，已自动脱离")
+		invGoal := motion.NewGoalInvert(int(math.Floor(nearbyCloud.X)), int(math.Floor(nearbyCloud.Y)), int(math.Floor(nearbyCloud.Z)), 6.0)
+		_ = tb.Ctrl.GotoGoal(ctx, invGoal, nil, 0, 2200*time.Millisecond)
 		return
 	}
 
@@ -490,7 +524,7 @@ func isHollowTrapBlock(name string) bool {
 
 func isIncomingProjectileType(name string) bool {
 	switch name {
-	case "arrow", "spectral_arrow", "small_fireball", "trident", "fireball", "breeze_wind_charge", "wind_charge":
+	case "arrow", "spectral_arrow", "small_fireball", "trident", "fireball", "dragon_fireball", "shulker_bullet", "wither_skull", "breeze_wind_charge", "wind_charge":
 		return true
 	}
 	return false

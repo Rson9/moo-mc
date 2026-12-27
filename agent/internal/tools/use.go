@@ -39,6 +39,18 @@ func (tb *Toolbox) Use(ctx context.Context, args map[string]any) map[string]any 
 		return tb.useSmelt(ctx, args)
 	case "trade":
 		return tb.useTrade(ctx, args)
+	case "enchant":
+		return tb.useEnchant(ctx, args)
+	case "anvil":
+		return tb.useAnvil(ctx, args)
+	case "smith":
+		return tb.useSmith(ctx, args)
+	case "brew":
+		return tb.useBrew(ctx, args)
+	case "grind":
+		return tb.useGrind(ctx, args)
+	case "stonecut":
+		return tb.useStonecut(ctx, args)
 	case "interact":
 		return tb.useInteract(ctx, args)
 	case "equip":
@@ -340,6 +352,124 @@ func (tb *Toolbox) activateEnderEye(ctx context.Context) map[string]any {
 	return res
 }
 
+func isBeneficialPotion(potion string) bool {
+	p := strings.TrimPrefix(strings.TrimPrefix(potion, "long_"), "strong_")
+	switch p {
+	case "healing", "regeneration", "swiftness", "fire_resistance", "slow_falling",
+		"strength", "invisibility", "night_vision", "water_breathing", "leaping", "turtle_master", "luck":
+		return true
+	default:
+		return false
+	}
+}
+
+func (tb *Toolbox) throwSplashPotion(args map[string]any) map[string]any {
+	held := tb.World.HeldItem()
+	aimMode := "forward"
+	if isBeneficialPotion(held.Potion) || strings.EqualFold(strArg(args, "target"), "self") {
+		tb.World.Mu.RLock()
+		yaw := tb.World.Yaw
+		tb.World.Mu.RUnlock()
+		tb.Ctrl.LookAngles(yaw, 82.0)
+		aimMode = "self_feet"
+	} else if tgt := strArg(args, "target"); tgt != "" {
+		if e := tb.findEntityByName(tgt, 14); e != nil {
+			tb.Ctrl.LookAt(e.X, e.Y+1.0, e.Z)
+			aimMode = "target:" + e.TypeName
+		}
+	} else if e := tb.findNearestHostile(12, ""); e != nil {
+		tb.Ctrl.LookAt(e.X, e.Y+1.0, e.Z)
+		aimMode = "hostile:" + e.TypeName
+	}
+	time.Sleep(60 * time.Millisecond)
+	tb.World.Mu.RLock()
+	yaw, pitch := tb.World.Yaw, tb.World.Pitch
+	tb.World.Mu.RUnlock()
+	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(yaw), pk.Float(pitch)))
+	time.Sleep(350 * time.Millisecond)
+	tb.syncInventoryNow()
+	return map[string]any{
+		"ok":      true,
+		"action":  "throw_potion",
+		"item":    held.Name,
+		"potion":  held.Potion,
+		"aimMode": aimMode,
+	}
+}
+
+func (tb *Toolbox) useFishingRod(ctx context.Context) map[string]any {
+	tb.Ctrl.Stop()
+	tb.World.Mu.RLock()
+	yaw, pitch := tb.World.Yaw, tb.World.Pitch
+	existing := make(map[int32]bool)
+	for id, e := range tb.World.Entities {
+		if e.TypeName == "fishing_bobber" {
+			existing[id] = true
+		}
+	}
+	tb.World.Mu.RUnlock()
+	preInv := tb.World.InvSummary()
+
+	// Cast line.
+	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(yaw), pk.Float(pitch)))
+
+	var bobberID int32 = -1
+	var settledY float64
+	settled := false
+	bite := false
+	castAt := time.Now()
+	deadline := castAt.Add(22 * time.Second)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			break
+		}
+		tb.World.Mu.RLock()
+		if bobberID < 0 {
+			for id, e := range tb.World.Entities {
+				if e.TypeName == "fishing_bobber" && !existing[id] {
+					bobberID = id
+					settledY = e.Y
+					break
+				}
+			}
+		} else {
+			e, exists := tb.World.Entities[bobberID]
+			if !exists {
+				tb.World.Mu.RUnlock()
+				break
+			}
+			if !settled && time.Since(castAt) > 1500*time.Millisecond && math.Abs(e.VY) < 0.04 {
+				settled = true
+				settledY = e.Y
+			} else if settled && (e.VY < -0.18 || (settledY-e.Y) >= 0.25) {
+				bite = true
+				tb.World.Mu.RUnlock()
+				break
+			}
+		}
+		tb.World.Mu.RUnlock()
+		if bobberID < 0 && time.Since(castAt) > 2*time.Second {
+			break
+		}
+		time.Sleep(60 * time.Millisecond)
+	}
+
+	// Reel in.
+	tb.World.Mu.RLock()
+	ryaw, rpitch := tb.World.Yaw, tb.World.Pitch
+	tb.World.Mu.RUnlock()
+	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(ryaw), pk.Float(rpitch)))
+	time.Sleep(450 * time.Millisecond)
+	tb.syncInventoryNow()
+	gained := diffInvSummary(preInv, tb.World.InvSummary())
+	return map[string]any{
+		"ok":     bite || len(gained) > 0,
+		"action": "fish",
+		"bite":   bite,
+		"gained": gained,
+	}
+}
+
 func (tb *Toolbox) useEat(ctx context.Context, args map[string]any) map[string]any {
 	tb.World.Mu.RLock()
 	oldFood := tb.World.Food
@@ -539,6 +669,8 @@ func targetCenterHeight(typeName string) float64 {
 	switch typeName {
 	case "ghast", "ender_dragon":
 		return 2.0
+	case "end_crystal":
+		return 1.0
 	case "enderman", "iron_golem", "wither", "wither_skeleton", "warden", "ravager", "horse", "donkey", "mule", "llama", "camel":
 		return 1.55
 	case "chicken", "rabbit", "silverfish", "endermite", "bat", "frog", "bee", "vex", "phantom", "cave_spider", "axolotl", "turtle", "cod", "salmon", "pufferfish", "tropical_fish", "parrot", "tadpole":
@@ -577,7 +709,7 @@ func (tb *Toolbox) findRangedTarget(maxDist float64, wanted string) *world.Entit
 			if !strings.Contains(strings.ToLower(e.TypeName), wanted) {
 				continue
 			}
-		} else if !world.HostileNames[e.TypeName] && e.TypeName != "ender_dragon" && e.TypeName != "ghast" {
+		} else if !world.HostileNames[e.TypeName] && e.TypeName != "ender_dragon" && e.TypeName != "ghast" && e.TypeName != "end_crystal" {
 			continue
 		}
 		d := dist3(e.X, e.Y, e.Z, px, py, pz)
@@ -815,7 +947,7 @@ func shouldUseBowAttack(targetType string, initDist, dy float64, canShoot, wantB
 		return true
 	}
 	switch targetType {
-	case "ghast", "ender_dragon", "phantom":
+	case "ghast", "ender_dragon", "phantom", "end_crystal":
 		return true
 	}
 	// Prefer melee when target is within melee reach (including close blazes),
@@ -934,8 +1066,14 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		if d > 20 || math.Abs(ey-py) > 5 {
 			break
 		}
-		if d > 3.0 {
-			mv := tb.Ctrl.Goto(ctx, ex, ey, ez, 2.4, 2500*time.Millisecond)
+		meleeApproach := 3.0
+		meleeSwingMax := 3.6
+		if target.TypeName == "ender_dragon" {
+			meleeApproach = 5.2
+			meleeSwingMax = 6.2
+		}
+		if d > meleeApproach {
+			mv := tb.Ctrl.Goto(ctx, ex, ey, ez, meleeApproach-0.6, 2500*time.Millisecond)
 			lastMoveBlocked = !mv.OK && mv.Reason != "interrupted_by_damage"
 			// Re-read live entity & self position after Goto before swinging!
 			tb.World.Mu.RLock()
@@ -952,7 +1090,7 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 			lastDist = d
 			lastTargetPos = [3]int{int(math.Floor(ex)), int(math.Floor(ey)), int(math.Floor(ez))}
 		}
-		if d > 3.6 {
+		if d > meleeSwingMax {
 			continue
 		}
 		lastMoveBlocked = false
@@ -1371,6 +1509,27 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 	if held != "" {
 		if held == "ender_eye" {
 			return tb.activateEnderEye(ctx)
+		}
+		if held == "fishing_rod" {
+			return tb.useFishingRod(ctx)
+		}
+		if held == "splash_potion" || held == "lingering_potion" {
+			return tb.throwSplashPotion(args)
+		}
+		if held == "ender_pearl" && hasXYZ(args) {
+			tx := numArg(args, "x", 0) + 0.5
+			ty := numArg(args, "y", 0) + 0.5
+			tz := numArg(args, "z", 0) + 0.5
+			px, py, pz := tb.World.Pos()
+			yaw, pitch := calcBowAngles(px, py+1.62, pz, tx, ty, tz)
+			tb.Ctrl.LookAngles(yaw, pitch)
+			time.Sleep(60 * time.Millisecond)
+			tb.World.Mu.RLock()
+			fyaw, fpitch := tb.World.Yaw, tb.World.Pitch
+			tb.World.Mu.RUnlock()
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(fyaw), pk.Float(fpitch)))
+			time.Sleep(450 * time.Millisecond)
+			return map[string]any{"ok": true, "action": "throw_ender_pearl", "targetPos": [3]int{int(math.Floor(tx)), int(math.Floor(ty)), int(math.Floor(tz))}}
 		}
 		if dur := drinkDuration(held); dur > 0 {
 			return tb.drinkHeldItem(ctx, held, dur)

@@ -109,6 +109,13 @@ func (tb *Toolbox) ReflexEat(ctx context.Context) bool {
 	return ok && !alreadyFull
 }
 
+// EquipOffhandForReflex swaps a named item (e.g. totem_of_undying) into offhand without re-locking ActionMu.
+func (tb *Toolbox) EquipOffhandForReflex(itemName string) bool {
+	res := tb.useEquipSingle(map[string]any{"item": itemName, "slot": "off-hand"})
+	ok, _ := res["ok"].(bool)
+	return ok
+}
+
 // EnsureHotbarInvariants keeps at least 1 disposable scaffold stack in the hotbar when available
 // in slots 9..35 (stationary-safe, Baritone InventoryBehavior invariant).
 func (tb *Toolbox) EnsureHotbarInvariants() {
@@ -316,16 +323,20 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "use",
-				Description: "全能交互：eat、attack、sleep、chest(inspect/take/put，支持 items 批量存取)、craft、smelt(inspect/put/take，put 支持 items 或同时放原料与燃料)、trade(list/buy)、interact(打水/倒水/挤奶/剪羊毛/喂动物/骨粉/开关/上马/钓鱼)、equip(hand/off-hand/head/torso/legs/feet，支持 items 一次换装)、drop(支持 items 批量丢弃)、dismount。",
+				Description: "全能交互：eat、attack、sleep、chest(inspect/take/put，支持 items 批量存取)、craft、smelt(inspect/put/take)、trade(list/buy)、enchant(附魔台 inspect/apply)、anvil(铁砧合成/修复/重命名)、smith(锻造台升级)、brew(酿造台 inspect/put/take)、grind(砂轮拆附魔/修复)、stonecut(切石机)、interact(投末影之眼/喝药水/抛喷溅药水/瞄准珍珠/钓鱼/打水/喂动物/开关)、equip(支持 items)、drop(支持 items)、dismount。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"description": desc,
-						"action":      map[string]any{"type": "string", "enum": []string{"eat", "attack", "sleep", "chest", "craft", "smelt", "trade", "interact", "equip", "drop", "dismount"}},
-						"op":          map[string]any{"type": "string", "description": "inspect / take / put / list / buy"},
+						"action":      map[string]any{"type": "string", "enum": []string{"eat", "attack", "sleep", "chest", "craft", "smelt", "trade", "enchant", "anvil", "smith", "brew", "grind", "stonecut", "interact", "equip", "drop", "dismount"}},
+						"op":          map[string]any{"type": "string", "description": "inspect / take / put / list / buy / apply"},
 						"chest_op":    map[string]any{"type": "string", "enum": []string{"inspect", "take", "put"}},
 						"target":      map[string]any{"type": "string"},
 						"block":       map[string]any{"type": "string"},
+						"second_item": map[string]any{"type": "string", "description": "可选副物品（铁砧副槽/锻造材料/酿造瓶子）"},
+						"template":    map[string]any{"type": "string", "description": "可选锻造模板名（默认 smithing_template）"},
+						"rename":      map[string]any{"type": "string", "description": "可选铁砧重命名"},
+						"option":      map[string]any{"type": "number", "description": "附魔台档位 1/2/3 或切石机配方索引"},
 						"item":        map[string]any{"type": "string"},
 						"items": map[string]any{
 							"type":        "array",

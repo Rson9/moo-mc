@@ -26,6 +26,8 @@ type Slot struct {
 	Damage    int32
 	Enchanted bool
 	HasComps  bool
+	Enchants  map[string]int
+	Potion    string
 }
 
 type Entity struct {
@@ -117,10 +119,11 @@ type World struct {
 	InvSynced bool
 
 	// Open non-player container
-	OpenWindowID   int32
-	OpenWindowType int32
-	WindowStateID  int32
-	OpenSlots      []Slot
+	OpenWindowID    int32
+	OpenWindowType  int32
+	WindowStateID   int32
+	OpenSlots       []Slot
+	OpenWindowProps map[int16]int16
 
 	// Active potion/mob effects on self (MC 26.4.1 registry ID -> level 1..N, i.e., amplifier+1)
 	Effects map[int32]int32
@@ -731,6 +734,23 @@ func (w *World) HandlePacket(p pk.Packet) {
 	case proto.S2CPlayContainerSetContent:
 		w.handleContainerSetContent(p.Data)
 
+	case proto.S2CPlayContainerSetData:
+		var (
+			winID pk.VarInt
+			prop  pk.Short
+			val   pk.Short
+		)
+		if err := p.Scan(&winID, &prop, &val); err == nil {
+			w.Mu.Lock()
+			if int32(winID) == w.OpenWindowID {
+				if w.OpenWindowProps == nil {
+					w.OpenWindowProps = make(map[int16]int16)
+				}
+				w.OpenWindowProps[int16(prop)] = int16(val)
+			}
+			w.Mu.Unlock()
+		}
+
 	case proto.S2CPlayOpenScreen:
 		var (
 			winID   pk.VarInt
@@ -741,6 +761,7 @@ func (w *World) HandlePacket(p pk.Packet) {
 			w.OpenWindowID = int32(winID)
 			w.OpenWindowType = int32(winType)
 			w.OpenSlots = make([]Slot, 90)
+			w.OpenWindowProps = make(map[int16]int16)
 			w.Mu.Unlock()
 		}
 
@@ -749,6 +770,7 @@ func (w *World) HandlePacket(p pk.Packet) {
 		w.OpenWindowID = 0
 		w.OpenWindowType = 0
 		w.OpenSlots = nil
+		w.OpenWindowProps = nil
 		w.Mu.Unlock()
 
 	case proto.S2CPlayUpdateMobEffect:
@@ -2097,12 +2119,15 @@ func (w *World) SyncInventoryFromSNBT(snbt string) {
 		default:
 			continue
 		}
+		ench := parseSNBTEnchants(obj)
 		next[winSlot] = Slot{
 			Name:      name,
 			Count:     int32(cnt),
 			Damage:    parseSNBTDamage(obj),
-			Enchanted: strings.Contains(obj, `"minecraft:enchantments"`),
+			Enchanted: len(ench) > 0 || strings.Contains(obj, `"minecraft:enchantments"`),
 			HasComps:  strings.Contains(top, "components:"),
+			Enchants:  ench,
+			Potion:    parseSNBTPotion(obj),
 		}
 	}
 	w.Inv = next
@@ -2152,12 +2177,15 @@ func (w *World) SyncEquipmentFromSNBT(snbt string) {
 		if mc := reSNBTCount.FindStringSubmatch(top); len(mc) >= 2 {
 			cnt, _ = strconv.Atoi(mc[1])
 		}
+		ench := parseSNBTEnchants(objs[0])
 		w.Inv[winSlot] = Slot{
 			Name:      mi[1],
 			Count:     int32(cnt),
 			Damage:    parseSNBTDamage(objs[0]),
-			Enchanted: strings.Contains(objs[0], `"minecraft:enchantments"`),
+			Enchanted: len(ench) > 0 || strings.Contains(objs[0], `"minecraft:enchantments"`),
 			HasComps:  strings.Contains(top, "components:"),
+			Enchants:  ench,
+			Potion:    parseSNBTPotion(objs[0]),
 		}
 	}
 }
