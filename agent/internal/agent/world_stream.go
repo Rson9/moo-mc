@@ -110,24 +110,10 @@ type chunkPayloadDTO struct {
 }
 
 func armorDefensePoints(name string) int {
-	switch name {
-	case "leather_helmet", "leather_boots", "golden_boots", "chainmail_boots", "copper_boots":
-		return 1
-	case "leather_leggings", "golden_helmet", "chainmail_helmet", "copper_helmet", "iron_helmet", "iron_boots", "turtle_helmet":
-		return 2
-	case "leather_chestplate", "golden_leggings", "copper_leggings", "diamond_helmet", "diamond_boots", "netherite_helmet", "netherite_boots":
-		return 3
-	case "chainmail_leggings", "copper_chestplate":
-		return 4
-	case "golden_chestplate", "chainmail_chestplate", "iron_leggings":
-		return 5
-	case "iron_chestplate", "diamond_leggings", "netherite_leggings":
-		return 6
-	case "diamond_chestplate", "netherite_chestplate":
-		return 8
-	default:
-		return 0
+	if p, ok := proto.ItemProps(name); ok && p.Armor > 0 {
+		return int(p.Armor)
 	}
+	return 0
 }
 
 func (a *MooAgent) buildWorldStateDTO(includeChunks bool, includeInv bool, sinceDirtySeq uint64) (worldStateDTO, uint64, uint64, uint64) {

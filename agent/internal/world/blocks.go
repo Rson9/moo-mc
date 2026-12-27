@@ -7,34 +7,27 @@ import (
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 )
 
-var HostileNames = map[string]bool{
-	"zombie": true, "skeleton": true, "creeper": true, "spider": true, "cave_spider": true,
-	"enderman": true, "witch": true, "pillager": true, "vindicator": true, "drowned": true,
-	"husk": true, "stray": true, "bogged": true, "phantom": true, "slime": true,
-	"zombie_villager": true, "breeze": true, "blaze": true, "ghast": true, "magma_cube": true,
-	"piglin_brute": true, "wither_skeleton": true, "ravager": true, "evoker": true, "vex": true,
-	"warden": true, "silverfish": true, "endermite": true, "guardian": true, "elder_guardian": true,
-	"hoglin": true, "zoglin": true, "shulker": true, "wither": true, "ender_dragon": true, "creaking": true,
-	"parched": true, "frostbite": true, "sulfur_cube": true, "camel_husk": true, "zombie_nautilus": true, "illusioner": true, "giant": true,
-}
+// HostileNames, FoodNames, and FuelNames are auto-populated from MC 26.4.1 runtime_props_gen.go.
+var (
+	HostileNames = map[string]bool{}
+	FoodNames    = map[string]bool{}
+	FuelNames    = map[string]bool{}
+)
 
-var FoodNames = map[string]bool{
-	"cooked_beef": true, "cooked_porkchop": true, "cooked_mutton": true, "cooked_chicken": true,
-	"cooked_salmon": true, "cooked_cod": true, "cooked_rabbit": true, "golden_carrot": true,
-	"golden_apple": true, "enchanted_golden_apple": true, "bread": true, "baked_potato": true, "apple": true, "carrot": true,
-	"melon_slice": true, "sweet_berries": true, "glow_berries": true, "pumpkin_pie": true,
-	"cookie": true, "dried_kelp": true, "mushroom_stew": true, "beetroot_soup": true, "suspicious_stew": true,
-	"rabbit_stew": true, "honey_bottle": true, "chorus_fruit": true, "beef": true, "porkchop": true, "chicken": true,
-	"mutton": true, "rabbit": true, "cod": true, "salmon": true, "tropical_fish": true, "pufferfish": true,
-	"potato": true, "beetroot": true, "rotten_flesh": true,
-}
-
-var FuelNames = map[string]bool{
-	"coal": true, "charcoal": true, "coal_block": true, "blaze_rod": true, "lava_bucket": true,
-	"stick": true, "oak_planks": true, "spruce_planks": true, "birch_planks": true,
-	"jungle_planks": true, "acacia_planks": true, "dark_oak_planks": true, "cherry_planks": true,
-	"bamboo_planks": true, "oak_log": true, "spruce_log": true, "birch_log": true,
-	"oak_slab": true, "spruce_slab": true, "birch_slab": true, "bamboo": true, "dried_kelp_block": true,
+func init() {
+	for name, ep := range proto.AllEntityRuntimeProps() {
+		if ep.Category == "monster" && name != "piglin" && name != "zombified_piglin" {
+			HostileNames[name] = true
+		}
+	}
+	for name, ip := range proto.AllItemRuntimeProps() {
+		if ip.FoodNutrition > 0 {
+			FoodNames[name] = true
+		}
+		if ip.IsFuel {
+			FuelNames[name] = true
+		}
+	}
 }
 
 func IsAir(name string) bool {
@@ -95,44 +88,17 @@ func IsFurnace(name string) bool {
 	return name == "furnace" || name == "blast_furnace" || name == "smoker"
 }
 
-const passableBlockTags = proto.BlockTagAir |
-	proto.BlockTagClimbable |
-	proto.BlockTagReplaceable |
-	proto.BlockTagFire |
-	proto.BlockTagCrop |
-	proto.BlockTagRail |
-	proto.BlockTagSign |
-	proto.BlockTagButton |
-	proto.BlockTagPressurePlate |
-	proto.BlockTagBanner |
-	proto.BlockTagSapling |
-	proto.BlockTagFlower |
-	proto.BlockTagCarpet |
-	proto.BlockTagCandle |
-	proto.BlockTagCoralPlant
-
+// IsPassable reports whether a block has no solid collision box (derived directly from MC 26.4.1
+// Bootstrap runtime VoxelShape & hasCollision, with climbables and thin carpets walkable-through).
 func IsPassable(name string) bool {
-	if name == "" || IsLiquid(name) || proto.BlockHasTag(name, passableBlockTags) {
+	if name == "" || IsLiquid(name) || IsClimbable(name) || proto.BlockHasTag(name, proto.BlockTagCarpet) {
 		return true
 	}
-	// Potted plants (e.g. potted_oak_sapling) are solid flower pots, NOT passable saplings/flowers.
-	if strings.HasPrefix(name, "potted_") {
+	p, ok := proto.BlockProps(name)
+	if !ok {
 		return false
 	}
-	switch name {
-	case "torch", "wall_torch", "soul_torch", "soul_wall_torch", "redstone_torch",
-		"redstone_wall_torch", "copper_torch", "copper_wall_torch", "redstone_wire", "lever",
-		"tripwire", "tripwire_hook", "snow", "sugar_cane", "sweet_berry_bush",
-		"red_mushroom", "brown_mushroom", "crimson_fungus", "warped_fungus", "cobweb",
-		"light", "structure_void", "string", "small_dripleaf", "pale_hanging_moss", "spore_blossom",
-		"nether_portal", "end_portal", "end_gateway", "powder_snow", "nether_wart",
-		"attached_melon_stem", "attached_pumpkin_stem", "big_dripleaf_stem",
-		"frogspawn", "resin_clump", "shelf_mushroom", "moving_piston",
-		"kelp", "kelp_plant", "seagrass", "tall_seagrass", "leaf_litter",
-		"firefly_bush", "sculk_vein":
-		return true
-	}
-	return false
+	return !p.HasCollision || p.EmptyShape
 }
 
 func IsSolid(name string) bool {
@@ -151,36 +117,14 @@ func IsStair(name string) bool {
 	return proto.BlockHasTag(name, proto.BlockTagStairs)
 }
 
-// BlockHeight returns the collision height of a block in [0, 1.5] for AABB collision.
+// BlockHeight returns the exact vanilla MC 26.4.1 default collision height of a block in [0, 1.5].
 // Passable blocks (air, liquids, flora, torches, carpets, etc.) return 0.
 func BlockHeight(name string) float64 {
 	if IsPassable(name) {
 		return 0
 	}
-	if IsFenceOrWall(name) || IsFenceGate(name) {
-		return 1.5
-	}
-	if IsSlab(name) {
-		return 0.5
-	}
-	if IsBed(name) {
-		return 0.5625
-	}
-	switch name {
-	case "repeater", "comparator", "lily_pad":
-		return 0.125
-	case "flower_pot", "conduit":
-		return 0.375
-	case "daylight_detector", "stonecutter", "cake", "campfire", "soul_campfire":
-		return 0.5
-	case "enchanting_table", "sculk_sensor", "calibrated_sculk_sensor":
-		return 0.75
-	case "end_portal_frame":
-		return 0.8125
-	case "chest", "trapped_chest", "ender_chest", "soul_sand", "mud":
-		return 0.875
-	case "farmland", "dirt_path":
-		return 0.9375
+	if p, ok := proto.BlockProps(name); ok && p.HasCollision && !p.EmptyShape {
+		return float64(p.MaxY)
 	}
 	return 1.0
 }

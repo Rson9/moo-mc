@@ -2343,108 +2343,13 @@ func parseSNBTDamage(obj string) int32 {
 	return 0
 }
 
-const tieredToolTags = proto.ItemTagPickaxe |
-	proto.ItemTagAxe |
-	proto.ItemTagShovel |
-	proto.ItemTagHoe |
-	proto.ItemTagSword |
-	proto.ItemTagSpear
-
-// ItemMaxDamage returns exact vanilla MC 26.4.1 max durability for damageable tools, weapons, and armor.
+// ItemMaxDamage returns exact vanilla MC 26.4.1 max durability from generated ItemRuntimeProps.
 func ItemMaxDamage(name string) int32 {
 	n := strings.TrimPrefix(strings.ToLower(name), "minecraft:")
-	if proto.ItemHasTag(n, tieredToolTags) {
-		switch {
-		case strings.HasPrefix(n, "wooden_"):
-			return 59
-		case strings.HasPrefix(n, "stone_"):
-			return 131
-		case strings.HasPrefix(n, "copper_"):
-			return 190
-		case strings.HasPrefix(n, "iron_"):
-			return 250
-		case strings.HasPrefix(n, "golden_"):
-			return 32
-		case strings.HasPrefix(n, "diamond_"):
-			return 1561
-		case strings.HasPrefix(n, "netherite_"):
-			return 2031
-		}
+	if p, ok := proto.ItemProps(n); ok {
+		return p.MaxDamage
 	}
-	switch n {
-	case "bow":
-		return 384
-	case "crossbow":
-		return 465
-	case "trident":
-		return 250
-	case "mace":
-		return 500
-	case "shield":
-		return 336
-	case "shears":
-		return 238
-	case "flint_and_steel", "fishing_rod", "brush", "wolf_armor":
-		return 64
-	case "carrot_on_a_stick":
-		return 25
-	case "warped_fungus_on_a_stick":
-		return 100
-	case "elytra":
-		return 432
-	case "leather_helmet":
-		return 55
-	case "leather_chestplate":
-		return 80
-	case "leather_leggings":
-		return 75
-	case "leather_boots":
-		return 65
-	case "golden_helmet":
-		return 77
-	case "golden_chestplate":
-		return 112
-	case "golden_leggings":
-		return 105
-	case "golden_boots":
-		return 91
-	case "chainmail_helmet", "iron_helmet":
-		return 165
-	case "chainmail_chestplate", "iron_chestplate":
-		return 240
-	case "chainmail_leggings", "iron_leggings":
-		return 225
-	case "chainmail_boots", "iron_boots":
-		return 195
-	case "copper_helmet":
-		return 121
-	case "copper_chestplate":
-		return 176
-	case "copper_leggings":
-		return 165
-	case "copper_boots":
-		return 143
-	case "turtle_helmet":
-		return 275
-	case "diamond_helmet":
-		return 363
-	case "diamond_chestplate":
-		return 528
-	case "diamond_leggings":
-		return 495
-	case "diamond_boots":
-		return 429
-	case "netherite_helmet":
-		return 407
-	case "netherite_chestplate":
-		return 592
-	case "netherite_leggings":
-		return 555
-	case "netherite_boots":
-		return 481
-	default:
-		return 0
-	}
+	return 0
 }
 
 func (w *World) IsInvSynced() bool {

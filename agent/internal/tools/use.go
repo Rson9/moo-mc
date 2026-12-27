@@ -941,37 +941,18 @@ doneBow:
 	return res
 }
 
-// weaponAttackCooldown returns exact vanilla MC 26.4.1 full-charge melee attack cooldown.
+// weaponAttackCooldown returns exact vanilla MC 26.4.1 full-charge melee attack cooldown
+// derived directly from ItemRuntimeProps.AttackSpeed (base 4.0 attacks/sec + item modifier).
 func weaponAttackCooldown(held string) time.Duration {
 	h := strings.TrimPrefix(strings.ToLower(held), "minecraft:")
-	switch {
-	case proto.ItemHasTag(h, proto.ItemTagSword):
-		return 625 * time.Millisecond // 1.6 attacks/sec
-	case proto.ItemHasTag(h, proto.ItemTagSpear):
-		return 909 * time.Millisecond // ~1.1 attacks/sec
-	case h == "wooden_axe" || h == "stone_axe":
-		return 1250 * time.Millisecond // 0.8 attacks/sec
-	case h == "iron_axe" || h == "copper_axe":
-		return 1111 * time.Millisecond // 0.9 attacks/sec
-	case proto.ItemHasTag(h, proto.ItemTagAxe):
-		return 1000 * time.Millisecond // 1.0 attacks/sec (diamond/netherite/golden)
-	case proto.ItemHasTag(h, proto.ItemTagPickaxe):
-		return 833 * time.Millisecond // 1.2 attacks/sec
-	case proto.ItemHasTag(h, proto.ItemTagShovel):
-		return 1000 * time.Millisecond // 1.0 attacks/sec
-	case h == "trident":
-		return 909 * time.Millisecond // 1.1 attacks/sec
-	case h == "mace":
-		return 1667 * time.Millisecond // 0.6 attacks/sec
-	case h == "wooden_hoe" || h == "golden_hoe":
-		return 1000 * time.Millisecond
-	case h == "stone_hoe" || h == "copper_hoe":
-		return 500 * time.Millisecond
-	case h == "iron_hoe":
-		return 333 * time.Millisecond
-	default:
-		return 250 * time.Millisecond // bare hand / 4.0 attacks/sec
+	if p, ok := proto.ItemProps(h); ok && p.AttackSpeed != 0 {
+		effSpeed := 4.0 + float64(p.AttackSpeed)
+		if effSpeed < 0.25 {
+			effSpeed = 0.25
+		}
+		return time.Duration(math.Round(1000.0/effSpeed)) * time.Millisecond
 	}
+	return 250 * time.Millisecond // bare hand / 4.0 attacks/sec
 }
 
 func shouldUseBowAttack(targetType string, initDist, dy float64, canShoot, wantBow, wantMelee bool) bool {
@@ -1638,6 +1619,20 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 }
 
 func isValidForArmorSlot(itemName, slot string) bool {
+	if p, ok := proto.ItemProps(itemName); ok && p.EquipSlot != "" {
+		switch slot {
+		case "head":
+			return p.EquipSlot == "head"
+		case "torso", "chest":
+			return p.EquipSlot == "chest"
+		case "legs":
+			return p.EquipSlot == "legs"
+		case "feet":
+			return p.EquipSlot == "feet"
+		default:
+			return true
+		}
+	}
 	switch slot {
 	case "head":
 		return proto.ItemHasTag(itemName, proto.ItemTagHeadArmor|proto.ItemTagSkull) || itemName == "carved_pumpkin"
@@ -1653,15 +1648,19 @@ func isValidForArmorSlot(itemName, slot string) bool {
 }
 
 func inferDefaultEquipSlot(itemName string) string {
+	if p, ok := proto.ItemProps(itemName); ok && p.EquipSlot != "" {
+		switch p.EquipSlot {
+		case "head":
+			return "head"
+		case "chest":
+			return "torso"
+		case "legs":
+			return "legs"
+		case "feet":
+			return "feet"
+		}
+	}
 	switch {
-	case proto.ItemHasTag(itemName, proto.ItemTagHeadArmor|proto.ItemTagSkull), itemName == "carved_pumpkin":
-		return "head"
-	case proto.ItemHasTag(itemName, proto.ItemTagChestArmor), itemName == "elytra":
-		return "torso"
-	case proto.ItemHasTag(itemName, proto.ItemTagLegArmor):
-		return "legs"
-	case proto.ItemHasTag(itemName, proto.ItemTagFootArmor):
-		return "feet"
 	case itemName == "shield", itemName == "totem_of_undying":
 		return "off-hand"
 	default:

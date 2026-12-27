@@ -520,41 +520,17 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 	}
 }
 
-const singleStackItemTags = proto.ItemTagPickaxe |
-	proto.ItemTagAxe |
-	proto.ItemTagShovel |
-	proto.ItemTagHoe |
-	proto.ItemTagSword |
-	proto.ItemTagSpear |
-	proto.ItemTagHeadArmor |
-	proto.ItemTagChestArmor |
-	proto.ItemTagLegArmor |
-	proto.ItemTagFootArmor |
-	proto.ItemTagBoat
-
 func maxStackSize(name string) int {
-	switch name {
-	case "ender_pearl", "egg", "snowball", "bucket", "honey_bottle", "armor_stand", "writable_book", "written_book":
-		return 16
-	case "saddle", "shears", "flint_and_steel", "fishing_rod", "bow", "crossbow", "trident", "shield",
-		"elytra", "totem_of_undying", "spyglass", "brush", "mace", "carrot_on_a_stick", "warped_fungus_on_a_stick",
-		"enchanted_book", "potion", "splash_potion", "lingering_potion", "milk_bucket", "water_bucket", "lava_bucket",
-		"powder_snow_bucket", "mushroom_stew", "rabbit_stew", "beetroot_soup", "suspicious_stew", "cake", "minecart":
-		return 1
-	}
-	if proto.BlockHasTag(name, proto.BlockTagSign|proto.BlockTagBanner) {
-		return 16
-	}
-	if proto.ItemHasTag(name, singleStackItemTags) || proto.BlockHasTag(name, proto.BlockTagBed|proto.BlockTagShulkerBox) {
-		return 1
-	}
-	if strings.HasSuffix(name, "_horse_armor") || strings.HasSuffix(name, "_minecart") || strings.HasSuffix(name, "_bucket") {
-		return 1
+	if p, ok := proto.ItemProps(name); ok && p.MaxStack > 0 {
+		return int(p.MaxStack)
 	}
 	return 64
 }
 
 func isFuelItem(name string) bool {
+	if p, ok := proto.ItemProps(name); ok {
+		return p.IsFuel
+	}
 	return proto.ItemHasTag(name, proto.ItemTagFurnaceFuel)
 }
 

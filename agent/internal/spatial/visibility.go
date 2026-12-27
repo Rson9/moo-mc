@@ -3,7 +3,6 @@ package spatial
 import (
 	"math"
 	"sort"
-	"strings"
 
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
@@ -11,52 +10,17 @@ import (
 
 // IsLightTransmitting reports whether sight/light can pass through or around blockName.
 // Opaque full cubes (stone, dirt, ores, planks, etc.) return false and block vision.
+// Derived directly from MC 26.4.1 Bootstrap runtime CanOcclude & Block.isShapeFullBlock.
 func IsLightTransmitting(name string) bool {
 	if world.IsAir(name) || world.IsPassable(name) || world.IsLiquid(name) ||
 		IsCanopyBlock(name) || IsPortalBlock(name) || world.IsBed(name) {
 		return true
 	}
-	if strings.HasPrefix(name, "potted_") ||
-		strings.Contains(name, "glass") ||
-		strings.HasSuffix(name, "_fence") ||
-		strings.HasSuffix(name, "_wall") ||
-		strings.HasSuffix(name, "_slab") ||
-		strings.HasSuffix(name, "_stairs") ||
-		strings.HasSuffix(name, "_cauldron") ||
-		strings.HasSuffix(name, "_lantern") ||
-		strings.HasSuffix(name, "_campfire") ||
-		strings.HasSuffix(name, "_chain") ||
-		strings.HasSuffix(name, "_grate") ||
-		strings.HasSuffix(name, "_bars") ||
-		strings.HasSuffix(name, "_copper_chest") ||
-		strings.HasSuffix(name, "_lightning_rod") ||
-		strings.HasSuffix(name, "_copper_golem_statue") ||
-		strings.HasSuffix(name, "_shelf") ||
-		strings.HasSuffix(name, "_candle_cake") ||
-		strings.HasSuffix(name, "_head") ||
-		strings.HasSuffix(name, "_skull") ||
-		strings.HasSuffix(name, "_shulker_box") ||
-		strings.HasSuffix(name, "_amethyst_bud") {
-		return true
+	p, ok := proto.BlockProps(name)
+	if !ok {
+		return false
 	}
-	switch name {
-	case "iron_bars", "iron_chain", "chain", "copper_grate", "copper_bars", "copper_chest",
-		"copper_golem_statue", "lightning_rod", "flower_pot", "candle", "cake", "candle_cake",
-		"shulker_box", "amethyst_cluster", "pointed_dripstone", "ice_crystal", "icicle", "sulfur_spike",
-		"repeater", "comparator", "daylight_detector", "stonecutter", "end_portal_frame",
-		"sculk_sensor", "calibrated_sculk_sensor", "sculk_shrieker",
-		"azalea", "flowering_azalea", "big_dripleaf", "lily_pad", "cocoa", "chorus_plant", "chorus_flower",
-		"sea_pickle", "turtle_egg", "sniffer_egg", "dragon_egg",
-		"barrier", "ice", "frosted_ice", "brittle_ice", "slime_block", "honey_block",
-		"moving_piston", "piston_head", "conduit", "decorated_pot", "heavy_core", "dried_ghast",
-		"composter", "vault", "spawner", "trial_spawner", "cobweb",
-		"chest", "trapped_chest", "ender_chest", "anvil", "chipped_anvil", "damaged_anvil",
-		"grindstone", "lantern", "campfire", "cauldron", "hopper", "brewing_stand",
-		"enchanting_table", "lectern", "bell", "beacon", "end_rod", "bamboo", "cactus",
-		"farmland", "dirt_path":
-		return true
-	}
-	return false
+	return !p.CanOcclude || !p.FullCube
 }
 
 // IsLightTransmittingState evaluates optical transparency using full MC 26.4.1 block state

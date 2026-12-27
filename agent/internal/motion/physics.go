@@ -305,7 +305,7 @@ func (ctl *Controller) isHangingOverDropOrLava(pos Vec3) bool {
 	// Water and climbables (ladder/vine/scaffolding) are safe landings, never lethal cliffs.
 	for d := 1; d <= 3; d++ {
 		n := ctl.world.GetBlockName(bx, by-d, bz)
-		if n == "lava" || n == "fire" || n == "soul_fire" {
+		if n == "lava" || proto.BlockHasTag(n, proto.BlockTagFire) {
 			return true
 		}
 		if n == "water" || world.IsClimbable(n) || (n != "" && !world.IsPassable(n)) {
@@ -521,9 +521,10 @@ func setPositionToBB(bb AABB, pos *Vec3) {
 }
 
 // blockCollisionBounds returns the vertical collision bounds [minY, maxY] in block-local coordinates
-// using MC 26.4.1 block state flags (top/bottom/double slabs, open/closed doors & trapdoors, stairs, snow layers).
+// using MC 26.4.1 block state flags (top/bottom/double slabs, open/closed doors & trapdoors, stairs, snow layers)
+// and generated vanilla VoxelShape bounds (proto.BlockProps) for all 1,311 blocks.
 func blockCollisionBounds(name string, flags uint16) (minY, maxY float64, solid bool) {
-	if strings.HasSuffix(name, "_carpet") || name == "moss_carpet" || name == "pale_moss_carpet" {
+	if proto.BlockHasTag(name, proto.BlockTagCarpet) {
 		return 0, 0.0625, true
 	}
 	if name == "snow" {
@@ -545,13 +546,7 @@ func blockCollisionBounds(name string, flags uint16) (minY, maxY float64, solid 
 		}
 		return 0, 1.5, true
 	}
-	if !world.IsSolid(name) {
-		return 0, 0, false
-	}
-	if world.IsFenceOrWall(name) {
-		return 0, 1.5, true
-	}
-	if strings.HasSuffix(name, "_slab") {
+	if proto.BlockHasTag(name, proto.BlockTagSlab) {
 		if flags&proto.BlockFlagSlabDouble != 0 {
 			return 0, 1.0, true
 		}
@@ -560,12 +555,10 @@ func blockCollisionBounds(name string, flags uint16) (minY, maxY float64, solid 
 		}
 		return 0, 0.5, true
 	}
-	if strings.HasSuffix(name, "_stairs") {
-		// Stairs have both a 0..0.5 base and a 0.5..1.0 step; at block center (0.5),
-		// a player's 0.6-wide AABB always overlaps the upper step, so standing height is 1.0.
+	if proto.BlockHasTag(name, proto.BlockTagStairs) {
 		return 0, 1.0, true
 	}
-	if strings.HasSuffix(name, "_trapdoor") {
+	if proto.BlockHasTag(name, proto.BlockTagTrapdoor) {
 		if flags&proto.BlockFlagOpen != 0 {
 			return 0, 0, false
 		}
@@ -574,33 +567,11 @@ func blockCollisionBounds(name string, flags uint16) (minY, maxY float64, solid 
 		}
 		return 0, 0.1875, true
 	}
-	if strings.HasSuffix(name, "_bed") {
-		return 0, 0.5625, true
+	if !world.IsSolid(name) {
+		return 0, 0, false
 	}
-	if strings.HasPrefix(name, "potted_") || name == "flower_pot" || name == "conduit" {
-		return 0, 0.375, true
-	}
-	switch name {
-	case "soul_sand", "chest", "trapped_chest", "ender_chest", "lectern", "mud":
-		return 0, 0.875, true
-	case "end_portal_frame":
-		return 0, 0.8125, true
-	case "farmland", "dirt_path":
-		return 0, 0.9375, true
-	case "campfire", "soul_campfire":
-		return 0, 0.4375, true
-	case "daylight_detector":
-		return 0, 0.375, true
-	case "stonecutter":
-		return 0, 0.5625, true
-	case "cake":
-		return 0, 0.5, true
-	case "enchanting_table", "sculk_sensor", "calibrated_sculk_sensor":
-		return 0, 0.75, true
-	case "lily_pad":
-		return 0, 0.09375, true
-	case "repeater", "comparator":
-		return 0, 0.125, true
+	if p, ok := proto.BlockProps(name); ok && p.HasCollision && !p.EmptyShape {
+		return float64(p.MinY), float64(p.MaxY), true
 	}
 	return 0, 1.0, true
 }
@@ -716,7 +687,7 @@ func doorClearCenterOffset(st int32) (float64, float64) {
 	var bb AABB
 	if world.IsAnyDoor(name) {
 		bb = doorCollisionBox(0, 0, 0, st)
-	} else if strings.HasSuffix(name, "_trapdoor") {
+	} else if proto.BlockHasTag(name, proto.BlockTagTrapdoor) {
 		bb = trapdoorCollisionBox(0, 0, 0, st)
 	} else {
 		return 0, 0
@@ -757,14 +728,8 @@ func blockCollisionHeight(name string) float64 {
 }
 
 func blockSlipperiness(name string) float64 {
-	if name == "slime_block" {
-		return 0.8
-	}
-	if name == "blue_ice" {
-		return 0.989
-	}
-	if proto.BlockHasTag(name, proto.BlockTagIce) {
-		return 0.98
+	if p, ok := proto.BlockProps(name); ok && p.Friction > 0 {
+		return float64(p.Friction)
 	}
 	return DefaultSlipperiness
 }
@@ -801,7 +766,7 @@ func (ctl *Controller) getSurroundingColliders(queryBB AABB) []blockCollider {
 					})
 					continue
 				}
-				if strings.HasSuffix(name, "_trapdoor") {
+				if proto.BlockHasTag(name, proto.BlockTagTrapdoor) {
 					out = append(out, blockCollider{
 						bb: trapdoorCollisionBox(bx, by, bz, st),
 						bx: bx, by: by, bz: bz,
@@ -821,7 +786,7 @@ func (ctl *Controller) getSurroundingColliders(queryBB AABB) []blockCollider {
 				// Exact 2-box vanilla Minecraft / prismarine-physics collision shape for stairs:
 				// Box 1: full 0.5-thick base slab; Box 2: 0.5-deep step on the facing side.
 				// This lets the player smoothly auto-step 0.0 -> 0.5 -> 1.0 without jumping or server rubberband.
-				if strings.HasSuffix(name, "_stairs") {
+				if proto.BlockHasTag(name, proto.BlockTagStairs) {
 					fx, fy, fz := float64(bx), float64(by), float64(bz)
 					facing := (flags & proto.BlockFlagFacingMask) >> proto.BlockFlagFacingShift
 					isTop := flags&proto.BlockFlagHalfTop != 0

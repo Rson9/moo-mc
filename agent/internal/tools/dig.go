@@ -75,14 +75,15 @@ func (tb *Toolbox) snapshotItemDropIDs() map[int32]bool {
 }
 
 // canPickupItemLocked reports whether the player has room to pick up itemName
-// (either an empty slot in 9..44 or a partial stack of the same item < 64).
+// (either an empty slot in 9..44 or a partial stack below the item's vanilla maxStackSize).
 func (tb *Toolbox) canPickupItemLocked(itemName string) bool {
+	maxStk := int32(maxStackSize(itemName))
 	for i := 9; i <= 44; i++ {
 		s := tb.World.Inv[i]
 		if s.Count == 0 || s.Name == "" {
 			return true
 		}
-		if itemName != "" && s.Name == itemName && s.Count < 64 {
+		if itemName != "" && s.Name == itemName && s.Count < maxStk {
 			return true
 		}
 	}
@@ -226,13 +227,13 @@ func (tb *Toolbox) bestAvailableToolName(blockName string) string {
 	var match func(string) bool
 	switch spec.Tool {
 	case world.ToolAxe:
-		match = func(n string) bool { return strings.HasSuffix(n, "_axe") }
+		match = func(n string) bool { return proto.ItemHasTag(n, proto.ItemTagAxe) }
 	case world.ToolPickaxe:
-		match = func(n string) bool { return strings.HasSuffix(n, "_pickaxe") }
+		match = func(n string) bool { return proto.ItemHasTag(n, proto.ItemTagPickaxe) }
 	case world.ToolShovel:
-		match = func(n string) bool { return strings.HasSuffix(n, "_shovel") }
+		match = func(n string) bool { return proto.ItemHasTag(n, proto.ItemTagShovel) }
 	case world.ToolHoe:
-		match = func(n string) bool { return strings.HasSuffix(n, "_hoe") }
+		match = func(n string) bool { return proto.ItemHasTag(n, proto.ItemTagHoe) }
 	case world.ToolShears:
 		match = func(n string) bool { return n == "shears" }
 	default:
@@ -260,13 +261,13 @@ func (tb *Toolbox) equipBestToolFor(blockName string) {
 	var match func(string) bool
 	switch spec.Tool {
 	case world.ToolAxe:
-		match = func(n string) bool { return strings.HasSuffix(n, "_axe") }
+		match = func(n string) bool { return proto.ItemHasTag(n, proto.ItemTagAxe) }
 	case world.ToolPickaxe:
-		match = func(n string) bool { return strings.HasSuffix(n, "_pickaxe") }
+		match = func(n string) bool { return proto.ItemHasTag(n, proto.ItemTagPickaxe) }
 	case world.ToolShovel:
-		match = func(n string) bool { return strings.HasSuffix(n, "_shovel") }
+		match = func(n string) bool { return proto.ItemHasTag(n, proto.ItemTagShovel) }
 	case world.ToolHoe:
-		match = func(n string) bool { return strings.HasSuffix(n, "_hoe") }
+		match = func(n string) bool { return proto.ItemHasTag(n, proto.ItemTagHoe) }
 	case world.ToolShears:
 		match = func(n string) bool { return n == "shears" }
 	default:
