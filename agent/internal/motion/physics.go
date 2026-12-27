@@ -289,6 +289,14 @@ func (ctl *Controller) isHangingOverDropOrLava(pos Vec3) bool {
 	bx := int(math.Floor(pos.X))
 	by := int(math.Floor(pos.Y))
 	bz := int(math.Floor(pos.Z))
+	// When standing on a partial-height block (stair lower step at y+0.5, bottom slab, carpet),
+	// the supporting block is at (bx, by, bz), not (bx, by-1, bz).
+	if pos.Y-float64(by) > 0.05 {
+		atFeet := ctl.world.GetBlockName(bx, by, bz)
+		if atFeet != "" && !world.IsPassable(atFeet) && atFeet != "lava" {
+			return false
+		}
+	}
 	below := ctl.world.GetBlockName(bx, by-1, bz)
 	if below != "" && !world.IsPassable(below) && below != "lava" {
 		return false
@@ -1684,7 +1692,7 @@ func (ctl *Controller) step() {
 		ctl.mu.Lock()
 	forceSneak := ctl.forceSneak
 	ctl.mu.Unlock()
-	if forceSneak || (onGround && ctl.isHangingOverDropOrLava(pos)) {
+	if forceSneak || (tgt == nil && onGround && ctl.isHangingOverDropOrLava(pos)) {
 		ctrl.sneak = true
 	}
 	ctl.applyLavaGuard(pos, &vel, onGround)
