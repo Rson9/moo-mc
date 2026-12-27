@@ -151,6 +151,7 @@ type World struct {
 	LastOverlayAt  time.Time
 	UsingMainHand  bool
 	ReflexShieldUp bool
+	Retreating     bool
 
 	// Protocol-synced cooldowns, boss bars, world border & server-authoritative attributes
 	ItemCooldowns           map[string]time.Time

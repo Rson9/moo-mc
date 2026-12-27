@@ -342,6 +342,7 @@ func (a *MooAgent) runReflexTick(
 	}
 	var closestThreat *world.Entity
 	closestDist := 999.0
+	visibleCloseCount := 0
 	hasCloseCreeper := false
 	for i := range nearbyHostiles {
 		e := &nearbyHostiles[i]
@@ -349,16 +350,19 @@ func (a *MooAgent) runReflexTick(
 		if e.TypeName == "creeper" && d <= 5.0 {
 			hasCloseCreeper = true
 		}
-		if d < closestDist {
-			los := eng.RaycastLOS(px, py+1.62, pz, int(math.Floor(e.X)), int(math.Floor(e.Y+1.0)), int(math.Floor(e.Z)))
-			if los.Clear {
+		los := eng.RaycastLOS(px, py+1.62, pz, int(math.Floor(e.X)), int(math.Floor(e.Y+1.0)), int(math.Floor(e.Z)))
+		if los.Clear {
+			if d <= 9.0 {
+				visibleCloseCount++
+			}
+			if d < closestDist {
 				closestDist = d
 				closestThreat = e
 			}
 		}
 	}
 
-	// 2. Low-HP / outmatched / Warden / close-creeper-without-shield retreat.
+	// 2. Low-HP / multi-mob encirclement / DoT / Warden / close-creeper retreat.
 	// Never melee-fight a Warden autonomously: sneak and quietly back away!
 	if closestThreat != nil && closestThreat.TypeName == "warden" {
 		if time.Since(*lastRetreatAt) >= 4*time.Second {
@@ -372,19 +376,86 @@ func (a *MooAgent) runReflexTick(
 		}
 		return
 	}
+
+	// Emergency golden apple / enchanted golden apple (CanAlwaysEat == true) works even at food == 20!
+	if hp <= 10 && time.Since(*lastEatAt) >= 4*time.Second {
+		inv := w.InvSummary()
+		for _, gapp := range []string{"golden_apple", "enchanted_golden_apple"} {
+			if inv[gapp] > 0 {
+				*lastEatAt = time.Now()
+				res := tb.Use(ctx, map[string]any{"action": "eat", "item": gapp})
+				if ok, _ := res["ok"].(bool); ok {
+					msg := fmt.Sprintf("危急回血: 自动食用 %s (HP=%.0f)", gapp, hp)
+					a.Log("SYS", "[REFLEX] "+msg)
+					tb.RecordReflexEvent(msg)
+				}
+				break
+			}
+		}
+	}
+
+	// Dynamic first-principles retreat HP threshold:
+	// - Base: HP < 8
+	// - Surrounded by >= 2 visible hostiles within 9m: HP < 12
+	// - Active lethal DoT (burning without Fire Resistance, Wither, or Poison): +2 HP margin
+	retreatHP := float32(8.0)
+	if visibleCloseCount >= 2 {
+		retreatHP = 12.0
+	}
+	hasActiveDoT := (onFire && !hasFireRes) || w.EffectLevel(world.EffectWither) > 0 || w.EffectLevel(world.EffectPoison) > 0
+	if hasActiveDoT {
+		retreatHP += 2.0
+	}
+
 	armed := hasCombatWeapon(tb)
 	shouldRetreat := closestThreat != nil &&
-		((hp < 8 && closestDist <= 10.0) ||
+		((hp < retreatHP && closestDist <= 12.0) ||
 			(!armed && (recentDmg || closestDist <= 6.0)) ||
 			(hasCloseCreeper && !hasOffhandShield && hp < 14))
-	if shouldRetreat && time.Since(*lastRetreatAt) >= 4*time.Second {
+	if shouldRetreat && time.Since(*lastRetreatAt) >= 3*time.Second {
 		*lastRetreatAt = time.Now()
-		// Prefer GoalInvert pathfound retreat away from the closest threat; fall back to radial sampling.
-		invGoal := motion.NewGoalInvert(int(math.Floor(closestThreat.X)), int(math.Floor(closestThreat.Y)), int(math.Floor(closestThreat.Z)), 12.0)
-		msg := fmt.Sprintf("面对 %s (HP=%.0f)，自动寻路撤退脱离险境", closestThreat.TypeName, hp)
+		// Compute inverse-distance weighted threat centroid across ALL nearby hostiles
+		// so GoalInvert escapes the entire pack instead of backing into a second mob!
+		var sumW, cx, cy, cz float64
+		for i := range nearbyHostiles {
+			e := &nearbyHostiles[i]
+			d := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
+			if d < 0.5 {
+				d = 0.5
+			}
+			wt := 1.0 / (d * d)
+			cx += e.X * wt
+			cy += e.Y * wt
+			cz += e.Z * wt
+			sumW += wt
+		}
+		if sumW > 0 {
+			cx /= sumW
+			cy /= sumW
+			cz /= sumW
+		} else {
+			cx, cy, cz = closestThreat.X, closestThreat.Y, closestThreat.Z
+		}
+		// Mark Retreating so 20Hz tick reflex drops offhand shield while melee mobs are on our heels
+		// (shield-walk is 0.86 m/s vs sprint-flee 5.6 m/s!).
+		w.Mu.Lock()
+		w.Retreating = true
+		if w.ReflexShieldUp {
+			w.ReflexShieldUp = false
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(proto.PlayerActionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+		}
+		w.Mu.Unlock()
+		defer func() {
+			w.Mu.Lock()
+			w.Retreating = false
+			w.Mu.Unlock()
+		}()
+
+		invGoal := motion.NewGoalInvert(int(math.Floor(cx)), int(math.Floor(cy)), int(math.Floor(cz)), 14.0)
+		msg := fmt.Sprintf("面对 %s 等 %d 敌 (HP=%.0f)，全速寻路撤退脱离包围", closestThreat.TypeName, max(1, visibleCloseCount), hp)
 		a.Log("SYS", "[REFLEX] "+msg)
 		tb.RecordReflexEvent(msg)
-		mv := tb.Ctrl.GotoGoal(ctx, invGoal, nil, 0, 3200*time.Millisecond)
+		mv := tb.Ctrl.GotoGoal(ctx, invGoal, nil, 0, 3500*time.Millisecond)
 		if !mv.OK {
 			if rx, ry, rz, ok := findRetreatTarget(w, px, py, pz, nearbyHostiles); ok {
 				_ = tb.Ctrl.Goto(ctx, rx, ry, rz, 2.0, 2800*time.Millisecond)
@@ -626,7 +697,8 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 		eyeY := py + 1.62
 		usingMainHand := w.UsingMainHand || w.DigActive
 		shieldRaised := w.ReflexShieldUp
-		hasOffhandShield := w.Inv[45].Count > 0 && w.Inv[45].Name == "shield" && !w.IsItemOnCooldown("shield")
+		retreating := w.Retreating
+		hasOffhandShield := w.Inv[45].Count > 0 && w.Inv[45].Name == "shield" && !w.IsItemOnCooldown("shield") && !retreating
 		heldName := w.Inv[36+w.HeldSlot].Name
 
 		var nearFireball *world.Entity
