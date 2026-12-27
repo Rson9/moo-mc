@@ -220,12 +220,18 @@ func parseSNBTEnchants(obj string) map[string]int {
 }
 
 // IsItemOnCooldown reports whether an item (e.g. "shield", "ender_pearl") is currently on server cooldown.
-func (w *World) IsItemOnCooldown(itemName string) bool {
+// IsItemOnCooldownLocked reports whether itemName is on cooldown; caller must hold w.Mu (RLock or Lock).
+func (w *World) IsItemOnCooldownLocked(itemName string, now time.Time) bool {
 	key := strings.TrimPrefix(itemName, "minecraft:")
-	w.Mu.RLock()
 	until, ok := w.ItemCooldowns[key]
+	return ok && now.Before(until)
+}
+
+func (w *World) IsItemOnCooldown(itemName string) bool {
+	w.Mu.RLock()
+	res := w.IsItemOnCooldownLocked(itemName, time.Now())
 	w.Mu.RUnlock()
-	return ok && time.Now().Before(until)
+	return res
 }
 
 // InWorldBorder reports whether (x, z) is safely inside the active world border (with 2-block margin).

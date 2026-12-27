@@ -492,11 +492,14 @@ func (a *MooAgent) runReflexTick(
 		w.Mu.Lock()
 		w.CrisisSeq++
 		w.Retreating = true
-		if w.ReflexShieldUp {
+		dropShield := w.ReflexShieldUp
+		if dropShield {
 			w.ReflexShieldUp = false
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(proto.PlayerActionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
 		}
 		w.Mu.Unlock()
+		if dropShield {
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(proto.PlayerActionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+		}
 		defer func() {
 			w.Mu.Lock()
 			w.Retreating = false
@@ -853,7 +856,7 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 		usingMainHand := w.UsingMainHand || w.DigActive
 		shieldRaised := w.ReflexShieldUp
 		retreating := w.Retreating
-		hasOffhandShield := w.Inv[45].Count > 0 && w.Inv[45].Name == "shield" && !w.IsItemOnCooldown("shield") && !retreating
+		hasOffhandShield := w.Inv[45].Count > 0 && w.Inv[45].Name == "shield" && !w.IsItemOnCooldownLocked("shield", now) && !retreating
 		heldName := w.Inv[36+w.HeldSlot].Name
 
 		var nearFireball *world.Entity
