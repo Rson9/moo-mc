@@ -1998,27 +1998,37 @@ export function createVanillaEntity(type, name, entityDims = null) {
     return root;
   }
 
-  // Ghast Fireball, Blaze Small Fireball & Dragon Fireball
+  // Ghast Fireball, Blaze Small Fireball & Dragon Fireball (official vanilla billboard sprites)
   if (t === "fireball" || t === "small_fireball" || t === "dragon_fireball") {
     const isDragon = t === "dragon_fireball";
     const isLarge = t === "fireball" || isDragon;
-    const sz = isDragon ? 0.65 : t === "fireball" ? 0.72 : 0.34;
+    const sz = isDragon ? 0.95 : t === "fireball" ? 0.95 : 0.48;
+    const texUrl = isDragon
+      ? "/mc/entity/enderdragon/dragon_fireball.png"
+      : "/mc/item/fire_charge.png";
+    const cacheKey = "sprite:" + texUrl;
+    let tex = texCache.get(cacheKey);
+    if (!tex) {
+      tex = new THREE.TextureLoader().load(texUrl);
+      tex.magFilter = THREE.NearestFilter;
+      tex.minFilter = THREE.NearestFilter;
+      tex.generateMipmaps = false;
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.flipY = true;
+      texCache.set(cacheKey, tex);
+    }
+    const sp = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: tex,
+        transparent: true,
+        alphaTest: 0.1,
+        depthWrite: false,
+      })
+    );
+    sp.scale.set(sz, sz, 1);
+    sp.position.y = isLarge ? 0.45 : 0.25;
     const root = new THREE.Group();
-    const coreColor = isDragon ? 0xc030ff : 0xffaa22;
-    const outerColor = isDragon ? 0x5c0a88 : 0xff4500;
-    const core = new THREE.Mesh(
-      new THREE.BoxGeometry(sz * 0.62, sz * 0.62, sz * 0.62),
-      new THREE.MeshBasicMaterial({ color: coreColor })
-    );
-    const outer = new THREE.Mesh(
-      new THREE.BoxGeometry(sz, sz, sz),
-      new THREE.MeshBasicMaterial({ color: outerColor, transparent: true, opacity: 0.7 })
-    );
-    const holder = new THREE.Group();
-    holder.position.y = isLarge ? 0.4 : 0.2;
-    holder.add(core, outer);
-    root.add(holder);
-    root.userData.rig = { spinMesh: holder, walkPhase: Math.random() * 6 };
+    root.add(sp);
     return root;
   }
 

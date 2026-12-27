@@ -92,34 +92,30 @@ func (tb *Toolbox) Use(ctx context.Context, args map[string]any) map[string]any 
 	}
 }
 
+// foodPriority ranks all 44 vanilla MC 26.4.1 foods directly from generated ItemRuntimeProps
+// (FoodSaturation*10 + FoodNutrition*4), strongly preferring high-saturation foods for rapid combat healing
+// while demoting harmful/debuff foods (rotten_flesh, pufferfish, spider_eye, poisonous_potato, raw chicken).
 func foodPriority(name string) int {
 	switch name {
-	case "golden_carrot":
-		return 100
-	case "cooked_beef", "cooked_porkchop":
-		return 95
-	case "cooked_mutton", "cooked_salmon":
-		return 90
-	case "bread", "baked_potato", "cooked_chicken", "cooked_cod", "cooked_rabbit":
-		return 80
-	case "pumpkin_pie", "rabbit_stew", "mushroom_stew", "beetroot_soup":
-		return 75
-	case "golden_apple":
-		return 70
-	case "apple", "carrot", "melon_slice", "sweet_berries", "glow_berries", "cookie", "honey_bottle", "dried_kelp":
-		return 50
-	case "beef", "porkchop", "mutton", "cod", "salmon", "potato", "beetroot":
-		return 20
+	case "pufferfish", "spider_eye", "poisonous_potato":
+		return 1
+	case "rotten_flesh":
+		return 2
 	case "chicken":
 		return 5
-	case "rotten_flesh":
-		return 1
-	default:
-		if world.FoodNames[name] {
-			return 30
-		}
-		return 0
 	}
+	if p, ok := proto.ItemProps(name); ok && p.FoodNutrition > 0 {
+		// Reserve golden_apple slightly below top staple meals so we don't waste it on normal hunger,
+		// while still ranking it above raw/low-saturation snacks (emergency reflex eats it directly).
+		if name == "golden_apple" || name == "enchanted_golden_apple" {
+			return 70
+		}
+		return int(p.FoodSaturation*10) + int(p.FoodNutrition*4)
+	}
+	if world.FoodNames[name] {
+		return 30
+	}
+	return 0
 }
 
 func (tb *Toolbox) bestFoodName() string {

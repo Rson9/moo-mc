@@ -66,6 +66,11 @@ func updateEntityVelocityLocked(e *Entity, oldX, oldY, oldZ float64) {
 	e.LastMoveAt = now
 }
 
+type damageSample struct {
+	at     time.Time
+	amount float32
+}
+
 type World struct {
 	Mu sync.RWMutex
 
@@ -132,7 +137,9 @@ type World struct {
 	SwingSeq      uint32
 	DamageSeq     uint64
 	DeathSeq      uint64
+	CrisisSeq     uint64
 	ChatSeq       uint64
+	damageHistory []damageSample
 	DigActive     bool
 	DigX          int
 	DigY          int
@@ -215,6 +222,55 @@ func (w *World) EffectLevel(effectID int32) int {
 	lvl := int(w.Effects[effectID])
 	w.Mu.RUnlock()
 	return lvl
+}
+
+// RecordDamageSampleLocked records a real observed HP drop (called with w.Mu held)
+// so Reflex can compute exact observed incoming DPS and Time-to-Live (TTL = HP / DPS).
+func (w *World) RecordDamageSampleLocked(delta float32) {
+	if delta <= 0 {
+		return
+	}
+	now := time.Now()
+	cutoff := now.Add(-4 * time.Second)
+	kept := w.damageHistory[:0]
+	for _, s := range w.damageHistory {
+		if s.at.After(cutoff) {
+			kept = append(kept, s)
+		}
+	}
+	w.damageHistory = append(kept, damageSample{at: now, amount: delta})
+}
+
+// RecentDPS returns (observedDPS over last 4s, burstDamage over last 1.5s).
+func (w *World) RecentDPS() (dps float64, burst float64) {
+	now := time.Now()
+	cut4 := now.Add(-4 * time.Second)
+	cut15 := now.Add(-1500 * time.Millisecond)
+	w.Mu.RLock()
+	var sum4, sum15 float64
+	var earliest time.Time
+	for _, s := range w.damageHistory {
+		if s.at.After(cut4) {
+			sum4 += float64(s.amount)
+			if earliest.IsZero() || s.at.Before(earliest) {
+				earliest = s.at
+			}
+		}
+		if s.at.After(cut15) {
+			sum15 += float64(s.amount)
+		}
+	}
+	w.Mu.RUnlock()
+	if sum4 <= 0 {
+		return 0, 0
+	}
+	span := now.Sub(earliest).Seconds()
+	if span < 1.0 {
+		span = 1.0
+	} else if span > 4.0 {
+		span = 4.0
+	}
+	return sum4 / span, sum15
 }
 
 func (w *World) RecordSwing() {

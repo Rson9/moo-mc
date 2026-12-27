@@ -231,6 +231,9 @@ func (a *MooAgent) runReflexTick(
 	// 0b. Escape dragon breath / lingering area_effect_cloud immediately!
 	if nearbyCloud != nil && time.Since(*lastHazardLogAt) > 2*time.Second {
 		*lastHazardLogAt = time.Now()
+		w.Mu.Lock()
+		w.CrisisSeq++
+		w.Mu.Unlock()
 		a.Log("SYS", "[REFLEX] 检测到龙息/滞留药水云，自动撤离伤害区域")
 		tb.RecordReflexEvent("脚下有龙息/滞留伤害云，已自动脱离")
 		invGoal := motion.NewGoalInvert(int(math.Floor(nearbyCloud.X)), int(math.Floor(nearbyCloud.Y)), int(math.Floor(nearbyCloud.Z)), 6.0)
@@ -292,6 +295,9 @@ func (a *MooAgent) runReflexTick(
 	}
 	if inFireOrLava {
 		if safeTarget, ok := findNearestSafeEscape(w, ix, iy, iz); ok {
+			w.Mu.Lock()
+			w.CrisisSeq++
+			w.Mu.Unlock()
 			if time.Since(*lastHazardLogAt) > 3*time.Second {
 				msg := fmt.Sprintf("脚下处于 %s，自动脱离至 [%d,%d,%d]", feetBlk, int(math.Floor(safeTarget.X)), int(math.Floor(safeTarget.Y)), int(math.Floor(safeTarget.Z)))
 				a.Log("SYS", "[REFLEX] "+msg)
@@ -394,29 +400,31 @@ func (a *MooAgent) runReflexTick(
 		}
 	}
 
-	// Dynamic first-principles retreat HP threshold:
-	// - Base: HP < 8
-	// - Surrounded by >= 2 visible hostiles within 9m: HP < 12
-	// - Active lethal DoT (burning without Fire Resistance, Wither, or Poison): +2 HP margin
-	retreatHP := float32(8.0)
-	if visibleCloseCount >= 2 {
-		retreatHP = 12.0
+	// First-principles TTL / DPS-driven retreat:
+	// Observed DPS from the 4s damage window automatically accounts for armor, enchants,
+	// difficulty, Fire Resistance, mob count, and DoTs — zero magic per-mob thresholds!
+	// Trigger retreat if:
+	//   - Observed TTL = HP / DPS <= 4.0s (not enough time to survive trading blows)
+	//   - Recent 1.5s burst damage >= 6.0 HP (heavy spike while still under fire)
+	//   - Hard safety floor HP < 8.0, unarmed under threat, or close creeper without shield
+	dps, burst := w.RecentDPS()
+	ttl := 999.0
+	if dps > 0.25 {
+		ttl = float64(hp) / dps
 	}
-	hasActiveDoT := (onFire && !hasFireRes) || w.EffectLevel(world.EffectWither) > 0 || w.EffectLevel(world.EffectPoison) > 0
-	if hasActiveDoT {
-		retreatHP += 2.0
-	}
+	highThreatDPS := (ttl <= 4.0) || (burst >= 6.0)
 
 	armed := hasCombatWeapon(tb)
 	shouldRetreat := closestThreat != nil &&
-		((hp < retreatHP && closestDist <= 12.0) ||
+		(((highThreatDPS || hp < 8.0) && closestDist <= 14.0) ||
 			(!armed && (recentDmg || closestDist <= 6.0)) ||
 			(hasCloseCreeper && !hasOffhandShield && hp < 14))
 	if shouldRetreat && time.Since(*lastRetreatAt) >= 3*time.Second {
 		*lastRetreatAt = time.Now()
 		// Compute inverse-distance weighted threat centroid across ALL nearby hostiles
-		// so GoalInvert escapes the entire pack instead of backing into a second mob!
+		// and detect if any visible threat is ranged (so we prioritize Break-LOS cover!).
 		var sumW, cx, cy, cz float64
+		var rangedThreats []world.Entity
 		for i := range nearbyHostiles {
 			e := &nearbyHostiles[i]
 			d := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
@@ -428,6 +436,9 @@ func (a *MooAgent) runReflexTick(
 			cy += e.Y * wt
 			cz += e.Z * wt
 			sumW += wt
+			if isRangedAimerType(e.TypeName) || e.TypeName == "ghast" || e.TypeName == "witch" {
+				rangedThreats = append(rangedThreats, *e)
+			}
 		}
 		if sumW > 0 {
 			cx /= sumW
@@ -436,9 +447,10 @@ func (a *MooAgent) runReflexTick(
 		} else {
 			cx, cy, cz = closestThreat.X, closestThreat.Y, closestThreat.Z
 		}
-		// Mark Retreating so 20Hz tick reflex drops offhand shield while melee mobs are on our heels
-		// (shield-walk is 0.86 m/s vs sprint-flee 5.6 m/s!).
+		// Increment CrisisSeq to invalidate stale pre-crisis LLM plans, and mark Retreating
+		// so 20Hz tick reflex drops offhand shield (sprint-flee 5.6 m/s vs shield-walk 0.86 m/s).
 		w.Mu.Lock()
+		w.CrisisSeq++
 		w.Retreating = true
 		if w.ReflexShieldUp {
 			w.ReflexShieldUp = false
@@ -451,8 +463,26 @@ func (a *MooAgent) runReflexTick(
 			w.Mu.Unlock()
 		}()
 
+		reasonTag := fmt.Sprintf("HP=%.0f", hp)
+		if dps > 0.25 {
+			reasonTag = fmt.Sprintf("HP=%.0f, DPS=%.1f/s, TTL=%.1fs", hp, dps, ttl)
+		}
+		// When facing ranged threats (blazes/skeletons/ghasts), prefer Break-LOS cover around a corner/pillar
+		// over running straight down an open corridor!
+		if len(rangedThreats) > 0 {
+			if rx, ry, rz, blocked, ok := findRetreatTargetWithLOS(w, eng, px, py, pz, nearbyHostiles, rangedThreats); ok && blocked > 0 {
+				msg := fmt.Sprintf("面对 %s 等 %d 敌 (%s)，全速撤退至掩体后切断视线", closestThreat.TypeName, max(1, visibleCloseCount), reasonTag)
+				a.Log("SYS", "[REFLEX] "+msg)
+				tb.RecordReflexEvent(msg)
+				mv := tb.Ctrl.Goto(ctx, rx, ry, rz, 1.5, 3200*time.Millisecond)
+				if mv.OK || mv.Moved >= 3.0 {
+					return
+				}
+			}
+		}
+
 		invGoal := motion.NewGoalInvert(int(math.Floor(cx)), int(math.Floor(cy)), int(math.Floor(cz)), 14.0)
-		msg := fmt.Sprintf("面对 %s 等 %d 敌 (HP=%.0f)，全速寻路撤退脱离包围", closestThreat.TypeName, max(1, visibleCloseCount), hp)
+		msg := fmt.Sprintf("面对 %s 等 %d 敌 (%s)，全速寻路撤退脱离包围", closestThreat.TypeName, max(1, visibleCloseCount), reasonTag)
 		a.Log("SYS", "[REFLEX] "+msg)
 		tb.RecordReflexEvent(msg)
 		mv := tb.Ctrl.GotoGoal(ctx, invGoal, nil, 0, 3500*time.Millisecond)
@@ -524,6 +554,69 @@ func (a *MooAgent) runReflexTick(
 			}
 		}
 	}
+}
+
+// findRetreatTargetWithLOS searches nearby standable spots (4..12 blocks) and picks the best cover
+// that breaks line-of-sight against ranged threats while maximizing separation from melee hostiles.
+func findRetreatTargetWithLOS(w *world.World, eng *spatial.Engine, px, py, pz float64, hostiles, ranged []world.Entity) (float64, float64, float64, int, bool) {
+	if eng == nil || len(ranged) == 0 {
+		return 0, 0, 0, 0, false
+	}
+	baseY := int(math.Floor(py))
+	bestScore := -1e9
+	var bestX, bestY, bestZ float64
+	bestBlocked := 0
+	found := false
+
+	for _, dist := range []float64{5, 8, 11} {
+		for deg := 0.0; deg < 360.0; deg += 30.0 {
+			ang := deg * math.Pi / 180.0
+			tx := int(math.Floor(px + math.Cos(ang)*dist))
+			tz := int(math.Floor(pz + math.Sin(ang)*dist))
+			for dy := 0; dy <= 2; dy++ {
+				for _, sign := range []int{1, -1} {
+					if dy == 0 && sign == -1 {
+						continue
+					}
+					ty := baseY + dy*sign
+					below := w.GetBlockName(tx, ty-1, tz)
+					feet := w.GetBlockName(tx, ty, tz)
+					head := w.GetBlockName(tx, ty+1, tz)
+					if !world.IsSolid(below) || world.IsDamageHazard(below) ||
+						!world.IsPassable(feet) || world.IsDamageHazard(feet) || feet == "lava" ||
+						!world.IsPassable(head) || head == "lava" {
+						continue
+					}
+					// Score: +25 per ranged threat with broken LOS + min hostile separation - travel distance
+					blocked := 0
+					for _, re := range ranged {
+						los := eng.RaycastLOS(float64(tx)+0.5, float64(ty)+1.62, float64(tz)+0.5, int(math.Floor(re.X)), int(math.Floor(re.Y+1.0)), int(math.Floor(re.Z)))
+						if !los.Clear {
+							blocked++
+						}
+					}
+					minHostileDist := 99.0
+					for _, h := range hostiles {
+						hd := math.Hypot(float64(tx)+0.5-h.X, float64(tz)+0.5-h.Z)
+						if hd < minHostileDist {
+							minHostileDist = hd
+						}
+					}
+					if minHostileDist < 3.0 {
+						continue
+					}
+					score := float64(blocked)*25.0 + minHostileDist*1.5 - dist*0.4
+					if score > bestScore {
+						bestScore = score
+						bestX, bestY, bestZ = float64(tx)+0.5, float64(ty), float64(tz)+0.5
+						bestBlocked = blocked
+						found = true
+					}
+				}
+			}
+		}
+	}
+	return bestX, bestY, bestZ, bestBlocked, found
 }
 
 func findRetreatTarget(w *world.World, px, py, pz float64, hostiles []world.Entity) (float64, float64, float64, bool) {

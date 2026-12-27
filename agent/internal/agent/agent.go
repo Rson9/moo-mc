@@ -511,6 +511,7 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			damaged := h.Health < prevHP && h.Health > 0
 			if damaged {
 				w.DamageSeq++
+				w.RecordDamageSampleLocked(prevHP - h.Health)
 			}
 			px, py, pz := int(math.Floor(w.X)), int(math.Floor(w.Y)), int(math.Floor(w.Z))
 			airNow := w.Air

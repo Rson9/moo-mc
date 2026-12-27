@@ -686,10 +686,11 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 		b.log("REMINDER", strings.Join(reminderNames, ","))
 	}
 
-	var preLLMDeathSeq uint64
+	var preLLMDeathSeq, preLLMCrisisSeq uint64
 	if tb.World != nil {
 		tb.World.Mu.RLock()
 		preLLMDeathSeq = tb.World.DeathSeq
+		preLLMCrisisSeq = tb.World.CrisisSeq
 		tb.World.Mu.RUnlock()
 	}
 
@@ -763,9 +764,11 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 	}
 
 	diedDuringThink := false
+	crisisDuringThink := false
 	if tb.World != nil {
 		tb.World.Mu.RLock()
 		diedDuringThink = tb.World.DeathSeq > preLLMDeathSeq
+		crisisDuringThink = tb.World.CrisisSeq > preLLMCrisisSeq && (tb.World.Retreating || tb.World.Health < 15)
 		tb.World.Mu.RUnlock()
 	}
 
@@ -793,6 +796,23 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 			out := fmt.Sprintf(`{"ok":false,"reason":"respawned","respawnPos":[%d,%d,%d],"hp":%d,"hint":"你已死亡并重生于当前位置，已取消先前的动作。"}`,
 				int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz)), rhp)
 			b.log("ACT", fmt.Sprintf("取消死前过期动作 (%s) -> %s", fn, out))
+			stepMsgs = append(stepMsgs, Message{
+				Role:       "tool",
+				ToolCallID: tc.ID,
+				Name:       fn,
+				Content:    out,
+			})
+			continue
+		}
+		if crisisDuringThink && (fn == "go" || fn == "use" || fn == "dig" || fn == "place" || fn == "build") {
+			px, py, pz := tb.World.Pos()
+			tb.World.Mu.RLock()
+			chp := int(math.Round(float64(tb.World.Health)))
+			cfood := tb.World.Food
+			tb.World.Mu.RUnlock()
+			out := fmt.Sprintf(`{"ok":false,"reason":"crisis_reflex_active","pos":[%d,%d,%d],"hp":%d,"food":%d,"hint":"思考期间反射层已触发高危自救/撤退，已取消旧指令以防把你拉回危险区，请基于当前位置和血量重新决策。"}`,
+				int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz)), chp, cfood)
+			b.log("ACT", fmt.Sprintf("取消高危前过期动作 (%s) -> %s", fn, out))
 			stepMsgs = append(stepMsgs, Message{
 				Role:       "tool",
 				ToolCallID: tc.ID,
