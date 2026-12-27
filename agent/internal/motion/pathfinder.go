@@ -92,10 +92,20 @@ type placeAction struct {
 	useOne bool // true => interact/open (doors, fence gates) rather than placing a block
 }
 
+// BlockOps provides terrain-modification callbacks (digging / scaffolding) so
+// the pathfinder can transparently dig through terrain, pillar up, or bridge gaps
+// when a walk-only path does not exist.
+type BlockOps struct {
+	BreakBlock  func(ctx context.Context, x, y, z int) bool
+	PlaceBlock  func(ctx context.Context, x, y, z int) bool
+	HasScaffold func() bool
+}
+
 // Move matches mineflayer-pathfinder lib/move.js.
 type Move struct {
 	pos     BlockPos
 	cost    float64
+	toBreak []BlockPos
 	toPlace []placeAction
 }
 
@@ -110,12 +120,11 @@ type blockInfo struct {
 	height    float64
 }
 
-// Movements matches mineflayer-pathfinder lib/movements.js configured with:
-// canDig: false, allow1by1towers: false, allowSprinting: false,
-// allowParkour: false, canOpenDoors: true, maxDropDown: 2.
+// Movements matches mineflayer-pathfinder lib/movements.js.
 type Movements struct {
 	w                              *world.World
 	CanDig                         bool
+	CanPlace                       bool
 	Allow1By1Towers                bool
 	AllowSprinting                 bool
 	AllowParkour                   bool
@@ -123,6 +132,8 @@ type Movements struct {
 	MaxDropDown                    int
 	InfiniteLiquidDropdownDistance bool
 	LiquidCost                     float64
+	DigCost                        float64
+	PlaceCost                      float64
 	MinY                           int
 }
 
@@ -130,6 +141,7 @@ func newDefaultMovements(w *world.World) *Movements {
 	return &Movements{
 		w:                              w,
 		CanDig:                         false,
+		CanPlace:                       false,
 		Allow1By1Towers:                false,
 		AllowSprinting:                 false,
 		AllowParkour:                   false,
@@ -137,6 +149,8 @@ func newDefaultMovements(w *world.World) *Movements {
 		MaxDropDown:                    defaultMaxDropDown,
 		InfiniteLiquidDropdownDistance: true,
 		LiquidCost:                     1.0,
+		DigCost:                        10.0,
+		PlaceCost:                      12.0,
 		MinY:                           world.OverworldMinY,
 	}
 }
@@ -245,16 +259,61 @@ func (m *Movements) getBlock(pos BlockPos, dx, dy, dz int) blockInfo {
 	}
 }
 
-// safeOrBreak mirrors Movements.safeOrBreak (with canDig: false).
-func (m *Movements) safeOrBreak(b blockInfo) float64 {
+func isSafeDiggableTerrain(name string) bool {
+	if strings.HasSuffix(name, "_leaves") {
+		return true
+	}
+	switch name {
+	case "stone", "cobblestone", "deepslate", "cobbled_deepslate",
+		"netherrack", "blackstone", "basalt", "smooth_basalt", "soul_sand", "soul_soil",
+		"dirt", "grass_block", "coarse_dirt", "rooted_dirt", "podzol", "mycelium",
+		"sand", "red_sand", "gravel", "clay", "mud", "packed_mud",
+		"andesite", "diorite", "granite", "tuff", "calcite", "dripstone_block",
+		"sandstone", "red_sandstone", "terracotta",
+		"nether_bricks", "red_nether_bricks", "end_stone",
+		"crimson_nylium", "warped_nylium", "snow_block", "magma_block":
+		return true
+	}
+	return false
+}
+
+func isFallingBlock(name string) bool {
+	return name == "sand" || name == "red_sand" || name == "gravel" ||
+		strings.HasSuffix(name, "_concrete_powder") || strings.Contains(name, "anvil")
+}
+
+// safeToBreak ensures digging never breaches adjacent lava/water pockets or triggers falling blocks.
+func (m *Movements) safeToBreak(b blockInfo) bool {
+	if !b.physical || !isSafeDiggableTerrain(b.name) {
+		return false
+	}
+	// Never break a block touching lava/water on any side or above.
+	for _, off := range [5][3]int{{1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}, {0, 1, 0}} {
+		nb := m.getBlock(b.pos, off[0], off[1], off[2])
+		if nb.liquid || nb.name == "lava" {
+			return false
+		}
+		if off[1] == 1 && isFallingBlock(nb.name) {
+			return false
+		}
+	}
+	return true
+}
+
+// safeOrBreak mirrors Movements.safeOrBreak in mineflayer-pathfinder.
+func (m *Movements) safeOrBreak(b blockInfo, toBreak *[]BlockPos) float64 {
 	if b.safe {
 		return 0
+	}
+	if m.CanDig && toBreak != nil && m.safeToBreak(b) {
+		*toBreak = append(*toBreak, b.pos)
+		return m.DigCost
 	}
 	return 100
 }
 
-// passOrOpen checks if block b is safe to walk through or can be opened (wooden door / fence gate).
-func (m *Movements) passOrOpen(b blockInfo, toPlace *[]placeAction) float64 {
+// passOrOpen checks if block b is safe to walk through, openable (door/gate), or safely diggable.
+func (m *Movements) passOrOpen(b blockInfo, toPlace *[]placeAction, toBreak *[]BlockPos) float64 {
 	if b.safe {
 		return 0
 	}
@@ -267,6 +326,10 @@ func (m *Movements) passOrOpen(b blockInfo, toPlace *[]placeAction) float64 {
 		}
 		*toPlace = append(*toPlace, placeAction{pos: b.pos, useOne: true})
 		return 0.5
+	}
+	if m.CanDig && toBreak != nil && m.safeToBreak(b) {
+		*toBreak = append(*toBreak, b.pos)
+		return m.DigCost
 	}
 	return 100
 }
@@ -287,18 +350,27 @@ func (m *Movements) getMoveForward(node BlockPos, dir [2]int, neighbors *[]Move)
 	blockD := m.getBlock(node, dir[0], -1, dir[1])
 
 	cost := 1.0 // move cost
+	var toBreak []BlockPos
 	var toPlace []placeAction
 
 	if !blockD.physical && !blockC.liquid && !blockC.climbable {
-		return // no scaffolding blocks (remainingBlocks == 0)
+		if !m.CanPlace {
+			return // no scaffolding blocks
+		}
+		// Any expanded node already has solid footing (natural or scaffolded by prior move).
+		if blockD.name != "air" && blockD.name != "cave_air" && blockD.name != "void_air" && blockD.name != "lava" && blockD.name != "fire" {
+			return
+		}
+		toPlace = append(toPlace, placeAction{pos: blockD.pos, useOne: false})
+		cost += m.PlaceCost
 	}
 
 	// Open doors/fence gates at feet first so upper door half reuses the same door column.
-	cost += m.passOrOpen(blockC, &toPlace)
+	cost += m.passOrOpen(blockC, &toPlace, &toBreak)
 	if cost > 100 {
 		return
 	}
-	cost += m.passOrOpen(blockB, &toPlace)
+	cost += m.passOrOpen(blockB, &toPlace, &toBreak)
 	if cost > 100 {
 		return
 	}
@@ -310,6 +382,7 @@ func (m *Movements) getMoveForward(node BlockPos, dir [2]int, neighbors *[]Move)
 	*neighbors = append(*neighbors, Move{
 		pos:     blockC.pos,
 		cost:    cost,
+		toBreak: toBreak,
 		toPlace: toPlace,
 	})
 }
@@ -322,6 +395,7 @@ func (m *Movements) getMoveJumpUp(node BlockPos, dir [2]int, neighbors *[]Move) 
 	blockC := m.getBlock(node, dir[0], 0, dir[1])
 
 	cost := 2.0 // move cost (move+jump)
+	var toBreak []BlockPos
 	var toPlace []placeAction
 
 	if !blockC.physical {
@@ -334,15 +408,15 @@ func (m *Movements) getMoveJumpUp(node BlockPos, dir [2]int, neighbors *[]Move) 
 		return // Too high to jump (excludes fences/walls at 1.5 and full-block jumps from half-slabs)
 	}
 
-	cost += m.safeOrBreak(blockA)
+	cost += m.safeOrBreak(blockA, &toBreak)
 	if cost > 100 {
 		return
 	}
-	cost += m.passOrOpen(blockB, &toPlace)
+	cost += m.passOrOpen(blockB, &toPlace, &toBreak)
 	if cost > 100 {
 		return
 	}
-	cost += m.passOrOpen(blockH, &toPlace)
+	cost += m.passOrOpen(blockH, &toPlace, &toBreak)
 	if cost > 100 {
 		return
 	}
@@ -354,6 +428,7 @@ func (m *Movements) getMoveJumpUp(node BlockPos, dir [2]int, neighbors *[]Move) 
 	*neighbors = append(*neighbors, Move{
 		pos:     blockB.pos,
 		cost:    cost,
+		toBreak: toBreak,
 		toPlace: toPlace,
 	})
 }
@@ -390,10 +465,10 @@ func (m *Movements) getMoveDiagonal(node BlockPos, dir [2]int, neighbors *[]Move
 	blockB1 := m.getBlock(node, 0, y+1, dir[1])
 	blockC1 := m.getBlock(node, 0, y, dir[1])
 	blockD1 := m.getBlock(node, 0, y-1, dir[1])
-	cost1 += m.safeOrBreak(blockB1)
-	cost1 += m.safeOrBreak(blockC1)
+	cost1 += m.safeOrBreak(blockB1, nil)
+	cost1 += m.safeOrBreak(blockC1, nil)
 	if blockD1.height-baseH > 1.2 {
-		cost1 += m.safeOrBreak(blockD1)
+		cost1 += m.safeOrBreak(blockD1, nil)
 	}
 
 	// Corner 2: (dir.x, y, 0)
@@ -401,10 +476,10 @@ func (m *Movements) getMoveDiagonal(node BlockPos, dir [2]int, neighbors *[]Move
 	blockB2 := m.getBlock(node, dir[0], y+1, 0)
 	blockC2 := m.getBlock(node, dir[0], y, 0)
 	blockD2 := m.getBlock(node, dir[0], y-1, 0)
-	cost2 += m.safeOrBreak(blockB2)
-	cost2 += m.safeOrBreak(blockC2)
+	cost2 += m.safeOrBreak(blockB2, nil)
+	cost2 += m.safeOrBreak(blockC2, nil)
 	if blockD2.height-baseH > 1.2 {
-		cost2 += m.safeOrBreak(blockD2)
+		cost2 += m.safeOrBreak(blockD2, nil)
 	}
 
 	// Both corners must be clear to prevent AABB corner clipping.
@@ -416,11 +491,11 @@ func (m *Movements) getMoveDiagonal(node BlockPos, dir [2]int, neighbors *[]Move
 		return
 	}
 
-	cost += m.safeOrBreak(m.getBlock(node, dir[0], y, dir[1]))
+	cost += m.safeOrBreak(m.getBlock(node, dir[0], y, dir[1]), nil)
 	if cost > 100 {
 		return
 	}
-	cost += m.safeOrBreak(m.getBlock(node, dir[0], y+1, dir[1]))
+	cost += m.safeOrBreak(m.getBlock(node, dir[0], y+1, dir[1]), nil)
 	if cost > 100 {
 		return
 	}
@@ -434,7 +509,7 @@ func (m *Movements) getMoveDiagonal(node BlockPos, dir [2]int, neighbors *[]Move
 		if blockC.height-baseH > 1.2 {
 			return // Too high to jump
 		}
-		cost += m.safeOrBreak(m.getBlock(node, 0, 2, 0))
+		cost += m.safeOrBreak(m.getBlock(node, 0, 2, 0), nil)
 		if cost > 100 {
 			return
 		}
@@ -492,6 +567,7 @@ func (m *Movements) getMoveDropDown(node BlockPos, dir [2]int, neighbors *[]Move
 	blockD := m.getBlock(node, dir[0], -1, dir[1])
 
 	cost := 1.0 // move cost
+	var toBreak []BlockPos
 	var toPlace []placeAction
 
 	blockLand, ok := m.getLandingBlock(node, dir)
@@ -502,15 +578,15 @@ func (m *Movements) getMoveDropDown(node BlockPos, dir [2]int, neighbors *[]Move
 		return // Don't drop down into deep water
 	}
 
-	cost += m.passOrOpen(blockC, &toPlace)
+	cost += m.passOrOpen(blockC, &toPlace, &toBreak)
 	if cost > 100 {
 		return
 	}
-	cost += m.passOrOpen(blockB, &toPlace)
+	cost += m.passOrOpen(blockB, &toPlace, &toBreak)
 	if cost > 100 {
 		return
 	}
-	cost += m.safeOrBreak(blockD)
+	cost += m.safeOrBreak(blockD, &toBreak)
 	if cost > 100 {
 		return
 	}
@@ -522,6 +598,7 @@ func (m *Movements) getMoveDropDown(node BlockPos, dir [2]int, neighbors *[]Move
 	*neighbors = append(*neighbors, Move{
 		pos:     blockLand.pos,
 		cost:    cost,
+		toBreak: toBreak,
 		toPlace: toPlace,
 	})
 }
@@ -530,7 +607,7 @@ func (m *Movements) getMoveDropDown(node BlockPos, dir [2]int, neighbors *[]Move
 func (m *Movements) getMoveDown(node BlockPos, neighbors *[]Move) {
 	block0 := m.getBlock(node, 0, -1, 0)
 	cost := 1.0
-	cost += m.safeOrBreak(block0)
+	cost += m.safeOrBreak(block0, nil)
 	if cost > 100 {
 		return
 	}
@@ -569,13 +646,14 @@ func (m *Movements) getMoveDown(node BlockPos, neighbors *[]Move) {
 	})
 }
 
-// getMoveUp mirrors Movements.getMoveUp in lib/movements.js (climbable ladders + water swim-up).
+// getMoveUp mirrors Movements.getMoveUp in lib/movements.js (climbable ladders, water swim-up, and 1x1 pillaring).
 func (m *Movements) getMoveUp(node BlockPos, neighbors *[]Move) {
 	block1 := m.getBlock(node, 0, 0, 0)
 	block2 := m.getBlock(node, 0, 2, 0)
 
 	cost := 1.0
-	cost += m.safeOrBreak(block2)
+	var toBreak []BlockPos
+	cost += m.safeOrBreak(block2, &toBreak)
 	if cost > 100 {
 		return
 	}
@@ -587,21 +665,35 @@ func (m *Movements) getMoveUp(node BlockPos, neighbors *[]Move) {
 			return
 		}
 		*neighbors = append(*neighbors, Move{
-			pos:  BlockPos{X: node.X, Y: node.Y + 1, Z: node.Z},
-			cost: cost + m.LiquidCost,
+			pos:     BlockPos{X: node.X, Y: node.Y + 1, Z: node.Z},
+			cost:    cost + m.LiquidCost,
+			toBreak: toBreak,
 		})
 		return
 	}
 
-	if !block1.climbable {
-		// allow1by1towers is false
+	if block1.climbable {
+		*neighbors = append(*neighbors, Move{
+			pos:     BlockPos{X: node.X, Y: node.Y + 1, Z: node.Z},
+			cost:    cost,
+			toBreak: toBreak,
+		})
 		return
 	}
 
-	*neighbors = append(*neighbors, Move{
-		pos:  BlockPos{X: node.X, Y: node.Y + 1, Z: node.Z},
-		cost: cost,
-	})
+	// 1x1 pillar up when Allow1By1Towers & CanPlace are enabled (any expanded node already has solid footing).
+	if m.Allow1By1Towers && m.CanPlace && block1.safe && node.Y < 318 {
+		blockAbove := m.getBlock(node, 0, 1, 0)
+		if !blockAbove.safe {
+			return
+		}
+		*neighbors = append(*neighbors, Move{
+			pos:     BlockPos{X: node.X, Y: node.Y + 1, Z: node.Z},
+			cost:    cost + m.PlaceCost + 2.0,
+			toBreak: toBreak,
+			toPlace: []placeAction{{pos: node, useOne: false}},
+		})
+	}
 }
 
 // GetNeighbors mirrors Movements.getNeighbors in lib/movements.js.
@@ -839,6 +931,7 @@ func FindPath(w *world.World, start, goal BlockPos, rangeDist float64, maxNodes 
 type pathWaypoint struct {
 	pos     Vec3
 	block   BlockPos
+	toBreak []BlockPos
 	toPlace []placeAction
 }
 
@@ -886,6 +979,7 @@ func postProcessPath(w *world.World, moves []Move) []pathWaypoint {
 		out[i] = pathWaypoint{
 			pos:     wp,
 			block:   bp,
+			toBreak: mv.toBreak,
 			toPlace: mv.toPlace,
 		}
 	}
@@ -915,7 +1009,7 @@ func pathFromPlayer(pos Vec3, path []pathWaypoint) []pathWaypoint {
 	minI := 0
 	minDist := math.MaxFloat64
 	for i, wp := range path {
-		if len(wp.toPlace) > 0 {
+		if len(wp.toPlace) > 0 || len(wp.toBreak) > 0 {
 			break
 		}
 		d := distSq3(pos, wp.pos)
@@ -926,7 +1020,7 @@ func pathFromPlayer(pos Vec3, path []pathWaypoint) []pathWaypoint {
 	}
 	n1 := path[minI]
 	reached := waypointReached(pos, n1.pos)
-	if minI+1 < len(path) && len(n1.toPlace) == 0 {
+	if minI+1 < len(path) && len(n1.toPlace) == 0 && len(n1.toBreak) == 0 {
 		n2 := path[minI+1]
 		d2 := distSq3(pos, n2.pos)
 		d12 := distSq3(n1.pos, n2.pos)
@@ -1204,12 +1298,31 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 			return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "stuck"}
 		}
 
-		// Plan or replan path when empty
+		// Plan or replan path when empty:
+		// Stage 1: pure walk-only (zero terrain edits, preserves buildings/bases).
+		// Stage 2: fallback to terrain-modifying A* (dig/pillar/bridge) when walk-only cannot reach.
 		if len(path) == 0 {
 			startBlock := ctl.startBlockForPos(cx, cy, cz)
 			startH := goal.Heuristic(startBlock)
 			res := newAStar(Move{pos: startBlock}, movements, goal, defaultThinkTimeout, 4500).compute()
 			usable := res.status == "success" || (len(res.path) > 0 && goal.Heuristic(res.path[len(res.path)-1].pos) < startH-1.5)
+			if !usable || len(res.path) == 0 {
+				if ops := ctl.getBlockOps(); ops != nil {
+					hasScaf := ops.PlaceBlock != nil && ops.HasScaffold != nil && ops.HasScaffold()
+					tm := newDefaultMovements(ctl.world)
+					tm.CanDig = ops.BreakBlock != nil
+					tm.CanPlace = hasScaf
+					tm.Allow1By1Towers = hasScaf
+					if tm.CanDig || tm.CanPlace {
+						res2 := newAStar(Move{pos: startBlock}, tm, goal, defaultThinkTimeout, 4500).compute()
+						usable2 := res2.status == "success" || (len(res2.path) > 0 && goal.Heuristic(res2.path[len(res2.path)-1].pos) < startH-1.5)
+						if usable2 && len(res2.path) > 0 {
+							res = res2
+							usable = true
+						}
+					}
+				}
+			}
 			if !usable || len(res.path) == 0 {
 				if moved >= 1.0 && distToGoal <= 1.5 {
 					return GotoResult{OK: true, Arrived: true, Moved: movedRounded, Pos: posInt}
@@ -1226,6 +1339,56 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 			lastNodeTime = time.Now()
 			if len(path) == 0 {
 				// Already at the end of the computed path; re-check goal on next iteration
+				continue
+			}
+		}
+
+		// Execute terrain modifications (dig/bridge/pillar) required before entering path[0].
+		if ops := ctl.getBlockOps(); ops != nil && (len(path[0].toBreak) > 0 || len(path[0].toPlace) > 0) {
+			modified := false
+			failedOp := false
+			if len(path[0].toBreak) > 0 && ops.BreakBlock != nil {
+				for _, bp := range path[0].toBreak {
+					if !world.IsPassable(ctl.world.GetBlockName(bp.X, bp.Y, bp.Z)) {
+						ctl.fullStop()
+						if !ops.BreakBlock(ctx, bp.X, bp.Y, bp.Z) {
+							failedOp = true
+							break
+						}
+						modified = true
+					}
+				}
+				path[0].toBreak = nil
+			}
+			if !failedOp && len(path[0].toPlace) > 0 && ops.PlaceBlock != nil {
+				var remaining []placeAction
+				for _, act := range path[0].toPlace {
+					if act.useOne {
+						remaining = append(remaining, act)
+						continue
+					}
+					if world.IsPassable(ctl.world.GetBlockName(act.pos.X, act.pos.Y, act.pos.Z)) {
+						ctl.fullStop()
+						if !ops.PlaceBlock(ctx, act.pos.X, act.pos.Y, act.pos.Z) {
+							failedOp = true
+							break
+						}
+						modified = true
+					}
+				}
+				path[0].toPlace = remaining
+			}
+			if failedOp {
+				path = nil
+				stuckReplans++
+				lastNodeTime = time.Now()
+				continue
+			}
+			if modified {
+				nowMod := time.Now()
+				lastProgressTime = nowMod
+				lastNodeTime = nowMod
+				lastNetProgressTime = nowMod
 				continue
 			}
 		}

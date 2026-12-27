@@ -169,6 +169,7 @@ type Controller struct {
 
 	mu         sync.Mutex
 	target     *Vec3
+	blockOps   *BlockOps
 	seq        int32
 	tickNum    int64
 	paused     bool
@@ -207,6 +208,18 @@ func (ctl *Controller) SetTarget(t *Vec3) {
 
 func (ctl *Controller) Stop() {
 	ctl.SetTarget(nil)
+}
+
+func (ctl *Controller) SetBlockOps(ops *BlockOps) {
+	ctl.mu.Lock()
+	ctl.blockOps = ops
+	ctl.mu.Unlock()
+}
+
+func (ctl *Controller) getBlockOps() *BlockOps {
+	ctl.mu.Lock()
+	defer ctl.mu.Unlock()
+	return ctl.blockOps
 }
 
 func (ctl *Controller) SetFrozen(f bool) {

@@ -16,6 +16,53 @@ import (
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
+var disposableScaffoldBlocks = []string{
+	"cobblestone", "cobbled_deepslate", "netherrack", "dirt",
+	"blackstone", "basalt", "stone", "deepslate",
+	"andesite", "diorite", "granite", "tuff",
+	"sandstone", "nether_bricks", "end_stone",
+}
+
+func (tb *Toolbox) findScaffoldItem() string {
+	if tb.World == nil {
+		return ""
+	}
+	inv := tb.World.InvSummary()
+	for _, name := range disposableScaffoldBlocks {
+		if inv[name] > 0 {
+			return name
+		}
+	}
+	return ""
+}
+
+// BlockOps returns terrain-modification callbacks (digging & scaffolding) for motion.Controller.
+func (tb *Toolbox) BlockOps() *motion.BlockOps {
+	return &motion.BlockOps{
+		HasScaffold: func() bool {
+			return tb.findScaffoldItem() != ""
+		},
+		BreakBlock: func(ctx context.Context, x, y, z int) bool {
+			_, reason := tb.digBlockAt(ctx, x, y, z)
+			return reason == ""
+		},
+		PlaceBlock: func(ctx context.Context, x, y, z int) bool {
+			item := tb.findScaffoldItem()
+			if item == "" {
+				return false
+			}
+			res := tb.Place(ctx, map[string]any{
+				"item": item,
+				"x":    float64(x),
+				"y":    float64(y),
+				"z":    float64(z),
+			})
+			ok, _ := res["ok"].(bool)
+			return ok
+		},
+	}
+}
+
 func (tb *Toolbox) moveResult(mode string, res motion.GotoResult, target ...[3]int) map[string]any {
 	if res.OK {
 		out := map[string]any{

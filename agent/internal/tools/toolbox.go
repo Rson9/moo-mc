@@ -45,6 +45,7 @@ type Toolbox struct {
 	IMBackend IMBackend
 	Username      string
 	OnAction      func(label string)
+	ActionMu      sync.Mutex
 	droppedMu     sync.Mutex
 	recentDropped map[string]time.Time
 }
@@ -449,6 +450,9 @@ func (tb *Toolbox) Heartbeat() map[string]any {
 }
 
 func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) string {
+	tb.ActionMu.Lock()
+	defer tb.ActionMu.Unlock()
+
 	var args map[string]any
 	if strings.TrimSpace(rawArgs) != "" {
 		if err := json.Unmarshal([]byte(rawArgs), &args); err != nil {

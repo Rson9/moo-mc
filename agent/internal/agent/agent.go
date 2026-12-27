@@ -656,6 +656,7 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			a.mu.Unlock()
 		},
 	}
+	ctrl.SetBlockOps(tb.BlockOps())
 
 	a.mu.Lock()
 	a.world = w
@@ -706,6 +707,12 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			}
 			syncInvOnce()
 		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		a.reflexLoop(sessionCtx, tb)
 	}()
 
 	wg.Add(1)
