@@ -453,7 +453,7 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "cmd",
-				Description: "管理员命令工具（请慎用：优先靠常规生存操作完成，仅在玩家求助或自身遇到常规手段难以解决的困境时按需使用）：支持单条 command 或批量 commands（一次最多 20 条，单次 RCON 批量顺序执行）。可执行几乎所有 Minecraft 命令（仅服管开关服/白名单/OP 不可用）。对 fill 可先设 dry_run=true 零破坏预览影响的方块和矿石/箱子告警。",
+				Description: "管理员命令工具（常规建造/采集/战斗优先靠生存操作完成；长距离跋涉可以直接使用 tp，如 tp @p x y z 或跨维度 execute in minecraft:<dim> run tp @p x y z；其他情况仅在玩家求助或遇到常规手段难以解决的困境时按需使用）：支持单条 command 或批量 commands（一次最多 20 条，单次 RCON 批量顺序执行）。可执行几乎所有 Minecraft 命令（仅服管开关服/白名单/OP 不可用）。对 fill 可先设 dry_run=true 零破坏预览影响的方块和矿石/箱子告警。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
