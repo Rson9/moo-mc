@@ -483,7 +483,7 @@ export class MooWebGLViewer {
   }
 
   async _initAtlasAndWorker() {
-    this.worker = new Worker("/mesher.worker.js?v=20261226s");
+    this.worker = new Worker("/mesher.worker.js?v=20261227a");
     let atlasCols = 32;
     let atlasRows = 36;
     const workerReady = new Promise((resolve, reject) => {
@@ -571,7 +571,7 @@ export class MooWebGLViewer {
       .catch(() => {});
 
     // Load item & block icon manifest for 1st/3rd-person held items and HUD hotbar/inventory
-    fetch("/mc/item_manifest.json?v=20261226i", { credentials: "same-origin" })
+    fetch("/mc/item_manifest.json?v=20261227a", { credentials: "same-origin" })
       .then((r) => (r.ok ? r.json() : null))
       .then((m) => {
         if (!m) return;
@@ -642,6 +642,14 @@ export class MooWebGLViewer {
       map: tex,
       vertexColors: true,
       alphaTest: 0.45,
+      side: THREE.FrontSide,
+    });
+    this.emissiveTransMat = new THREE.MeshBasicMaterial({
+      map: tex,
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.78,
+      depthWrite: false,
       side: THREE.FrontSide,
     });
     this.waterMat = new THREE.MeshStandardMaterial({
@@ -1108,11 +1116,16 @@ export class MooWebGLViewer {
       const mOpaque = mount(msg.opaque, this.opaqueMat, true, true);
       const mCutout = mount(msg.cutout, this.cutoutMat, true, false, this.cutoutDepthMat);
       const mEmissive = mount(msg.emissive, this.emissiveMat, false, false);
+      const mEmissiveTrans = mount(msg.emissiveTrans, this.emissiveTransMat, false, false);
       const mWater = mount(msg.water, this.waterMat, false, true);
 
       if (mOpaque) group.add(mOpaque);
       if (mCutout) group.add(mCutout);
       if (mEmissive) group.add(mEmissive);
+      if (mEmissiveTrans) {
+        mEmissiveTrans.renderOrder = 3;
+        group.add(mEmissiveTrans);
+      }
       if (mWater) {
         mWater.renderOrder = 2;
         group.add(mWater);

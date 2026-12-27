@@ -112,6 +112,7 @@ class MeshBucket {
 const bOpaque = new MeshBucket(2048, true);
 const bCutout = new MeshBucket(1024, false);
 const bEmissive = new MeshBucket(256, false);
+const bEmissiveTrans = new MeshBucket(128, false);
 const bWater = new MeshBucket(512, false);
 
 function chunkIntKey(cx, cz) {
@@ -398,6 +399,7 @@ function stateOcc(st) {
   if (!m) return 0;
   if (m.k === 1) return 1;
   if (m.a === 2) return 2;
+  if (m.k === 2 && m.a === 0 && (m.e || 0) >= 15 && m.f && m.f.length === 6) return 3; // lava fluid
   return 0;
 }
 
@@ -730,6 +732,7 @@ function buildSection(cx, sy, cz) {
   bOpaque.reset();
   bCutout.reset();
   bEmissive.reset();
+  bEmissiveTrans.reset();
   bWater.reset();
 
   const baseX = cx * 16;
@@ -862,9 +865,21 @@ function buildSection(cx, sy, cz) {
         const isFullGreedyModel = model.k === 1 && model.a === 0 && (model.e || 0) === 0;
         const isEmissive = (model.e || 0) > 0;
         const alpha = model.a || 0;
-        const bucket = isEmissive ? bEmissive : alpha === 2 ? bWater : alpha === 1 ? bCutout : bOpaque;
+        const isLava = padOcc[pIdx] === 3;
+        const bucket =
+          isEmissive && alpha === 2
+            ? bEmissiveTrans
+            : isEmissive
+            ? bEmissive
+            : alpha === 2
+            ? bWater
+            : alpha === 1
+            ? bCutout
+            : bOpaque;
         const wx = baseX + lx;
-        const fillFluidTop = alpha === 2 && padOcc[pIdx + P_STRIDE_Y] === 2;
+        const fillFluidTop =
+          (alpha === 2 && padOcc[pIdx + P_STRIDE_Y] === 2) ||
+          (isLava && padOcc[pIdx + P_STRIDE_Y] === 3);
 
         const fids = model.f;
         for (let fi = 0; fi < fids.length; fi++) {
@@ -879,6 +894,7 @@ function buildSection(cx, sy, cz) {
             const nOcc = padOcc[nIdx];
             if (nOcc === 1) continue;
             if (alpha === 2 && nOcc === 2) continue;
+            if (isLava && nOcc === 3) continue;
             // Cull internal shared faces between adjacent identical glass/stained_glass blocks
             // (tint === -1 excludes tinted foliage/leaves so trees keep lush vanilla depth)
             if (alpha > 0 && fd[1] === -1 && stateModel[padState[nIdx]] === mIdx) continue;
@@ -904,6 +920,7 @@ function buildSection(cx, sy, cz) {
       opaque: bOpaque.pack(transfer),
       cutout: bCutout.pack(transfer),
       emissive: bEmissive.pack(transfer),
+      emissiveTrans: bEmissiveTrans.pack(transfer),
       water: bWater.pack(transfer),
     },
     transfer

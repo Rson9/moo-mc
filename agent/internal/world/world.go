@@ -670,10 +670,42 @@ func (w *World) HandlePacket(p pk.Packet) {
 		w.WindowStateID = int32(stateID)
 		if winID == 0 && slotIdx >= 0 && int(slotIdx) < len(w.Inv) {
 			w.Inv[slotIdx] = slot
+		} else if winID == -2 {
+			if idx := playerInvToWindowSlot(int(slotIdx)); idx >= 0 {
+				w.Inv[idx] = slot
+			}
 		} else if int32(winID) == w.OpenWindowID && slotIdx >= 0 && int(slotIdx) < len(w.OpenSlots) {
 			w.OpenSlots[slotIdx] = slot
 		}
 		w.Mu.Unlock()
+
+	case proto.S2CPlaySetPlayerInventory:
+		// MC 1.21.2+ / 26.4.1 ClientboundSetPlayerInventoryPacket (0x6F):
+		// slot (VarInt, player Inventory index 0..40) + itemStack (count VarInt + [itemID VarInt + components])
+		r := bytes.NewReader(p.Data)
+		var slotIdx, count pk.VarInt
+		if _, err := slotIdx.ReadFrom(r); err != nil {
+			return
+		}
+		if _, err := count.ReadFrom(r); err != nil {
+			return
+		}
+		var slot Slot
+		if count > 0 {
+			var itemID pk.VarInt
+			if _, err := itemID.ReadFrom(r); err == nil {
+				slot = Slot{
+					ItemID: int32(itemID),
+					Name:   proto.ItemNameByID(int32(itemID)),
+					Count:  int32(count),
+				}
+			}
+		}
+		if idx := playerInvToWindowSlot(int(slotIdx)); idx >= 0 {
+			w.Mu.Lock()
+			w.Inv[idx] = slot
+			w.Mu.Unlock()
+		}
 
 	case proto.S2CPlayContainerSetContent:
 		w.handleContainerSetContent(p.Data)
@@ -1125,6 +1157,29 @@ func (w *World) handleSetEntityData(data []byte) {
 		default:
 			return
 		}
+	}
+}
+
+// playerInvToWindowSlot maps MC Inventory index (used by S2CPlaySetPlayerInventory 0x6F)
+// to player window 0 slot index (w.Inv[0..45]).
+func playerInvToWindowSlot(invSlot int) int {
+	switch {
+	case invSlot >= 0 && invSlot <= 8:
+		return 36 + invSlot // hotbar
+	case invSlot >= 9 && invSlot <= 35:
+		return invSlot // main inventory
+	case invSlot == 36:
+		return 8 // feet
+	case invSlot == 37:
+		return 7 // legs
+	case invSlot == 38:
+		return 6 // chest
+	case invSlot == 39:
+		return 5 // head
+	case invSlot == 40:
+		return 45 // offhand
+	default:
+		return -1
 	}
 }
 

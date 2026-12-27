@@ -942,7 +942,7 @@
   </section>
 
   <script type="module">
-    import { MooWebGLViewer } from "/viewer.js?v=20261226s";
+    import { MooWebGLViewer } from "/viewer.js?v=20261227a";
 
     const $mcChat = document.getElementById("mcChat");
 
@@ -1118,9 +1118,9 @@
 
     function makeSlotEl(slotData, selected, manifest, iconPx = 30) {
       const el = document.createElement("div");
-      const isEnch = !!(slotData && slotData.e);
-      el.className = "slot" + (selected ? " selected" : "") + (isEnch ? " enchanted" : "");
       const name = slotData && slotData.n ? slotData.n : "";
+      const isEnch = !!(slotData && slotData.e) || name === "enchanted_golden_apple" || name === "enchanted_book" || name === "debug_stick";
+      el.className = "slot" + (selected ? " selected" : "") + (isEnch ? " enchanted" : "");
       const count = slotData && slotData.c ? slotData.c : 0;
       if (name && count > 0) {
         el.addEventListener("pointerenter", (ev) => {

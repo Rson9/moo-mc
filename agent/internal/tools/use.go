@@ -1069,6 +1069,7 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 			tb.World.Mu.RUnlock()
 			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(yaw), pk.Float(pitch)))
 			time.Sleep(400 * time.Millisecond)
+			tb.syncInventoryNow()
 			return map[string]any{"ok": true, "action": "activate_item_on_block", "block": fresh, "pos": [3]int{bx, by, bz}, "item": equipped, "heldNow": tb.World.HeldItem().Name}
 		}
 		stateBefore := tb.World.GetBlockState(bx, by, bz)
