@@ -41,6 +41,7 @@ type Toolbox struct {
 	RCON      *rcon.Client
 	Marks     *MarkStore
 	Todos     *TodoStore
+	Timers    *TimerStore
 	Contacts  *ContactStore
 	IMBackend IMBackend
 	Username       string
@@ -53,6 +54,82 @@ type Toolbox struct {
 	reflexEvents   []string
 	droppedMu      sync.Mutex
 	recentDropped  map[string]time.Time
+	failedBlkMu    sync.Mutex
+	failedBlocks   map[[3]int]failedBlockEntry
+}
+
+type failedBlockEntry struct {
+	count int
+	until time.Time
+}
+
+// MarkBlockFailed records a failed dig attempt at pos; after 2 failures the coordinate
+// is skipped by auto-mining for 3 minutes (Mindcraft collect_failed TTL).
+func (tb *Toolbox) MarkBlockFailed(x, y, z int) {
+	tb.failedBlkMu.Lock()
+	defer tb.failedBlkMu.Unlock()
+	if tb.failedBlocks == nil {
+		tb.failedBlocks = make(map[[3]int]failedBlockEntry)
+	}
+	k := [3]int{x, y, z}
+	now := time.Now()
+	cur := tb.failedBlocks[k]
+	if now.After(cur.until) {
+		cur.count = 0
+	}
+	cur.count++
+	cur.until = now.Add(3 * time.Minute)
+	tb.failedBlocks[k] = cur
+}
+
+// IsBlockFailed reports whether pos is currently blacklisted (>=2 failures within 3 minutes).
+func (tb *Toolbox) IsBlockFailed(x, y, z int) bool {
+	tb.failedBlkMu.Lock()
+	defer tb.failedBlkMu.Unlock()
+	if tb.failedBlocks == nil {
+		return false
+	}
+	k := [3]int{x, y, z}
+	cur, ok := tb.failedBlocks[k]
+	if !ok {
+		return false
+	}
+	if time.Now().After(cur.until) {
+		delete(tb.failedBlocks, k)
+		return false
+	}
+	return cur.count >= 2
+}
+
+// ReflexEat eats food directly without re-locking ActionMu (used during temporary Goto pause).
+func (tb *Toolbox) ReflexEat(ctx context.Context) bool {
+	res := tb.useEat(ctx, map[string]any{})
+	ok, _ := res["ok"].(bool)
+	alreadyFull, _ := res["alreadyFull"].(bool)
+	return ok && !alreadyFull
+}
+
+// EnsureHotbarInvariants keeps at least 1 disposable scaffold stack in the hotbar when available
+// in slots 9..35 (stationary-safe, Baritone InventoryBehavior invariant).
+func (tb *Toolbox) EnsureHotbarInvariants() {
+	if tb.World == nil {
+		return
+	}
+	tb.World.Mu.RLock()
+	hasHotbarScaf := false
+	for i := 0; i < 9; i++ {
+		if tb.World.Inv[36+i].Count > 0 && isDisposableScaffold(tb.World.Inv[36+i].Name) {
+			hasHotbarScaf = true
+			break
+		}
+	}
+	tb.World.Mu.RUnlock()
+	if hasHotbarScaf {
+		return
+	}
+	if item := tb.findScaffoldItem(); item != "" {
+		_ = tb.ensureInHotbar(func(n string) bool { return n == item })
+	}
 }
 
 // ActiveToolName returns the name of the currently executing tool (or "" if idle).
@@ -172,19 +249,23 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "go",
-				Description: "移动或转向。point=3D A*寻路到(x,y,z)（纯步行不可达时可自动挖穿普通地形、搭桥或垫脚通行）；target=走向玩家/生物；wander=自由探索；turn=转身。纯原版生存不支持传送。",
+				Description: "移动或探索。point=3D A*寻路到(x,y,z)（只传x,z可自动水平抵达）；target=走向玩家/生物；explore=向未访问过的区块前沿探索；search=沿方向连续探索直到发现指定 target_block 或 target_entity；wander=附近漫步；turn=转身。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"description": desc,
-						"mode":        map[string]any{"type": "string", "enum": []string{"point", "target", "wander", "turn"}},
-						"x":           map[string]any{"type": "number"},
-						"y":           map[string]any{"type": "number"},
-						"z":           map[string]any{"type": "number"},
-						"target":      map[string]any{"type": "string"},
-						"mark":        map[string]any{"type": "string"},
-						"radius":      map[string]any{"type": "number"},
-						"degrees":     map[string]any{"type": "number"},
+						"description":   desc,
+						"mode":          map[string]any{"type": "string", "enum": []string{"point", "target", "explore", "search", "wander", "turn"}},
+						"x":             map[string]any{"type": "number"},
+						"y":             map[string]any{"type": "number"},
+						"z":             map[string]any{"type": "number"},
+						"target":        map[string]any{"type": "string"},
+						"mark":          map[string]any{"type": "string"},
+						"radius":        map[string]any{"type": "number"},
+						"degrees":       map[string]any{"type": "number"},
+						"direction":     map[string]any{"type": "string", "description": "search 方向：n/s/e/w/ne/nw/se/sw（可选）"},
+						"target_block":  map[string]any{"type": "string", "description": "search 目标方块关键词（如 iron_ore / oak_log）"},
+						"target_entity": map[string]any{"type": "string", "description": "search 目标生物关键词（如 sheep / villager）"},
+						"max_steps":     map[string]any{"type": "number", "description": "search 最大探索步数（默认 4，最多 8）"},
 					},
 					"required": []string{"description", "mode"},
 				},
@@ -300,6 +381,42 @@ func Definitions() []ToolDef {
 								"required": []string{"text", "status"},
 							},
 						},
+					},
+					"required": []string{"description"},
+				},
+			},
+		},
+		{
+			Type: "function",
+			Function: ToolFunction{
+				Name:        "build",
+				Description: "声明式分层建造/清障工具（最多 128 格）。按从下到上逐层自动清障、补料、放置并重试，适合高效搭墙、地板、屋顶、空心屋或清理区域。",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"description": desc,
+						"shape":       map[string]any{"type": "string", "enum": []string{"box", "hollow_box", "walls", "floor", "roof", "clear", "blocks"}},
+						"item":        map[string]any{"type": "string", "description": "建筑方块名（shape=clear 时可省略）"},
+						"from":        map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "起始角坐标 [x1,y1,z1]"},
+						"to":          map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "对角坐标 [x2,y2,z2]"},
+						"blocks":      map[string]any{"type": "array", "items": map[string]any{"type": "array", "items": map[string]any{"type": "number"}}, "description": "shape=blocks 时的坐标列表 [[x,y,z], ...]"},
+					},
+					"required": []string{"description", "shape"},
+				},
+			},
+		},
+		{
+			Type: "function",
+			Function: ToolFunction{
+				Name:        "timer",
+				Description: "设置非阻塞定时提醒（最多同时 3 个，5~600 秒）。适合烧矿、农作物生长等等待期间去做别的事，到点自动唤醒提醒。",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"description": desc,
+						"action":      map[string]any{"type": "string", "enum": []string{"set", "list", "cancel"}},
+						"label":       map[string]any{"type": "string", "description": "提醒标签（如 收熔炉铁锭）"},
+						"seconds":     map[string]any{"type": "number", "description": "延迟秒数（5~600）"},
 					},
 					"required": []string{"description"},
 				},
@@ -460,6 +577,14 @@ func (tb *Toolbox) Heartbeat() map[string]any {
 	}
 	if usedSlots >= 36 {
 		out["invFull"] = true
+	} else if usedSlots >= 30 {
+		out["invUsed"] = fmt.Sprintf("%d/36", usedSlots)
+	}
+	if w := tb.World.Weather(); w != "clear" {
+		out["weather"] = w
+	}
+	if tb.World.UnderRoof() {
+		out["underRoof"] = true
 	}
 	if offhand != "" {
 		out["offhand"] = offhand
@@ -502,6 +627,10 @@ func (tb *Toolbox) Heartbeat() map[string]any {
 }
 
 func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) string {
+	return tb.ExecuteWithOptions(ctx, name, rawArgs, false)
+}
+
+func (tb *Toolbox) ExecuteWithOptions(ctx context.Context, name string, rawArgs string, omitAround bool) string {
 	tb.ActionMu.Lock()
 	defer tb.ActionMu.Unlock()
 
@@ -568,6 +697,10 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 		res = tb.Mark(args)
 	case "todo":
 		res = tb.Todo(args)
+	case "build":
+		res = tb.Build(ctx, args)
+	case "timer":
+		res = tb.Timer(args)
 	case "cmd":
 		res = tb.RunAdminCmd(args)
 	case "chat":
@@ -645,7 +778,7 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 				}
 			}
 
-			if posChanged || worldEdited {
+			if (posChanged || worldEdited) && (!omitAround || resMap["ok"] == false) {
 				hasAround := resMap["around"] != nil || resMap["near"] != nil
 				if !hasAround {
 					if selfMap, ok := resMap["self"].(map[string]any); ok && selfMap["around"] != nil {

@@ -206,6 +206,52 @@ const (
 	actionReleaseUseItem = proto.PlayerActionReleaseUseItem
 )
 
+func (tb *Toolbox) hasAdjacentLava(x, y, z int) bool {
+	if tb.World == nil {
+		return false
+	}
+	for _, off := range [][3]int{{0, 1, 0}, {0, -1, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}} {
+		if tb.World.GetBlockName(x+off[0], y+off[1], z+off[2]) == "lava" {
+			return true
+		}
+	}
+	return false
+}
+
+func (tb *Toolbox) bestAvailableToolName(blockName string) string {
+	spec, ok := world.BlockDigSpecs[blockName]
+	if !ok || spec.Tool == world.ToolNone || tb.World == nil {
+		return ""
+	}
+	var match func(string) bool
+	switch spec.Tool {
+	case world.ToolAxe:
+		match = func(n string) bool { return strings.HasSuffix(n, "_axe") }
+	case world.ToolPickaxe:
+		match = func(n string) bool { return strings.HasSuffix(n, "_pickaxe") }
+	case world.ToolShovel:
+		match = func(n string) bool { return strings.HasSuffix(n, "_shovel") }
+	case world.ToolHoe:
+		match = func(n string) bool { return strings.HasSuffix(n, "_hoe") }
+	case world.ToolShears:
+		match = func(n string) bool { return n == "shears" }
+	default:
+		return ""
+	}
+	tiers := []string{"netherite_", "diamond_", "iron_", "copper_", "stone_", "golden_", "wooden_", ""}
+	tb.World.Mu.RLock()
+	defer tb.World.Mu.RUnlock()
+	for _, tier := range tiers {
+		for i := 9; i <= 44; i++ {
+			s := tb.World.Inv[i]
+			if s.Count > 0 && !world.IsNearlyBroken(s) && (tier == "" || strings.HasPrefix(s.Name, tier)) && match(s.Name) {
+				return s.Name
+			}
+		}
+	}
+	return ""
+}
+
 func (tb *Toolbox) equipBestToolFor(blockName string) {
 	spec, ok := world.BlockDigSpecs[blockName]
 	if !ok || spec.Tool == world.ToolNone {
@@ -227,13 +273,20 @@ func (tb *Toolbox) equipBestToolFor(blockName string) {
 		return
 	}
 	tiers := []string{"netherite_", "diamond_", "iron_", "copper_", "stone_", "golden_", "wooden_", ""}
-	// Fast check hotbar first without RCON
+	// Fast check hotbar first without RCON, skipping nearly-broken valuable tools (Baritone itemSaver).
 	for _, tier := range tiers {
-		slot := tb.World.FindHotbarSlot(func(n string) bool {
-			return (tier == "" || strings.HasPrefix(n, tier)) && match(n)
-		})
-		if slot >= 0 {
-			tb.selectHotbar(slot)
+		tb.World.Mu.RLock()
+		found := -1
+		for i := 0; i < 9; i++ {
+			s := tb.World.Inv[36+i]
+			if s.Count > 0 && !world.IsNearlyBroken(s) && (tier == "" || strings.HasPrefix(s.Name, tier)) && match(s.Name) {
+				found = i
+				break
+			}
+		}
+		tb.World.Mu.RUnlock()
+		if found >= 0 {
+			tb.selectHotbar(found)
 			return
 		}
 	}
@@ -618,8 +671,46 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 	}
 
 	cands := tb.findBlocksByKeyword(kw, 16, 24)
+	// Filter out 3-minute failedBlocks blacklist and lava-adjacent blocks (Mindcraft danger check).
+	filtered := make([][3]int, 0, len(cands))
+	for _, p := range cands {
+		if tb.IsBlockFailed(p[0], p[1], p[2]) {
+			continue
+		}
+		if tb.hasAdjacentLava(p[0], p[1], p[2]) {
+			continue
+		}
+		filtered = append(filtered, p)
+	}
+	cands = filtered
 	if len(cands) == 0 {
-		return map[string]any{"ok": false, "reason": "none_dug", "hint": fmt.Sprintf("附近没找到可采集的 %s。", kw)}
+		return map[string]any{"ok": false, "reason": "none_dug", "hint": fmt.Sprintf("附近没找到安全可采集的 %s（已自动过滤岩浆邻接与近期不可达目标）。", kw)}
+	}
+
+	// Use GoalCompositeAny to move to the cheapest-to-reach candidate first (Baritone MineProcess).
+	if len(cands) > 1 {
+		px, py, pz := tb.World.Pos()
+		nearestInReach := false
+		for _, p := range cands {
+			if dist3(float64(p[0])+0.5, float64(p[1])+0.5, float64(p[2])+0.5, px, py+1.62, pz) <= 4.4 {
+				nearestInReach = true
+				break
+			}
+		}
+		if !nearestInReach {
+			goals := make([]motion.Goal, 0, min(len(cands), 8))
+			for i := 0; i < len(cands) && i < 8; i++ {
+				goals = append(goals, motion.NewGoalLookAtBlock(cands[i][0], cands[i][1], cands[i][2], 3.8))
+			}
+			_ = tb.Ctrl.GotoGoal(ctx, motion.GoalCompositeAny{Goals: goals}, nil, 0, 12*time.Second)
+			// Re-sort candidates around our new position so we mine the closest reachable vein first.
+			npx, npy, npz := tb.World.Pos()
+			sort.Slice(cands, func(i, j int) bool {
+				di := dist3(float64(cands[i][0])+0.5, float64(cands[i][1])+0.5, float64(cands[i][2])+0.5, npx, npy+1.62, npz)
+				dj := dist3(float64(cands[j][0])+0.5, float64(cands[j][1])+0.5, float64(cands[j][2])+0.5, npx, npy+1.62, npz)
+				return di < dj
+			})
+		}
 	}
 
 	beforeInv := tb.World.InvSummary()
@@ -655,6 +746,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 				break
 			}
 			if !res.OK {
+				tb.MarkBlockFailed(pos[0], pos[1], pos[2])
 				lastReason = res.Reason
 				continue
 			}
@@ -672,6 +764,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 			dug++
 			summary[dugName]++
 		} else {
+			tb.MarkBlockFailed(pos[0], pos[1], pos[2])
 			lastReason = reason
 		}
 	}

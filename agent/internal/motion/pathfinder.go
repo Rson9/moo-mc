@@ -96,9 +96,11 @@ type placeAction struct {
 // the pathfinder can transparently dig through terrain, pillar up, or bridge gaps
 // when a walk-only path does not exist.
 type BlockOps struct {
-	BreakBlock  func(ctx context.Context, x, y, z int) bool
-	PlaceBlock  func(ctx context.Context, x, y, z int) bool
-	HasScaffold func() bool
+	BreakBlock     func(ctx context.Context, x, y, z int) bool
+	PlaceBlock     func(ctx context.Context, x, y, z int) bool
+	HasScaffold    func() bool
+	ScaffoldCount  func() int
+	BreakCostTicks func(x, y, z int) float64
 }
 
 // Move matches mineflayer-pathfinder lib/move.js.
@@ -135,6 +137,9 @@ type Movements struct {
 	DigCost                        float64
 	PlaceCost                      float64
 	MinY                           int
+	ScaffoldCount                  int
+	BreakCostFn                    func(x, y, z int) float64
+	Avoidance                      []AvoidanceZone
 }
 
 func newDefaultMovements(w *world.World) *Movements {
@@ -296,8 +301,29 @@ func (m *Movements) safeToBreak(b blockInfo) bool {
 		if off[1] == 1 && isFallingBlock(nb.name) {
 			return false
 		}
+		// Baritone avoidUpdatingFallingBlocks: don't break a block next to an unsupported falling block.
+		if off[1] == 0 && isFallingBlock(nb.name) {
+			belowNb := m.getBlock(nb.pos, 0, -1, 0)
+			if !belowNb.physical {
+				return false
+			}
+		}
+	}
+	// Never break ice (melts into water), infested blocks (spawns silverfish), or pointed_dripstone.
+	if b.name == "ice" || strings.HasPrefix(b.name, "infested_") || b.name == "pointed_dripstone" {
+		return false
 	}
 	return true
+}
+
+func (m *Movements) digBlockCost(pos BlockPos) float64 {
+	if m.BreakCostFn != nil {
+		if ticks := m.BreakCostFn(pos.X, pos.Y, pos.Z); ticks > 0 {
+			// Convert break ticks (~4.6 ticks = 1 walk block) + mild safety overhead.
+			return 2.0 + ticks/4.6
+		}
+	}
+	return m.DigCost
 }
 
 // safeOrBreak mirrors Movements.safeOrBreak in mineflayer-pathfinder.
@@ -307,7 +333,7 @@ func (m *Movements) safeOrBreak(b blockInfo, toBreak *[]BlockPos) float64 {
 	}
 	if m.CanDig && toBreak != nil && m.safeToBreak(b) {
 		*toBreak = append(*toBreak, b.pos)
-		return m.DigCost
+		return m.digBlockCost(b.pos)
 	}
 	return 100
 }
@@ -329,7 +355,7 @@ func (m *Movements) passOrOpen(b blockInfo, toPlace *[]placeAction, toBreak *[]B
 	}
 	if m.CanDig && toBreak != nil && m.safeToBreak(b) {
 		*toBreak = append(*toBreak, b.pos)
-		return m.DigCost
+		return m.digBlockCost(b.pos)
 	}
 	return 100
 }
@@ -754,6 +780,15 @@ func (m *Movements) GetNeighbors(node BlockPos) []Move {
 	m.getMoveDown(node, &neighbors)
 	m.getMoveUp(node, &neighbors)
 
+	// Apply Baritone-style hostile mob avoidance cost field to each neighbor.
+	if len(m.Avoidance) > 0 {
+		for i := range neighbors {
+			if pen := avoidanceCost(neighbors[i].pos, m.Avoidance); pen > 0 {
+				neighbors[i].cost += pen
+			}
+		}
+	}
+
 	return neighbors
 }
 
@@ -767,11 +802,12 @@ func getNeighbors(w *world.World, cur BlockPos) []Move {
 // ============================================================================
 
 type astarNode struct {
-	data   Move
-	g, h   float64
-	f      float64
-	parent *astarNode
-	index  int
+	data        Move
+	g, h        float64
+	f           float64
+	remScaffold int
+	parent      *astarNode
+	index       int
 }
 
 type priorityQueue []*astarNode
@@ -806,17 +842,22 @@ type astarResult struct {
 	path           []Move
 }
 
-type astarSearch struct {
-	startTime time.Time
-	movements *Movements
-	goal      Goal
-	timeout   time.Duration
-	maxNodes  int
+var bestSoFarCoeffs = [7]float64{1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 10.0}
 
-	closedDataSet map[BlockPos]struct{}
-	openHeap      priorityQueue
-	openDataMap   map[BlockPos]*astarNode
-	bestNode      *astarNode
+type astarSearch struct {
+	startTime  time.Time
+	startPos   BlockPos
+	movements  *Movements
+	goal       Goal
+	timeout    time.Duration
+	maxNodes   int
+
+	closedDataSet  map[BlockPos]struct{}
+	openHeap       priorityQueue
+	openDataMap    map[BlockPos]*astarNode
+	bestNode       *astarNode
+	bestSoFar      [7]*astarNode
+	bestHeuristic  [7]float64
 }
 
 func newAStar(start Move, movements *Movements, goal Goal, timeout time.Duration, maxNodes int) *astarSearch {
@@ -827,14 +868,20 @@ func newAStar(start Move, movements *Movements, goal Goal, timeout time.Duration
 		maxNodes = 4000
 	}
 	startH := goal.Heuristic(start.pos)
+	initScaf := movements.ScaffoldCount
+	if initScaf <= 0 && movements.CanPlace {
+		initScaf = 64 // fallback when caller didn't supply exact count
+	}
 	startNode := &astarNode{
-		data: start,
-		g:    0,
-		h:    startH,
-		f:    startH,
+		data:        start,
+		g:           0,
+		h:           startH,
+		f:           startH,
+		remScaffold: initScaf,
 	}
 	a := &astarSearch{
 		startTime:     time.Now(),
+		startPos:      start.pos,
 		movements:     movements,
 		goal:          goal,
 		timeout:       timeout,
@@ -844,9 +891,43 @@ func newAStar(start Move, movements *Movements, goal Goal, timeout time.Duration
 		openDataMap:   make(map[BlockPos]*astarNode, 256),
 		bestNode:      startNode,
 	}
+	for i := range bestSoFarCoeffs {
+		a.bestSoFar[i] = startNode
+		a.bestHeuristic[i] = startH
+	}
 	heap.Push(&a.openHeap, startNode)
 	a.openDataMap[start.pos] = startNode
 	return a
+}
+
+func (a *astarSearch) updateBestSoFar(n *astarNode) {
+	if n.h < a.bestNode.h {
+		a.bestNode = n
+	}
+	for i, coeff := range bestSoFarCoeffs {
+		score := n.h + n.g/coeff
+		if score < a.bestHeuristic[i] {
+			a.bestHeuristic[i] = score
+			a.bestSoFar[i] = n
+		}
+	}
+}
+
+func (a *astarSearch) pickBestPartial() *astarNode {
+	// Baritone multi-coefficient selection: pick the lowest-coefficient bestSoFar that made
+	// meaningful progress (> 4 blocks from start), avoiding extreme-cost detours.
+	for i := range bestSoFarCoeffs {
+		cand := a.bestSoFar[i]
+		if cand != nil {
+			dx := float64(cand.data.pos.X - a.startPos.X)
+			dy := float64(cand.data.pos.Y - a.startPos.Y)
+			dz := float64(cand.data.pos.Z - a.startPos.Z)
+			if dx*dx+dy*dy+dz*dz >= 16.0 {
+				return cand
+			}
+		}
+	}
+	return a.bestNode
 }
 
 func reconstructMoves(node *astarNode) []Move {
@@ -879,10 +960,10 @@ func (a *astarSearch) compute() astarResult {
 	iters := 0
 	for a.openHeap.Len() > 0 {
 		if iters&63 == 0 && time.Since(a.startTime) > a.timeout {
-			return a.makeResult("timeout", a.bestNode)
+			return a.makeResult("timeout", a.pickBestPartial())
 		}
 		if len(a.closedDataSet) >= a.maxNodes {
-			return a.makeResult("timeout", a.bestNode)
+			return a.makeResult("timeout", a.pickBestPartial())
 		}
 		iters++
 
@@ -899,37 +980,48 @@ func (a *astarSearch) compute() astarResult {
 			if _, closed := a.closedDataSet[neighborData.pos]; closed {
 				continue
 			}
+			// Track remaining scaffolding blocks inside A* search state so we never plan
+			// a bridge/pillar longer than the bot's actual inventory stack.
+			placedCount := 0
+			for _, act := range neighborData.toPlace {
+				if !act.useOne {
+					placedCount++
+				}
+			}
+			nextScaf := node.remScaffold - placedCount
+			if placedCount > 0 && nextScaf < 0 {
+				continue
+			}
+
 			gFromThisNode := node.g + neighborData.cost
 			h := a.goal.Heuristic(neighborData.pos)
 
 			neighborNode, exists := a.openDataMap[neighborData.pos]
 			if !exists {
 				neighborNode = &astarNode{
-					data:   neighborData,
-					g:      gFromThisNode,
-					h:      h,
-					f:      gFromThisNode + h,
-					parent: node,
+					data:        neighborData,
+					g:           gFromThisNode,
+					h:           h,
+					f:           gFromThisNode + h,
+					remScaffold: nextScaf,
+					parent:      node,
 				}
 				a.openDataMap[neighborData.pos] = neighborNode
-				if neighborNode.h < a.bestNode.h {
-					a.bestNode = neighborNode
-				}
+				a.updateBestSoFar(neighborNode)
 				heap.Push(&a.openHeap, neighborNode)
 			} else if gFromThisNode < neighborNode.g {
 				neighborNode.data = neighborData
 				neighborNode.g = gFromThisNode
 				neighborNode.h = h
 				neighborNode.f = gFromThisNode + h
+				neighborNode.remScaffold = nextScaf
 				neighborNode.parent = node
-				if neighborNode.h < a.bestNode.h {
-					a.bestNode = neighborNode
-				}
+				a.updateBestSoFar(neighborNode)
 				heap.Fix(&a.openHeap, neighborNode.index)
 			}
 		}
 	}
-	return a.makeResult("noPath", a.bestNode)
+	return a.makeResult("noPath", a.pickBestPartial())
 }
 
 // FindPath computes a 3D A* path from start to within rangeDist of goal.
@@ -1252,20 +1344,133 @@ func (ctl *Controller) WakeUp() {
 	time.Sleep(120 * time.Millisecond)
 }
 
+// closePassedDoors closes wooden doors/fence gates that we opened once we have walked >1.4 blocks past them.
+func (ctl *Controller) closePassedDoors(curPos Vec3, openedDoors map[[2]int]time.Time, openedDoorPos map[[2]int]BlockPos) {
+	if ctl.client == nil || len(openedDoorPos) == 0 {
+		return
+	}
+	for col, bp := range openedDoorPos {
+		t, ok := openedDoors[col]
+		if !ok || time.Since(t) < 600*time.Millisecond {
+			continue
+		}
+		cx, cz := float64(bp.X)+0.5, float64(bp.Z)+0.5
+		hDist := math.Hypot(curPos.X-cx, curPos.Z-cz)
+		if hDist < 1.4 {
+			continue
+		}
+		if hDist > 4.2 {
+			delete(openedDoorPos, col)
+			continue
+		}
+		st := ctl.world.GetBlockState(bp.X, bp.Y, bp.Z)
+		blk := proto.BlockNameByState(st)
+		if isOpenableBlock(blk) && proto.BlockFlagsByState(st)&proto.BlockFlagOpen != 0 {
+			_ = ctl.client.WritePacket(pk.Marshal(
+				proto.C2SPlayUseItemOn,
+				pk.VarInt(0),
+				pk.Long(world.EncodeBlockPos(bp.X, bp.Y, bp.Z)),
+				pk.VarInt(1),
+				pk.Float(0.5), pk.Float(0.5), pk.Float(0.5),
+				pk.Boolean(false), pk.Boolean(false),
+				pk.VarInt(ctl.NextSeq()),
+			))
+		}
+		delete(openedDoorPos, col)
+	}
+}
+
+func (ctl *Controller) snapshotPathStates(path []pathWaypoint) map[BlockPos]int32 {
+	limit := len(path)
+	if limit > 5 {
+		limit = 5
+	}
+	states := make(map[BlockPos]int32, limit*3)
+	for i := 0; i < limit; i++ {
+		bp := path[i].block
+		if len(path[i].toBreak) > 0 || len(path[i].toPlace) > 0 {
+			continue
+		}
+		for dy := -1; dy <= 1; dy++ {
+			p := BlockPos{X: bp.X, Y: bp.Y + dy, Z: bp.Z}
+			states[p] = ctl.world.GetBlockState(p.X, p.Y, p.Z)
+		}
+	}
+	return states
+}
+
+func (ctl *Controller) isPathInvalidated(expected map[BlockPos]int32) bool {
+	for p, st := range expected {
+		cur := ctl.world.GetBlockState(p.X, p.Y, p.Z)
+		if cur != st {
+			if isOpenableBlock(proto.BlockNameByState(st)) || isOpenableBlock(proto.BlockNameByState(cur)) {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func (ctl *Controller) planTwoStage(startBlock BlockPos, goal Goal, goalHint *BlockPos) (astarResult, bool) {
+	startH := goal.Heuristic(startBlock)
+	avoid := buildHostileAvoidance(ctl.world, goalHint)
+	movements := newDefaultMovements(ctl.world)
+	movements.Avoidance = avoid
+
+	res := newAStar(Move{pos: startBlock}, movements, goal, defaultThinkTimeout, 6000).compute()
+	usable := res.status == "success" || (len(res.path) > 0 && goal.Heuristic(res.path[len(res.path)-1].pos) < startH-1.5)
+	if !usable || len(res.path) == 0 {
+		if ops := ctl.getBlockOps(); ops != nil {
+			scafCount := 0
+			if ops.ScaffoldCount != nil {
+				scafCount = ops.ScaffoldCount()
+			} else if ops.HasScaffold != nil && ops.HasScaffold() {
+				scafCount = 64
+			}
+			hasScaf := ops.PlaceBlock != nil && scafCount > 0
+			tm := newDefaultMovements(ctl.world)
+			tm.Avoidance = avoid
+			tm.CanDig = ops.BreakBlock != nil
+			tm.CanPlace = hasScaf
+			tm.Allow1By1Towers = hasScaf
+			tm.ScaffoldCount = scafCount
+			tm.BreakCostFn = ops.BreakCostTicks
+			if tm.CanDig || tm.CanPlace {
+				res2 := newAStar(Move{pos: startBlock}, tm, goal, defaultThinkTimeout, 6000).compute()
+				usable2 := res2.status == "success" || (len(res2.path) > 0 && goal.Heuristic(res2.path[len(res2.path)-1].pos) < startH-1.5)
+				if usable2 && len(res2.path) > 0 {
+					return res2, true
+				}
+			}
+		}
+	}
+	return res, usable && len(res.path) > 0
+}
+
 // Goto walks the bot toward (gx, gy, gz) within rangeDist until arrival, stuck early-abort,
 // damage/death interrupt, context cancellation, or optional positive timeout.
-// Passing timeout <= 0 disables wall-clock timeout and relies purely on natural termination.
 func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist float64, timeout time.Duration) GotoResult {
-	ctl.WakeUp()
 	if rangeDist <= 0 {
 		rangeDist = 1.2
 	}
+	gp := Vec3{X: gx, Y: gy, Z: gz}
+	return ctl.GotoGoal(ctx, newGoalNear(gx, gy, gz, rangeDist), &gp, rangeDist, timeout)
+}
+
+// GotoGoal navigates toward any Goal implementation (GoalNear, GoalXZ, GoalCompositeAny,
+// GoalInvert, GoalLookAtBlock) with hostility avoidance, 50ms path-cell invalidation,
+// background lookahead path splicing, cooperative temporary reflex pausing, and door closing.
+func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, rangeDist float64, timeout time.Duration) GotoResult {
+	ctl.WakeUp()
 
 	sx, sy, sz := ctl.world.Pos()
 	startPos := Vec3{X: sx, Y: sy, Z: sz}
-	goalPos := Vec3{X: gx, Y: gy, Z: gz}
-	goal := newGoalNear(gx, gy, gz, rangeDist)
-	movements := newDefaultMovements(ctl.world)
+	var goalHint *BlockPos
+	if goalPos != nil {
+		gp := BlockPos{X: int(math.Floor(goalPos.X)), Y: int(math.Floor(goalPos.Y)), Z: int(math.Floor(goalPos.Z))}
+		goalHint = &gp
+	}
 
 	ctl.world.Mu.RLock()
 	startDmgSeq := ctl.world.DamageSeq
@@ -1281,27 +1486,54 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 	defer ctl.fullStop()
 
 	var path []pathWaypoint
+	var expectedStates map[BlockPos]int32
 	lastNodeTime := time.Now()
 	lastProgressTime := time.Now()
 	lastProgressPos := startPos
-	bestGoalDist := math.Sqrt(distSq3(startPos, goalPos))
+	bestGoalH := goal.Heuristic(BlockPos{X: int(math.Floor(sx)), Y: int(math.Floor(sy)), Z: int(math.Floor(sz))})
 	lastNetProgressTime := time.Now()
 	stuckReplans := 0
 	openedDoors := make(map[[2]int]time.Time)
+	openedDoorPos := make(map[[2]int]BlockPos)
+
+	type spliceResult struct {
+		anchor BlockPos
+		wps    []pathWaypoint
+	}
+	var spliceCh chan spliceResult
+	spliceRequestedAnchor := BlockPos{X: math.MinInt32}
 
 	for {
 		now := time.Now()
+		// Cooperative temporary pause for high-priority non-lethal reflex (Baritone isTemporary).
+		if ctl.IsTempPaused() {
+			lastProgressTime = now
+			lastNodeTime = now
+			lastNetProgressTime = now
+			select {
+			case <-ctx.Done():
+				return GotoResult{OK: false, Arrived: false, Reason: "cancelled"}
+			case <-time.After(50 * time.Millisecond):
+			}
+			continue
+		}
+
 		cx, cy, cz := ctl.world.Pos()
 		curPos := Vec3{X: cx, Y: cy, Z: cz}
 		floored := BlockPos{X: int(math.Floor(cx)), Y: int(math.Floor(cy)), Z: int(math.Floor(cz))}
 
-		distToGoal := math.Sqrt(distSq3(curPos, goalPos))
+		distToGoal := goal.Heuristic(floored)
+		if goalPos != nil {
+			distToGoal = math.Sqrt(distSq3(curPos, *goalPos))
+		}
+		curH := goal.Heuristic(floored)
 		moved := math.Sqrt(distSq3(curPos, startPos))
 		movedRounded := math.Round(moved*10) / 10
-		posInt := [3]int{int(math.Floor(cx)), int(math.Floor(cy)), int(math.Floor(cz))}
+		posInt := [3]int{floored.X, floored.Y, floored.Z}
 
-		// Goal reached check: continuous distance to target center OR exact block arrival
-		if distToGoal <= rangeDist || goal.IsEnd(floored) {
+		ctl.closePassedDoors(curPos, openedDoors, openedDoorPos)
+
+		if (goalPos != nil && rangeDist > 0 && distToGoal <= rangeDist) || goal.IsEnd(floored) {
 			return GotoResult{OK: true, Arrived: true, Moved: movedRounded, Pos: posInt}
 		}
 		if ctx.Err() != nil {
@@ -1324,22 +1556,38 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 			return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "timeout"}
 		}
 
-		// Track meaningful movement progress (both local motion and net distance to goal).
 		if math.Sqrt(distSq3(curPos, lastProgressPos)) >= progressMoveThreshold {
 			lastProgressPos = curPos
 			lastProgressTime = now
 			stuckReplans = 0
 		}
-		if distToGoal < bestGoalDist-progressMoveThreshold {
-			bestGoalDist = distToGoal
+		if curH < bestGoalH-progressMoveThreshold {
+			bestGoalH = curH
 			lastNetProgressTime = now
 		}
 
-		// Stuck detection:
-		// - No local progress for 4.5s -> abort early with reason "stuck"
-		// - No net progress toward goal for 12s (e.g. oscillating in water/loops) -> abort with "stuck"
-		// - No progress for 3.5s -> replan once (giving the replanned path until 4.5s total to recover)
-		// - If still stuck on a node for >3.5s after replanning -> abort with reason "stuck"
+		// 50ms event-driven path-cell invalidation: replan immediately when upcoming terrain changes.
+		if len(path) > 0 && len(expectedStates) > 0 && ctl.isPathInvalidated(expectedStates) {
+			path = nil
+			expectedStates = nil
+			spliceCh = nil
+			lastNodeTime = now
+			ctl.fullStop()
+		}
+
+		// Consume background lookahead splice result if ready.
+		if spliceCh != nil {
+			select {
+			case sr := <-spliceCh:
+				spliceCh = nil
+				if len(sr.wps) > 0 && len(path) > 0 && path[len(path)-1].block == sr.anchor {
+					path = append(path, sr.wps...)
+					expectedStates = ctl.snapshotPathStates(path)
+				}
+			default:
+			}
+		}
+
 		stuckDur := now.Sub(lastProgressTime)
 		nodeDur := now.Sub(lastNodeTime)
 		if stuckDur >= stuckAbortThreshold || now.Sub(lastNetProgressTime) >= 12*time.Second {
@@ -1348,37 +1596,17 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 		if len(path) > 0 && stuckReplans == 0 && (nodeDur > stuckReplanThreshold || stuckDur >= stuckReplanThreshold) {
 			stuckReplans++
 			path = nil
+			expectedStates = nil
+			spliceCh = nil
 			lastNodeTime = now
 			ctl.fullStop()
 		} else if len(path) > 0 && stuckReplans >= 1 && nodeDur > stuckReplanThreshold {
 			return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "stuck"}
 		}
 
-		// Plan or replan path when empty:
-		// Stage 1: pure walk-only (zero terrain edits, preserves buildings/bases).
-		// Stage 2: fallback to terrain-modifying A* (dig/pillar/bridge) when walk-only cannot reach.
 		if len(path) == 0 {
 			startBlock := ctl.startBlockForPos(cx, cy, cz)
-			startH := goal.Heuristic(startBlock)
-			res := newAStar(Move{pos: startBlock}, movements, goal, defaultThinkTimeout, 4500).compute()
-			usable := res.status == "success" || (len(res.path) > 0 && goal.Heuristic(res.path[len(res.path)-1].pos) < startH-1.5)
-			if !usable || len(res.path) == 0 {
-				if ops := ctl.getBlockOps(); ops != nil {
-					hasScaf := ops.PlaceBlock != nil && ops.HasScaffold != nil && ops.HasScaffold()
-					tm := newDefaultMovements(ctl.world)
-					tm.CanDig = ops.BreakBlock != nil
-					tm.CanPlace = hasScaf
-					tm.Allow1By1Towers = hasScaf
-					if tm.CanDig || tm.CanPlace {
-						res2 := newAStar(Move{pos: startBlock}, tm, goal, defaultThinkTimeout, 4500).compute()
-						usable2 := res2.status == "success" || (len(res2.path) > 0 && goal.Heuristic(res2.path[len(res2.path)-1].pos) < startH-1.5)
-						if usable2 && len(res2.path) > 0 {
-							res = res2
-							usable = true
-						}
-					}
-				}
-			}
+			res, usable := ctl.planTwoStage(startBlock, goal, goalHint)
 			if !usable || len(res.path) == 0 {
 				if moved >= 1.0 && distToGoal <= 1.5 {
 					return GotoResult{OK: true, Arrived: true, Moved: movedRounded, Pos: posInt}
@@ -1392,14 +1620,33 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 				return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "no_path"}
 			}
 			path = pathFromPlayer(curPos, postProcessPath(ctl.world, res.path))
+			expectedStates = ctl.snapshotPathStates(path)
+			spliceCh = nil
+			spliceRequestedAnchor = BlockPos{X: math.MinInt32}
 			lastNodeTime = time.Now()
 			if len(path) == 0 {
-				// Already at the end of the computed path; re-check goal on next iteration
 				continue
 			}
 		}
 
-		// Execute terrain modifications (dig/bridge/pillar) required before entering path[0].
+		// Background lookahead replanning + path splicing when <= 6 waypoints remain.
+		if len(path) > 0 && len(path) <= 6 && spliceCh == nil {
+			tail := path[len(path)-1].block
+			if !goal.IsEnd(tail) && tail != spliceRequestedAnchor {
+				spliceRequestedAnchor = tail
+				ch := make(chan spliceResult, 1)
+				spliceCh = ch
+				go func(anchor BlockPos) {
+					res, ok := ctl.planTwoStage(anchor, goal, goalHint)
+					if ok && len(res.path) > 0 {
+						ch <- spliceResult{anchor: anchor, wps: postProcessPath(ctl.world, res.path)}
+					} else {
+						ch <- spliceResult{anchor: anchor}
+					}
+				}(tail)
+			}
+		}
+
 		if ops := ctl.getBlockOps(); ops != nil && (len(path[0].toBreak) > 0 || len(path[0].toPlace) > 0) {
 			modified := false
 			failedOp := false
@@ -1436,14 +1683,16 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 			}
 			if failedOp {
 				path = nil
+				expectedStates = nil
+				spliceCh = nil
 				stuckReplans++
 				lastNodeTime = time.Now()
 				continue
 			}
 			if modified {
-				// Recompute waypoint Y from live world now that blocks have been dug/placed.
 				desc := len(path) > 1 && path[1].block.Y < path[0].block.Y
 				path[0].pos = computeWaypointPos(ctl.world, path[0].block, desc, false)
+				expectedStates = ctl.snapshotPathStates(path)
 				nowMod := time.Now()
 				lastProgressTime = nowMod
 				lastNodeTime = nowMod
@@ -1452,7 +1701,6 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 			}
 		}
 
-		// Check waypoint arrival (tight 0.12 alignment on/before doorways, 0.35 elsewhere)
 		nextPoint := path[0]
 		nearDoor := ctl.isPortalWaypoint(nextPoint) || (len(path) > 1 && ctl.isPortalWaypoint(path[1]))
 		nextTarget := ctl.adjustedWaypointTarget(nextPoint)
@@ -1463,9 +1711,10 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 		if waypointReachedTol(curPos, nextTarget, horizTol) {
 			lastNodeTime = now
 			path = path[1:]
+			expectedStates = ctl.snapshotPathStates(path)
 			if len(path) == 0 {
 				ctl.fullStop()
-				if distToGoal <= rangeDist || goal.IsEnd(floored) {
+				if (goalPos != nil && rangeDist > 0 && distToGoal <= rangeDist) || goal.IsEnd(floored) {
 					return GotoResult{OK: true, Arrived: true, Moved: movedRounded, Pos: posInt}
 				}
 				continue
@@ -1474,10 +1723,14 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 			nextTarget = ctl.adjustedWaypointTarget(nextPoint)
 		}
 
-		// Open closed wooden doors / fence gates within 3.5 blocks and wait 1 tick before walking through
 		doorOpened := ctl.checkWaypointDoors(nextPoint, curPos, openedDoors)
-		if !doorOpened && len(path) > 1 {
+		if doorOpened {
+			openedDoorPos[[2]int{nextPoint.block.X, nextPoint.block.Z}] = nextPoint.block
+		} else if len(path) > 1 {
 			doorOpened = ctl.checkWaypointDoors(path[1], curPos, openedDoors)
+			if doorOpened {
+				openedDoorPos[[2]int{path[1].block.X, path[1].block.Z}] = path[1].block
+			}
 		}
 		if doorOpened {
 			select {
@@ -1487,7 +1740,6 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 			continue
 		}
 
-		// Steer toward next waypoint (physics tick loop handles look + forward + jump/swim/climb)
 		target := nextTarget
 		ctl.SetTarget(&target)
 

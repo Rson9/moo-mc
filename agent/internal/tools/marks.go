@@ -103,3 +103,21 @@ func (ms *MarkStore) Remove(name string) map[string]any {
 	}
 	return map[string]any{"ok": false, "reason": "not_found", "hint": "没有找到这个名称的地点书签"}
 }
+
+// RenderForPrompt returns a compact multi-line summary of saved bookmarks for compaction handoffs.
+func (ms *MarkStore) RenderForPrompt() string {
+	ms.mu.RLock()
+	defer ms.mu.RUnlock()
+	if len(ms.items) == 0 {
+		return ""
+	}
+	out := ""
+	for _, m := range ms.items {
+		line := fmt.Sprintf("- %s: [%d, %d, %d]", m.Name, m.Pos[0], m.Pos[1], m.Pos[2])
+		if m.Note != "" {
+			line += " (" + m.Note + ")"
+		}
+		out += line + "\n"
+	}
+	return out
+}

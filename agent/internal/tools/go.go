@@ -23,6 +23,57 @@ var disposableScaffoldBlocks = []string{
 	"sandstone", "nether_bricks", "end_stone",
 }
 
+func abs32(v int32) int32 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func parseCardinalVec(dir string) (float64, float64) {
+	switch strings.ToLower(strings.TrimSpace(dir)) {
+	case "n", "north", "北":
+		return 0, -1
+	case "s", "south", "南":
+		return 0, 1
+	case "e", "east", "东":
+		return 1, 0
+	case "w", "west", "西":
+		return -1, 0
+	case "ne", "northeast", "东北":
+		return 0.707, -0.707
+	case "nw", "northwest", "西北":
+		return -0.707, -0.707
+	case "se", "southeast", "东南":
+		return 0.707, 0.707
+	case "sw", "southwest", "西南":
+		return -0.707, 0.707
+	default:
+		return 0, 0
+	}
+}
+
+func isDisposableScaffold(name string) bool {
+	for _, s := range disposableScaffoldBlocks {
+		if s == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (tb *Toolbox) scaffoldTotalCount() int {
+	if tb.World == nil {
+		return 0
+	}
+	inv := tb.World.InvSummary()
+	total := 0
+	for _, name := range disposableScaffoldBlocks {
+		total += inv[name]
+	}
+	return total
+}
+
 func (tb *Toolbox) findScaffoldItem() string {
 	if tb.World == nil {
 		return ""
@@ -36,11 +87,31 @@ func (tb *Toolbox) findScaffoldItem() string {
 	return ""
 }
 
-// BlockOps returns terrain-modification callbacks (digging & scaffolding) for motion.Controller.
+// BlockOps returns terrain-modification callbacks (digging, scaffolding, scaffold count &
+// tick-calibrated tool-aware break cost) for motion.Controller.
 func (tb *Toolbox) BlockOps() *motion.BlockOps {
 	return &motion.BlockOps{
 		HasScaffold: func() bool {
 			return tb.findScaffoldItem() != ""
+		},
+		ScaffoldCount: func() int {
+			return tb.scaffoldTotalCount()
+		},
+		BreakCostTicks: func(x, y, z int) float64 {
+			if tb.World == nil {
+				return 0
+			}
+			blk := tb.World.GetBlockName(x, y, z)
+			if blk == "" || world.IsPassable(blk) {
+				return 0
+			}
+			// Estimate ticks using best hotbar/held tool for this block.
+			toolName := tb.bestAvailableToolName(blk)
+			ms := world.DigTimeMs(blk, toolName, 0, 0, 0, true, false)
+			if ms <= 0 {
+				return 2.0
+			}
+			return float64(ms) / 50.0
 		},
 		BreakBlock: func(ctx context.Context, x, y, z int) bool {
 			_, reason := tb.digBlockAt(ctx, x, y, z)
@@ -384,6 +455,118 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 		tb.Ctrl.LookAt(e.X, e.Y+1.4, e.Z)
 		return tb.moveResult("target", res)
 
+	case "explore":
+		// Baritone ExploreProcess: spiral outward over chunk grid to find closest unvisited chunks
+		// and walk toward them using GoalCompositeAny + GoalXZ.
+		curCX := int32(int(math.Floor(px)) >> 4)
+		curCZ := int32(int(math.Floor(pz)) >> 4)
+		var frontierGoals []motion.Goal
+		var frontierCoords [][2]int
+		for dist := int32(2); dist <= 14 && len(frontierGoals) < 6; dist++ {
+			for dx := -dist; dx <= dist && len(frontierGoals) < 6; dx++ {
+				for _, dz := range []int32{dist - abs32(dx), -(dist - abs32(dx))} {
+					cx, cz := curCX+dx, curCZ+dz
+					if !tb.World.IsChunkVisited(cx, cz) {
+						wx := int(cx)*16 + 8
+						wz := int(cz)*16 + 8
+						frontierGoals = append(frontierGoals, motion.NewGoalXZ(wx, wz, 12.0))
+						frontierCoords = append(frontierCoords, [2]int{wx, wz})
+					}
+					if dz == 0 {
+						break
+					}
+				}
+			}
+		}
+		if len(frontierGoals) == 0 {
+			// Fallback if all nearby rings visited: push 48 blocks outward in a random cardinal direction.
+			dirs := [4][2]int{{48, 0}, {-48, 0}, {0, 48}, {0, -48}}
+			d := dirs[rand.Intn(4)]
+			frontierGoals = append(frontierGoals, motion.NewGoalXZ(int(math.Floor(px))+d[0], int(math.Floor(pz))+d[1], 10.0))
+		}
+		res := tb.Ctrl.GotoGoal(ctx, motion.GoalCompositeAny{Goals: frontierGoals}, nil, 0, 22*time.Second)
+		out := tb.moveResult("explore", res)
+		out["visitedChunks"] = tb.World.VisitedChunkCount()
+		if len(frontierCoords) > 0 {
+			out["frontierTargetXZ"] = frontierCoords[0]
+		}
+		return out
+
+	case "search":
+		// Voyager exploreUntil: walk along direction (or unvisited frontier) in 24-block legs
+		// until target_block or target_entity is spotted, or max_steps reached.
+		tgtBlk := strings.ToLower(strArg(args, "target_block"))
+		tgtEnt := strings.ToLower(strArg(args, "target_entity"))
+		dirStr := strings.ToLower(strArg(args, "direction"))
+		maxSteps := int(numArg(args, "max_steps", 4))
+		if maxSteps < 1 {
+			maxSteps = 1
+		} else if maxSteps > 8 {
+			maxSteps = 8
+		}
+		dxDir, dzDir := parseCardinalVec(dirStr)
+		if dxDir == 0 && dzDir == 0 {
+			// Pick a random direction when omitted.
+			ang := rand.Float64() * 2 * math.Pi
+			dxDir, dzDir = math.Cos(ang), math.Sin(ang)
+		}
+
+		checkFound := func() map[string]any {
+			if tgtBlk != "" {
+				if cands := tb.findBlocksByKeyword(tgtBlk, 24, 3); len(cands) > 0 {
+					return map[string]any{"found": "block", "block": tgtBlk, "pos": cands[0], "matches": cands}
+				}
+			}
+			if tgtEnt != "" {
+				if e := tb.findEntityByName(tgtEnt, 32); e != nil {
+					return map[string]any{"found": "entity", "entity": e.TypeName, "pos": [3]int{int(math.Floor(e.X)), int(math.Floor(e.Y)), int(math.Floor(e.Z))}}
+				}
+			}
+			return nil
+		}
+
+		if hit := checkFound(); hit != nil {
+			hit["ok"] = true
+			hit["mode"] = "search"
+			hit["steps"] = 0
+			return hit
+		}
+
+		stepsTaken := 0
+		var lastRes motion.GotoResult
+		for step := 1; step <= maxSteps; step++ {
+			if ctx.Err() != nil {
+				break
+			}
+			cpx, _, cpz := tb.World.Pos()
+			tx := int(math.Round(cpx + dxDir*24.0))
+			tz := int(math.Round(cpz + dzDir*24.0))
+			lastRes = tb.Ctrl.GotoGoal(ctx, motion.NewGoalXZ(tx, tz, 6.0), nil, 0, 12*time.Second)
+			stepsTaken = step
+			if hit := checkFound(); hit != nil {
+				hit["ok"] = true
+				hit["mode"] = "search"
+				hit["steps"] = stepsTaken
+				hit["pos"] = lastRes.Pos
+				return hit
+			}
+			if lastRes.Reason == "interrupted_by_damage" || lastRes.Reason == "interrupted_by_message" || lastRes.Reason == "cancelled" {
+				out := tb.moveResult("search", lastRes)
+				out["steps"] = stepsTaken
+				return out
+			}
+			if !lastRes.OK {
+				// Slight yaw jitter to get around obstacles on next leg.
+				ang := math.Atan2(dzDir, dxDir) + (rand.Float64()-0.5)*1.2
+				dxDir, dzDir = math.Cos(ang), math.Sin(ang)
+			}
+		}
+		out := tb.moveResult("search", lastRes)
+		out["found"] = false
+		out["steps"] = stepsTaken
+		out["hint"] = fmt.Sprintf("已连续探索 %d 段但暂未发现目标，可换方向或继续探索。", stepsTaken)
+		return out
+
 	case "wander":
 		rad := numArg(args, "radius", 16)
 		if rad < 6 {
@@ -431,7 +614,13 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 				ty = float64(tb.surfaceY(int(math.Floor(tx)), int(math.Floor(py)), int(math.Floor(tz))))
 			}
 		}
-		res := tb.Ctrl.Goto(ctx, tx, ty, tz, 0.45, 0)
+		var res motion.GotoResult
+		if _, hasY := args["y"]; !hasY && strArg(args, "mark") == "" {
+			// When only x & z are specified, use GoalXZ so A* reaches the column at any elevation.
+			res = tb.Ctrl.GotoGoal(ctx, motion.NewGoalXZ(int(math.Floor(tx)), int(math.Floor(tz)), 1.5), nil, 0, 0)
+		} else {
+			res = tb.Ctrl.Goto(ctx, tx, ty, tz, 0.45, 0)
+		}
 		// If we arrived inside a nether_portal / end_portal, dwell up to 5.2s for vanilla 80-tick transit
 		// so crossing a portal completes in one go() call instead of requiring 3 manual retries.
 		if res.OK && res.Arrived && tb.World != nil {

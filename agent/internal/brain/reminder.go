@@ -24,6 +24,10 @@ var DefaultReminderRules = []ReminderRule{
 		Name:  "consecutive_observe_only",
 		Match: matchConsecutiveObserveOnly,
 	},
+	{
+		Name:  "macro_stall",
+		Match: matchMacroStall,
+	},
 }
 
 // BuildSystemReminder evaluates rules against history and returns an ephemeral
@@ -116,4 +120,35 @@ func matchConsecutiveObserveOnly(history []Message) string {
 		}
 	}
 	return "你已连续 4 轮只调用了 `observe` 而未执行行动。若当前信息已足够判断下一步，建议直接开始行动并在行动反馈中继续感知周边变化。"
+}
+
+// matchMacroStall detects macro-level oscillation where the last 6 tool results produced
+// zero inventory changes, zero successful dig/place/build/craft mutations, and repeated failures.
+func matchMacroStall(history []Message) string {
+	const window = 6
+	checked := 0
+	failures := 0
+	for i := len(history) - 1; i >= 0 && checked < window; i-- {
+		m := history[i]
+		if m.Role != "tool" {
+			continue
+		}
+		if m.Name == "chat" || m.Name == "im" || m.Name == "todo" || m.Name == "mark" || m.Name == "timer" {
+			continue
+		}
+		checked++
+		c, _ := m.Content.(string)
+		if strings.Contains(c, `"invDelta"`) || strings.Contains(c, `"gained"`) ||
+			strings.Contains(c, `"crafted"`) || strings.Contains(c, `"placed"`) ||
+			strings.Contains(c, `"arrived":true`) || strings.Contains(c, `"dimensionChanged":true`) {
+			return ""
+		}
+		if strings.Contains(c, `"ok":false`) {
+			failures++
+		}
+	}
+	if checked >= window && failures >= 4 {
+		return "最近 6 次工具调用中多次失败且没有产生实质推进（无背包变化、未抵达目标、未改动方块）。建议暂停当前做法，复盘根因后换一条路线、工具或拆解更小目标。"
+	}
+	return ""
 }

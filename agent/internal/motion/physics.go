@@ -175,8 +175,9 @@ type Controller struct {
 	lastSneakSent bool
 	seq           int32
 	tickNum    int64
-	paused     bool
-	frozen     bool
+	paused        bool
+	tempPaused    bool
+	frozen        bool
 	lastSent     Vec3
 	lastYaw      float32
 	lastPit      float32
@@ -229,6 +230,130 @@ func (ctl *Controller) SetTickReflex(fn func()) {
 	ctl.mu.Lock()
 	ctl.onTickReflex = fn
 	ctl.mu.Unlock()
+}
+
+// PauseForTemporary suspends active Goto movement without cancelling it so a high-priority
+// temporary reflex (e.g. eating, short shield block) can run safely and resume cleanly.
+func (ctl *Controller) PauseForTemporary() {
+	ctl.mu.Lock()
+	ctl.tempPaused = true
+	ctl.target = nil
+	ctl.mu.Unlock()
+}
+
+// ResumeFromTemporary releases a temporary reflex pause so Goto resumes smoothly.
+func (ctl *Controller) ResumeFromTemporary() {
+	ctl.mu.Lock()
+	ctl.tempPaused = false
+	ctl.mu.Unlock()
+}
+
+// IsTempPaused reports whether Goto is currently paused for a temporary reflex.
+func (ctl *Controller) IsTempPaused() bool {
+	ctl.mu.Lock()
+	defer ctl.mu.Unlock()
+	return ctl.tempPaused
+}
+
+// SafeToCancel reports whether the player is in a stable state (on ground, not mid-jump,
+// not hanging over a steep drop or lava) where a temporary reflex can safely pause movement.
+func (ctl *Controller) SafeToCancel() bool {
+	ctl.world.Mu.RLock()
+	onGround := ctl.world.OnGround
+	px, py, pz := ctl.world.X, ctl.world.Y, ctl.world.Z
+	vy := ctl.world.VY
+	ctl.world.Mu.RUnlock()
+	if !onGround || math.Abs(vy) > 0.15 {
+		return false
+	}
+	return !ctl.isHangingOverDropOrLava(Vec3{X: px, Y: py, Z: pz})
+}
+
+func (ctl *Controller) isHangingOverDropOrLava(pos Vec3) bool {
+	bx := int(math.Floor(pos.X))
+	by := int(math.Floor(pos.Y))
+	bz := int(math.Floor(pos.Z))
+	below := ctl.world.GetBlockName(bx, by-1, bz)
+	if below != "" && !world.IsPassable(below) && below != "lava" {
+		return false
+	}
+	// Standing edge-over-air or edge-over-lava: check if drop >= 3 or lava within 3 blocks down.
+	for d := 1; d <= 3; d++ {
+		n := ctl.world.GetBlockName(bx, by-d, bz)
+		if n == "lava" || n == "fire" || n == "soul_fire" {
+			return true
+		}
+		if n != "" && !world.IsPassable(n) {
+			return false
+		}
+	}
+	return true
+}
+
+// applyLavaGuard dampens/nudges velocity away from immediately adjacent lava edges (<0.25m)
+// as long as the opposite side is safe solid footing (never pushes off a cliff or into other lava).
+func (ctl *Controller) applyLavaGuard(pos Vec3, vel *Vec3, onGround bool) {
+	if !onGround {
+		return
+	}
+	bx := int(math.Floor(pos.X))
+	by := int(math.Floor(pos.Y))
+	bz := int(math.Floor(pos.Z))
+	if ctl.world.GetBlockName(bx, by, bz) == "lava" {
+		return
+	}
+	fx := pos.X - float64(bx)
+	fz := pos.Z - float64(bz)
+	isLavaAt := func(x, y, z int) bool {
+		return ctl.world.GetBlockName(x, y, z) == "lava" || ctl.world.GetBlockName(x, y-1, z) == "lava"
+	}
+	safePushTo := func(nx, nz int) bool {
+		if isLavaAt(nx, by, nz) {
+			return false
+		}
+		// Ensure footing within 2 blocks down so we never shove off a cliff.
+		for d := 1; d <= 2; d++ {
+			n := ctl.world.GetBlockName(nx, by-d, nz)
+			if n != "" && !world.IsPassable(n) && n != "lava" {
+				return true
+			}
+		}
+		return false
+	}
+	const margin = 0.25
+	const nudge = 0.04
+	if fx > 1.0-margin && isLavaAt(bx+1, by, bz) {
+		if vel.X > 0 {
+			vel.X = 0
+		}
+		if safePushTo(bx-1, bz) {
+			vel.X -= nudge
+		}
+	}
+	if fx < margin && isLavaAt(bx-1, by, bz) {
+		if vel.X < 0 {
+			vel.X = 0
+		}
+		if safePushTo(bx+1, bz) {
+			vel.X += nudge
+		}
+	}
+	if fz > 1.0-margin && isLavaAt(bx, by, bz+1) {
+		if vel.Z > 0 {
+			vel.Z = 0
+		}
+		if safePushTo(bx, bz-1) {
+			vel.Z -= nudge
+		}
+	}
+	if fz < margin && isLavaAt(bx, by, bz-1) {
+		if vel.Z < 0 {
+			vel.Z = 0
+		}
+		if safePushTo(bx, bz+1) {
+			vel.Z += nudge
+		}
+	}
 }
 
 func (ctl *Controller) SetSneak(sneak bool) {
@@ -1322,9 +1447,10 @@ func (ctl *Controller) step() {
 		ctl.mu.Lock()
 	forceSneak := ctl.forceSneak
 	ctl.mu.Unlock()
-	if forceSneak {
+	if forceSneak || (onGround && ctl.isHangingOverDropOrLava(pos)) {
 		ctrl.sneak = true
 	}
+	ctl.applyLavaGuard(pos, &vel, onGround)
 	if ctl.client != nil && ctrl.sneak != ctl.lastSneakSent {
 		var inFlags byte
 		if ctrl.sneak {
@@ -1399,9 +1525,10 @@ func (ctl *Controller) step() {
 		ctl.mu.Lock()
 	forceSneak := ctl.forceSneak
 	ctl.mu.Unlock()
-	if forceSneak {
+	if forceSneak || (onGround && ctl.isHangingOverDropOrLava(pos)) {
 		ctrl.sneak = true
 	}
+	ctl.applyLavaGuard(pos, &vel, onGround)
 	if ctl.client != nil && ctrl.sneak != ctl.lastSneakSent {
 		var inFlags byte
 		if ctrl.sneak {

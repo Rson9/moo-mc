@@ -36,6 +36,7 @@ type Entity struct {
 	PlayerName string
 	ItemName   string
 	Sleeping   bool
+	Aiming     bool // true when skeleton/pillager drawing bow or blaze charged (from entity metadata)
 	X, Y, Z    float64
 	VX, VY, VZ float64 // smoothed velocity in blocks/tick
 	LastMoveAt time.Time
@@ -103,8 +104,11 @@ type World struct {
 	SignTexts map[[3]int]string
 
 	// World & Entities
-	Chunks      map[ChunkKey]*Chunk
-	Entities    map[int32]*Entity
+	Chunks        map[ChunkKey]*Chunk
+	VisitedChunks map[string]map[ChunkKey]bool // dim -> visited ChunkKeys (persisted for frontier exploration)
+	visitedPath   string
+	visitedDirty  bool
+	Entities      map[int32]*Entity
 	Players     map[uuid.UUID]string
 	PlayerSkins map[uuid.UUID]string
 
@@ -243,8 +247,9 @@ func New() *World {
 		Health:      20,
 		Food:        20,
 		Air:         300,
-		Chunks:      make(map[ChunkKey]*Chunk),
-		Entities:    make(map[int32]*Entity),
+		Chunks:        make(map[ChunkKey]*Chunk),
+		VisitedChunks: make(map[string]map[ChunkKey]bool),
+		Entities:      make(map[int32]*Entity),
 		Players:     make(map[uuid.UUID]string),
 		PlayerSkins: make(map[uuid.UUID]string),
 		Effects:     make(map[int32]int32),
@@ -384,8 +389,23 @@ func (w *World) HandlePacket(p pk.Packet) {
 		if ch != nil {
 			w.chunkRevSeq++
 			ch.Rev = w.chunkRevSeq
-			w.Chunks[ChunkKey{X: ch.X, Z: ch.Z}] = ch
+			key := ChunkKey{X: ch.X, Z: ch.Z}
+			w.Chunks[key] = ch
 			w.ChunksLoaded = len(w.Chunks)
+			dim := strings.TrimPrefix(w.Dimension, "minecraft:")
+			if dim == "" {
+				dim = "overworld"
+			}
+			if w.VisitedChunks == nil {
+				w.VisitedChunks = make(map[string]map[ChunkKey]bool)
+			}
+			if w.VisitedChunks[dim] == nil {
+				w.VisitedChunks[dim] = make(map[ChunkKey]bool)
+			}
+			if !w.VisitedChunks[dim][key] {
+				w.VisitedChunks[dim][key] = true
+				w.visitedDirty = true
+			}
 		}
 		w.Mu.Unlock()
 
@@ -1052,6 +1072,30 @@ func (w *World) handleSetEntityData(data []byte) {
 			}
 			if ent, ok := w.Entities[int32(eid)]; ok && ent != nil {
 				ent.Sleeping = sleeping
+			}
+			w.Mu.Unlock()
+			continue
+		}
+		if !isSelf && hasEnt && idx == 8 && ser == 0 { // LivingEntity.DATA_LIVING_ENTITY_FLAGS (bit 0 = using item / drawing bow)
+			flags, err := r.ReadByte()
+			if err != nil {
+				return
+			}
+			w.Mu.Lock()
+			if ent, ok := w.Entities[int32(eid)]; ok && ent != nil {
+				ent.Aiming = (flags & 0x01) != 0
+			}
+			w.Mu.Unlock()
+			continue
+		}
+		if !isSelf && hasEnt && idx == 16 && ser == 0 { // Blaze.DATA_FLAGS_ID (bit 0 = charged / on fire)
+			flags, err := r.ReadByte()
+			if err != nil {
+				return
+			}
+			w.Mu.Lock()
+			if ent, ok := w.Entities[int32(eid)]; ok && ent != nil && ent.TypeName == "blaze" {
+				ent.Aiming = (flags & 0x01) != 0
 			}
 			w.Mu.Unlock()
 			continue

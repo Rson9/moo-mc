@@ -27,6 +27,7 @@ func (a *MooAgent) reflexLoop(ctx context.Context, tb *tools.Toolbox) {
 	var lastRetreatAt time.Time
 	var lastHazardLogAt time.Time
 	var lastPreemptAt time.Time
+	var lastMaintenanceAt time.Time
 
 	for {
 		select {
@@ -42,7 +43,10 @@ func (a *MooAgent) reflexLoop(ctx context.Context, tb *tools.Toolbox) {
 			continue
 		}
 
-		// If a tool is currently running, preempt immediately on lethal hazard or imminent combat threat.
+		// If a tool is currently running:
+		// 1) Preempt immediately on lethal hazard.
+		// 2) For non-lethal urgent eating during safe-point travel (Baritone isTemporary + isSafeToCancel),
+		//    temporarily pause Goto, eat, and resume seamlessly without cancelling the tool call!
 		if !tb.ActionMu.TryLock() {
 			if time.Since(lastPreemptAt) >= 2*time.Second {
 				if reason := lethalHazardReason(tb.World, tb.ActiveToolName()); reason != "" {
@@ -52,12 +56,33 @@ func (a *MooAgent) reflexLoop(ctx context.Context, tb *tools.Toolbox) {
 						a.Log("WARN", "[REFLEX] "+msg)
 						tb.RecordReflexEvent(msg)
 					}
+					continue
+				}
+			}
+			// Non-destructive temporary pause for mid-journey eating at a movement safe-point.
+			if tb.ActiveToolName() == "go" && time.Since(lastEatAt) >= 8*time.Second && tb.Ctrl.SafeToCancel() {
+				tb.World.Mu.RLock()
+				hp, food, posReady := tb.World.Health, tb.World.Food, tb.World.PositionReady
+				tb.World.Mu.RUnlock()
+				if posReady && hp > 0 && (food <= 14 || (hp <= 15 && food < 20)) {
+					tb.Ctrl.PauseForTemporary()
+					ok := tb.ReflexEat(ctx)
+					tb.Ctrl.ResumeFromTemporary()
+					lastEatAt = time.Now()
+					if ok {
+						a.Log("SYS", fmt.Sprintf("[REFLEX] 临时暂停进食回血 (HP=%.0f, food=%d)，已自动续跑", hp, food))
+					}
 				}
 			}
 			continue
 		}
 
 		a.runReflexTick(ctx, tb, &lastEatAt, &lastDefendAt, &lastRetreatAt, &lastHazardLogAt)
+		if time.Since(lastMaintenanceAt) >= 60*time.Second {
+			lastMaintenanceAt = time.Now()
+			tb.EnsureHotbarInvariants()
+			tb.World.SaveVisitedChunks()
+		}
 		tb.ActionMu.Unlock()
 	}
 }
@@ -94,8 +119,17 @@ func lethalHazardReason(w *world.World, activeTool string) string {
 	if feet == "lava" || head == "lava" {
 		return "岩浆"
 	}
-	if air <= 45 && (feet == "water" || head == "water") {
-		return "溺水"
+	if feet == "water" || head == "water" {
+		depth := waterDepthAbove(w, ix, iy, iz)
+		preemptAir := int32(30 + depth*18)
+		if preemptAir < 45 {
+			preemptAir = 45
+		} else if preemptAir > 160 {
+			preemptAir = 160
+		}
+		if air <= preemptAir {
+			return "溺水"
+		}
 	}
 	if closeCreeper {
 		return "近身苦力怕"
@@ -161,7 +195,35 @@ func (a *MooAgent) runReflexTick(
 	headBlk := w.GetBlockName(ix, iy+1, iz)
 
 	// 1. Hazard escape: lava / fire / drowning.
+	w.Mu.RLock()
+	onFire := w.OnFire
+	w.Mu.RUnlock()
 	inFireOrLava := feetBlk == "lava" || headBlk == "lava" || feetBlk == "fire" || headBlk == "fire" || feetBlk == "soul_fire"
+	// In Overworld, use water_bucket at feet to extinguish fire/lava immediately, then scoop it back up!
+	if (inFireOrLava || onFire) && w.DimName() == "overworld" && feetBlk != "water" && time.Since(*lastHazardLogAt) > 4*time.Second {
+		if wbSlot := findHotbarSlotByName(w, "water_bucket"); wbSlot >= 0 {
+			*lastHazardLogAt = time.Now()
+			a.Log("SYS", "[REFLEX] 着火/触岩浆，自动脚下倒水灭火并收回水桶")
+			tb.RecordReflexEvent("着火/触岩浆，自动使用水桶灭火")
+			tb.Ctrl.Stop()
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlaySetCarriedItem, pk.Short(wbSlot)))
+			w.Mu.Lock()
+			w.HeldSlot = wbSlot
+			w.UsingMainHand = true
+			w.Mu.Unlock()
+			tb.Ctrl.LookAngles(w.Yaw, 88.0)
+			time.Sleep(50 * time.Millisecond)
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(w.Yaw), pk.Float(88.0)))
+			time.Sleep(350 * time.Millisecond)
+			// Scoop the water source back up.
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(w.Yaw), pk.Float(88.0)))
+			time.Sleep(100 * time.Millisecond)
+			w.Mu.Lock()
+			w.UsingMainHand = false
+			w.Mu.Unlock()
+			return
+		}
+	}
 	if inFireOrLava {
 		if safeTarget, ok := findNearestSafeEscape(w, ix, iy, iz); ok {
 			if time.Since(*lastHazardLogAt) > 3*time.Second {
@@ -185,16 +247,25 @@ func (a *MooAgent) runReflexTick(
 		}
 	}
 
-	if air < 120 && (feetBlk == "water" || headBlk == "water") {
-		if time.Since(*lastHazardLogAt) > 3*time.Second {
-			a.Log("SYS", "[REFLEX] 水下氧气偏低，自动上浮换气")
-			*lastHazardLogAt = time.Now()
+	if feetBlk == "water" || headBlk == "water" {
+		depth := waterDepthAbove(w, ix, iy, iz)
+		swimAir := int32(60 + depth*22)
+		if swimAir < 120 {
+			swimAir = 120
+		} else if swimAir > 240 {
+			swimAir = 240
 		}
-		upTarget := motion.Vec3{X: px, Y: py + 2.5, Z: pz}
-		tb.Ctrl.SetTarget(&upTarget)
-		time.Sleep(500 * time.Millisecond)
-		tb.Ctrl.Stop()
-		return
+		if air < swimAir {
+			if time.Since(*lastHazardLogAt) > 3*time.Second {
+				a.Log("SYS", fmt.Sprintf("[REFLEX] 水下氧气偏低 (air=%d, 水深=%d)，自动上浮换气", air, depth))
+				*lastHazardLogAt = time.Now()
+			}
+			upTarget := motion.Vec3{X: px, Y: py + 2.5, Z: pz}
+			tb.Ctrl.SetTarget(&upTarget)
+			time.Sleep(500 * time.Millisecond)
+			tb.Ctrl.Stop()
+			return
+		}
 	}
 
 	// Find closest visible hostile (strict LOS check so we never break out of a safe house).
@@ -229,13 +300,18 @@ func (a *MooAgent) runReflexTick(
 			(hasCloseCreeper && !hasOffhandShield && hp < 14))
 	if shouldRetreat && time.Since(*lastRetreatAt) >= 4*time.Second {
 		*lastRetreatAt = time.Now()
-		if rx, ry, rz, ok := findRetreatTarget(w, px, py, pz, nearbyHostiles); ok {
-			msg := fmt.Sprintf("面对 %s (HP=%.0f)，自动撤退至 [%d,%d,%d] 脱离险境", closestThreat.TypeName, hp, int(math.Floor(rx)), int(math.Floor(ry)), int(math.Floor(rz)))
-			a.Log("SYS", "[REFLEX] "+msg)
-			tb.RecordReflexEvent(msg)
-			_ = tb.Ctrl.Goto(ctx, rx, ry, rz, 2.0, 3200*time.Millisecond)
-			return
+		// Prefer GoalInvert pathfound retreat away from the closest threat; fall back to radial sampling.
+		invGoal := motion.NewGoalInvert(int(math.Floor(closestThreat.X)), int(math.Floor(closestThreat.Y)), int(math.Floor(closestThreat.Z)), 12.0)
+		msg := fmt.Sprintf("面对 %s (HP=%.0f)，自动寻路撤退脱离险境", closestThreat.TypeName, hp)
+		a.Log("SYS", "[REFLEX] "+msg)
+		tb.RecordReflexEvent(msg)
+		mv := tb.Ctrl.GotoGoal(ctx, invGoal, nil, 0, 3200*time.Millisecond)
+		if !mv.OK {
+			if rx, ry, rz, ok := findRetreatTarget(w, px, py, pz, nearbyHostiles); ok {
+				_ = tb.Ctrl.Goto(ctx, rx, ry, rz, 2.0, 2800*time.Millisecond)
+			}
 		}
+		return
 	}
 
 	// 3. Autonomous self-defense: actively clear immediate visible threats without waiting for an LLM turn.
@@ -466,6 +542,8 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 		bestGhastDist := 40.0
 		var nearProj *world.Entity
 		bestProjDist := 12.0
+		var nearAimer *world.Entity
+		bestAimerDist := 18.0
 		var driveByHostile *world.Entity
 		bestDriveByDist := 3.2
 		seenProj := make(map[int32]bool, len(prevProjPos))
@@ -508,6 +586,13 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 					nearProj = &cp
 				}
 			}
+			// Pre-raise offhand shield when a skeleton/stray/bogged/pillager/blaze is drawing/charged
+			// (covers vanilla's 5-tick = 250ms shield activation warmup before the shot lands!).
+			if hasOffhandShield && e.Aiming && isRangedAimerType(e.TypeName) && d < bestAimerDist {
+				bestAimerDist = d
+				cp := *e
+				nearAimer = &cp
+			}
 			if !usingMainHand && w.IsHostileEntityLocked(e, now) && e.TypeName != "creeper" {
 				hd := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
 				if hd < bestDriveByDist {
@@ -549,9 +634,21 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 			return
 		}
 
-		// 2. Raise offhand shield facing incoming moving projectiles (never interfere while main hand is busy).
-		if nearProj != nil && hasOffhandShield && !usingMainHand {
-			dx, dy, dz := nearProj.X-px, nearProj.Y-eyeY, nearProj.Z-pz
+		// 2. Raise offhand shield facing incoming moving projectiles OR aiming archers/blazes
+		// (never interfere while main hand is busy).
+		shieldTarget := nearProj
+		shieldDist := bestProjDist
+		shieldReason := "来袭"
+		if shieldTarget == nil && nearAimer != nil {
+			shieldTarget = nearAimer
+			shieldDist = bestAimerDist
+			shieldReason = "瞄准蓄力"
+		}
+		if shieldTarget != nil && hasOffhandShield && !usingMainHand {
+			dx, dy, dz := shieldTarget.X-px, shieldTarget.Y+1.0-eyeY, shieldTarget.Z-pz
+			if shieldTarget == nearProj {
+				dy = shieldTarget.Y - eyeY
+			}
 			horiz := math.Hypot(dx, dz)
 			tYaw := float32(-math.Atan2(dx, dz) * 180.0 / math.Pi)
 			tPitch := float32(-math.Atan2(dy, horiz) * 180.0 / math.Pi)
@@ -564,7 +661,7 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 				w.ReflexShieldUp = true
 				w.Mu.Unlock()
 				if now.Sub(lastShieldLogAt) > 3*time.Second {
-					msg := fmt.Sprintf("检测到 %s 来袭 (%.1fm)，自动转身举盾格挡", nearProj.TypeName, bestProjDist)
+					msg := fmt.Sprintf("检测到 %s %s (%.1fm)，自动转身举盾格挡", shieldTarget.TypeName, shieldReason, shieldDist)
 					a.Log("SYS", "[REFLEX] "+msg)
 					tb.RecordReflexEvent(msg)
 					lastShieldLogAt = now
@@ -599,5 +696,38 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 				lastHollowJumpAt = now
 			}
 		}
+	}
+}
+
+func waterDepthAbove(w *world.World, ix, iy, iz int) int {
+	depth := 0
+	for dy := 1; dy <= 16; dy++ {
+		n := w.GetBlockName(ix, iy+dy, iz)
+		if n == "water" || n == "bubble_column" || n == "kelp" || n == "kelp_plant" || n == "seagrass" || n == "tall_seagrass" {
+			depth++
+		} else {
+			break
+		}
+	}
+	return depth
+}
+
+func findHotbarSlotByName(w *world.World, name string) int {
+	w.Mu.RLock()
+	defer w.Mu.RUnlock()
+	for i := 0; i < 9; i++ {
+		if w.Inv[36+i].Count > 0 && w.Inv[36+i].Name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func isRangedAimerType(t string) bool {
+	switch t {
+	case "skeleton", "stray", "bogged", "pillager", "blaze", "piglin", "drowned":
+		return true
+	default:
+		return false
 	}
 }

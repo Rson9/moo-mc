@@ -3,10 +3,13 @@ package tools
 import (
 	"context"
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
 type craftRecipe struct {
@@ -85,6 +88,70 @@ func resolveCraftPlan(inv map[string]int, rec craftRecipe, times int) (map[strin
 	return consume, ""
 }
 
+// diagnoseMissingIngredients ranks all candidate recipes by fewest missing ingredients
+// and returns the closest recipe's full missing map + actionable Chinese hint.
+func diagnoseMissingIngredients(inv map[string]int, cands []craftRecipe, times int) (map[string]int, string) {
+	bestMissingCount := math.MaxInt32
+	var bestMissing map[string]int
+	var bestNeedsTable bool
+
+	for _, rec := range cands {
+		rem := make(map[string]int, len(inv))
+		for k, v := range inv {
+			rem[k] = v
+		}
+		missing := make(map[string]int)
+		totalMiss := 0
+		for key, perCraft := range rec.Ingredients {
+			need := perCraft * times
+			avail := 0
+			if !strings.HasPrefix(key, "#") && !strings.Contains(key, "|") {
+				avail = rem[key]
+				rem[key] -= min(avail, need)
+			} else {
+				for itemName, cnt := range rem {
+					if cnt > 0 && matchesRecipeKey(itemName, key) {
+						take := min(cnt, need-avail)
+						rem[itemName] -= take
+						avail += take
+						if avail >= need {
+							break
+						}
+					}
+				}
+			}
+			if avail < need {
+				short := need - avail
+				label := strings.TrimPrefix(key, "#")
+				missing[label] += short
+				totalMiss += short
+			}
+		}
+		if totalMiss < bestMissingCount {
+			bestMissingCount = totalMiss
+			bestMissing = missing
+			bestNeedsTable = rec.NeedsTable
+		}
+	}
+	if len(bestMissing) == 0 {
+		return nil, "材料不足。"
+	}
+	keys := make([]string, 0, len(bestMissing))
+	for k := range bestMissing {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s×%d", k, bestMissing[k]))
+	}
+	hint := "缺少材料：" + strings.Join(parts, "、")
+	if bestNeedsTable {
+		hint += "（且需要工作台）"
+	}
+	return bestMissing, hint
+}
+
 func findMatchingRecipes(kw string) []craftRecipe {
 	kw = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(kw), "minecraft:"))
 	var exact, partial []craftRecipe
@@ -135,7 +202,6 @@ func (tb *Toolbox) useCraft(ctx context.Context, args map[string]any) map[string
 
 	var chosen *craftRecipe
 	var consume map[string]int
-	var lastErr string
 	for i := range cands {
 		plan, errMsg := resolveCraftPlan(inv, cands[i], times)
 		if errMsg == "" {
@@ -143,16 +209,51 @@ func (tb *Toolbox) useCraft(ctx context.Context, args map[string]any) map[string
 			consume = plan
 			break
 		}
-		lastErr = errMsg
 	}
 	if chosen == nil {
-		return map[string]any{"ok": false, "reason": "missing_ingredients", "item": cands[0].Output, "hint": lastErr}
+		// Rank candidate recipes by fewest missing ingredients and compute recursive raw-material hints
+		// (Voyager failedCraftFeedback + Mindcraft getDetailedCraftingPlan).
+		bestMissing, bestHint := diagnoseMissingIngredients(inv, cands, times)
+		out := map[string]any{
+			"ok":     false,
+			"reason": "missing_ingredients",
+			"item":   cands[0].Output,
+			"hint":   bestHint,
+		}
+		if len(bestMissing) > 0 {
+			out["missing"] = bestMissing
+		}
+		return out
 	}
 
+	var tempTablePos *[3]int
 	if chosen.NeedsTable {
 		tables := tb.findBlocksByKeyword("crafting_table", 12, 1)
+		if len(tables) == 0 && inv["crafting_table"] > 0 {
+			// Auto-place a carried crafting_table nearby and reclaim it after crafting!
+			px, py, pz := tb.World.Pos()
+			bx, by, bz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
+			for _, off := range [][3]int{{1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}, {1, 0, 1}, {-1, 0, -1}} {
+				tx, ty, tz := bx+off[0], by+off[1], bz+off[2]
+				if world.IsPassable(tb.World.GetBlockName(tx, ty, tz)) && !world.IsPassable(tb.World.GetBlockName(tx, ty-1, tz)) {
+					res := tb.Place(ctx, map[string]any{"item": "crafting_table", "x": float64(tx), "y": float64(ty), "z": float64(tz)})
+					if ok, _ := res["ok"].(bool); ok {
+						p := [3]int{tx, ty, tz}
+						tempTablePos = &p
+						tables = [][3]int{p}
+						break
+					}
+				}
+			}
+		}
 		if len(tables) == 0 {
-			return map[string]any{"ok": false, "reason": "no_crafting_table", "item": chosen.Output, "hint": "合成该物品需要工作台，附近 12 格内没有 crafting_table。"}
+			return map[string]any{"ok": false, "reason": "no_crafting_table", "item": chosen.Output, "hint": "合成该物品需要工作台，附近 12 格内没有 crafting_table，背包里也没有可临时放置的 crafting_table。"}
+		}
+		if tempTablePos != nil {
+			defer func() {
+				_, _ = tb.digBlockAt(ctx, tempTablePos[0], tempTablePos[1], tempTablePos[2])
+				tb.collectNearbyDrops(ctx, float64(tempTablePos[0])+0.5, float64(tempTablePos[1]), float64(tempTablePos[2])+0.5, 4.0, 2, nil)
+			}()
 		}
 		if mv := tb.Ctrl.Goto(ctx, float64(tables[0][0])+0.5, float64(tables[0][1]), float64(tables[0][2])+0.5, 2.5, 0); mv.Reason == "interrupted_by_damage" {
 			return map[string]any{"ok": false, "reason": "interrupted_by_damage", "item": chosen.Output, "hint": "走近工作台途中受到攻击，已中止。"}

@@ -26,7 +26,7 @@ func TestCollectRealUserMessagesAndCheckpoint(t *testing.T) {
 		t.Fatalf("expected 1 real user message containing 击败末影龙, got: %v", msgs)
 	}
 
-	cp := buildCompactedMessage(msgs, "1. [in_progress] 收集烈焰棒\n2. [pending] 合成末影之眼", "1. 当前目标：收集烈焰棒与末影珍珠击败末影龙。")
+	cp := buildCompactedMessage(msgs, "1. [in_progress] 收集烈焰棒\n2. [pending] 合成末影之眼", "- home: [10, 64, 20] (基地)", "维度=overworld，已探区块=42", "1. 当前目标：收集烈焰棒与末影珍珠击败末影龙。")
 	if cp.Role != "user" {
 		t.Fatalf("expected checkpoint role=user, got %q", cp.Role)
 	}

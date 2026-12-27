@@ -119,11 +119,25 @@ type Brain struct {
 	callHistory       []HistoryEntry
 	recentOutcomes    []toolOutcome
 	todoProvider      func() string
+	markProvider      func() string
+	milestoneProvider func() string
 }
 
 func (b *Brain) SetTodoProvider(fn func() string) {
 	b.mu.Lock()
 	b.todoProvider = fn
+	b.mu.Unlock()
+}
+
+func (b *Brain) SetMarkProvider(fn func() string) {
+	b.mu.Lock()
+	b.markProvider = fn
+	b.mu.Unlock()
+}
+
+func (b *Brain) SetMilestoneProvider(fn func() string) {
+	b.mu.Lock()
+	b.milestoneProvider = fn
 	b.mu.Unlock()
 }
 
@@ -458,7 +472,7 @@ func collectRealUserMessages(history []Message, maxRunes int) []string {
 
 // buildCompactedMessage builds a single Codex-style handoff checkpoint message combining
 // verbatim recent user instructions (marked historical to avoid replay), active todos, and the LLM summary.
-func buildCompactedMessage(realUserMsgs []string, activeTodos string, summary string) Message {
+func buildCompactedMessage(realUserMsgs []string, activeTodos string, savedMarks string, milestones string, summary string) Message {
 	var sb strings.Builder
 	sb.WriteString(summaryPrefix)
 	sb.WriteString("\n（以下为系统自动交接的历史背景与未完成目标，不是刚收到的新消息，已回复过的内容无需重复回复。）")
@@ -469,6 +483,16 @@ func buildCompactedMessage(realUserMsgs []string, activeTodos string, summary st
 			sb.WriteString(m)
 			sb.WriteByte('\n')
 		}
+	}
+	if strings.TrimSpace(milestones) != "" {
+		sb.WriteString("\n【当前成长进度】\n")
+		sb.WriteString(strings.TrimSpace(milestones))
+		sb.WriteByte('\n')
+	}
+	if strings.TrimSpace(savedMarks) != "" {
+		sb.WriteString("\n【已保存地点书签】\n")
+		sb.WriteString(strings.TrimSpace(savedMarks))
+		sb.WriteByte('\n')
 	}
 	if strings.TrimSpace(activeTodos) != "" {
 		sb.WriteString("\n【当前待办清单】\n")
@@ -591,13 +615,21 @@ func (b *Brain) compactIfNeeded(ctx context.Context, _ int) {
 
 	b.mu.Lock()
 	todoFn := b.todoProvider
+	markFn := b.markProvider
+	milestoneFn := b.milestoneProvider
 	b.mu.Unlock()
-	activeTodos := ""
+	activeTodos, savedMarks, milestones := "", "", ""
 	if todoFn != nil {
 		activeTodos = todoFn()
 	}
+	if markFn != nil {
+		savedMarks = markFn()
+	}
+	if milestoneFn != nil {
+		milestones = milestoneFn()
+	}
 
-	checkpoint := buildCompactedMessage(realUserMsgs, activeTodos, summaryText)
+	checkpoint := buildCompactedMessage(realUserMsgs, activeTodos, savedMarks, milestones, summaryText)
 	b.mu.Lock()
 	b.lastPromptTokens = 0
 	b.history = []Message{checkpoint}
@@ -826,7 +858,8 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 		if dup {
 			out = `{"ok":false,"reason":"duplicate_call","hint":"你刚刚已经在同一片区域反复重复这个操作且没有新进展，请换一个目标或调整做法。"}`
 		} else {
-			out = tb.Execute(ctx, fn, raw)
+			omitAround := len(res.ToolCalls) > 1 && i < len(res.ToolCalls)-1
+			out = tb.ExecuteWithOptions(ctx, fn, raw, omitAround)
 			outHash := hashOutput(out)
 			outOK := true
 			var parsedOK struct {

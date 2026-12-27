@@ -288,6 +288,8 @@ func New(cfg Config) *MooAgent {
 		OnLog:            a.Log,
 	})
 	a.brain.SetTodoProvider(a.todos.RenderForPrompt)
+	a.brain.SetMarkProvider(a.marks.RenderForPrompt)
+	a.brain.SetMilestoneProvider(a.renderMilestones)
 	a.ensureAndLoadRuntimeConfig()
 	if cfg.DiscordToken != "" {
 		a.discord = discord.New(discord.Config{
@@ -301,6 +303,45 @@ func New(cfg Config) *MooAgent {
 		})
 	}
 	return a
+}
+
+func (a *MooAgent) renderMilestones() string {
+	a.mu.RLock()
+	w := a.world
+	a.mu.RUnlock()
+	if w == nil {
+		return ""
+	}
+	inv := w.InvSummary()
+	w.Mu.RLock()
+	dim := strings.TrimPrefix(w.Dimension, "minecraft:")
+	if dim == "" {
+		dim = "overworld"
+	}
+	exp := w.ExpLevel
+	var armor []string
+	for _, slot := range []int{5, 6, 7, 8} {
+		if w.Inv[slot].Count > 0 && w.Inv[slot].Name != "" {
+			armor = append(armor, w.Inv[slot].Name)
+		}
+	}
+	w.Mu.RUnlock()
+	var parts []string
+	parts = append(parts, fmt.Sprintf("维度=%s, 等级=%d, 已探区块=%d", dim, exp, w.VisitedChunkCount()))
+	if len(armor) > 0 {
+		parts = append(parts, "护甲=["+strings.Join(armor, ",")+"]")
+	}
+	keyItems := []string{"netherite_pickaxe", "diamond_pickaxe", "netherite_sword", "diamond_sword", "bow", "ender_eye", "blaze_rod", "ender_pearl", "obsidian", "water_bucket"}
+	var owned []string
+	for _, k := range keyItems {
+		if c := inv[k]; c > 0 {
+			owned = append(owned, fmt.Sprintf("%s×%d", k, c))
+		}
+	}
+	if len(owned) > 0 {
+		parts = append(parts, "关键物资=["+strings.Join(owned, ",")+"]")
+	}
+	return strings.Join(parts, "；")
 }
 
 func (a *MooAgent) Log(level, msg string) {
@@ -640,6 +681,12 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 		imBackend = a.discord
 	}
 	ctrl := motion.NewController(client, w)
+	w.LoadVisitedChunks(filepath.Join(a.cfg.DataDir, "visited_chunks.json"))
+	defer w.SaveVisitedChunks()
+	timers := tools.NewTimerStore(func(label string) {
+		a.Log("SYS", "[TIMER] 定时提醒触发: "+label)
+		a.enqueueInput(fmt.Sprintf("[定时提醒到点] %s", label))
+	})
 	tb := &tools.Toolbox{
 		Client:    client,
 		World:     w,
@@ -647,6 +694,7 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 		RCON:      a.rcon,
 		Marks:     a.marks,
 		Todos:     a.todos,
+		Timers:    timers,
 		Contacts:  a.contacts,
 		IMBackend: imBackend,
 		Username:  a.cfg.Username,

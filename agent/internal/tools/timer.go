@@ -1,0 +1,151 @@
+package tools
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+const maxActiveTimers = 3
+
+type activeTimer struct {
+	Label   string
+	FireAt  time.Time
+	timer   *time.Timer
+	cancelC chan struct{}
+}
+
+// TimerStore manages up to 3 lightweight non-blocking reminders (e.g. "收熔炉铁锭", "检查农田").
+type TimerStore struct {
+	mu     sync.Mutex
+	timers map[string]*activeTimer
+	onFire func(label string)
+}
+
+func NewTimerStore(onFire func(label string)) *TimerStore {
+	return &TimerStore{
+		timers: make(map[string]*activeTimer),
+		onFire: onFire,
+	}
+}
+
+func (ts *TimerStore) SetOnFire(fn func(label string)) {
+	ts.mu.Lock()
+	ts.onFire = fn
+	ts.mu.Unlock()
+}
+
+func (ts *TimerStore) Set(label string, delay time.Duration) (time.Time, error) {
+	label = strings.TrimSpace(label)
+	if label == "" {
+		return time.Time{}, fmt.Errorf("label 不能为空")
+	}
+	if delay < 5*time.Second {
+		delay = 5 * time.Second
+	}
+	if delay > 10*time.Minute {
+		delay = 10 * time.Minute
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if old, ok := ts.timers[label]; ok {
+		old.timer.Stop()
+		delete(ts.timers, label)
+	}
+	if len(ts.timers) >= maxActiveTimers {
+		return time.Time{}, fmt.Errorf("最多同时设置 %d 个定时器，请先取消旧定时器", maxActiveTimers)
+	}
+	fireAt := time.Now().Add(delay)
+	entry := &activeTimer{Label: label, FireAt: fireAt}
+	entry.timer = time.AfterFunc(delay, func() {
+		ts.mu.Lock()
+		cur, exists := ts.timers[label]
+		if exists && cur == entry {
+			delete(ts.timers, label)
+		}
+		fn := ts.onFire
+		ts.mu.Unlock()
+		if exists && cur == entry && fn != nil {
+			fn(label)
+		}
+	})
+	ts.timers[label] = entry
+	return fireAt, nil
+}
+
+func (ts *TimerStore) Cancel(label string) bool {
+	label = strings.TrimSpace(label)
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if old, ok := ts.timers[label]; ok {
+		old.timer.Stop()
+		delete(ts.timers, label)
+		return true
+	}
+	return false
+}
+
+func (ts *TimerStore) List() []map[string]any {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	now := time.Now()
+	keys := make([]string, 0, len(ts.timers))
+	for k := range ts.timers {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]map[string]any, 0, len(keys))
+	for _, k := range keys {
+		t := ts.timers[k]
+		rem := int(t.FireAt.Sub(now).Seconds())
+		if rem < 0 {
+			rem = 0
+		}
+		out = append(out, map[string]any{
+			"label":            t.Label,
+			"remainingSeconds": rem,
+		})
+	}
+	return out
+}
+
+func (tb *Toolbox) Timer(args map[string]any) map[string]any {
+	if tb.Timers == nil {
+		return map[string]any{"ok": false, "reason": "timers_unavailable", "hint": "定时器服务未启用。"}
+	}
+	action := strings.ToLower(strArg(args, "action"))
+	if action == "" {
+		if strArg(args, "label") != "" && numArg(args, "seconds", 0) > 0 {
+			action = "set"
+		} else {
+			action = "list"
+		}
+	}
+	switch action {
+	case "set":
+		label := strArg(args, "label")
+		sec := int(numArg(args, "seconds", 60))
+		fireAt, err := tb.Timers.Set(label, time.Duration(sec)*time.Second)
+		if err != nil {
+			return map[string]any{"ok": false, "reason": "timer_error", "hint": err.Error()}
+		}
+		return map[string]any{
+			"ok":      true,
+			"action":  "set",
+			"label":   label,
+			"seconds": int(time.Until(fireAt).Seconds()),
+			"timers":  tb.Timers.List(),
+			"hint":    fmt.Sprintf("已设定 %d 秒后的提醒（%s），期间可自由执行其他任务。", sec, label),
+		}
+	case "cancel":
+		label := strArg(args, "label")
+		ok := tb.Timers.Cancel(label)
+		return map[string]any{"ok": ok, "action": "cancel", "label": label, "timers": tb.Timers.List()}
+	case "list":
+		return map[string]any{"ok": true, "action": "list", "timers": tb.Timers.List()}
+	default:
+		return map[string]any{"ok": false, "reason": "invalid_action", "hint": "action 支持 set / list / cancel"}
+	}
+}
