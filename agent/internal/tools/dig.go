@@ -9,6 +9,7 @@ import (
 	"time"
 
 	pk "github.com/Tnze/go-mc/net/packet"
+	"github.com/minorcell/moo-mc/agent/internal/motion"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/spatial"
 	"github.com/minorcell/moo-mc/agent/internal/world"
@@ -73,6 +74,21 @@ func (tb *Toolbox) snapshotItemDropIDs() map[int32]bool {
 	return out
 }
 
+// canPickupItemLocked reports whether the player has room to pick up itemName
+// (either an empty slot in 9..44 or a partial stack of the same item < 64).
+func (tb *Toolbox) canPickupItemLocked(itemName string) bool {
+	for i := 9; i <= 44; i++ {
+		s := tb.World.Inv[i]
+		if s.Count == 0 || s.Name == "" {
+			return true
+		}
+		if itemName != "" && s.Name == itemName && s.Count < 64 {
+			return true
+		}
+	}
+	return false
+}
+
 // collectNearbyDrops walks over to pick up reachable item entities within radius of (cx, cy, cz),
 // skipping any pre-existing entity IDs in ignoreIDs so we never backtrack into older tunnels.
 func (tb *Toolbox) collectNearbyDrops(ctx context.Context, cx, cy, cz, radius float64, maxItems int, ignoreIDs map[int32]bool) []map[string]any {
@@ -81,17 +97,10 @@ func (tb *Toolbox) collectNearbyDrops(ctx context.Context, cx, cy, cz, radius fl
 	}
 	startChat := tb.chatSeq()
 
-	// Skip walking if inventory is completely full (36/36) or HP is critically low.
 	tb.World.Mu.RLock()
 	hp := tb.World.Health
-	usedSlots := 0
-	for i := 9; i <= 44; i++ {
-		if tb.World.Inv[i].Count > 0 && tb.World.Inv[i].Name != "" {
-			usedSlots++
-		}
-	}
 	tb.World.Mu.RUnlock()
-	if usedSlots >= 36 || hp <= 6 {
+	if hp <= 6 {
 		return tb.nearbyDrops(radius + 1.0)
 	}
 
@@ -113,6 +122,9 @@ func (tb *Toolbox) collectNearbyDrops(ctx context.Context, cx, cy, cz, radius fl
 				continue
 			}
 			if tb.isRecentlyDropped(e.ItemName) {
+				continue
+			}
+			if !tb.canPickupItemLocked(e.ItemName) {
 				continue
 			}
 			if dist3(e.X, e.Y, e.Z, cx, cy, cz) > radius {
@@ -145,18 +157,40 @@ func (tb *Toolbox) collectNearbyDrops(ctx context.Context, cx, cy, cz, radius fl
 			movedAny = true
 			continue
 		}
-		mv := tb.Ctrl.Goto(ctx, bestX, bestY, bestZ, 0.85, 2*time.Second)
+		// Fast direct steering for close flat drops (no A* / fullStop overhead per item);
+		// fallback to A* Goto for farther or elevated drops.
+		if bestDist <= 4.2 && math.Abs(bestY-py) <= 0.75 {
+			tgt := motion.Vec3{X: bestX, Y: bestY, Z: bestZ}
+			tb.Ctrl.SetTarget(&tgt)
+			movedAny = true
+			deadline := time.Now().Add(850 * time.Millisecond)
+			for time.Now().Before(deadline) && ctx.Err() == nil && tb.chatSeq() == startChat {
+				tb.World.Mu.RLock()
+				e, stillThere := tb.World.Entities[bestID]
+				curX, curY, curZ := tb.World.X, tb.World.Y, tb.World.Z
+				tb.World.Mu.RUnlock()
+				if !stillThere || e == nil {
+					break
+				}
+				if dist3(curX, curY, curZ, e.X, e.Y, e.Z) <= 1.05 {
+					break
+				}
+				time.Sleep(45 * time.Millisecond)
+			}
+			continue
+		}
+		mv := tb.Ctrl.Goto(ctx, bestX, bestY, bestZ, 0.9, 1400*time.Millisecond)
 		movedAny = true
 		if mv.Reason == "interrupted_by_damage" || mv.Reason == "interrupted_by_message" || mv.Reason == "cancelled" {
 			break
 		}
 	}
 	if movedAny {
+		tb.Ctrl.Stop()
 		select {
 		case <-ctx.Done():
-		case <-time.After(150 * time.Millisecond):
+		case <-time.After(80 * time.Millisecond):
 		}
-		tb.syncInventoryNow()
 	}
 	return tb.nearbyDrops(radius + 1.0)
 }

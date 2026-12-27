@@ -596,10 +596,10 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 			}
 		}
 		if tb.World != nil {
-			// On no_item or invFull, include current inventory summary so the LLM never guesses blindly.
+			// On no_item, no_food, or invFull, include current inventory summary so the LLM never guesses blindly.
 			reasonStr, _ := resMap["reason"].(string)
 			invFull, _ := resMap["invFull"].(bool)
-			if (reasonStr == "no_item" || invFull) && resMap["inv"] == nil {
+			if (reasonStr == "no_item" || reasonStr == "no_food" || invFull) && resMap["inv"] == nil {
 				resMap["inv"] = tb.World.InvSummary()
 			}
 
@@ -1145,6 +1145,22 @@ func (tb *Toolbox) movePlayerSlot(srcIdx, dstIdx int) bool {
 	if srcIdx == dstIdx {
 		return true
 	}
+	// First-principles native swap: MC ServerboundContainerClickPacket (mode=SWAP, winID=0)
+	// swaps any inventory/armor/offhand slot with any hotbar slot (0..8) in 1 packet with ZERO
+	// temporary slot needed — works even when all 36 main+hotbar slots AND offhand are full!
+	if tb.Client != nil {
+		if dstIdx >= 36 && dstIdx <= 44 && srcIdx >= 5 && srcIdx <= 45 {
+			tb.clickContainerSlot(0, int16(srcIdx), int8(dstIdx-36), clickModeSwap)
+			tb.syncInventoryNow()
+			return true
+		}
+		if srcIdx >= 36 && srcIdx <= 44 && dstIdx >= 5 && dstIdx <= 45 {
+			tb.clickContainerSlot(0, int16(dstIdx), int8(srcIdx-36), clickModeSwap)
+			tb.syncInventoryNow()
+			return true
+		}
+	}
+
 	if tb.RCON == nil || tb.RCON.Password == "" {
 		return false
 	}
