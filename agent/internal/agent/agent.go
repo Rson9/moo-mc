@@ -657,6 +657,7 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 		},
 	}
 	ctrl.SetBlockOps(tb.BlockOps())
+	ctrl.SetTickReflex(a.newTickReflex(tb))
 
 	a.mu.Lock()
 	a.world = w

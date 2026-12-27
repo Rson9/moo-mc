@@ -123,7 +123,7 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "go",
-				Description: "移动或转向。point=A*寻路到x,z；target=走向玩家/生物；wander=自由探索；turn=转身。纯原版生存不支持传送。",
+				Description: "移动或转向。point=3D A*寻路到(x,y,z)（纯步行不可达时可自动挖穿普通地形、搭桥或垫脚通行）；target=走向玩家/生物；wander=自由探索；turn=转身。纯原版生存不支持传送。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{

@@ -381,30 +381,6 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 			}
 		}
 	}
-	inSelfAABB := !isNonSolidItem &&
-		float64(tx) < px+0.3 && float64(tx+1) > px-0.3 &&
-		float64(ty) < py+1.8 && float64(ty+1) > py &&
-		float64(tz) < pz+0.3 && float64(tz+1) > pz-0.3
-	if inSelfAABB {
-		atFeet := tx == int(math.Floor(px)) && tz == int(math.Floor(pz)) && ty == int(math.Floor(py))
-		headClear := world.IsPassable(tb.World.GetBlockName(tx, ty+2, tz))
-		if atFeet && headClear && world.IsSolid(tb.World.GetBlockName(tx, ty-1, tz)) {
-			tb.Ctrl.LookAt(float64(tx)+0.5, float64(ty), float64(tz)+0.5)
-			tb.Ctrl.Jump(260 * time.Millisecond)
-			// Wait until player's feet rise above ty+1.02 (near jump apex, ~180ms)
-			jumpDeadline := time.Now().Add(360 * time.Millisecond)
-			for time.Now().Before(jumpDeadline) {
-				_, curY, _ := tb.World.Pos()
-				if curY >= float64(ty)+1.02 {
-					break
-				}
-				time.Sleep(25 * time.Millisecond)
-			}
-		} else {
-			return map[string]any{"ok": false, "reason": "self_overlap", "pos": [3]int{tx, ty, tz}, "hint": "目标坐标与你自己的身体重叠，请退后一格再放置（或头顶留空后在正脚下垫脚跳）。"}
-		}
-	}
-
 	sup, ok := tb.findPlaceSupport(tx, ty, tz, px, py+1.62, pz, isSeed, halfArg)
 	if !ok {
 		return map[string]any{"ok": false, "reason": "no_support", "hint": "目标周围没有实体支撑方块，换个靠地或靠墙的坐标再放。"}
@@ -441,8 +417,32 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 	} else {
 		finalYaw, _ = tb.Ctrl.LookAt(hx, hy, hz)
 	}
-	// Wait >1 physics tick (50ms) so MovePlayerPosRot reaches the server before UseItemOn.
-	time.Sleep(80 * time.Millisecond)
+
+	inSelfAABB := !isNonSolidItem &&
+		float64(tx) < px+0.3 && float64(tx+1) > px-0.3 &&
+		float64(ty) < py+1.8 && float64(ty+1) > py &&
+		float64(tz) < pz+0.3 && float64(tz+1) > pz-0.3
+	if inSelfAABB {
+		atFeet := tx == int(math.Floor(px)) && tz == int(math.Floor(pz)) && ty == int(math.Floor(py))
+		headClear := world.IsPassable(tb.World.GetBlockName(tx, ty+2, tz))
+		if atFeet && headClear && world.IsSolid(tb.World.GetBlockName(tx, ty-1, tz)) {
+			// Look is already settled toward support BEFORE jumping; jump and fire UseItemOn immediately at apex!
+			tb.Ctrl.Jump(260 * time.Millisecond)
+			jumpDeadline := time.Now().Add(360 * time.Millisecond)
+			for time.Now().Before(jumpDeadline) {
+				_, curY, _ := tb.World.Pos()
+				if curY >= float64(ty)+1.02 {
+					break
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+		} else {
+			return map[string]any{"ok": false, "reason": "self_overlap", "pos": [3]int{tx, ty, tz}, "hint": "目标坐标与你自己的身体重叠，请退后一格再放置（或头顶留空后在正脚下垫脚跳）。"}
+		}
+	} else {
+		// Wait >1 physics tick (50ms) so MovePlayerPosRot reaches the server before UseItemOn.
+		time.Sleep(80 * time.Millisecond)
+	}
 
 	_ = tb.Client.WritePacket(pk.Marshal(
 		proto.C2SPlayUseItemOn,

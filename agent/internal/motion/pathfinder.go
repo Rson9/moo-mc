@@ -271,7 +271,7 @@ func isSafeDiggableTerrain(name string) bool {
 		"andesite", "diorite", "granite", "tuff", "calcite", "dripstone_block",
 		"sandstone", "red_sandstone", "terracotta",
 		"nether_bricks", "red_nether_bricks", "end_stone",
-		"crimson_nylium", "warped_nylium", "snow_block", "magma_block":
+		"crimson_nylium", "warped_nylium", "snow_block":
 		return true
 	}
 	return false
@@ -358,7 +358,8 @@ func (m *Movements) getMoveForward(node BlockPos, dir [2]int, neighbors *[]Move)
 			return // no scaffolding blocks
 		}
 		// Any expanded node already has solid footing (natural or scaffolded by prior move).
-		if blockD.name != "air" && blockD.name != "cave_air" && blockD.name != "void_air" && blockD.name != "lava" && blockD.name != "fire" {
+		if blockD.name != "air" && blockD.name != "cave_air" && blockD.name != "void_air" &&
+			blockD.name != "lava" && blockD.name != "fire" && !isWaterLike(blockD.name) {
 			return
 		}
 		toPlace = append(toPlace, placeAction{pos: blockD.pos, useOne: false})
@@ -603,11 +604,12 @@ func (m *Movements) getMoveDropDown(node BlockPos, dir [2]int, neighbors *[]Move
 	})
 }
 
-// getMoveDown mirrors Movements.getMoveDown in lib/movements.js, plus step-by-step ladder descent.
+// getMoveDown mirrors Movements.getMoveDown in lib/movements.js, plus step-by-step ladder descent and safe dig-down.
 func (m *Movements) getMoveDown(node BlockPos, neighbors *[]Move) {
 	block0 := m.getBlock(node, 0, -1, 0)
 	cost := 1.0
-	cost += m.safeOrBreak(block0, nil)
+	var toBreak []BlockPos
+	cost += m.safeOrBreak(block0, &toBreak)
 	if cost > 100 {
 		return
 	}
@@ -615,7 +617,7 @@ func (m *Movements) getMoveDown(node BlockPos, neighbors *[]Move) {
 	cur := m.getBlock(node, 0, 0, 0)
 
 	// Ladder / climbable descent (1 block at a time so tall ladders work even when > maxDropDown).
-	if cur.climbable || block0.climbable {
+	if len(toBreak) == 0 && (cur.climbable || block0.climbable) {
 		*neighbors = append(*neighbors, Move{
 			pos:  block0.pos,
 			cost: 1.0,
@@ -623,7 +625,7 @@ func (m *Movements) getMoveDown(node BlockPos, neighbors *[]Move) {
 		return
 	}
 
-	if cur.liquid {
+	if len(toBreak) == 0 && cur.liquid {
 		// Allow controlled 1-block diving descent inside normal water columns,
 		// but never plan downward through a bubble_column (soul-sand upward lift).
 		if cur.name != "bubble_column" && block0.name != "bubble_column" && block0.liquid && block0.safe {
@@ -641,8 +643,9 @@ func (m *Movements) getMoveDown(node BlockPos, neighbors *[]Move) {
 	}
 
 	*neighbors = append(*neighbors, Move{
-		pos:  blockLand.pos,
-		cost: 1.0,
+		pos:     blockLand.pos,
+		cost:    cost,
+		toBreak: toBreak,
 	})
 }
 
@@ -952,30 +955,45 @@ func getPositionOnTopOf(w *world.World, x, y, z int) (Vec3, bool) {
 	}, true
 }
 
+func computeWaypointPos(w *world.World, bp BlockPos, descendingLadder bool, willBreakFeet bool) Vec3 {
+	name := w.GetBlockName(bp.X, bp.Y, bp.Z)
+	if isSafeWater(name) || (world.IsClimbable(name) && descendingLadder) {
+		return Vec3{
+			X: float64(bp.X) + 0.5,
+			Y: float64(bp.Y),
+			Z: float64(bp.Z) + 0.5,
+		}
+	}
+	// If bp itself is scheduled to be broken before stepping into it, never stand on top of it (bp.Y+1).
+	if !willBreakFeet {
+		if top, ok := getPositionOnTopOf(w, bp.X, bp.Y, bp.Z); ok {
+			return top
+		}
+	}
+	if top, ok := getPositionOnTopOf(w, bp.X, bp.Y-1, bp.Z); ok {
+		return top
+	}
+	return Vec3{
+		X: float64(bp.X) + 0.5,
+		Y: float64(bp.Y),
+		Z: float64(bp.Z) + 0.5,
+	}
+}
+
 // postProcessPath mirrors index.js postProcessPath(path).
 func postProcessPath(w *world.World, moves []Move) []pathWaypoint {
 	out := make([]pathWaypoint, len(moves))
 	for i, mv := range moves {
 		bp := mv.pos
-		name := w.GetBlockName(bp.X, bp.Y, bp.Z)
-		var wp Vec3
-		if isSafeWater(name) || (world.IsClimbable(name) && i+1 < len(moves) && moves[i+1].pos.Y < bp.Y) {
-			wp = Vec3{
-				X: float64(bp.X) + 0.5,
-				Y: float64(bp.Y),
-				Z: float64(bp.Z) + 0.5,
-			}
-		} else if top, ok := getPositionOnTopOf(w, bp.X, bp.Y, bp.Z); ok {
-			wp = top
-		} else if top, ok := getPositionOnTopOf(w, bp.X, bp.Y-1, bp.Z); ok {
-			wp = top
-		} else {
-			wp = Vec3{
-				X: float64(bp.X) + 0.5,
-				Y: float64(bp.Y),
-				Z: float64(bp.Z) + 0.5,
+		descendingLadder := i+1 < len(moves) && moves[i+1].pos.Y < bp.Y
+		willBreakFeet := false
+		for _, tb := range mv.toBreak {
+			if tb == bp {
+				willBreakFeet = true
+				break
 			}
 		}
+		wp := computeWaypointPos(w, bp, descendingLadder, willBreakFeet)
 		out[i] = pathWaypoint{
 			pos:     wp,
 			block:   bp,
@@ -1385,6 +1403,9 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 				continue
 			}
 			if modified {
+				// Recompute waypoint Y from live world now that blocks have been dug/placed.
+				desc := len(path) > 1 && path[1].block.Y < path[0].block.Y
+				path[0].pos = computeWaypointPos(ctl.world, path[0].block, desc, false)
 				nowMod := time.Now()
 				lastProgressTime = nowMod
 				lastNodeTime = nowMod

@@ -128,7 +128,12 @@ func (a *MooAgent) runReflexTick(
 	}
 
 	// 2. Close-range self-defense while LLM is thinking (instant single knockback swing, never blocks long).
-	if closeHostile != nil && time.Since(*lastSwingAt) >= 650*time.Millisecond {
+	// Skip creepers (meleeing them point-blank without kiting triggers detonation).
+	swingCD := 650 * time.Millisecond
+	if strings.Contains(tb.World.HeldItem().Name, "_axe") {
+		swingCD = 1100 * time.Millisecond
+	}
+	if closeHostile != nil && closeHostile.TypeName != "creeper" && time.Since(*lastSwingAt) >= swingCD {
 		equipBestMeleeForReflex(tb)
 		tb.Ctrl.LookAt(closeHostile.X, closeHostile.Y+1.0, closeHostile.Z)
 		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(closeHostile.ID)))
@@ -222,5 +227,141 @@ func equipBestMeleeForReflex(tb *tools.Toolbox) {
 		tb.World.HeldSlot = bestSlot
 		tb.World.Mu.Unlock()
 		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlaySetCarriedItem, pk.Short(bestSlot)))
+	}
+}
+
+func isHollowTrapBlock(name string) bool {
+	switch name {
+	case "hopper", "composter", "cauldron", "water_cauldron", "lava_cauldron", "powder_snow_cauldron":
+		return true
+	}
+	return false
+}
+
+func isIncomingProjectileType(name string) bool {
+	switch name {
+	case "arrow", "spectral_arrow", "small_fireball", "trident", "fireball", "breeze_wind_charge", "wind_charge":
+		return true
+	}
+	return false
+}
+
+// newTickReflex returns a lightweight 20Hz zero-lock reflex callback executed on every physics tick,
+// even while go/dig/place/use tools are active:
+// 1. Bat incoming ghast fireballs back toward the ghast
+// 2. Raise offhand shield briefly against incoming arrows/fireballs
+// 3. Jump out of hollow trap blocks (hopper/composter/cauldron)
+func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
+	var (
+		lastFireballSwingAt time.Time
+		lastHollowJumpAt    time.Time
+		shieldUpUntil       time.Time
+		shieldRaised        bool
+		lastShieldLogAt     time.Time
+	)
+	const actionReleaseUseItem = 5
+
+	return func() {
+		if tb == nil || tb.World == nil || tb.Client == nil || tb.Ctrl == nil {
+			return
+		}
+		a.mu.RLock()
+		paused := a.paused
+		a.mu.RUnlock()
+		if paused {
+			return
+		}
+
+		now := time.Now()
+		w := tb.World
+		w.Mu.RLock()
+		if !w.PositionReady || w.Health <= 0 || w.Sleeping {
+			w.Mu.RUnlock()
+			return
+		}
+		px, py, pz := w.X, w.Y, w.Z
+		eyeY := py + 1.62
+		yaw, pitch := w.Yaw, w.Pitch
+		hasOffhandShield := w.Inv[45].Count > 0 && w.Inv[45].Name == "shield"
+		onGround := w.OnGround
+
+		var nearFireball *world.Entity
+		bestFBDist := 7.5
+		var nearestGhast *world.Entity
+		bestGhastDist := 40.0
+		var nearProj *world.Entity
+		bestProjDist := 9.5
+
+		for _, e := range w.Entities {
+			if e == nil || e.ID == w.EntityID {
+				continue
+			}
+			dx, dy, dz := e.X-px, e.Y-eyeY, e.Z-pz
+			d := math.Sqrt(dx*dx + dy*dy + dz*dz)
+			if e.TypeName == "fireball" && d < bestFBDist {
+				bestFBDist = d
+				cp := *e
+				nearFireball = &cp
+			} else if e.TypeName == "ghast" && d < bestGhastDist {
+				bestGhastDist = d
+				cp := *e
+				nearestGhast = &cp
+			}
+			if hasOffhandShield && isIncomingProjectileType(e.TypeName) && d < bestProjDist {
+				bestProjDist = d
+				cp := *e
+				nearProj = &cp
+			}
+		}
+		w.Mu.RUnlock()
+
+		// 1. Bat incoming ghast fireball back!
+		if nearFireball != nil && now.Sub(lastFireballSwingAt) >= 150*time.Millisecond {
+			aimX, aimY, aimZ := nearFireball.X, nearFireball.Y, nearFireball.Z
+			if nearestGhast != nil {
+				aimX, aimY, aimZ = nearestGhast.X, nearestGhast.Y+2.0, nearestGhast.Z
+			}
+			dx, dy, dz := aimX-px, aimY-eyeY, aimZ-pz
+			horiz := math.Hypot(dx, dz)
+			tYaw := float32(-math.Atan2(dx, dz) * 180.0 / math.Pi)
+			tPitch := float32(-math.Atan2(dy, horiz) * 180.0 / math.Pi)
+			var flags byte
+			if onGround {
+				flags = 1
+			}
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayMovePlayerRot, pk.Float(tYaw), pk.Float(tPitch), pk.Byte(flags)))
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(nearFireball.ID)))
+			lastFireballSwingAt = now
+			if now.Sub(lastShieldLogAt) > 2*time.Second {
+				a.Log("SYS", fmt.Sprintf("[REFLEX] 反弹来袭火球 (%.1fm)", bestFBDist))
+				lastShieldLogAt = now
+			}
+			return
+		}
+
+		// 2. Raise offhand shield against incoming projectiles (arrows / blaze fireballs).
+		if nearProj != nil && hasOffhandShield {
+			if !shieldRaised {
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(1), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(yaw), pk.Float(pitch)))
+				shieldRaised = true
+				if now.Sub(lastShieldLogAt) > 3*time.Second {
+					a.Log("SYS", fmt.Sprintf("[REFLEX] 检测到 %s 来袭 (%.1fm)，自动举盾格挡", nearProj.TypeName, bestProjDist))
+					lastShieldLogAt = now
+				}
+			}
+			shieldUpUntil = now.Add(650 * time.Millisecond)
+		} else if shieldRaised && now.After(shieldUpUntil) {
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+			shieldRaised = false
+		}
+
+		// 3. Escape hollow trap blocks (hopper/composter/cauldron).
+		if now.Sub(lastHollowJumpAt) >= 400*time.Millisecond {
+			feetBlk := w.GetBlockName(int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz)))
+			if isHollowTrapBlock(feetBlk) {
+				tb.Ctrl.Jump(180 * time.Millisecond)
+				lastHollowJumpAt = now
+			}
+		}
 	}
 }

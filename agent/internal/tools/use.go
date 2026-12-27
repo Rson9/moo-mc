@@ -99,12 +99,20 @@ func (tb *Toolbox) bestFoodName() string {
 func (tb *Toolbox) useEat(ctx context.Context, args map[string]any) map[string]any {
 	tb.World.Mu.RLock()
 	oldFood := tb.World.Food
+	oldHP := tb.World.Health
 	tb.World.Mu.RUnlock()
-	if oldFood >= 20 {
-		return map[string]any{"ok": true, "alreadyFull": true, "food": 20, "hint": "饱食度已满，不用再吃了。"}
+	reqFood := normalizeItemKeyword(strArg(args, "item"))
+	canEatWhenFull := reqFood == "golden_apple" || reqFood == "enchanted_golden_apple" || reqFood == "chorus_fruit" || reqFood == "milk_bucket" || reqFood == "honey_bottle"
+	if oldFood >= 20 && !canEatWhenFull {
+		// Allow eating golden_apple even at full hunger when hurt.
+		if oldHP < 20 && tb.ensureInHotbar(func(n string) bool { return n == "golden_apple" || n == "enchanted_golden_apple" }) >= 0 {
+			reqFood = "golden_apple"
+		} else {
+			return map[string]any{"ok": true, "alreadyFull": true, "food": 20, "hint": "饱食度已满，不用再吃了。"}
+		}
 	}
 	slot := -1
-	if kw := normalizeItemKeyword(strArg(args, "item")); kw != "" {
+	if kw := reqFood; kw != "" {
 		slot = tb.ensureInHotbar(func(n string) bool { return world.FoodNames[n] && n == kw })
 		if slot < 0 {
 			slot = tb.ensureInHotbar(func(n string) bool { return world.FoodNames[n] && strings.Contains(n, kw) })

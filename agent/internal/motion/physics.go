@@ -167,10 +167,11 @@ type Controller struct {
 	client *proto.Client
 	world  *world.World
 
-	mu         sync.Mutex
-	target     *Vec3
-	blockOps   *BlockOps
-	seq        int32
+	mu           sync.Mutex
+	target       *Vec3
+	blockOps     *BlockOps
+	onTickReflex func()
+	seq          int32
 	tickNum    int64
 	paused     bool
 	frozen     bool
@@ -220,6 +221,12 @@ func (ctl *Controller) getBlockOps() *BlockOps {
 	ctl.mu.Lock()
 	defer ctl.mu.Unlock()
 	return ctl.blockOps
+}
+
+func (ctl *Controller) SetTickReflex(fn func()) {
+	ctl.mu.Lock()
+	ctl.onTickReflex = fn
+	ctl.mu.Unlock()
 }
 
 func (ctl *Controller) SetFrozen(f bool) {
@@ -1372,6 +1379,13 @@ func (ctl *Controller) step() {
 		))
 		ctl.lastOnGround = onGround
 	}
+	ctl.mu.Lock()
+	reflexFn := ctl.onTickReflex
+	ctl.mu.Unlock()
+	if reflexFn != nil {
+		reflexFn()
+	}
+
 	// MC 26.4.1 resets receivedPositionThisTick ONLY on client_tick_end (0x0D).
 	_ = ctl.client.WritePacket(pk.Marshal(proto.C2SPlayClientTickEnd))
 }

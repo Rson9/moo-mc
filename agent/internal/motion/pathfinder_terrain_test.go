@@ -155,3 +155,51 @@ func TestPathfinderPillarUpToHighLedge(t *testing.T) {
 		t.Fatalf("expected at least 3 pillar blocks placed, got %d", placed)
 	}
 }
+
+func TestPostProcessPathDigWaypointYNotInflated(t *testing.T) {
+	w, ch := makeFlatChunk(t, "stone")
+	stone := blockStateID(t, "stone")
+	// Solid block at (5, 64, 8) scheduled to be broken before stepping into it.
+	ch.SetBlockState(5, 64, 8, stone)
+	ch.SetBlockState(5, 65, 8, stone)
+
+	moves := []Move{{
+		pos:     BlockPos{X: 5, Y: 64, Z: 8},
+		cost:    21,
+		toBreak: []BlockPos{{X: 5, Y: 64, Z: 8}, {X: 5, Y: 65, Z: 8}},
+	}}
+	wps := postProcessPath(w, moves)
+	if len(wps) != 1 {
+		t.Fatalf("expected 1 waypoint, got %d", len(wps))
+	}
+	if wps[0].pos.Y != 64.0 {
+		t.Fatalf("expected dug waypoint Y=64.0 (floor top), got %.2f (would cause ceiling jump bug)", wps[0].pos.Y)
+	}
+}
+
+func TestPathfinderBridgeOverWaterAndMagmaSafety(t *testing.T) {
+	w, ch := makeFlatChunk(t, "stone")
+	water := blockStateID(t, "water")
+	magma := blockStateID(t, "magma_block")
+
+	// Carve a 2-block water channel at x=5..6, y=63.
+	for x := 5; x <= 6; x++ {
+		for z := 0; z <= 15; z++ {
+			ch.SetBlockState(x, 63, z, water)
+		}
+	}
+
+	mPlace := newDefaultMovements(w)
+	mPlace.CanPlace = true
+	mPlace.CanDig = true
+	res := newAStar(Move{pos: BlockPos{X: 3, Y: 64, Z: 8}}, mPlace, newGoalNear(8.5, 64, 8.5, 0.5), defaultThinkTimeout, 3000).compute()
+	if res.status != "success" {
+		t.Fatalf("CanPlace should bridge over water channel, got status=%s", res.status)
+	}
+
+	// magma_block must NOT be safeToBreak (consistent with isBlockToAvoid).
+	ch.SetBlockState(2, 64, 2, magma)
+	if mPlace.safeToBreak(mPlace.getBlock(BlockPos{X: 2, Y: 64, Z: 2}, 0, 0, 0)) {
+		t.Fatal("magma_block must NOT be safeToBreak")
+	}
+}
