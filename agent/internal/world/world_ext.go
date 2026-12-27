@@ -154,6 +154,29 @@ func RemainingDurability(s Slot) int32 {
 	return rem
 }
 
+// SlotQualityScore scores an item stack by its intrinsic quality so equip/hotbar ALWAYS
+// pick the strongest enchanted/freshest item, while chest-put/drop ALWAYS offload the
+// unenchanted/most-worn duplicates first.
+func SlotQualityScore(s Slot) int {
+	if s.Count <= 0 || s.Name == "" {
+		return -1
+	}
+	score := 0
+	for _, lvl := range s.Enchants {
+		if lvl < 1 {
+			lvl = 1
+		}
+		score += 1000 * lvl
+	}
+	if s.Enchanted && score == 0 {
+		score = 500
+	}
+	if rem := RemainingDurability(s); rem >= 0 {
+		score += int(rem)
+	}
+	return score
+}
+
 // IsNearlyBroken implements Baritone's itemSaver: returns true when a valuable/enchanted tool
 // has <= 5 uses remaining so it won't be shattered accidentally.
 func IsNearlyBroken(s Slot) bool {

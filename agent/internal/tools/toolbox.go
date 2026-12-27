@@ -1265,21 +1265,60 @@ func (tb *Toolbox) findEmptyPlayerSlot() int {
 	return -1
 }
 
-// findAnyPlayerSlot finds the first slot (hotbar first, then main inventory) matching pred.
+// findAnyPlayerSlot finds the HIGHEST-quality slot (enchantments + remaining durability,
+// preferring hotbar on tie) across 9..44 matching pred.
 func (tb *Toolbox) findAnyPlayerSlot(pred func(name string) bool) int {
 	tb.World.Mu.RLock()
 	defer tb.World.Mu.RUnlock()
+	bestIdx := -1
+	bestScore := -2
+	// Check hotbar first so ties keep the hotbar slot.
 	for i := 36; i <= 44; i++ {
 		if tb.World.Inv[i].Count > 0 && pred(tb.World.Inv[i].Name) {
-			return i
+			if sc := world.SlotQualityScore(tb.World.Inv[i]); sc > bestScore {
+				bestScore = sc
+				bestIdx = i
+			}
 		}
 	}
 	for i := 9; i <= 35; i++ {
 		if tb.World.Inv[i].Count > 0 && pred(tb.World.Inv[i].Name) {
-			return i
+			if sc := world.SlotQualityScore(tb.World.Inv[i]); sc > bestScore {
+				bestScore = sc
+				bestIdx = i
+			}
 		}
 	}
-	return -1
+	return bestIdx
+}
+
+// findWorstPlayerSlot finds the LOWEST-quality slot (unenchanted / most worn first,
+// preferring main inventory on tie) across 9..44 matching pred — used by drop/offload.
+func (tb *Toolbox) findWorstPlayerSlot(pred func(name string) bool) int {
+	tb.World.Mu.RLock()
+	defer tb.World.Mu.RUnlock()
+	worstIdx := -1
+	worstScore := 1 << 30
+	for i := 9; i <= 44; i++ {
+		if tb.World.Inv[i].Count > 0 && pred(tb.World.Inv[i].Name) {
+			if sc := world.SlotQualityScore(tb.World.Inv[i]); sc < worstScore {
+				worstScore = sc
+				worstIdx = i
+			}
+		}
+	}
+	return worstIdx
+}
+
+func (tb *Toolbox) findWorstPlayerSlotByKeyword(raw string) int {
+	kw := normalizeItemKeyword(raw)
+	if kw == "" {
+		return -1
+	}
+	if idx := tb.findWorstPlayerSlot(func(n string) bool { return n == kw }); idx >= 0 {
+		return idx
+	}
+	return tb.findWorstPlayerSlot(func(n string) bool { return strings.Contains(n, kw) })
 }
 
 // normalizeItemKeyword strips an optional "minecraft:" prefix and normalizes case/whitespace.
@@ -1389,27 +1428,39 @@ func (tb *Toolbox) movePlayerSlot(srcIdx, dstIdx int) bool {
 // ensureInHotbar finds a matching item in hotbar or main inventory; if in main inventory,
 // moves/swaps it into the hotbar automatically and returns the hotbar slot (0..8) or -1.
 func (tb *Toolbox) ensureInHotbar(pred func(string) bool) int {
-	if slot := tb.World.FindHotbarSlot(pred); slot >= 0 {
-		return slot
-	}
-	tb.syncInventoryNow()
-	if slot := tb.World.FindHotbarSlot(pred); slot >= 0 {
-		return slot
-	}
+	// Always pick the HIGHEST-quality matching item across the whole inventory (hotbar + main),
+	// so an enchanted/fresh item in main inventory upgrades a plain/worn duplicate in the hotbar!
 	invIdx := tb.findAnyPlayerSlot(pred)
 	if invIdx < 0 {
-		return -1
+		tb.syncInventoryNow()
+		invIdx = tb.findAnyPlayerSlot(pred)
+		if invIdx < 0 {
+			return -1
+		}
 	}
 	if invIdx >= 36 && invIdx <= 44 {
 		return invIdx - 36
 	}
-	// Pick an empty hotbar slot first, otherwise swap with slot 8 (rightmost hotbar slot).
+	// Pick a weaker matching hotbar slot to replace first, else an empty hotbar slot, else slot 8.
 	dstIdx := 44
 	tb.World.Mu.RLock()
+	replacedDup := false
+	worstDupScore := 1 << 30
 	for i := 36; i <= 44; i++ {
-		if tb.World.Inv[i].Count == 0 || tb.World.Inv[i].Name == "" {
-			dstIdx = i
-			break
+		if tb.World.Inv[i].Count > 0 && pred(tb.World.Inv[i].Name) {
+			if sc := world.SlotQualityScore(tb.World.Inv[i]); sc < worstDupScore {
+				worstDupScore = sc
+				dstIdx = i
+				replacedDup = true
+			}
+		}
+	}
+	if !replacedDup {
+		for i := 36; i <= 44; i++ {
+			if tb.World.Inv[i].Count == 0 || tb.World.Inv[i].Name == "" {
+				dstIdx = i
+				break
+			}
 		}
 	}
 	tb.World.Mu.RUnlock()

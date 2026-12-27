@@ -1694,6 +1694,7 @@ func (tb *Toolbox) useEquipSingle(args map[string]any) map[string]any {
 	}
 
 	if targetSlot == "hand" {
+		tb.syncInventoryNow()
 		slot := tb.ensureInHotbarByKeyword(kw)
 		if slot < 0 {
 			return map[string]any{"ok": false, "reason": "no_item", "hint": fmt.Sprintf("背包里没有 %s", kw)}
@@ -1797,15 +1798,34 @@ func (tb *Toolbox) aimForDrop() {
 
 func (tb *Toolbox) useDropSingle(args map[string]any) map[string]any {
 	if kw := normalizeItemKeyword(strArg(args, "item")); kw != "" {
-		slot := tb.ensureInHotbarByKeyword(kw)
+		tb.syncInventoryNow()
+		// Always drop the LOWEST-quality matching stack (unenchanted / most-worn first)
+		// so dropping duplicates never throws away enchanted gear!
+		worstIdx := tb.findWorstPlayerSlotByKeyword(kw)
+		if worstIdx < 0 {
+			return map[string]any{"ok": false, "reason": "no_item", "hint": fmt.Sprintf("背包里没有 %s", kw)}
+		}
+		slot := -1
+		if worstIdx >= 36 && worstIdx <= 44 {
+			slot = worstIdx - 36
+		} else {
+			dstIdx := 44
+			tb.World.Mu.RLock()
+			for i := 36; i <= 44; i++ {
+				if tb.World.Inv[i].Count == 0 || tb.World.Inv[i].Name == "" {
+					dstIdx = i
+					break
+				}
+			}
+			tb.World.Mu.RUnlock()
+			if tb.movePlayerSlot(worstIdx, dstIdx) {
+				slot = dstIdx - 36
+			}
+		}
 		if slot < 0 {
 			// Fallback when all 37 slots (including offhand) are full and target is in main inventory:
 			// directly clear that inventory slot via RCON so a full inventory can never deadlock drop.
-			tb.syncInventoryNow()
-			srcIdx := tb.findAnyPlayerSlotByKeyword(kw)
-			if srcIdx < 0 {
-				return map[string]any{"ok": false, "reason": "no_item", "hint": fmt.Sprintf("背包里没有 %s", kw)}
-			}
+			srcIdx := worstIdx
 			tb.World.Mu.RLock()
 			sl := tb.World.Inv[srcIdx]
 			tb.World.Mu.RUnlock()

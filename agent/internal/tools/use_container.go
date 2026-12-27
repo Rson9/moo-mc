@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -422,13 +423,26 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 			return [3]int{}, -1, false
 		}
 
+		// Sort candidate slots by ASCENDING quality (unenchanted & most-worn first; main inv before hotbar on tie)
+		// so storing duplicates in a chest NEVER offloads enchanted/god-roll gear while plain/worn copies exist!
 		order := make([]int, 0, 36)
-		for i := 9; i <= 35; i++ {
-			order = append(order, i)
+		tb.World.Mu.RLock()
+		for i := 9; i <= 44; i++ {
+			if tb.World.Inv[i].Count > 0 && tb.World.Inv[i].Name == kw {
+				order = append(order, i)
+			}
 		}
-		for i := 36; i <= 44; i++ {
-			order = append(order, i)
-		}
+		sort.Slice(order, func(a, b int) bool {
+			ia, ib := order[a], order[b]
+			sa := world.SlotQualityScore(tb.World.Inv[ia])
+			sb := world.SlotQualityScore(tb.World.Inv[ib])
+			if sa != sb {
+				return sa < sb
+			}
+			// On tie, prefer main inventory (9..35) before hotbar (36..44)
+			return ia < ib
+		})
+		tb.World.Mu.RUnlock()
 
 		put := 0
 		var putName string
