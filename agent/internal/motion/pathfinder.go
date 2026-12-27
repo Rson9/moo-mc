@@ -180,12 +180,11 @@ func isBlockToAvoid(name string) bool {
 }
 
 func isCarpetLike(name string) bool {
-	return name == "moss_carpet" || name == "pale_moss_carpet" || name == "snow" ||
-		strings.HasSuffix(name, "_carpet")
+	return name == "snow" || proto.BlockHasTag(name, proto.BlockTagCarpet)
 }
 
 func isAnyDoor(name string) bool {
-	return strings.HasSuffix(name, "_door")
+	return world.IsAnyDoor(name)
 }
 
 func isOpenableBlock(name string) bool {
@@ -217,7 +216,7 @@ func (m *Movements) getBlock(pos BlockPos, dx, dy, dz int) blockInfo {
 	carpet := isCarpetLike(name)
 	anyDoor := isAnyDoor(name)
 	fenceGate := world.IsFenceGate(name)
-	trapdoor := strings.HasSuffix(name, "_trapdoor")
+	trapdoor := proto.BlockHasTag(name, proto.BlockTagTrapdoor)
 	isOpenPortal := (anyDoor || fenceGate || trapdoor) && proto.IsStateOpen(st)
 
 	passable := world.IsPassable(name) || isOpenPortal
@@ -258,10 +257,36 @@ func (m *Movements) getBlock(pos BlockPos, dx, dy, dz int) blockInfo {
 	}
 }
 
-// isSafeDiggableTerrain uses MC 26.4.1's generated BlockDigSpecs hardness + structural/functional
-// exclusions so ALL natural terrain & canopies across every biome are diggable without a fragile whitelist.
+const nonDiggableBlockTags = proto.BlockTagDoor |
+	proto.BlockTagTrapdoor |
+	proto.BlockTagFence |
+	proto.BlockTagFenceGate |
+	proto.BlockTagWall |
+	proto.BlockTagSlab |
+	proto.BlockTagStairs |
+	proto.BlockTagBed |
+	proto.BlockTagSign |
+	proto.BlockTagBanner |
+	proto.BlockTagButton |
+	proto.BlockTagPressurePlate |
+	proto.BlockTagRail |
+	proto.BlockTagCarpet |
+	proto.BlockTagWool |
+	proto.BlockTagShulkerBox |
+	proto.BlockTagCopperChest |
+	proto.BlockTagLantern |
+	proto.BlockTagCampfire |
+	proto.BlockTagCauldron |
+	proto.BlockTagCandle |
+	proto.BlockTagOre |
+	proto.BlockTagAnvil |
+	proto.BlockTagFlowerPot |
+	proto.BlockTagIce
+
+// isSafeDiggableTerrain uses MC 26.4.1's generated BlockDigSpecs hardness + generated tag exclusions
+// so ALL natural terrain & canopies across every biome are diggable without a fragile whitelist.
 func isSafeDiggableTerrain(name string) bool {
-	if !world.IsSolid(name) {
+	if !world.IsSolid(name) || proto.BlockHasTag(name, nonDiggableBlockTags) {
 		return false
 	}
 	spec, ok := world.BlockDigSpecs[name]
@@ -275,7 +300,7 @@ func isSafeDiggableTerrain(name string) bool {
 	}
 	// Exclude functional / player-built / valuable / hazardous prefixes & suffixes.
 	for _, pre := range []string{
-		"infested_", "potted_", "waxed_", "exposed_", "weathered_", "oxidized_",
+		"infested_", "waxed_", "exposed_", "weathered_", "oxidized_",
 		"chiseled_", "polished_", "cut_", "cracked_", "smooth_", "stripped_",
 	} {
 		if strings.HasPrefix(name, pre) {
@@ -283,12 +308,9 @@ func isSafeDiggableTerrain(name string) bool {
 		}
 	}
 	for _, suf := range []string{
-		"_door", "_trapdoor", "_fence", "_fence_gate", "_wall", "_slab", "_stairs", "_bed",
-		"_sign", "_hanging_sign", "_banner", "_button", "_pressure_plate", "_rail", "_carpet",
-		"_planks", "_wool", "_concrete", "_concrete_powder", "_glazed_terracotta", "_glass",
-		"_glass_pane", "_bars", "_chain", "_grate", "_bulb", "_shulker_box", "_chest",
-		"_copper_chest", "_golem_statue", "_shelf", "_lantern", "_campfire", "_cauldron",
-		"_candle", "_candle_cake", "_head", "_skull", "_ore", "_anvil", "_bricks", "_tiles",
+		"_planks", "_concrete", "_concrete_powder", "_glazed_terracotta", "_glass",
+		"_glass_pane", "_bars", "_chain", "_grate", "_bulb", "_chest",
+		"_golem_statue", "_shelf", "_candle_cake", "_head", "_skull", "_bricks", "_tiles",
 		"_lightning_rod", "_amethyst_bud", "_copper", "_copper_block",
 	} {
 		if strings.HasSuffix(name, suf) {

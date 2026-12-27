@@ -699,22 +699,14 @@ func leadBowTarget(ex, aimY, ez, vx, vy, vz float64, freshVel bool, dist float64
 }
 
 func targetCenterHeight(typeName string) float64 {
-	switch typeName {
-	case "ghast", "ender_dragon":
-		return 2.0
-	case "end_crystal":
-		return 1.0
-	case "enderman", "iron_golem", "wither", "wither_skeleton", "warden", "ravager", "horse", "donkey", "mule", "llama", "camel":
-		return 1.55
-	case "chicken", "rabbit", "silverfish", "endermite", "bat", "frog", "bee", "vex", "phantom", "cave_spider", "axolotl", "turtle", "cod", "salmon", "pufferfish", "tropical_fish", "parrot", "tadpole":
-		return 0.35
-	case "pig", "sheep", "wolf", "fox", "cat", "ocelot", "spider", "goat", "armadillo", "slime", "magma_cube", "sniffer":
-		return 0.55
-	case "cow", "mooshroom", "creeper", "blaze", "skeleton", "stray", "bogged", "zombie", "husk", "drowned", "piglin", "piglin_brute", "zombified_piglin", "witch", "pillager", "vindicator", "evoker", "villager", "wandering_trader", "allay", "breeze":
-		return 1.0
-	default:
-		return 0.9
+	if p, ok := proto.EntityProps(typeName); ok && p.Height > 0 {
+		h := float64(p.Height) * 0.52
+		if h > 2.2 {
+			h = 2.2
+		}
+		return h
 	}
+	return 0.9
 }
 
 // findRangedTarget locates a hostile (or explicitly named) entity within maxDist with NO altitude cap.

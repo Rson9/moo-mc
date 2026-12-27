@@ -67,8 +67,11 @@ func yawToCardinal(yawDeg float32) (name string, dx, dz int) {
 }
 
 func isNonBlockingEntityType(t string) bool {
+	if proto.EntityHasTag(t, proto.EntityTagImpactProjectile) {
+		return true
+	}
 	switch t {
-	case "item", "experience_orb", "arrow", "spectral_arrow", "area_effect_cloud",
+	case "item", "experience_orb", "area_effect_cloud",
 		"text_display", "block_display", "item_display", "item_frame", "glow_item_frame", "painting", "leash_knot":
 		return true
 	default:
@@ -83,9 +86,14 @@ func (tb *Toolbox) findBlockingEntity(tx, ty, tz int) (*world.Entity, bool) {
 		if e.ID == tb.World.EntityID || isNonBlockingEntityType(e.TypeName) {
 			continue
 		}
-		if float64(tx) < e.X+0.35 && float64(tx+1) > e.X-0.35 &&
-			float64(ty) < e.Y+1.8 && float64(ty+1) > e.Y &&
-			float64(tz) < e.Z+0.35 && float64(tz+1) > e.Z-0.35 {
+		hw, eh := 0.35, 1.8
+		if ep, ok := proto.EntityProps(e.TypeName); ok && ep.Width > 0 && ep.Height > 0 {
+			hw = float64(ep.Width) * 0.5
+			eh = float64(ep.Height)
+		}
+		if float64(tx) < e.X+hw && float64(tx+1) > e.X-hw &&
+			float64(ty) < e.Y+eh && float64(ty+1) > e.Y &&
+			float64(tz) < e.Z+hw && float64(tz+1) > e.Z-hw {
 			cp := *e
 			return &cp, true
 		}
@@ -389,8 +397,7 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 		return map[string]any{"ok": false, "reason": "occupied", "pos": [3]int{tx, ty, tz}, "hint": fmt.Sprintf("目标位置已有 %s，无法覆盖放置。", prevBlk)}
 	}
 	// If placing a solid block right inside our own feet cell (pillar-up), jump first so it places beneath our feet!
-	isNonSolidItem := isSeed || strings.Contains(heldName, "torch") || strings.Contains(heldName, "carpet") ||
-		strings.Contains(heldName, "sapling") || strings.Contains(heldName, "rail") || strings.Contains(heldName, "sign")
+	isNonSolidItem := isSeed || !world.IsSolid(heldName)
 	if !isNonSolidItem {
 		if ent, blocked := tb.findBlockingEntity(tx, ty, tz); blocked {
 			return map[string]any{

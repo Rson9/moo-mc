@@ -3,7 +3,6 @@ package motion
 import (
 	"context"
 	"math"
-	"strings"
 	"sync"
 	"time"
 
@@ -1221,18 +1220,17 @@ func (ctl *Controller) moveEntity(pos, vel *Vec3, dx, dy, dz float64, onGround *
 		}
 	}
 
-	// MC 1.15+ velocityBlocksOnTop
+	// MC 1.15+ velocityBlocksOnTop (driven by MC 26.4.1 BlockRuntimeProps.SpeedFactor)
 	blockBelow := ctl.world.GetBlockName(
 		int(math.Floor(pos.X)),
 		int(math.Floor(math.Floor(pos.Y)-0.5)),
 		int(math.Floor(pos.Z)),
 	)
-	if blockBelow == "soul_sand" && ctl.world.BootEnchantLevel("soul_speed") == 0 {
-		vel.X *= SoulSandSpeed
-		vel.Z *= SoulSandSpeed
-	} else if blockBelow == "honey_block" {
-		vel.X *= HoneyBlockSpeed
-		vel.Z *= HoneyBlockSpeed
+	if bp, ok := proto.BlockProps(blockBelow); ok && bp.SpeedFactor > 0 && bp.SpeedFactor < 0.999 {
+		if blockBelow != "soul_sand" || ctl.world.BootEnchantLevel("soul_speed") == 0 {
+			vel.X *= float64(bp.SpeedFactor)
+			vel.Z *= float64(bp.SpeedFactor)
+		}
 	}
 
 	return horizColl, vertColl
@@ -1338,7 +1336,7 @@ func (ctl *Controller) step() {
 			}
 		}
 		_ = ctl.client.WritePacket(pk.Marshal(proto.C2SPlayPlayerInput, pk.UnsignedByte(inFlags)))
-		if strings.HasSuffix(ridingType, "_boat") || strings.HasSuffix(ridingType, "_raft") {
+		if proto.EntityHasTag(ridingType, proto.EntityTagBoat) || proto.ItemHasTag(ridingType, proto.ItemTagBoat) {
 			_ = ctl.client.WritePacket(pk.Marshal(proto.C2SPlayPaddleBoat, pk.Boolean(paddleL), pk.Boolean(paddleR)))
 		}
 		ctl.world.Mu.Lock()
@@ -1453,8 +1451,8 @@ func (ctl *Controller) step() {
 				int(math.Floor(pos.Z)),
 			)
 			jumpMul := 1.0
-			if blockBelow == "honey_block" {
-				jumpMul = HoneyBlockJumpSpeed
+			if bp, ok := proto.BlockProps(blockBelow); ok && bp.JumpFactor > 0 && bp.JumpFactor != 1.0 {
+				jumpMul = float64(bp.JumpFactor)
 			}
 			vel.Y = float64(float32(JumpVel)) * jumpMul
 			if jumpBoost := ctl.world.EffectLevel(world.EffectJumpBoost); jumpBoost > 0 {
