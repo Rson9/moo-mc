@@ -176,9 +176,10 @@ type Controller struct {
 	lastSprintSent bool
 	seq            int32
 	tickNum    int64
-	paused        bool
-	tempPaused    bool
-	frozen        bool
+	paused         bool
+	tempPaused     bool
+	inGotoWalk     bool
+	frozen         bool
 	lastSent     Vec3
 	lastYaw      float32
 	lastPit      float32
@@ -254,6 +255,20 @@ func (ctl *Controller) IsTempPaused() bool {
 	ctl.mu.Lock()
 	defer ctl.mu.Unlock()
 	return ctl.tempPaused
+}
+
+// SetInGotoWalk marks whether GotoGoal is actively walking between waypoints (false during dig/place/idle).
+func (ctl *Controller) SetInGotoWalk(v bool) {
+	ctl.mu.Lock()
+	ctl.inGotoWalk = v
+	ctl.mu.Unlock()
+}
+
+// IsInGotoWalk reports whether GotoGoal is actively walking between waypoints.
+func (ctl *Controller) IsInGotoWalk() bool {
+	ctl.mu.Lock()
+	defer ctl.mu.Unlock()
+	return ctl.inGotoWalk
 }
 
 // SafeToCancel reports whether the player is in a stable state (on ground, not mid-jump,
@@ -715,6 +730,16 @@ func doorClearCenterOffset(st int32) (float64, float64) {
 }
 
 // blockCollisionHeight returns the top collision height of a block (state-less helper for pathfinder/tests).
+func blockCollisionHeightState(st int32) float64 {
+	name := proto.BlockNameByState(st)
+	flags := proto.BlockFlagsByState(st)
+	_, maxY, solid := blockCollisionBounds(name, flags)
+	if !solid {
+		return 0
+	}
+	return maxY
+}
+
 func blockCollisionHeight(name string) float64 {
 	_, maxY, solid := blockCollisionBounds(name, 0)
 	if !solid {
@@ -1322,9 +1347,15 @@ func (ctl *Controller) step() {
 	}
 	ctl.world.Mu.RUnlock()
 	if ridingID != 0 && ctl.client != nil {
+		ctl.mu.Lock()
+		wantDismount := ctl.forceSneak
+		ctl.mu.Unlock()
 		var inFlags byte
+		if wantDismount {
+			inFlags |= 0x20 // shift/dismount
+		}
 		paddleL, paddleR := false, false
-		if tgt != nil {
+		if !wantDismount && tgt != nil {
 			dx, dz := tgt.X-pos.X, tgt.Z-pos.Z
 			if math.Hypot(dx, dz) > 0.8 {
 				desiredYaw := float32(-math.Atan2(dx, dz) * 180.0 / math.Pi)
@@ -1337,6 +1368,10 @@ func (ctl *Controller) step() {
 		if strings.HasSuffix(ridingType, "_boat") || strings.HasSuffix(ridingType, "_raft") {
 			_ = ctl.client.WritePacket(pk.Marshal(proto.C2SPlayPaddleBoat, pk.Boolean(paddleL), pk.Boolean(paddleR)))
 		}
+		ctl.world.Mu.Lock()
+		ctl.world.Yaw = yaw
+		ctl.world.Mu.Unlock()
+		_ = ctl.client.WritePacket(pk.Marshal(proto.C2SPlayMovePlayerRot, pk.Float(yaw), pk.Float(pitch), pk.Byte(0)))
 		_ = ctl.client.WritePacket(pk.Marshal(proto.C2SPlayClientTickEnd))
 		return
 	}
@@ -1463,6 +1498,14 @@ func (ctl *Controller) step() {
 		ctl.jumpTicks = 0
 	}
 
+	// Evaluate forceSneak & cliff/lava edgeSneakGuard BEFORE sprint/sneak speed scaling and START_SPRINTING!
+	ctl.mu.Lock()
+	forceSneakNow := ctl.forceSneak
+	ctl.mu.Unlock()
+	if forceSneakNow || (!inWater && !inLava && onGround && ctl.isHangingOverDropOrLava(pos)) {
+		ctrl.sneak = true
+	}
+
 	strafe := ctrl.strafe
 	forward := ctrl.forward
 	if ctrl.sneak {
@@ -1475,15 +1518,15 @@ func (ctl *Controller) step() {
 		forward *= sneakMul
 	}
 
-	// Sync sprinting state with server via C2SPlayPlayerCommand (3=START_SPRINTING, 4=STOP_SPRINTING).
+	// Sync sprinting state with server via MC 26.4.1 C2SPlayPlayerCommand (1=START_SPRINTING, 2=STOP_SPRINTING).
 	if ctl.client != nil && ctrl.sprint != ctl.lastSprintSent {
 		ctl.world.Mu.RLock()
 		eid := ctl.world.EntityID
 		ctl.world.Mu.RUnlock()
 		if eid != 0 {
-			act := int32(4)
+			act := int32(2)
 			if ctrl.sprint {
-				act = 3
+				act = 1
 			}
 			_ = ctl.client.WritePacket(pk.Marshal(proto.C2SPlayPlayerCommand, pk.VarInt(eid), pk.VarInt(act), pk.VarInt(0)))
 			ctl.lastSprintSent = ctrl.sprint

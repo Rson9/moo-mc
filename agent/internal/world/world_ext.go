@@ -15,6 +15,7 @@ import (
 
 	pk "github.com/Tnze/go-mc/net/packet"
 	"github.com/google/uuid"
+	"github.com/minorcell/moo-mc/agent/internal/proto"
 )
 
 // Weather returns "thunder", "rain", or "clear".
@@ -302,13 +303,19 @@ func (w *World) handleBossEvent(data []byte) {
 	uid := uuid.UUID(id)
 	switch action {
 	case 0: // Add: title (NBT text component) + health (float)
-		// Parse health cleanly only if we can read the title or skip; for safety store entry with health=1.0
-		// and update exact health on Action 2 (Update Health).
+		title, err := proto.ReadNBTText(r)
+		if err != nil {
+			return
+		}
+		var hp pk.Float
+		if _, err := hp.ReadFrom(r); err != nil {
+			hp = 1.0
+		}
 		w.Mu.Lock()
 		if w.BossBars == nil {
 			w.BossBars = make(map[uuid.UUID]BossBar)
 		}
-		w.BossBars[uid] = BossBar{Title: extractTextComponentPlain(data[17:]), Health: 1.0}
+		w.BossBars[uid] = BossBar{Title: strings.TrimSpace(title), Health: float32(hp)}
 		w.Mu.Unlock()
 	case 1: // Remove
 		w.Mu.Lock()
@@ -320,6 +327,15 @@ func (w *World) handleBossEvent(data []byte) {
 			w.Mu.Lock()
 			if b, ok := w.BossBars[uid]; ok {
 				b.Health = float32(hp)
+				w.BossBars[uid] = b
+			}
+			w.Mu.Unlock()
+		}
+	case 3: // Update Name
+		if title, err := proto.ReadNBTText(r); err == nil {
+			w.Mu.Lock()
+			if b, ok := w.BossBars[uid]; ok {
+				b.Title = strings.TrimSpace(title)
 				w.BossBars[uid] = b
 			}
 			w.Mu.Unlock()

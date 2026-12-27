@@ -690,7 +690,7 @@ func (tb *Toolbox) ExecuteWithOptions(ctx context.Context, name string, rawArgs 
 	}
 
 	var beforeInv map[string]int
-	trackInv := tb.World != nil && (name == "go" || name == "dig" || name == "place" || name == "use" || name == "cmd")
+	trackInv := tb.World != nil && (name == "go" || name == "dig" || name == "place" || name == "build" || name == "use" || name == "cmd")
 	if trackInv {
 		beforeInv = tb.World.InvSummary()
 	}
@@ -775,7 +775,7 @@ func (tb *Toolbox) ExecuteWithOptions(ctx context.Context, name string, rawArgs 
 
 			// Physics-driven spatial surroundings: whenever the agent modified local blocks (dig/place/interact),
 			// wait briefly for any induced vertical fall/jump to settle on the ground before snapshotting env.pos & around.
-			worldEdited := name == "dig" || name == "place" || (name == "use" && strings.EqualFold(strArg(args, "action"), "interact"))
+			worldEdited := name == "dig" || name == "place" || name == "build" || (name == "use" && strings.EqualFold(strArg(args, "action"), "interact"))
 			if worldEdited {
 				tb.settleVerticalPhysics(ctx, beforeDmgSeq, beforeDeathSeq, 600*time.Millisecond)
 			}
@@ -786,7 +786,7 @@ func (tb *Toolbox) ExecuteWithOptions(ctx context.Context, name string, rawArgs 
 			px, py, pz := tb.World.Pos()
 			afterPos := [3]int{int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))}
 			posChanged := afterPos != beforePos
-			isActionTool := name == "go" || name == "dig" || name == "place" || name == "use" || name == "cmd"
+			isActionTool := name == "go" || name == "dig" || name == "place" || name == "build" || name == "use" || name == "cmd"
 			if (isActionTool || posChanged) && resMap["env"] == nil {
 				resMap["env"] = tb.ambientEnv()
 			}

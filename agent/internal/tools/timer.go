@@ -87,6 +87,16 @@ func (ts *TimerStore) Cancel(label string) bool {
 	return false
 }
 
+// StopAll cancels every active timer (called on session disconnect to prevent leaks across reconnects).
+func (ts *TimerStore) StopAll() {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	for k, t := range ts.timers {
+		t.timer.Stop()
+		delete(ts.timers, k)
+	}
+}
+
 func (ts *TimerStore) List() []map[string]any {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()

@@ -9,6 +9,7 @@ import (
 
 	pk "github.com/Tnze/go-mc/net/packet"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
 // mapPlayerSlotToContainer converts a player window-0 slot (9..44) to an open container's
@@ -96,6 +97,11 @@ func (tb *Toolbox) moveItemToContainerSlot(winID int32, containerSlotCount int, 
 	tb.clickContainerSlot(winID, src, 0, clickModePickup)
 	tb.clickContainerSlot(winID, targetSlot, 0, clickModePickup)
 	tb.clickContainerSlot(winID, src, 0, clickModePickup)
+	// Clear moved playerSlot in cached World.Inv so subsequent multi-slot loads (useBrew, useAnvil, useGrind)
+	// pick the NEXT matching slot instead of clicking the already-emptied slot!
+	tb.World.Mu.Lock()
+	tb.World.Inv[playerSlot] = world.Slot{}
+	tb.World.Mu.Unlock()
 	time.Sleep(100 * time.Millisecond)
 	return name, true
 }
@@ -202,13 +208,16 @@ func (tb *Toolbox) useEnchant(ctx context.Context, args map[string]any) map[stri
 	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayContainerButtonClick, pk.VarInt(winID), pk.VarInt(optIdx-1)))
 	time.Sleep(250 * time.Millisecond)
 
+	tb.World.Mu.RLock()
+	afterExp := tb.World.ExpLevel
+	tb.World.Mu.RUnlock()
 	return map[string]any{
 		"ok":       true,
 		"action":   "enchant_apply",
 		"pos":      pos,
 		"item":     placedItem,
 		"option":   optIdx,
-		"expLevel": tb.World.ExpLevel,
+		"expLevel": afterExp,
 		"details":  tb.World.InvDetails(),
 	}
 }

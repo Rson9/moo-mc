@@ -144,14 +144,23 @@ func matchMacroStall(history []Message) string {
 			InvDelta         map[string]any `json:"invDelta"`
 			Gained           map[string]any `json:"gained"`
 			Crafted          string         `json:"crafted"`
-			Placed           int            `json:"placed"`
+			Placed           any            `json:"placed"`
 			Cleared          int            `json:"cleared"`
 			Arrived          bool           `json:"arrived"`
 			DimensionChanged bool           `json:"dimensionChanged"`
 		}
 		if json.Unmarshal([]byte(c), &parsed) == nil {
+			hasPlaced := false
+			switch v := parsed.Placed.(type) {
+			case float64:
+				hasPlaced = v > 0
+			case string:
+				hasPlaced = v != ""
+			case []any:
+				hasPlaced = len(v) > 0
+			}
 			if len(parsed.InvDelta) > 0 || len(parsed.Gained) > 0 ||
-				parsed.Crafted != "" || parsed.Placed > 0 || parsed.Cleared > 0 ||
+				parsed.Crafted != "" || hasPlaced || parsed.Cleared > 0 ||
 				parsed.Arrived || parsed.DimensionChanged {
 				return ""
 			}

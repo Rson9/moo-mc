@@ -547,7 +547,7 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 				hit["ok"] = true
 				hit["mode"] = "search"
 				hit["steps"] = stepsTaken
-				hit["pos"] = lastRes.Pos
+				hit["selfPos"] = lastRes.Pos
 				return hit
 			}
 			if lastRes.Reason == "interrupted_by_damage" || lastRes.Reason == "interrupted_by_message" || lastRes.Reason == "cancelled" {

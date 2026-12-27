@@ -676,6 +676,7 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 		a.Log("SYS", "[TIMER] 定时提醒触发: "+label)
 		a.enqueueInput(fmt.Sprintf("[定时提醒到点] %s", label))
 	})
+	defer timers.StopAll()
 	tb := &tools.Toolbox{
 		Client:    client,
 		World:     w,
@@ -837,8 +838,6 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 			continue
 		}
 
-		pulse := tb.Heartbeat()
-
 		// Single flat step loop: drain any new messages every step, no artificial turn modes or preemption.
 		a.mu.Lock()
 		queued := a.pendingInputs
@@ -850,12 +849,14 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 		}
 		a.mu.Unlock()
 
+		// Only call tb.Heartbeat() when pulse will actually be sent to the LLM,
+		// so reflexEvents are NEVER silently drained and discarded during continuingTools!
 		var userInput string
 		if len(queued) > 0 {
-			pulseJSON, _ := json.Marshal(pulse)
+			pulseJSON, _ := json.Marshal(tb.Heartbeat())
 			userInput = fmt.Sprintf("状态：%s\n收到消息：\n%s", string(pulseJSON), strings.Join(queued, "\n"))
 		} else if !continuingTools {
-			pulseJSON, _ := json.Marshal(pulse)
+			pulseJSON, _ := json.Marshal(tb.Heartbeat())
 			userInput = fmt.Sprintf("状态：%s", string(pulseJSON))
 		}
 

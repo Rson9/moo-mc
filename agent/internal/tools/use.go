@@ -42,14 +42,15 @@ func (tb *Toolbox) writeSignLines(bx, by, bz int, text string) {
 	for i := 0; i < 4 && i < len(rawLines); i++ {
 		lines[i] = truncateRunes(strings.TrimSpace(rawLines[i]), 32)
 	}
+	// MC 26.4.1 ServerboundSignUpdatePacket: BlockPos (Long), 4x String, SignTextSlot (VarInt: 0=BACK, 1=FRONT).
 	_ = tb.Client.WritePacket(pk.Marshal(
 		proto.C2SPlaySignUpdate,
 		pk.Long(world.EncodeBlockPos(bx, by, bz)),
-		pk.Boolean(true), // front text
 		pk.String(lines[0]),
 		pk.String(lines[1]),
 		pk.String(lines[2]),
 		pk.String(lines[3]),
+		pk.VarInt(1),
 	))
 }
 
@@ -545,7 +546,8 @@ func (tb *Toolbox) useEat(ctx context.Context, args map[string]any) map[string]a
 	}
 	tb.Ctrl.Stop()
 	tb.selectHotbar(slot)
-	ateName := tb.World.HeldItem().Name
+	heldBefore := tb.World.HeldItem()
+	ateName := heldBefore.Name
 	tb.World.Mu.RLock()
 	yaw, pitch := tb.World.Yaw, tb.World.Pitch
 	tb.World.Mu.RUnlock()
@@ -584,16 +586,20 @@ func (tb *Toolbox) useEat(ctx context.Context, args map[string]any) map[string]a
 		tb.World.Mu.RLock()
 		curFood := tb.World.Food
 		tb.World.Mu.RUnlock()
-		if curFood > oldFood {
+		curHeld := tb.World.HeldItem()
+		if curFood > oldFood || curHeld.Name != heldBefore.Name || curHeld.Count < heldBefore.Count {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+	time.Sleep(80 * time.Millisecond)
 	tb.World.Mu.RLock()
 	newFood := tb.World.Food
 	tb.World.Mu.RUnlock()
-	if newFood <= oldFood {
+	curHeld := tb.World.HeldItem()
+	consumed := curHeld.Name != heldBefore.Name || curHeld.Count < heldBefore.Count
+	if newFood <= oldFood && !consumed {
 		return map[string]any{"ok": false, "reason": "eat_failed", "item": ateName, "food": newFood, "hint": "进食未生效（可能被打断或当前不可食用）。"}
 	}
 	return map[string]any{"ok": true, "ate": ateName, "food": newFood}
@@ -1440,6 +1446,23 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 		}
 	}
 
+	// Handle aimed ender_pearl throw BEFORE hasBlock takes ownership of hasXYZ(args)!
+	if (equipped == "ender_pearl" || (equipped == "" && tb.World.HeldItem().Name == "ender_pearl")) && hasXYZ(args) {
+		tx := numArg(args, "x", 0) + 0.5
+		ty := numArg(args, "y", 0) + 0.5
+		tz := numArg(args, "z", 0) + 0.5
+		px, py, pz := tb.World.Pos()
+		yaw, pitch := calcBowAngles(px, py+1.62, pz, tx, ty, tz)
+		tb.Ctrl.LookAngles(yaw, pitch)
+		time.Sleep(60 * time.Millisecond)
+		tb.World.Mu.RLock()
+		fyaw, fpitch := tb.World.Yaw, tb.World.Pitch
+		tb.World.Mu.RUnlock()
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(fyaw), pk.Float(fpitch)))
+		time.Sleep(450 * time.Millisecond)
+		return map[string]any{"ok": true, "action": "throw_ender_pearl", "targetPos": [3]int{int(math.Floor(tx)), int(math.Floor(ty)), int(math.Floor(tz))}}
+	}
+
 	var bx, by, bz int
 	hasBlock := false
 	if hasXYZ(args) {
@@ -1838,8 +1861,11 @@ func (tb *Toolbox) useDropSingle(args map[string]any) map[string]any {
 }
 
 func (tb *Toolbox) useDismount() map[string]any {
-	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerInput, pk.UnsignedByte(0x20))) // sneak bit
-	time.Sleep(150 * time.Millisecond)
-	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerInput, pk.UnsignedByte(0x00)))
-	return map[string]any{"ok": true, "dismounted": true}
+	tb.Ctrl.SetSneak(true)
+	defer tb.Ctrl.SetSneak(false)
+	time.Sleep(160 * time.Millisecond)
+	tb.World.Mu.RLock()
+	stillRiding := tb.World.RidingID != 0
+	tb.World.Mu.RUnlock()
+	return map[string]any{"ok": !stillRiding, "dismounted": !stillRiding}
 }

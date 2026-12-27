@@ -60,15 +60,23 @@ func (a *MooAgent) reflexLoop(ctx context.Context, tb *tools.Toolbox) {
 				}
 			}
 			// Non-destructive temporary pause for mid-journey eating at a movement safe-point
-			// (gated purely by main-hand free + movement safe-point, not hardcoded to a single tool name).
-			if time.Since(lastEatAt) >= 8*time.Second && tb.Ctrl.SafeToCancel() {
+			// ONLY while GotoGoal is actively walking between waypoints (never during chest/enchant/place/dig!).
+			if tb.Ctrl.IsInGotoWalk() && time.Since(lastEatAt) >= 8*time.Second && tb.Ctrl.SafeToCancel() {
 				tb.World.Mu.RLock()
 				hp, food, posReady := tb.World.Health, tb.World.Food, tb.World.PositionReady
 				mainBusy := tb.World.UsingMainHand || tb.World.DigActive
+				prevSlot := tb.World.HeldSlot
 				tb.World.Mu.RUnlock()
 				if posReady && !mainBusy && hp > 0 && (food <= 14 || (hp <= 15 && food < 20)) {
 					tb.Ctrl.PauseForTemporary()
 					ok := tb.ReflexEat(ctx)
+					// Restore previous hotbar slot so interrupted tool/walk keeps expected held item.
+					if prevSlot >= 0 && prevSlot < 9 {
+						_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlaySetCarriedItem, pk.Short(prevSlot)))
+						tb.World.Mu.Lock()
+						tb.World.HeldSlot = prevSlot
+						tb.World.Mu.Unlock()
+					}
 					tb.Ctrl.ResumeFromTemporary()
 					lastEatAt = time.Now()
 					if ok {
@@ -263,13 +271,14 @@ func (a *MooAgent) runReflexTick(
 			w.Mu.Lock()
 			w.HeldSlot = wbSlot
 			w.UsingMainHand = true
+			curYaw := w.Yaw
 			w.Mu.Unlock()
-			tb.Ctrl.LookAngles(w.Yaw, 88.0)
+			tb.Ctrl.LookAngles(curYaw, 88.0)
 			time.Sleep(50 * time.Millisecond)
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(w.Yaw), pk.Float(88.0)))
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(curYaw), pk.Float(88.0)))
 			time.Sleep(350 * time.Millisecond)
 			// Scoop the water source back up.
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(w.Yaw), pk.Float(88.0)))
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(curYaw), pk.Float(88.0)))
 			time.Sleep(100 * time.Millisecond)
 			w.Mu.Lock()
 			w.UsingMainHand = false
@@ -761,12 +770,14 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 			w.Mu.Unlock()
 		}
 
-		// 3. Drive-by melee knockback strike during travel/idle without stopping movement.
+		// 3. Drive-by melee knockback strike during idle or Goto walk (never hijack held slot during place/drop/interact!).
 		driveByCD := 650 * time.Millisecond
 		if strings.Contains(heldName, "_axe") {
 			driveByCD = 1100 * time.Millisecond
 		}
-		if driveByHostile != nil && !usingMainHand && !shieldRaised && now.Sub(lastDriveByAt) >= driveByCD {
+		activeTool := tb.ActiveToolName()
+		canDriveBy := activeTool == "" || activeTool == "go"
+		if driveByHostile != nil && canDriveBy && !usingMainHand && !shieldRaised && now.Sub(lastDriveByAt) >= driveByCD {
 			equipBestMeleeForReflex(tb)
 			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(driveByHostile.ID)))
 			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))

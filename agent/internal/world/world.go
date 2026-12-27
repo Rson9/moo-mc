@@ -810,28 +810,27 @@ func (w *World) HandlePacket(p pk.Packet) {
 		}
 
 	case proto.S2CPlaySetActionBarText, proto.S2CPlaySetTitleText:
-		if text := extractTextComponentPlain(p.Data); text != "" {
+		if text, err := proto.ReadNBTText(bytes.NewReader(p.Data)); err == nil && strings.TrimSpace(text) != "" {
 			w.Mu.Lock()
-			w.LastOverlayMsg = text
+			w.LastOverlayMsg = strings.TrimSpace(text)
 			w.LastOverlayAt = time.Now()
 			w.Mu.Unlock()
 		}
 
 	case proto.S2CPlayAddEntityMotion:
-		var (
-			eid pk.VarInt
-			dx  pk.Double
-			dy  pk.Double
-			dz  pk.Double
-		)
-		if err := p.Scan(&eid, &dx, &dy, &dz); err == nil {
-			w.Mu.Lock()
-			if w.EntityID != 0 && int32(eid) == w.EntityID {
-				w.VX += float64(dx)
-				w.VY += float64(dy)
-				w.VZ += float64(dz)
+		// MC 26.4.1 ClientboundAddEntityMotionPacket: id (VarInt) + impulse (LpVec3).
+		r := bytes.NewReader(p.Data)
+		var eid pk.VarInt
+		if _, err := eid.ReadFrom(r); err == nil {
+			if dx, dy, dz, ok := decodeLpVec3(r); ok {
+				w.Mu.Lock()
+				if w.EntityID != 0 && int32(eid) == w.EntityID {
+					w.VX += dx
+					w.VY += dy
+					w.VZ += dz
+				}
+				w.Mu.Unlock()
 			}
-			w.Mu.Unlock()
 		}
 
 	case proto.S2CPlayMoveVehicle:
@@ -1174,7 +1173,7 @@ func (w *World) handleSetEntityData(data []byte) {
 			w.Mu.Unlock()
 			continue
 		}
-		if idx == 6 && ser == 21 { // Entity.DATA_POSE (EntityDataSerializers.POSE = 21, SLEEPING = 2)
+		if idx == 6 && ser == 20 { // Entity.DATA_POSE (MC 26.4.1 EntityDataSerializers.POSE = 20, SLEEPING = 2)
 			var pose pk.VarInt
 			if _, err := pose.ReadFrom(r); err != nil {
 				return
@@ -1190,7 +1189,7 @@ func (w *World) handleSetEntityData(data []byte) {
 			w.Mu.Unlock()
 			continue
 		}
-		if idx == 14 && ser == 15 { // LivingEntity.DATA_SLEEPING_POS_ID (OPTIONAL_BLOCK_POS = 15)
+		if idx == 14 && ser == 11 { // LivingEntity.DATA_SLEEPING_POS_ID (MC 26.4.1 OPTIONAL_BLOCK_POS = 11)
 			var has pk.Boolean
 			if _, err := has.ReadFrom(r); err != nil {
 				return
@@ -1236,7 +1235,7 @@ func (w *World) handleSetEntityData(data []byte) {
 			w.Mu.Unlock()
 			continue
 		}
-		if isFrame && idx == 8 && ser == 16 { // HangingEntity.DATA_DIRECTION (0=down,1=up,2=north,3=south,4=west,5=east)
+		if isFrame && idx == 8 && ser == 12 { // HangingEntity.DATA_DIRECTION (MC 26.4.1 DIRECTION = 12)
 			var dir pk.VarInt
 			if _, err := dir.ReadFrom(r); err != nil {
 				return
@@ -1293,13 +1292,13 @@ func (w *World) handleSetEntityData(data []byte) {
 			}
 			return
 		}
-		// Skip preceding MC 26.4.1 EntityDataSerializers entries so later indices (e.g. Pose=6, SleepingPos=14) are reached
+		// Skip preceding MC 26.4.1 EntityDataSerializers entries (verified against 26.4.1.jar registerSerializer order).
 		switch ser {
-		case 0, 10: // BYTE, BOOLEAN
+		case 0, 8: // BYTE, BOOLEAN
 			if _, err := r.ReadByte(); err != nil {
 				return
 			}
-		case 1, 8, 9, 16, 20, 21: // INT, BLOCK_STATE, OPTIONAL_BLOCK_STATE, DIRECTION, OPTIONAL_UNSIGNED_INT, POSE
+		case 1, 12, 14, 15, 19, 20: // INT, DIRECTION, BLOCK_STATE, OPT_BLOCK_STATE, OPT_UNSIGNED_INT, POSE
 			var v pk.VarInt
 			if _, err := v.ReadFrom(r); err != nil {
 				return
@@ -1319,22 +1318,31 @@ func (w *World) handleSetEntityData(data []byte) {
 			if _, err := v.ReadFrom(r); err != nil {
 				return
 			}
-		case 6: // OPTIONAL_COMPONENT
-			var has pk.Boolean
-			if _, err := has.ReadFrom(r); err != nil || bool(has) {
+		case 5: // COMPONENT
+			if _, err := proto.ReadNBTText(r); err != nil {
 				return
 			}
-		case 13, 39: // ROTATIONS (3 floats), VECTOR3 (3 floats)
+		case 6: // OPTIONAL_COMPONENT
+			var has pk.Boolean
+			if _, err := has.ReadFrom(r); err != nil {
+				return
+			}
+			if bool(has) {
+				if _, err := proto.ReadNBTText(r); err != nil {
+					return
+				}
+			}
+		case 9, 39: // ROTATIONS (3 floats), VECTOR3 (3 floats)
 			var skip [12]byte
 			if _, err := io.ReadFull(r, skip[:]); err != nil {
 				return
 			}
-		case 14: // BLOCK_POS (int64)
+		case 10: // BLOCK_POS (int64)
 			var v pk.Long
 			if _, err := v.ReadFrom(r); err != nil {
 				return
 			}
-		case 15: // OPTIONAL_BLOCK_POS
+		case 11: // OPTIONAL_BLOCK_POS
 			var has pk.Boolean
 			if _, err := has.ReadFrom(r); err != nil {
 				return
@@ -1345,8 +1353,13 @@ func (w *World) handleSetEntityData(data []byte) {
 					return
 				}
 			}
-		case 19: // VILLAGER_DATA (3 VarInts)
-			for k := 0; k < 3; k++ {
+		case 17: // PARTICLES (skip when empty list count == 0)
+			var cnt pk.VarInt
+			if _, err := cnt.ReadFrom(r); err != nil || cnt > 0 {
+				return
+			}
+		case 18: // VILLAGER_DATA (3 VarInts)
+			for i := 0; i < 3; i++ {
 				var v pk.VarInt
 				if _, err := v.ReadFrom(r); err != nil {
 					return

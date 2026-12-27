@@ -9,5 +9,6 @@ const (
 	PlayerActionDropAllItems        int32 = 4
 	PlayerActionDropItem            int32 = 5
 	PlayerActionReleaseUseItem      int32 = 6
-	PlayerActionSwapItemWithOffhand int32 = 7
+	PlayerActionCancelUseItem       int32 = 7
+	PlayerActionSwapItemWithOffhand int32 = 8
 )

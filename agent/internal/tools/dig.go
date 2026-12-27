@@ -740,7 +740,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 				lastReason = res.Reason
 				break
 			}
-			if res.Reason == "interrupted_by_chat" {
+			if res.Reason == "interrupted_by_chat" || res.Reason == "interrupted_by_message" {
 				interruptedByChat = true
 				lastReason = res.Reason
 				break

@@ -228,7 +228,7 @@ func (m *Movements) getBlock(pos BlockPos, dx, dy, dz int) blockInfo {
 
 	passable := world.IsPassable(name) || isOpenPortal
 	if name == "snow" {
-		if (flags & proto.BlockFlagSnowMask) >= 2 {
+		if ((flags & proto.BlockFlagSnowMask) >> proto.BlockFlagSnowShift) >= 2 {
 			passable = false
 		}
 	}
@@ -237,7 +237,7 @@ func (m *Movements) getBlock(pos BlockPos, dx, dy, dz int) blockInfo {
 
 	h := float64(by)
 	if name == "snow" {
-		if layers := flags & proto.BlockFlagSnowMask; layers >= 2 {
+		if layers := (flags & proto.BlockFlagSnowMask) >> proto.BlockFlagSnowShift; layers >= 2 {
 			if layers >= 8 {
 				h = float64(by) + 1.0
 			} else {
@@ -246,7 +246,7 @@ func (m *Movements) getBlock(pos BlockPos, dx, dy, dz int) blockInfo {
 		}
 	} else if proto.IsStateDoubleSlab(st) || (world.IsSlab(name) && flags&proto.BlockFlagSlabTop != 0) {
 		h = float64(by) + 1.0
-	} else if colH := blockCollisionHeight(name); colH > 0 {
+	} else if colH := blockCollisionHeightState(st); colH > 0 {
 		h = float64(by) + colH
 	} else if carpet {
 		h = float64(by) + 0.0625
@@ -1084,8 +1084,8 @@ func getPositionOnTopOf(w *world.World, x, y, z int) (Vec3, bool) {
 	if !w.HasChunkAt(x, z) {
 		return Vec3{}, false
 	}
-	name := w.GetBlockName(x, y, z)
-	h := blockCollisionHeight(name)
+	st := w.GetBlockState(x, y, z)
+	h := blockCollisionHeightState(st)
 	if h <= 0 {
 		return Vec3{}, false
 	}
@@ -1494,7 +1494,10 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 	if hasDeadline {
 		deadline = time.Now().Add(timeout)
 	}
-	defer ctl.fullStop()
+	defer func() {
+		ctl.SetInGotoWalk(false)
+		ctl.fullStop()
+	}()
 
 	var path []pathWaypoint
 	var expectedStates map[BlockPos]int32
@@ -1659,6 +1662,7 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 		}
 
 		if ops := ctl.getBlockOps(); ops != nil && (len(path[0].toBreak) > 0 || len(path[0].toPlace) > 0) {
+			ctl.SetInGotoWalk(false)
 			modified := false
 			failedOp := false
 			if len(path[0].toBreak) > 0 && ops.BreakBlock != nil {
@@ -1752,6 +1756,7 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 		}
 
 		target := nextTarget
+		ctl.SetInGotoWalk(true)
 		ctl.SetTarget(&target)
 
 		select {

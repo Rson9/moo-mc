@@ -279,27 +279,27 @@ func TestHandleSetEntityDataSleeping(t *testing.T) {
 	w.EntityID = 42
 	w.Entities[99] = &Entity{ID: 99, TypeName: "villager"}
 
-	// Self packet: idx 0 (BYTE=0), idx 3 (BOOLEAN=10), idx 4 (BOOLEAN=10), idx 6 (POSE=21 -> SLEEPING=2)
+	// Self packet: idx 0 (BYTE=0), idx 3 (BOOLEAN=8), idx 4 (BOOLEAN=8), idx 6 (POSE=20 -> SLEEPING=2)
 	selfPkt := pk.Marshal(
 		proto.S2CPlaySetEntityData,
 		pk.VarInt(42),
 		pk.UnsignedByte(0), pk.VarInt(0), pk.UnsignedByte(0),
-		pk.UnsignedByte(3), pk.VarInt(10), pk.Boolean(false),
-		pk.UnsignedByte(4), pk.VarInt(10), pk.Boolean(false),
-		pk.UnsignedByte(6), pk.VarInt(21), pk.VarInt(2),
+		pk.UnsignedByte(3), pk.VarInt(8), pk.Boolean(false),
+		pk.UnsignedByte(4), pk.VarInt(8), pk.Boolean(false),
+		pk.UnsignedByte(6), pk.VarInt(20), pk.VarInt(2),
 		pk.UnsignedByte(0xFF),
 	)
 	w.HandlePacket(selfPkt)
 	if !w.Sleeping {
-		t.Fatalf("expected self Sleeping=true after POSE=2 preceded by BOOLEAN(ser=10)")
+		t.Fatalf("expected self Sleeping=true after POSE=2 preceded by BOOLEAN(ser=8)")
 	}
 
-	// Villager packet: idx 5 (BOOLEAN=10), idx 6 (POSE=21 -> SLEEPING=2)
+	// Villager packet: idx 5 (BOOLEAN=8), idx 6 (POSE=20 -> SLEEPING=2)
 	vilPkt := pk.Marshal(
 		proto.S2CPlaySetEntityData,
 		pk.VarInt(99),
-		pk.UnsignedByte(5), pk.VarInt(10), pk.Boolean(false),
-		pk.UnsignedByte(6), pk.VarInt(21), pk.VarInt(2),
+		pk.UnsignedByte(5), pk.VarInt(8), pk.Boolean(false),
+		pk.UnsignedByte(6), pk.VarInt(20), pk.VarInt(2),
 		pk.UnsignedByte(0xFF),
 	)
 	w.HandlePacket(vilPkt)
@@ -311,7 +311,7 @@ func TestHandleSetEntityDataSleeping(t *testing.T) {
 	wakePkt := pk.Marshal(
 		proto.S2CPlaySetEntityData,
 		pk.VarInt(42),
-		pk.UnsignedByte(6), pk.VarInt(21), pk.VarInt(0),
+		pk.UnsignedByte(6), pk.VarInt(20), pk.VarInt(0),
 		pk.UnsignedByte(0xFF),
 	)
 	w.HandlePacket(wakePkt)

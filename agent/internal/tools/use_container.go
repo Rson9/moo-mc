@@ -476,8 +476,9 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 			if need > 0 && remInPlayer > 0 {
 				cPos, cSlot, ok := nextChestEmpty()
 				if ok {
-					if need >= remInPlayer || sl.HasComps {
-						// Move whole slot atomically preserving enchantments & data components.
+					// Only copy via `from entity` when NO prior partial merge happened on this slot
+					// (otherwise `from entity` would duplicate the already-merged items!).
+					if (need >= remInPlayer && remInPlayer == int(sl.Count)) || sl.HasComps {
 						batch = append(batch,
 							tb.dimCmd(fmt.Sprintf("item replace block %d %d %d container.%d from entity %s %s", cPos[0], cPos[1], cPos[2], cSlot, tb.Username, pSlotName)),
 							fmt.Sprintf("item replace entity %s %s with air", tb.Username, pSlotName),
@@ -486,11 +487,12 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 						putName = sl.Name
 						remInPlayer = 0
 					} else {
+						moveCnt := min(need, remInPlayer)
 						batch = append(batch,
-							tb.dimCmd(fmt.Sprintf("item replace block %d %d %d container.%d with minecraft:%s %d", cPos[0], cPos[1], cPos[2], cSlot, sl.Name, need)),
+							tb.dimCmd(fmt.Sprintf("item replace block %d %d %d container.%d with minecraft:%s %d", cPos[0], cPos[1], cPos[2], cSlot, sl.Name, moveCnt)),
 						)
-						remInPlayer -= need
-						put += need
+						remInPlayer -= moveCnt
+						put += moveCnt
 						putName = sl.Name
 					}
 				}

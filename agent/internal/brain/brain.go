@@ -639,6 +639,15 @@ func (b *Brain) compactIfNeeded(ctx context.Context, _ int) {
 }
 
 func hashOutput(s string) uint64 {
+	// Strip volatile "env" (which contains ticking world clock env.time) so identical
+	// no-op action outputs hash identically and trigger duplicate_call protection.
+	var m map[string]any
+	if json.Unmarshal([]byte(s), &m) == nil {
+		delete(m, "env")
+		if b, err := json.Marshal(m); err == nil {
+			s = string(b)
+		}
+	}
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(s))
 	return h.Sum64()
@@ -871,7 +880,7 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 			npx, npy, npz := tb.World.Pos()
 			newPos := [3]int{int(math.Round(npx)), int(math.Round(npy)), int(math.Round(npz))}
 			b.mu.Lock()
-			worldChanged := fn == "dig" || fn == "place" || fn == "cmd"
+			worldChanged := fn == "dig" || fn == "place" || fn == "build" || fn == "cmd"
 			if !worldChanged && fn == "use" {
 				var ua struct {
 					Action string `json:"action"`
