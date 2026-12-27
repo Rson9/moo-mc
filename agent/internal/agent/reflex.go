@@ -151,6 +151,22 @@ func lethalHazardReason(w *world.World, activeTool string) string {
 	return ""
 }
 
+func hasBowAndArrows(tb *tools.Toolbox) bool {
+	if tb == nil || tb.World == nil {
+		return false
+	}
+	inv := tb.World.InvSummary()
+	if inv["bow"] <= 0 {
+		return false
+	}
+	for name, cnt := range inv {
+		if cnt > 0 && proto.ItemHasTag(name, proto.ItemTagArrow) {
+			return true
+		}
+	}
+	return false
+}
+
 func hasCombatWeapon(tb *tools.Toolbox) bool {
 	if tb == nil || tb.World == nil {
 		return false
@@ -210,7 +226,7 @@ func (a *MooAgent) runReflexTick(
 			continue
 		}
 		dx, dy, dz := e.X-px, e.Y-py, e.Z-pz
-		if dx*dx+dy*dy+dz*dz <= 12.0*12.0 {
+		if dx*dx+dy*dy+dz*dz <= 20.0*20.0 {
 			nearbyHostiles = append(nearbyHostiles, *e)
 		}
 	}
@@ -368,6 +384,30 @@ func (a *MooAgent) runReflexTick(
 		}
 	}
 
+	// 0d. Auto-equip best shield to offhand when facing a visible threat (unless critical-HP totem takes priority).
+	if closestThreat != nil && (hp > 8 || !hasTotemInInv) {
+		w.Mu.RLock()
+		offSlot := w.Inv[45]
+		curShieldScore := -1
+		if offSlot.Count > 0 && offSlot.Name == "shield" {
+			curShieldScore = world.SlotQualityScore(offSlot)
+		}
+		hasBetterShield := false
+		for i := 9; i <= 44; i++ {
+			s := w.Inv[i]
+			if s.Count > 0 && s.Name == "shield" && world.SlotQualityScore(s) > curShieldScore {
+				hasBetterShield = true
+				break
+			}
+		}
+		w.Mu.RUnlock()
+		if hasBetterShield && tb.EquipOffhandForReflex("shield") {
+			a.Log("SYS", "[REFLEX] 遇敌自动将最佳盾牌装备至副手")
+			tb.RecordReflexEvent("遇敌自动将最佳盾牌装备至副手")
+			hasOffhandShield = true
+		}
+	}
+
 	// 2. Low-HP / multi-mob encirclement / DoT / Warden / close-creeper retreat.
 	// Never melee-fight a Warden autonomously: sneak and quietly back away!
 	if closestThreat != nil && closestThreat.TypeName == "warden" {
@@ -494,12 +534,17 @@ func (a *MooAgent) runReflexTick(
 		return
 	}
 
-	// 3. Autonomous self-defense: actively clear immediate visible threats without waiting for an LLM turn.
+	// 3. Autonomous self-defense:
+	// - Close melee/mid threats: <= 5.5m (8.5m if recently damaged)
+	// - Ranged threats (blazes/skeletons/ghasts/pillagers) up to 20m when armed with bow+arrows
 	engageRadius := 5.5
 	if recentDmg {
 		engageRadius = 8.5
 	}
-	if closestThreat != nil && closestDist <= engageRadius && hp >= 8 && armed && time.Since(*lastDefendAt) >= 2*time.Second {
+	isRangedCounter := closestThreat != nil && closestDist > engageRadius && closestDist <= 20.0 &&
+		hp >= 10 && hasBowAndArrows(tb) &&
+		(isRangedAimerType(closestThreat.TypeName) || closestThreat.TypeName == "ghast" || recentDmg)
+	if closestThreat != nil && (closestDist <= engageRadius || isRangedCounter) && hp >= 8 && armed && time.Since(*lastDefendAt) >= 2*time.Second {
 		*lastDefendAt = time.Now()
 		beforeInv := w.InvSummary()
 		res := tb.Use(ctx, map[string]any{
@@ -704,33 +749,38 @@ func findNearestSafeEscape(w *world.World, ix, iy, iz int) (motion.Vec3, bool) {
 	return best, found
 }
 
-func equipBestMeleeForReflex(tb *tools.Toolbox) {
+// equipBestMeleeForReflex picks the highest-damage + highest-enchantment melee weapon in hotbar
+// using MC 26.4.1 ItemRuntimeProps.AttackDamage + SlotQualityScore, returning the equipped item name.
+func equipBestMeleeForReflex(tb *tools.Toolbox) string {
 	tb.World.Mu.RLock()
 	bestSlot := -1
 	bestScore := 0
+	bestName := tb.World.Inv[36+tb.World.HeldSlot].Name
 	for s := 0; s < 9; s++ {
-		name := tb.World.Inv[36+s].Name
-		if name == "" {
+		sl := tb.World.Inv[36+s]
+		name := sl.Name
+		if sl.Count <= 0 || name == "" {
 			continue
 		}
-		sc := 0
-		switch {
-		case name == "netherite_sword":
-			sc = 100
-		case name == "diamond_sword":
-			sc = 90
-		case name == "iron_sword" || name == "trident" || name == "mace":
-			sc = 80
-		case proto.ItemHasTag(name, proto.ItemTagSword):
-			sc = 70
-		case proto.ItemHasTag(name, proto.ItemTagSpear):
-			sc = 65
-		case proto.ItemHasTag(name, proto.ItemTagAxe):
-			sc = 60
+		isMelee := proto.ItemHasTag(name, proto.ItemTagSword|proto.ItemTagAxe|proto.ItemTagSpear) ||
+			name == "trident" || name == "mace"
+		if !isMelee {
+			continue
 		}
+		dmg := 4.0
+		if ip, ok := proto.ItemProps(name); ok && ip.AttackDamage > 0 {
+			dmg = float64(ip.AttackDamage)
+		}
+		// Prefer swords slightly over slower axes on equal base damage, plus enchant/durability bonus.
+		sc := int(dmg * 100)
+		if proto.ItemHasTag(name, proto.ItemTagSword) {
+			sc += 150
+		}
+		sc += world.SlotQualityScore(sl) / 20
 		if sc > bestScore {
 			bestScore = sc
 			bestSlot = s
+			bestName = name
 		}
 	}
 	curSlot := tb.World.HeldSlot
@@ -741,6 +791,18 @@ func equipBestMeleeForReflex(tb *tools.Toolbox) {
 		tb.World.Mu.Unlock()
 		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlaySetCarriedItem, pk.Short(bestSlot)))
 	}
+	return bestName
+}
+
+func meleeCooldownForItem(name string) time.Duration {
+	if ip, ok := proto.ItemProps(name); ok && ip.AttackSpeed != 0 {
+		eff := 4.0 + float64(ip.AttackSpeed)
+		if eff < 0.25 {
+			eff = 0.25
+		}
+		return time.Duration(math.Round(1000.0/eff))*time.Millisecond + 30*time.Millisecond
+	}
+	return 650 * time.Millisecond
 }
 
 func isHollowTrapBlock(name string) bool {
@@ -934,18 +996,21 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 		}
 
 		// 3. Drive-by melee knockback strike during idle or Goto walk (never hijack held slot during place/drop/interact!).
-		driveByCD := 650 * time.Millisecond
-		if strings.Contains(heldName, "_axe") {
-			driveByCD = 1100 * time.Millisecond
-		}
 		activeTool := tb.ActiveToolName()
 		canDriveBy := activeTool == "" || activeTool == "go"
-		if driveByHostile != nil && canDriveBy && !usingMainHand && !shieldRaised && now.Sub(lastDriveByAt) >= driveByCD {
-			equipBestMeleeForReflex(tb)
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(driveByHostile.ID)))
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
-			w.RecordSwing()
-			lastDriveByAt = now
+		if driveByHostile != nil && canDriveBy && !usingMainHand && !shieldRaised {
+			driveByCD := meleeCooldownForItem(heldName)
+			if now.Sub(lastDriveByAt) >= driveByCD {
+				equipped := equipBestMeleeForReflex(tb)
+				if eqCD := meleeCooldownForItem(equipped); eqCD > driveByCD && now.Sub(lastDriveByAt) < eqCD {
+					// Switched to a slower weapon (e.g. axe); wait for full charge on next tick.
+				} else {
+					_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(driveByHostile.ID)))
+					_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+					w.RecordSwing()
+					lastDriveByAt = now
+				}
+			}
 		}
 
 		// 4. Escape hollow trap blocks (hopper/composter/cauldron).
