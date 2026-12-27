@@ -43,11 +43,18 @@ public class DumpProps {
         Field hasCollField = BlockBehaviour.class.getDeclaredField("hasCollision");
         hasCollField.setAccessible(true);
 
-        // 1. Blocks (all 1,311 blocks)
+        // 1. Blocks (all 1,311 blocks) + per-state lightEmission (all 37,840 states)
         Map<String, Map<String, Object>> blocksOut = new TreeMap<>();
+        Map<Integer, Integer> stateLightOut = new TreeMap<>();
         for (Map.Entry<ResourceKey<Block>, Block> entry : BuiltInRegistries.BLOCK.entrySet()) {
             String name = entry.getKey().identifier().getPath();
             Block block = entry.getValue();
+            for (BlockState ps : block.getStateDefinition().getPossibleStates()) {
+                int le = ps.getLightEmission();
+                if (le > 0) {
+                    stateLightOut.put(Block.getId(ps), le);
+                }
+            }
             BlockState st = block.defaultBlockState();
 
             boolean hasCollision = hasCollField.getBoolean(block);
@@ -90,6 +97,7 @@ public class DumpProps {
             blocksOut.put(name, m);
         }
         Files.writeString(outDir.resolve("blocks_props.json"), gson.toJson(blocksOut));
+        Files.writeString(outDir.resolve("state_light.json"), gson.toJson(stateLightOut));
 
         // 2. Items (all 1,686 items)
         Map<String, Map<String, Object>> itemsOut = new TreeMap<>();

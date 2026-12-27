@@ -30,6 +30,7 @@ type variantApply struct {
 	Model  string `json:"model"`
 	X      int    `json:"x"`
 	Y      int    `json:"y"`
+	Z      int    `json:"z"`
 	UVLock bool   `json:"uvlock"`
 }
 
@@ -65,16 +66,17 @@ type modelElement struct {
 }
 
 type modelFile struct {
-	Parent           string            `json:"parent"`
-	AmbientOcclusion *bool             `json:"ambientocclusion"`
-	Textures         map[string]string `json:"textures"`
-	Elements         []modelElement    `json:"elements"`
+	Parent           string                     `json:"parent"`
+	AmbientOcclusion *bool                      `json:"ambientocclusion"`
+	Textures         map[string]json.RawMessage `json:"textures"`
+	Elements         []modelElement             `json:"elements"`
 }
 
 type resolvedModel struct {
-	AO       bool
-	Textures map[string]string
-	Elements []modelElement
+	AO               bool
+	ForceTranslucent bool
+	Textures         map[string]string
+	Elements         []modelElement
 }
 
 // Output schema for dashboard/static/mc/vanilla_models.json
@@ -84,6 +86,7 @@ type resolvedModel struct {
 type bakedModel struct {
 	Kind     int   `json:"k"` // 1=full opaque occluder, 2=non-occluding
 	Alpha    int   `json:"a"` // 0=opaque, 1=cutout, 2=translucent
+	Fluid    int   `json:"fl,omitempty"` // 1=water/bubble_column, 2=lava
 	Emissive int   `json:"e,omitempty"`
 	AO       bool  `json:"ao,omitempty"`
 	FaceIDs  []int `json:"f"`
@@ -99,12 +102,21 @@ type outputBundle struct {
 	Models     []*bakedModel `json:"models"`
 }
 
+type blockPropMeta struct {
+	FullCube      bool `json:"fullCube"`
+	CanOcclude    bool `json:"canOcclude"`
+	LightEmission int  `json:"lightEmission"`
+}
+
 var (
-	assetsDir string
-	modelMap  = map[string]*modelFile{}
-	resCache  = map[string]*resolvedModel{}
-	texTiles  = map[string]int{}
-	texImages []*image.NRGBA
+	assetsDir       string
+	modelMap        = map[string]*modelFile{}
+	resCache        = map[string]*resolvedModel{}
+	texTiles        = map[string]int{}
+	texImages       []*image.NRGBA
+	texAlphaKind    []int // 0=opaque, 1=cutout (has a==0), 2=translucent (has 0<a<250)
+	blockPropsMap   = map[string]blockPropMeta{}
+	stateLightMap   = map[int]int{}
 )
 
 func cleanRef(s string) string {
@@ -177,8 +189,22 @@ func resolveModel(name string) *resolvedModel {
 		if mf.AmbientOcclusion != nil {
 			res.AO = *mf.AmbientOcclusion
 		}
-		for k, v := range mf.Textures {
-			res.Textures[k] = v
+		for k, raw := range mf.Textures {
+			var s string
+			if json.Unmarshal(raw, &s) == nil {
+				res.Textures[k] = s
+				continue
+			}
+			var obj struct {
+				Sprite           string `json:"sprite"`
+				ForceTranslucent bool   `json:"force_translucent"`
+			}
+			if json.Unmarshal(raw, &obj) == nil && obj.Sprite != "" {
+				res.Textures[k] = obj.Sprite
+				if obj.ForceTranslucent {
+					res.ForceTranslucent = true
+				}
+			}
 		}
 		if len(mf.Elements) > 0 {
 			res.Elements = mf.Elements
@@ -257,6 +283,7 @@ func getChestTiles(kind string) (topTile, sideTile, frontTile int) {
 	add := func(k string, im *image.NRGBA) int {
 		id := len(texImages)
 		texImages = append(texImages, im)
+		texAlphaKind = append(texAlphaKind, 0)
 		texTiles[k] = id
 		return id
 	}
@@ -298,8 +325,28 @@ func getCompositedGrassSideTile() int {
 	}
 	idx := len(texImages)
 	texImages = append(texImages, out)
+	texAlphaKind = append(texAlphaKind, 0)
 	texTiles[key] = idx
 	return idx
+}
+
+func classifyTileAlpha(tile *image.NRGBA) int {
+	hasZero := false
+	for y := 0; y < 16; y++ {
+		for x := 0; x < 16; x++ {
+			a := tile.NRGBAAt(x, y).A
+			if a > 0 && a < 250 {
+				return 2
+			}
+			if a == 0 {
+				hasZero = true
+			}
+		}
+	}
+	if hasZero {
+		return 1
+	}
+	return 0
 }
 
 func getOrAddTexture(texName string) int {
@@ -334,6 +381,7 @@ func getOrAddTexture(texName string) int {
 	}
 	idx := len(texImages)
 	texImages = append(texImages, tile)
+	texAlphaKind = append(texAlphaKind, classifyTileAlpha(tile))
 	texTiles[texName] = idx
 	return idx
 }
@@ -595,7 +643,8 @@ func blockTintHex(block string, tintIdx *int) int {
 func classifyAlpha(block string) int {
 	if block == "water" || block == "bubble_column" || strings.HasSuffix(block, "_stained_glass") ||
 		strings.HasSuffix(block, "_stained_glass_pane") || block == "ice" || block == "frosted_ice" ||
-		block == "slime_block" || block == "honey_block" || block == "nether_portal" || block == "tinted_glass" {
+		block == "brittle_ice" || block == "slime_block" || block == "honey_block" ||
+		block == "nether_portal" || block == "tinted_glass" {
 		return 2
 	}
 	if block == "glass" || block == "glass_pane" || block == "iron_bars" || block == "copper_bars" ||
@@ -788,6 +837,7 @@ func buildSpecialBlock(block string, props map[string]string) *bakedModel {
 			return &bakedModel{
 				Kind:     2,
 				Alpha:    0,
+				Fluid:    2,
 				Emissive: 15,
 				AO:       false,
 				rawFaces: emitCuboidFaces([3]float64{0, 0, 0}, [3]float64{16, h, 16}, tile, -1, true),
@@ -797,11 +847,13 @@ func buildSpecialBlock(block string, props map[string]string) *bakedModel {
 		return &bakedModel{
 			Kind:     2,
 			Alpha:    2,
+			Fluid:    1,
 			AO:       false,
 			rawFaces: emitCuboidFaces([3]float64{0, 0, 0}, [3]float64{16, h, 16}, tile, 0x3f76e4, true),
 		}
 
-	case block == "chest" || block == "trapped_chest" || block == "ender_chest":
+	case block == "chest" || block == "trapped_chest" || block == "ender_chest" ||
+		block == "copper_chest" || strings.HasSuffix(block, "_copper_chest"):
 		kind := "normal"
 		emissive := 0
 		if block == "trapped_chest" {
@@ -809,6 +861,18 @@ func buildSpecialBlock(block string, props map[string]string) *bakedModel {
 		} else if block == "ender_chest" {
 			kind = "ender"
 			emissive = 7
+		} else if block == "copper_chest" || strings.HasSuffix(block, "_copper_chest") {
+			cBase := strings.TrimPrefix(block, "waxed_")
+			switch cBase {
+			case "exposed_copper_chest":
+				kind = "copper_exposed"
+			case "weathered_copper_chest":
+				kind = "copper_weathered"
+			case "oxidized_copper_chest":
+				kind = "copper_oxidized"
+			default:
+				kind = "copper"
+			}
 		}
 		topT, sideT, frontT := getChestTiles(kind)
 		ry := 0
@@ -893,9 +957,12 @@ func buildSpecialBlock(block string, props map[string]string) *bakedModel {
 	return nil
 }
 
-func bakeBlockState(block string, props map[string]string, bsCache map[string]*blockstateFile) *bakedModel {
+func bakeBlockState(block string, stateID int, props map[string]string, bsCache map[string]*blockstateFile) *bakedModel {
 	if sp := buildSpecialBlock(block, props); sp != nil || block == "air" || block == "cave_air" ||
 		block == "void_air" || block == "barrier" || block == "light" || block == "structure_void" || block == "moving_piston" {
+		if sp != nil && len(stateLightMap) > 0 {
+			sp.Emissive = stateLightMap[stateID]
+		}
 		return sp
 	}
 
@@ -943,6 +1010,7 @@ func bakeBlockState(block string, props map[string]string, bsCache map[string]*b
 	var faces [][]float64
 	ao := true
 	isFullOpaqueCube := false
+	forceTranslucent := false
 
 	// Track occupied boundary planes to prevent coplanar overlay Z-fighting (e.g. grass_block_side_overlay)
 	boundaryPlanes := [6]int{}
@@ -955,14 +1023,17 @@ func bakeBlockState(block string, props map[string]string, bsCache map[string]*b
 		if !rm.AO {
 			ao = false
 		}
+		if rm.ForceTranslucent {
+			forceTranslucent = true
+		}
 		if len(applies) == 1 && len(rm.Elements) == 1 {
 			el := rm.Elements[0]
 			if el.Rotation == nil && el.From == [3]float64{0, 0, 0} && el.To == [3]float64{16, 16, 16} && len(el.Faces) == 6 {
 				isFullOpaqueCube = true
 			}
 		}
-		// grass_block has 2 full-cube elements (base + side overlay) and is still a full opaque occluder!
-		if block == "grass_block" {
+		// grass_block (2 elements) & chiseled_bookshelf (multipart) are still full opaque occluders!
+		if block == "grass_block" || block == "chiseled_bookshelf" {
 			isFullOpaqueCube = true
 		}
 
@@ -1013,9 +1084,26 @@ func bakeBlockState(block string, props map[string]string, bsCache map[string]*b
 		isFullOpaqueCube = false
 	}
 
-	alpha := classifyAlpha(block)
-	// Overlay faces (like grass_block_side_overlay) have transparent pixels -> use alphaTest cutout in shader!
-	// Wait: in viewer.js opaqueMat ALSO has alphaTest: 0.45, so grass_block stays in opaque bucket (Alpha=0, Kind=1)!
+	// Pure data-driven alpha classification from MC 26.4.1 model force_translucent + actual PNG pixel alpha:
+	alpha := 0
+	if forceTranslucent || block == "water" || block == "bubble_column" || block == "tinted_glass" || block == "nether_portal" {
+		alpha = 2
+	}
+	if block != "grass_block" {
+		for _, rf := range faces {
+			if len(rf) > 0 {
+				tIdx := int(rf[0])
+				if tIdx >= 0 && tIdx < len(texAlphaKind) && texAlphaKind[tIdx] > alpha {
+					alpha = texAlphaKind[tIdx]
+				}
+			}
+		}
+	}
+	if bp, ok := blockPropsMap[block]; ok {
+		if !bp.CanOcclude {
+			isFullOpaqueCube = false
+		}
+	}
 	if alpha != 0 {
 		isFullOpaqueCube = false
 	}
@@ -1024,10 +1112,19 @@ func bakeBlockState(block string, props map[string]string, bsCache map[string]*b
 		kind = 1
 	}
 
+	emissive := blockEmissive(block, props)
+	if len(stateLightMap) > 0 {
+		if le, ok := stateLightMap[stateID]; ok {
+			emissive = le
+		} else {
+			emissive = 0
+		}
+	}
+
 	return &bakedModel{
 		Kind:     kind,
 		Alpha:    alpha,
-		Emissive: blockEmissive(block, props),
+		Emissive: emissive,
 		AO:       ao,
 		rawFaces: faces,
 	}
@@ -1053,10 +1150,31 @@ func dirVec(idx int) [3]float64 {
 
 func main() {
 	blocksPath := flag.String("blocks", "", "path to MC 26.4.1 blocks.json report")
+	blocksPropsPath := flag.String("blocks-props", "", "optional path to MC 26.4.1 blocks_props.json")
+	stateLightPath := flag.String("state-light", "", "optional path to MC 26.4.1 state_light.json")
 	assets := flag.String("assets", "", "path to assets directory containing minecraft/{blockstates,models,textures}")
 	outAtlas := flag.String("out-atlas", "", "output PNG atlas path")
 	outModels := flag.String("out-models", "", "output JSON models bundle path")
+	outTiles := flag.String("out-tiles", "", "optional output JSON map of texture name -> tile index")
 	flag.Parse()
+
+	if *blocksPropsPath != "" {
+		if raw, err := os.ReadFile(*blocksPropsPath); err == nil {
+			_ = json.Unmarshal(raw, &blockPropsMap)
+		}
+	}
+	if *stateLightPath != "" {
+		if raw, err := os.ReadFile(*stateLightPath); err == nil {
+			var tmp map[string]int
+			if json.Unmarshal(raw, &tmp) == nil {
+				for k, v := range tmp {
+					if id, err := strconv.Atoi(k); err == nil {
+						stateLightMap[id] = v
+					}
+				}
+			}
+		}
+	}
 
 	if *blocksPath == "" || *assets == "" || *outAtlas == "" || *outModels == "" {
 		fmt.Fprintln(os.Stderr, "usage: bakeassets -blocks blocks.json -assets ./assets -out-atlas vanilla_atlas.png -out-models vanilla_models.json")
@@ -1100,7 +1218,7 @@ func main() {
 		short := strings.TrimPrefix(fullName, "minecraft:")
 		b := report[fullName]
 		for _, st := range b.States {
-			bm := bakeBlockState(short, st.Properties, bsCache)
+			bm := bakeBlockState(short, st.ID, st.Properties, bsCache)
 			if bm == nil {
 				stateModel[st.ID] = 0
 				continue
@@ -1179,6 +1297,13 @@ func main() {
 		panic(err)
 	}
 	_ = mf.Close()
+
+	if *outTiles != "" {
+		if tf, err := os.Create(*outTiles); err == nil {
+			_ = json.NewEncoder(tf).Encode(texTiles)
+			_ = tf.Close()
+		}
+	}
 
 	fmt.Printf("Baked %d states -> %d unique models, %d textures (%dx%d atlas)\n",
 		maxStateID+1, len(models), len(texImages), cols*16, rows*16)

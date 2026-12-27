@@ -269,6 +269,7 @@ export function createFirstPersonHand(playerName = "moo") {
 function isHandheldTool(name) {
   return (
     name.endsWith("_sword") ||
+    name.endsWith("_spear") ||
     name.endsWith("_pickaxe") ||
     name.endsWith("_axe") ||
     name.endsWith("_shovel") ||
@@ -277,12 +278,20 @@ function isHandheldTool(name) {
     name === "blaze_rod" ||
     name === "breeze_rod" ||
     name === "fishing_rod" ||
+    name === "carrot_on_a_stick" ||
+    name === "warped_fungus_on_a_stick" ||
     name === "trident" ||
     name === "mace" ||
     name === "bow" ||
+    name === "crossbow" ||
+    name === "spyglass" ||
+    name === "shield" ||
     name === "shears" ||
     name === "flint_and_steel" ||
-    name === "brush"
+    name === "brush" ||
+    name === "debug_stick" ||
+    name === "bone" ||
+    name === "bamboo"
   );
 }
 
@@ -322,7 +331,7 @@ export function updateHeldItemMesh(holder, itemName, manifest, atlasTex, isFirst
       alphaTest: 0.2,
       side: THREE.DoubleSide,
     });
-    const handheld = isHandheldTool(clean);
+    const handheld = manifest.handheldSet ? manifest.handheldSet.has(clean) : isHandheldTool(clean);
     holder.userData.heldKind = handheld ? "handheld" : "item";
     const sz = isFirstPerson ? (handheld ? 0.42 : 0.34) : (handheld ? 0.42 : 0.32);
     const geo = new THREE.PlaneGeometry(sz, sz);
@@ -518,7 +527,7 @@ export function updatePlayerArmor(playerGroup, armorArr) {
 }
 
 // Creates official textured models for Minecraft 26.4.1 mobs & vehicles
-export function createVanillaEntity(type, name) {
+export function createVanillaEntity(type, name, entityDims = null) {
   const t = (type || "").replace(/^minecraft:/, "");
 
   if (t === "player" || t === "mannequin") {
@@ -2213,13 +2222,16 @@ export function createVanillaEntity(type, name) {
     return root;
   }
 
-  // Subtle neutral fallback marker for any rare unlisted entity (never a zombie head)
+  // Subtle neutral fallback marker sized from MC 26.4.1 entities_props.json when available
   const root = new THREE.Group();
+  const dim = entityDims && entityDims[t];
+  const fw = dim ? Math.max(0.25, Math.min(2.5, dim[0])) : 0.28;
+  const fh = dim ? Math.max(0.25, Math.min(3.5, dim[1])) : 0.28;
   const marker = new THREE.Mesh(
-    new THREE.BoxGeometry(0.28, 0.28, 0.28),
+    new THREE.BoxGeometry(fw, fh, fw),
     new THREE.MeshLambertMaterial({ color: 0xc2c8d0, transparent: true, opacity: 0.75 })
   );
-  marker.position.y = 0.25;
+  marker.position.y = fh / 2;
   root.add(marker);
   return root;
 }

@@ -12,7 +12,7 @@ import {
   setEntityDamageFlash,
   createSpeechBubble,
   updateSpeechBubble,
-} from "/entities.js?v=20261226q";
+} from "/entities.js?v=20261228a";
 
 // 6-face connectivity BFS helpers (matching mesher.worker.js PAIR_BIT)
 const BFS_DIRS = [
@@ -483,7 +483,7 @@ export class MooWebGLViewer {
   }
 
   async _initAtlasAndWorker() {
-    this.worker = new Worker("/mesher.worker.js?v=20261227a");
+    this.worker = new Worker("/mesher.worker.js?v=20261228a");
     let atlasCols = 32;
     let atlasRows = 36;
     const workerReady = new Promise((resolve, reject) => {
@@ -501,9 +501,9 @@ export class MooWebGLViewer {
         }
       };
     });
-    this.worker.postMessage({ type: "init", modelsUrl: "/mc/vanilla_models.json?v=20261226q" });
+    this.worker.postMessage({ type: "init", modelsUrl: "/mc/vanilla_models.json?v=20261228a" });
 
-    const atlasBlob = await fetch("/mc/vanilla_atlas.png?v=20261226e", { credentials: "same-origin" }).then((r) => {
+    const atlasBlob = await fetch("/mc/vanilla_atlas.png?v=20261228a", { credentials: "same-origin" }).then((r) => {
       if (!r.ok) throw new Error(`atlas HTTP ${r.status}`);
       return r.blob();
     });
@@ -536,7 +536,7 @@ export class MooWebGLViewer {
 
     // Load official MC 26.4.1 animated block sprite sheet + per-texture mcmeta timings (fire, lava, water, portal, campfire, magma, lantern, seagrass, kelp, etc.)
     Promise.all([
-      fetch("/mc/anim_manifest.json?v=20261226m", { credentials: "same-origin" }).then((r) => (r.ok ? r.json() : null)),
+      fetch("/mc/anim_manifest.json?v=20261228a", { credentials: "same-origin" }).then((r) => (r.ok ? r.json() : null)),
       fetch("/mc/anim_atlas.png?v=20261226m", { credentials: "same-origin" })
         .then((r) => (r.ok ? r.blob() : null))
         .then((blob) => {
@@ -571,11 +571,12 @@ export class MooWebGLViewer {
       .catch(() => {});
 
     // Load item & block icon manifest for 1st/3rd-person held items and HUD hotbar/inventory
-    fetch("/mc/item_manifest.json?v=20261227a", { credentials: "same-origin" })
+    fetch("/mc/item_manifest.json?v=20261228a", { credentials: "same-origin" })
       .then((r) => (r.ok ? r.json() : null))
       .then((m) => {
         if (!m) return;
         m.itemSet = new Set(m.items || []);
+        m.handheldSet = new Set(m.handheld || []);
         this.itemManifest = m;
         if (this.worldMeta.heldItem) {
           updateHeldItemMesh(this.fpHand, this.worldMeta.heldItem, m, this.atlasTex, true);
@@ -951,7 +952,7 @@ export class MooWebGLViewer {
       seenIds.add(e.id);
       let group = this.entityMeshes.get(e.id);
       if (!group) {
-        group = createVanillaEntity(e.t, e.name);
+        group = createVanillaEntity(e.t, e.name, this.itemManifest && this.itemManifest.entityDims);
         if ((e.t === "item" || e.t === "item_frame" || e.t === "glow_item_frame") && e.name && this.itemManifest) {
           updateDroppedItemVisual(group, e.name, this.itemManifest, this.atlasTex);
         }

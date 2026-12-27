@@ -159,9 +159,9 @@ function computeBlockLight(baseX, baseY, baseZ) {
         if (mIdx === 0) continue;
         const m = models[mIdx];
         if (m && (m.e || 0) > 0) {
-          padLight[idx] = 14;
+          padLight[idx] = Math.min(15, m.e);
           lightQueue[qTail++] = idx;
-          if (emitterCoords.length < 24 && px >= 1 && px <= 16 && py >= 1 && py <= 16 && pz >= 1 && pz <= 16) {
+          if (emitterCoords.length < 24 && m.e >= 7 && px >= 1 && px <= 16 && py >= 1 && py <= 16 && pz >= 1 && pz <= 16) {
             emitterCoords.push(baseX + px - 1 + 0.5, baseY + py - 1 + 0.72, baseZ + pz - 1 + 0.5);
           }
         }
@@ -398,8 +398,8 @@ function stateOcc(st) {
   const m = models[mIdx];
   if (!m) return 0;
   if (m.k === 1) return 1;
-  if (m.a === 2) return 2;
-  if (m.k === 2 && m.a === 0 && (m.e || 0) >= 15 && m.f && m.f.length === 6) return 3; // lava fluid
+  if (m.fl === 1) return 2; // water / bubble_column fluid
+  if (m.fl === 2) return 3; // lava fluid
   return 0;
 }
 
@@ -877,8 +877,9 @@ function buildSection(cx, sy, cz) {
             ? bCutout
             : bOpaque;
         const wx = baseX + lx;
+        const isWater = model.fl === 1;
         const fillFluidTop =
-          (alpha === 2 && padOcc[pIdx + P_STRIDE_Y] === 2) ||
+          (isWater && padOcc[pIdx + P_STRIDE_Y] === 2) ||
           (isLava && padOcc[pIdx + P_STRIDE_Y] === 3);
 
         const fids = model.f;
@@ -893,7 +894,7 @@ function buildSection(cx, sy, cz) {
             const nIdx = pIdx + PAD_OFF[cullDir];
             const nOcc = padOcc[nIdx];
             if (nOcc === 1) continue;
-            if (alpha === 2 && nOcc === 2) continue;
+            if (isWater && nOcc === 2) continue;
             if (isLava && nOcc === 3) continue;
             // Cull internal shared faces between adjacent identical glass/stained_glass blocks
             // (tint === -1 excludes tinted foliage/leaves so trees keep lush vanilla depth)
