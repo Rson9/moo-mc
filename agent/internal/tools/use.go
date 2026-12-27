@@ -100,12 +100,265 @@ func (tb *Toolbox) bestFoodName() string {
 	return bestName
 }
 
+func drinkDuration(itemName string) time.Duration {
+	switch itemName {
+	case "potion", "milk_bucket", "ominous_bottle":
+		return 1750 * time.Millisecond
+	case "honey_bottle":
+		return 2150 * time.Millisecond
+	default:
+		return 0
+	}
+}
+
+func compassDirection(dx, dz float64) (string, int) {
+	deg := math.Atan2(dx, -dz) * 180 / math.Pi
+	if deg < 0 {
+		deg += 360
+	}
+	bearing := int(math.Round(deg)) % 360
+	dirs := [8]string{"北 (N)", "东北 (NE)", "东 (E)", "东南 (SE)", "南 (S)", "西南 (SW)", "西 (W)", "西北 (NW)"}
+	idx := int(math.Floor((deg+22.5)/45.0)) % 8
+	return dirs[idx], bearing
+}
+
+func (tb *Toolbox) countInvItem(name string) int {
+	tb.World.Mu.RLock()
+	defer tb.World.Mu.RUnlock()
+	total := 0
+	for i := 9; i <= 45; i++ {
+		if tb.World.Inv[i].Name == name {
+			total += int(tb.World.Inv[i].Count)
+		}
+	}
+	return total
+}
+
+func (tb *Toolbox) drinkHeldItem(ctx context.Context, itemName string, maxWait time.Duration) map[string]any {
+	tb.Ctrl.Stop()
+	heldBefore := tb.World.HeldItem()
+	tb.World.Mu.RLock()
+	yaw, pitch := tb.World.Yaw, tb.World.Pitch
+	tb.World.Mu.RUnlock()
+
+	// Lower reflex offhand shield if raised, and mark main hand busy so 20Hz tick reflex never cancels drinking.
+	tb.World.Mu.Lock()
+	wasShield := tb.World.ReflexShieldUp
+	tb.World.ReflexShieldUp = false
+	tb.World.UsingMainHand = true
+	tb.World.Mu.Unlock()
+	if wasShield {
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(proto.PlayerActionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+		time.Sleep(40 * time.Millisecond)
+	}
+	defer func() {
+		tb.World.Mu.Lock()
+		tb.World.UsingMainHand = false
+		tb.World.Mu.Unlock()
+	}()
+
+	tb.World.SetEating(int(maxWait.Milliseconds()))
+	defer tb.World.ClearEating()
+	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(yaw), pk.Float(pitch)))
+
+	deadline := time.Now().Add(maxWait)
+	consumed := false
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			break
+		}
+		cur := tb.World.HeldItem()
+		if cur.Name != heldBefore.Name || cur.Count < heldBefore.Count {
+			consumed = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+	time.Sleep(120 * time.Millisecond)
+	tb.syncInventoryNow()
+	heldAfter := tb.World.HeldItem()
+	if heldAfter.Name != heldBefore.Name || heldAfter.Count < heldBefore.Count {
+		consumed = true
+	}
+	return map[string]any{
+		"ok":       consumed,
+		"action":   "drink",
+		"item":     itemName,
+		"heldNow":  heldAfter.Name,
+		"consumed": consumed,
+	}
+}
+
+func (tb *Toolbox) activateEnderEye(ctx context.Context) map[string]any {
+	heldBefore := tb.World.HeldItem()
+	tb.World.Mu.RLock()
+	yaw, pitch := tb.World.Yaw, tb.World.Pitch
+	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+	existingEyes := make(map[int32]bool)
+	for id, e := range tb.World.Entities {
+		if e.TypeName == "eye_of_ender" {
+			existingEyes[id] = true
+		}
+	}
+	tb.World.Mu.RUnlock()
+	preDrops := tb.snapshotItemDropIDs()
+
+	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(yaw), pk.Float(pitch)))
+
+	// Track the newly spawned eye_of_ender entity through its full ~3.5-4s flight until it despawns.
+	var trackedID int32 = -1
+	var startPos, endPos [3]float64
+	var minY, maxY float64
+	samples := 0
+	spawnDeadline := time.Now().Add(1200 * time.Millisecond)
+	flightDeadline := time.Now().Add(5500 * time.Millisecond)
+
+	for time.Now().Before(flightDeadline) {
+		if ctx.Err() != nil {
+			break
+		}
+		tb.World.Mu.RLock()
+		if trackedID < 0 {
+			for id, e := range tb.World.Entities {
+				if e.TypeName == "eye_of_ender" && !existingEyes[id] {
+					trackedID = id
+					startPos = [3]float64{e.X, e.Y, e.Z}
+					endPos = startPos
+					minY, maxY = e.Y, e.Y
+					samples = 1
+					break
+				}
+			}
+		} else {
+			e, exists := tb.World.Entities[trackedID]
+			if exists {
+				endPos = [3]float64{e.X, e.Y, e.Z}
+				if e.Y < minY {
+					minY = e.Y
+				}
+				if e.Y > maxY {
+					maxY = e.Y
+				}
+				samples++
+			} else {
+				tb.World.Mu.RUnlock()
+				break
+			}
+		}
+		tb.World.Mu.RUnlock()
+
+		if trackedID < 0 && time.Now().After(spawnDeadline) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	tb.syncInventoryNow()
+	eyesLeft := tb.countInvItem("ender_eye")
+
+	if trackedID < 0 {
+		heldAfter := tb.World.HeldItem()
+		if heldAfter.Name == heldBefore.Name && heldAfter.Count == heldBefore.Count {
+			return map[string]any{
+				"ok":       false,
+				"action":   "throw_ender_eye",
+				"reason":   "no_stronghold_in_dimension",
+				"eyesLeft": eyesLeft,
+				"hint":     "末影之眼未飞出（当前维度可能没有要塞，或操作被阻挡）。",
+			}
+		}
+		return map[string]any{
+			"ok":       false,
+			"action":   "throw_ender_eye",
+			"reason":   "eye_not_observed",
+			"eyesLeft": eyesLeft,
+			"hint":     "已投出末影之眼，但未能观测到飞行轨迹。",
+		}
+	}
+
+	// Wait briefly for drop spawn if the eye survived instead of shattering.
+	select {
+	case <-ctx.Done():
+	case <-time.After(220 * time.Millisecond):
+	}
+
+	var dropPos *[3]int
+	tb.World.Mu.RLock()
+	for id, e := range tb.World.Entities {
+		if e.TypeName == "item" && !preDrops[id] && dist3(e.X, e.Y, e.Z, endPos[0], endPos[1], endPos[2]) <= 8.0 {
+			p := [3]int{int(math.Floor(e.X)), int(math.Floor(e.Y)), int(math.Floor(e.Z))}
+			dropPos = &p
+			break
+		}
+	}
+	tb.World.Mu.RUnlock()
+
+	dx := endPos[0] - startPos[0]
+	dy := endPos[1] - startPos[1]
+	dz := endPos[2] - startPos[2]
+	horizDist := math.Hypot(dx, dz)
+	dirLabel, bearing := compassDirection(dx, dz)
+	goingDown := dy < -1.5 || (endPos[1] < py && horizDist < 6.0)
+
+	res := map[string]any{
+		"ok":         true,
+		"action":     "throw_ender_eye",
+		"startPos":   [3]float64{math.Round(startPos[0]*10) / 10, math.Round(startPos[1]*10) / 10, math.Round(startPos[2]*10) / 10},
+		"endPos":     [3]float64{math.Round(endPos[0]*10) / 10, math.Round(endPos[1]*10) / 10, math.Round(endPos[2]*10) / 10},
+		"dx":         math.Round(dx*10) / 10,
+		"dy":         math.Round(dy*10) / 10,
+		"dz":         math.Round(dz*10) / 10,
+		"horizDist":  math.Round(horizDist*10) / 10,
+		"direction":  dirLabel,
+		"bearingDeg": bearing,
+		"goingDown":  goingDown,
+		"samples":    samples,
+		"eyesLeft":   eyesLeft,
+	}
+
+	if dropPos != nil {
+		res["shattered"] = false
+		res["dropPos"] = *dropPos
+		// Auto-collect the dropped ender_eye if it's close and reachable.
+		if dist3(float64(dropPos[0])+0.5, float64(dropPos[1]), float64(dropPos[2])+0.5, px, py, pz) <= 18.0 {
+			remaining := tb.collectNearbyDrops(ctx, float64(dropPos[0])+0.5, float64(dropPos[1]), float64(dropPos[2])+0.5, 5.0, 2, preDrops)
+			res["collectedDrop"] = len(remaining) == 0
+			res["eyesLeft"] = tb.countInvItem("ender_eye")
+		}
+	} else {
+		res["shattered"] = true
+	}
+
+	if goingDown {
+		res["hint"] = fmt.Sprintf("末影之眼向地下俯冲（终点 [%.0f,%.0f,%.0f]，dy=%.1f），要塞就在当前位置正下方！可直接在此处安全向下挖掘。", endPos[0], endPos[1], endPos[2], dy)
+	} else if horizDist >= 1.0 {
+		ux, uz := dx/horizDist, dz/horizDist
+		stepX := int(math.Round(px + ux*150))
+		stepZ := int(math.Round(pz + uz*150))
+		res["suggestedTargetXZ"] = [2]int{stepX, stepZ}
+		res["hint"] = fmt.Sprintf("末影之眼飞向 %s（方位角 %d°，水平位移 dx=%.1f, dz=%.1f）。建议先朝 [%d, %d] 方向前进约 150 格再投下一颗定位。", dirLabel, bearing, dx, dz, stepX, stepZ)
+	} else {
+		res["hint"] = "末影之眼几乎在原地悬停，要塞可能就在脚下附近，可微调位置再投一颗确认。"
+	}
+	return res
+}
+
 func (tb *Toolbox) useEat(ctx context.Context, args map[string]any) map[string]any {
 	tb.World.Mu.RLock()
 	oldFood := tb.World.Food
 	oldHP := tb.World.Health
 	tb.World.Mu.RUnlock()
 	reqFood := normalizeItemKeyword(strArg(args, "item"))
+	if reqFood != "" {
+		if slot := tb.ensureInHotbar(func(n string) bool { return drinkDuration(n) > 0 && (n == reqFood || strings.Contains(n, reqFood)) }); slot >= 0 {
+			tb.selectHotbar(slot)
+			held := tb.World.HeldItem().Name
+			if dur := drinkDuration(held); dur > 0 {
+				return tb.drinkHeldItem(ctx, held, dur)
+			}
+		}
+	}
 	canEatWhenFull := reqFood == "golden_apple" || reqFood == "enchanted_golden_apple" || reqFood == "chorus_fruit" || reqFood == "milk_bucket" || reqFood == "honey_bottle"
 	if oldFood >= 20 && !canEatWhenFull {
 		// Allow eating golden_apple even at full hunger when hurt.
@@ -1120,6 +1373,12 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 		held = tb.World.HeldItem().Name
 	}
 	if held != "" {
+		if held == "ender_eye" {
+			return tb.activateEnderEye(ctx)
+		}
+		if dur := drinkDuration(held); dur > 0 {
+			return tb.drinkHeldItem(ctx, held, dur)
+		}
 		tb.World.Mu.RLock()
 		yaw, pitch := tb.World.Yaw, tb.World.Pitch
 		tb.World.Mu.RUnlock()
