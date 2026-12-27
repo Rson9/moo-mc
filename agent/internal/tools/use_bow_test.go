@@ -146,3 +146,48 @@ func TestParseInt3AndObserveAutoMode(t *testing.T) {
 		t.Fatalf("expected auto-inferred mode=relate, got %+v", res)
 	}
 }
+
+func TestBowArcBlockedByLowCeilingAndVelocityLead(t *testing.T) {
+	w := world.New()
+	secs := make([]*world.Section, world.OverworldSections)
+	for i := range secs {
+		secs[i] = &world.Section{}
+	}
+	ch0 := &world.Chunk{X: 0, Z: 0, MinY: world.OverworldMinY, Sections: secs}
+	w.Chunks[world.ChunkKey{X: 0, Z: 0}] = ch0
+
+	secs1 := make([]*world.Section, world.OverworldSections)
+	for i := range secs1 {
+		secs1[i] = &world.Section{}
+	}
+	ch1 := &world.Chunk{X: 0, Z: 1, MinY: world.OverworldMinY, Sections: secs1}
+	w.Chunks[world.ChunkKey{X: 0, Z: 1}] = ch1
+
+	var brickID int32
+	for id := int32(1); id <= proto.MaxBlockStateID; id++ {
+		if proto.BlockNameByState(id) == "nether_bricks" {
+			brickID = id
+			break
+		}
+	}
+	// Build a low 2-block ceiling at y=66 from z=0..25: straight LOS at y=65.62 is clear,
+	// but a 24-block bow shot arcs above y=66 and clips the ceiling!
+	for z := 0; z < 16; z++ {
+		ch0.SetBlockState(0, 66, z, brickID)
+	}
+	for z := 0; z < 10; z++ {
+		ch1.SetBlockState(0, 66, z, brickID)
+	}
+
+	yaw, pitch := calcBowAngles(0.5, 65.62, 0.5, 0.5, 65.0, 24.5)
+	clear, blocker := checkBowArcClear(w, 0.5, 65.62, 0.5, yaw, pitch, 24.0)
+	if clear || blocker == nil || blocker.Block != "nether_bricks" {
+		t.Fatalf("expected bow arc blocked by low nether_bricks ceiling, got clear=%v blocker=%+v", clear, blocker)
+	}
+
+	// Velocity lead shifts aim ahead of moving target.
+	lx, ly, lz := leadBowTarget(10, 65, 20, 0.2, 0, 0, true, 27.0)
+	if lx <= 11.5 || ly != 65 || lz != 20 {
+		t.Fatalf("expected positive X lead for moving target, got (%.2f, %.2f, %.2f)", lx, ly, lz)
+	}
+}

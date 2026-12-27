@@ -167,11 +167,13 @@ type Controller struct {
 	client *proto.Client
 	world  *world.World
 
-	mu           sync.Mutex
-	target       *Vec3
-	blockOps     *BlockOps
-	onTickReflex func()
-	seq          int32
+	mu            sync.Mutex
+	target        *Vec3
+	blockOps      *BlockOps
+	onTickReflex  func()
+	forceSneak    bool
+	lastSneakSent bool
+	seq           int32
 	tickNum    int64
 	paused     bool
 	frozen     bool
@@ -226,6 +228,12 @@ func (ctl *Controller) getBlockOps() *BlockOps {
 func (ctl *Controller) SetTickReflex(fn func()) {
 	ctl.mu.Lock()
 	ctl.onTickReflex = fn
+	ctl.mu.Unlock()
+}
+
+func (ctl *Controller) SetSneak(sneak bool) {
+	ctl.mu.Lock()
+	ctl.forceSneak = sneak
 	ctl.mu.Unlock()
 }
 
@@ -877,8 +885,61 @@ func clamp(lo, v, hi float64) float64 {
 	return v
 }
 
+// hasSupportBelow reports whether playerBB shifted down by StepHeight intersects any solid block collider.
+func (ctl *Controller) hasSupportBelow(bb AABB) bool {
+	probe := bb.Clone()
+	probe.Offset(0, -StepHeight, 0)
+	for _, c := range ctl.getSurroundingColliders(probe) {
+		if probe.Intersects(c.bb) {
+			return true
+		}
+	}
+	return false
+}
+
+// maybeBackOffFromEdge mirrors vanilla Player.maybeBackOffFromEdge:
+// when sneaking on ground, clamps dx/dz in 0.05-block increments so the player never slides off a ledge.
+func (ctl *Controller) maybeBackOffFromEdge(playerBB AABB, dx, dz float64) (float64, float64) {
+	const step = 0.05
+	shrink := func(v float64) float64 {
+		if v < step && v >= -step {
+			return 0
+		}
+		if v > 0 {
+			return v - step
+		}
+		return v + step
+	}
+	for dx != 0 {
+		test := playerBB.Clone()
+		test.Offset(dx, 0, 0)
+		if ctl.hasSupportBelow(test) {
+			break
+		}
+		dx = shrink(dx)
+	}
+	for dz != 0 {
+		test := playerBB.Clone()
+		test.Offset(0, 0, dz)
+		if ctl.hasSupportBelow(test) {
+			break
+		}
+		dz = shrink(dz)
+	}
+	for dx != 0 && dz != 0 {
+		test := playerBB.Clone()
+		test.Offset(dx, 0, dz)
+		if ctl.hasSupportBelow(test) {
+			break
+		}
+		dx = shrink(dx)
+		dz = shrink(dz)
+	}
+	return dx, dz
+}
+
 // moveEntity is a 1:1 translation of prismarine-physics moveEntity with Y -> X -> Z swept AABB
-// collision resolution and stepHeight = 0.6 auto-stepping.
+// collision resolution, vanilla sneak cliff-edge clamping, and stepHeight = 0.6 auto-stepping.
 func (ctl *Controller) moveEntity(pos, vel *Vec3, dx, dy, dz float64, onGround *bool, sneak bool) (horizColl, vertColl bool) {
 	if ctl.isInWeb {
 		dx *= 0.25
@@ -888,11 +949,15 @@ func (ctl *Controller) moveEntity(pos, vel *Vec3, dx, dy, dz float64, onGround *
 		ctl.isInWeb = false
 	}
 
+	playerBB := getPlayerBB(*pos)
+	if sneak && *onGround && dy <= 0 && (dx != 0 || dz != 0) {
+		dx, dz = ctl.maybeBackOffFromEdge(playerBB, dx, dz)
+	}
+
 	oldVelX := dx
 	oldVelY := dy
 	oldVelZ := dz
 
-	playerBB := getPlayerBB(*pos)
 	queryBB := playerBB.Clone()
 	queryBB.Extend(dx, dy, dz)
 	colliders := ctl.getSurroundingColliders(queryBB)
@@ -1254,7 +1319,22 @@ func (ctl *Controller) step() {
 			liqGrav = WaterGravity
 		}
 		applyHeading(&vel, yaw, strafe, forward, LiquidAccel)
-		horizColl, _ = ctl.moveEntity(&pos, &vel, vel.X, vel.Y, vel.Z, &onGround, ctrl.sneak)
+		ctl.mu.Lock()
+	forceSneak := ctl.forceSneak
+	ctl.mu.Unlock()
+	if forceSneak {
+		ctrl.sneak = true
+	}
+	if ctl.client != nil && ctrl.sneak != ctl.lastSneakSent {
+		var inFlags byte
+		if ctrl.sneak {
+			inFlags = 0x20
+		}
+		_ = ctl.client.WritePacket(pk.Marshal(proto.C2SPlayPlayerInput, pk.UnsignedByte(inFlags)))
+		ctl.lastSneakSent = ctrl.sneak
+	}
+
+	horizColl, _ = ctl.moveEntity(&pos, &vel, vel.X, vel.Y, vel.Z, &onGround, ctrl.sneak)
 		vel.Y *= inertia
 		vel.Y -= liqGrav
 		vel.X *= inertia
@@ -1316,7 +1396,22 @@ func (ctl *Controller) step() {
 			}
 		}
 
-		horizColl, _ = ctl.moveEntity(&pos, &vel, vel.X, vel.Y, vel.Z, &onGround, ctrl.sneak)
+		ctl.mu.Lock()
+	forceSneak := ctl.forceSneak
+	ctl.mu.Unlock()
+	if forceSneak {
+		ctrl.sneak = true
+	}
+	if ctl.client != nil && ctrl.sneak != ctl.lastSneakSent {
+		var inFlags byte
+		if ctrl.sneak {
+			inFlags = 0x20
+		}
+		_ = ctl.client.WritePacket(pk.Marshal(proto.C2SPlayPlayerInput, pk.UnsignedByte(inFlags)))
+		ctl.lastSneakSent = ctrl.sneak
+	}
+
+	horizColl, _ = ctl.moveEntity(&pos, &vel, vel.X, vel.Y, vel.Z, &onGround, ctrl.sneak)
 
 		if ctl.isOnLadder(pos) && horizColl {
 			vel.Y = LadderClimbSpeed

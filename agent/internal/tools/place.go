@@ -121,11 +121,29 @@ func (tb *Toolbox) findPlaceSupport(tx, ty, tz int, eyeX, eyeY, eyeZ float64, on
 		if !world.IsSolid(blk) {
 			continue
 		}
-		// Compute hit-point distance from eyes; bias floor/ceiling according to requested half.
+		// Compute hit-point distance from eyes; strongly prefer front-facing faces over occluded back-faces.
 		hx := float64(c.refX) + float64(c.cx)
 		hy := float64(c.refY) + float64(c.cy)
 		hz := float64(c.refZ) + float64(c.cz)
 		score := dist3(hx, hy, hz, eyeX, eyeY, eyeZ)
+		var nx, ny, nz float64
+		switch c.face {
+		case 0:
+			ny = -1
+		case 1:
+			ny = 1
+		case 2:
+			nz = -1
+		case 3:
+			nz = 1
+		case 4:
+			nx = -1
+		case 5:
+			nx = 1
+		}
+		if (eyeX-hx)*nx+(eyeY-hy)*ny+(eyeZ-hz)*nz < -0.05 {
+			score += 2.5
+		}
 		switch half {
 		case "top":
 			if c.face == 0 {

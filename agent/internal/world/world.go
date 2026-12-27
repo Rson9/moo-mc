@@ -37,7 +37,30 @@ type Entity struct {
 	ItemName   string
 	Sleeping   bool
 	X, Y, Z    float64
+	VX, VY, VZ float64 // smoothed velocity in blocks/tick
+	LastMoveAt time.Time
 	Yaw, Pitch float32
+}
+
+func updateEntityVelocityLocked(e *Entity, oldX, oldY, oldZ float64) {
+	now := time.Now()
+	if !e.LastMoveAt.IsZero() {
+		dtTicks := now.Sub(e.LastMoveAt).Seconds() * 20.0
+		if dtTicks >= 0.25 && dtTicks <= 15.0 {
+			vx := (e.X - oldX) / dtTicks
+			vy := (e.Y - oldY) / dtTicks
+			vz := (e.Z - oldZ) / dtTicks
+			// Ignore teleports / implausible spikes (>2.0 blocks/tick).
+			if vx*vx+vy*vy+vz*vz <= 4.0 {
+				e.VX = 0.5*e.VX + 0.5*vx
+				e.VY = 0.5*e.VY + 0.5*vy
+				e.VZ = 0.5*e.VZ + 0.5*vz
+			}
+		} else if dtTicks > 15.0 {
+			e.VX, e.VY, e.VZ = 0, 0, 0
+		}
+	}
+	e.LastMoveAt = now
 }
 
 type World struct {
@@ -540,6 +563,7 @@ func (w *World) HandlePacket(p pk.Packet) {
 			rel := int32(relatives)
 			w.Mu.Lock()
 			if e, ok := w.Entities[int32(id)]; ok {
+				oldX, oldY, oldZ := e.X, e.Y, e.Z
 				if rel&0x01 != 0 {
 					e.X += float64(x)
 				} else {
@@ -555,6 +579,7 @@ func (w *World) HandlePacket(p pk.Packet) {
 				} else {
 					e.Z = float64(z)
 				}
+				updateEntityVelocityLocked(e, oldX, oldY, oldZ)
 				if rel&0x08 != 0 {
 					e.Yaw += float32(yaw)
 				} else {
@@ -1579,9 +1604,11 @@ func (w *World) handleMoveEntity(data []byte, hasRot bool) {
 
 	w.Mu.Lock()
 	if e, ok := w.Entities[int32(id)]; ok {
+		oldX, oldY, oldZ := e.X, e.Y, e.Z
 		e.X += float64(sumDX) / 4096.0
 		e.Y += float64(sumDY) / 4096.0
 		e.Z += float64(sumDZ) / 4096.0
+		updateEntityVelocityLocked(e, oldX, oldY, oldZ)
 		if hasRot {
 			e.Yaw = float32(yRot) * 360.0 / 256.0
 			e.Pitch = float32(xRot) * 360.0 / 256.0

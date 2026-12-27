@@ -8,7 +8,9 @@ import (
 	"time"
 
 	pk "github.com/Tnze/go-mc/net/packet"
+	"github.com/minorcell/moo-mc/agent/internal/motion"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/spatial"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -223,6 +225,65 @@ func calcBowAngles(eyeX, eyeY, eyeZ, targetX, targetY, targetZ float64) (yaw, pi
 	return yaw, pitch
 }
 
+// checkBowArcClear simulates the vanilla full-draw arrow parabola (v0=3.0, drag=0.99/tick, g=0.05/tick^2)
+// with 2 substeps per tick to verify the arrow will not clip a low ceiling or wall along its arc.
+func checkBowArcClear(w *world.World, eyeX, eyeY, eyeZ float64, yawDeg, pitchDeg float32, targetDist float64) (bool, *spatial.NotableBlock) {
+	if w == nil || targetDist <= 1.2 {
+		return true, nil
+	}
+	yawRad := float64(yawDeg) * math.Pi / 180.0
+	pitchRad := float64(pitchDeg) * math.Pi / 180.0
+	const v0 = 3.0
+	vx := -math.Sin(yawRad) * math.Cos(pitchRad) * v0
+	vy := -math.Sin(pitchRad) * v0
+	vz := math.Cos(yawRad) * math.Cos(pitchRad) * v0
+
+	x, y, z := eyeX, eyeY-0.1, eyeZ
+	stopDist := targetDist - 0.65
+	if stopDist < 0.5 {
+		return true, nil
+	}
+	maxTicks := int(math.Ceil(targetDist/2.3)) + 4
+	if maxTicks > 35 {
+		maxTicks = 35
+	}
+	for tick := 0; tick < maxTicks; tick++ {
+		for sub := 0; sub < 2; sub++ {
+			x += vx * 0.5
+			y += vy * 0.5
+			z += vz * 0.5
+			traveled := dist3(x, y, z, eyeX, eyeY-0.1, eyeZ)
+			if traveled >= stopDist {
+				return true, nil
+			}
+			bx, by, bz := int(math.Floor(x)), int(math.Floor(y)), int(math.Floor(z))
+			st := w.GetBlockState(bx, by, bz)
+			if spatial.IsBlockingLOSState(st) {
+				return false, &spatial.NotableBlock{
+					Block: proto.BlockNameByState(st),
+					Pos:   [3]int{bx, by, bz},
+				}
+			}
+		}
+		vx *= 0.99
+		vy = vy*0.99 - 0.05
+		vz *= 0.99
+	}
+	return true, nil
+}
+
+// leadBowTarget applies first-order velocity lead for moving targets.
+func leadBowTarget(ex, aimY, ez, vx, vy, vz float64, freshVel bool, dist float64) (float64, float64, float64) {
+	if !freshVel || dist < 3.0 {
+		return ex, aimY, ez
+	}
+	flightTicks := dist / 2.7
+	if flightTicks > 18.0 {
+		flightTicks = 18.0
+	}
+	return ex + vx*flightTicks, aimY + vy*flightTicks, ez + vz*flightTicks
+}
+
 func targetCenterHeight(typeName string) float64 {
 	switch typeName {
 	case "ghast", "ender_dragon":
@@ -319,9 +380,12 @@ func (tb *Toolbox) useBowAttack(ctx context.Context, target *world.Entity, bowSl
 		}
 		tb.World.Mu.RLock()
 		e, exists := tb.World.Entities[target.ID]
-		var ex, ey, ez float64
+		var ex, ey, ez, evx, evy, evz float64
+		freshVel := false
 		if exists {
 			ex, ey, ez = e.X, e.Y, e.Z
+			evx, evy, evz = e.VX, e.VY, e.VZ
+			freshVel = !e.LastMoveAt.IsZero() && time.Since(e.LastMoveAt) < 400*time.Millisecond
 		}
 		px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
 		onGround := tb.World.OnGround
@@ -336,6 +400,8 @@ func (tb *Toolbox) useBowAttack(ctx context.Context, target *world.Entity, bowSl
 		}
 
 		aimY := ey + targetCenterHeight(target.TypeName)
+		leadX, leadY, leadZ := leadBowTarget(ex, aimY, ez, evx, evy, evz, freshVel, lastDist)
+		yaw, pitch := calcBowAngles(px, py+1.62, pz, leadX, leadY, leadZ)
 		if tb.World != nil {
 			los := tb.spatialEngine().RaycastLOS(px, py+1.62, pz, int(math.Floor(ex)), int(math.Floor(aimY)), int(math.Floor(ez)))
 			if !los.Clear {
@@ -355,6 +421,23 @@ func (tb *Toolbox) useBowAttack(ctx context.Context, target *world.Entity, bowSl
 				}
 				break
 			}
+			if arcClear, arcBlocker := checkBowArcClear(tb.World, px, py+1.62, pz, yaw, pitch, lastDist); !arcClear {
+				losBlocked = true
+				losBlocker = arcBlocker
+				if shots == 0 {
+					return map[string]any{
+						"ok":         false,
+						"reason":     "arc_blocked",
+						"mode":       "bow",
+						"target":     target.TypeName,
+						"dist":       math.Round(lastDist*10) / 10,
+						"blocker":    arcBlocker,
+						"arrowsLeft": tb.countArrowsInInv(),
+						"hint":       "箭矢抛物线会被上方/前方方块挡住，请拉近距离、换开阔站位或挖开遮挡方块。",
+					}
+				}
+				break
+			}
 		}
 
 		if !selectedBow {
@@ -363,7 +446,6 @@ func (tb *Toolbox) useBowAttack(ctx context.Context, target *world.Entity, bowSl
 			selectedBow = true
 		}
 
-		yaw, pitch := calcBowAngles(px, py+1.62, pz, ex, aimY, ez)
 		tb.World.Mu.Lock()
 		tb.World.Yaw, tb.World.Pitch = yaw, pitch
 		tb.World.Mu.Unlock()
@@ -386,11 +468,15 @@ func (tb *Toolbox) useBowAttack(ctx context.Context, target *world.Entity, bowSl
 			tb.World.Mu.RLock()
 			if live, ok := tb.World.Entities[target.ID]; ok {
 				ex, ey, ez = live.X, live.Y, live.Z
+				evx, evy, evz = live.VX, live.VY, live.VZ
+				freshVel = !live.LastMoveAt.IsZero() && time.Since(live.LastMoveAt) < 400*time.Millisecond
 			}
 			px, py, pz = tb.World.X, tb.World.Y, tb.World.Z
 			onGround = tb.World.OnGround
 			tb.World.Mu.RUnlock()
-			yaw, pitch = calcBowAngles(px, py+1.62, pz, ex, ey+targetCenterHeight(target.TypeName), ez)
+			liveDist := dist3(ex, ey, ez, px, py, pz)
+			leadX, leadY, leadZ = leadBowTarget(ex, ey+targetCenterHeight(target.TypeName), ez, evx, evy, evz, freshVel, liveDist)
+			yaw, pitch = calcBowAngles(px, py+1.62, pz, leadX, leadY, leadZ)
 			tb.World.Mu.Lock()
 			tb.World.Yaw, tb.World.Pitch = yaw, pitch
 			tb.World.Mu.Unlock()
@@ -625,10 +711,32 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		tb.World.RecordSwing()
 		hits++
 		lastHitAt = time.Now()
-		select {
-		case <-ctx.Done():
-			break
-		case <-time.After(swingDelay):
+		// Hit-and-back kiting for creepers: step back during swing cooldown so the fuse resets.
+		if target.TypeName == "creeper" && tb.Ctrl != nil {
+			dx, dz := px-ex, pz-ez
+			horiz := math.Hypot(dx, dz)
+			if horiz < 0.1 {
+				dx, dz, horiz = 1, 0, 1
+			}
+			back := motion.Vec3{
+				X: px + (dx/horiz)*2.8,
+				Y: py,
+				Z: pz + (dz/horiz)*2.8,
+			}
+			tb.Ctrl.SetTarget(&back)
+			select {
+			case <-ctx.Done():
+				tb.Ctrl.Stop()
+				break
+			case <-time.After(swingDelay):
+				tb.Ctrl.Stop()
+			}
+		} else {
+			select {
+			case <-ctx.Done():
+				break
+			case <-time.After(swingDelay):
+			}
 		}
 	}
 

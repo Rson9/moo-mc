@@ -203,3 +203,31 @@ func TestPathfinderBridgeOverWaterAndMagmaSafety(t *testing.T) {
 		t.Fatal("magma_block must NOT be safeToBreak")
 	}
 }
+
+func TestSneakMaybeBackOffFromEdge(t *testing.T) {
+	w := world.New()
+	secs := make([]*world.Section, world.OverworldSections)
+	for i := range secs {
+		secs[i] = &world.Section{}
+	}
+	ch := &world.Chunk{X: 0, Z: 0, MinY: world.OverworldMinY, Sections: secs}
+	w.Chunks[world.ChunkKey{X: 0, Z: 0}] = ch
+
+	// Single isolated stone block at (5, 63, 5) surrounded by air.
+	stone := blockStateID(t, "stone")
+	ch.SetBlockState(5, 63, 5, stone)
+
+	ctl := NewController(nil, w)
+	pos := Vec3{X: 5.5, Y: 64.0, Z: 5.5}
+	vel := Vec3{}
+	onGround := true
+
+	// Try to walk +2.0 blocks in X while sneaking: must be clamped so player stays supported on (5,63,5).
+	ctl.moveEntity(&pos, &vel, 2.0, 0, 0, &onGround, true)
+	if pos.X > 6.31 {
+		t.Fatalf("sneak cliff-edge clamp failed: pos.X=%.3f slid off (5,63,5) edge", pos.X)
+	}
+	if !ctl.hasSupportBelow(getPlayerBB(pos)) {
+		t.Fatalf("expected player AABB at pos.X=%.3f to remain supported", pos.X)
+	}
+}
