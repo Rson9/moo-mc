@@ -25,6 +25,7 @@ type containerSlot struct {
 	Name     string
 	Count    int
 	HasComps bool
+	Detail   string
 }
 
 func stripNestedFields(obj string) string {
@@ -104,12 +105,18 @@ func parseContainerSlotsAt(raw string, pos [3]int) []containerSlot {
 				}
 				slotNum, _ := strconv.Atoi(ms[1])
 				cnt, _ := strconv.Atoi(mc[1])
+				hasComps := strings.Contains(top, "components:")
+				detail := ""
+				if hasComps {
+					detail = world.ParseSNBTSlotDetail(mi[1], obj)
+				}
 				out = append(out, containerSlot{
 					Pos:      pos,
 					Slot:     slotNum,
 					Name:     mi[1],
 					Count:    cnt,
-					HasComps: strings.Contains(top, "components:"),
+					HasComps: hasComps,
+					Detail:   detail,
 				})
 			}
 		}
@@ -246,7 +253,7 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 
 	switch op {
 	case "inspect":
-		return map[string]any{
+		res := map[string]any{
 			"ok":          true,
 			"op":          "inspect",
 			"pos":         [3]int{bx, by, bz},
@@ -254,9 +261,19 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 			"total":       total,
 			"items":       items,
 		}
+		var details []string
+		for _, s := range slots {
+			if s.Detail != "" {
+				details = append(details, s.Detail)
+			}
+		}
+		if len(details) > 0 {
+			res["details"] = details
+		}
+		return res
 
 	case "take":
-		kw := strings.TrimPrefix(strings.ToLower(strArg(args, "item")), "minecraft:")
+		kw := normalizeItemKeyword(strArg(args, "item"))
 		if kw == "" {
 			return map[string]any{"ok": false, "op": "take", "reason": "missing_item", "hint": "请指定要拿取的物品名称 item。"}
 		}

@@ -1321,9 +1321,15 @@ func (tb *Toolbox) findWorstPlayerSlotByKeyword(raw string) int {
 	return tb.findWorstPlayerSlot(func(n string) bool { return strings.Contains(n, kw) })
 }
 
-// normalizeItemKeyword strips an optional "minecraft:" prefix and normalizes case/whitespace.
+// normalizeItemKeyword strips an optional "minecraft:" prefix, any trailing "[...]" or " ("
+// detail suffix copied from observe/invDetails (e.g. "shield[mending:1,unbreaking:3]"),
+// and normalizes case/whitespace.
 func normalizeItemKeyword(raw string) string {
-	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(raw)), "minecraft:")
+	s := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(raw)), "minecraft:")
+	if i := strings.IndexAny(s, "[("); i >= 0 {
+		s = strings.TrimSpace(s[:i])
+	}
+	return s
 }
 
 // findAnyPlayerSlotByKeyword prefers an exact item name match across the entire

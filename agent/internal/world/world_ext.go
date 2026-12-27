@@ -354,6 +354,23 @@ func extractTextComponentPlain(data []byte) string {
 	return ""
 }
 
+// ParseSNBTSlotDetail extracts a human-readable enchant/potion/durability detail string
+// (e.g. "shield[mending:1,unbreaking:3]") from a single MC 26.4.1 SNBT item compound.
+func ParseSNBTSlotDetail(name string, snbtObj string) string {
+	ench := parseSNBTEnchants(snbtObj)
+	pot := parseSNBTPotion(snbtObj)
+	dmg := parseSNBTDamage(snbtObj)
+	s := Slot{
+		Name:      name,
+		Count:     1,
+		Damage:    dmg,
+		Enchanted: len(ench) > 0,
+		Enchants:  ench,
+		Potion:    pot,
+	}
+	return FormatSlotDetail(s)
+}
+
 func parseSNBTPotion(obj string) string {
 	idx := strings.Index(obj, `"minecraft:potion_contents"`)
 	if idx < 0 {
