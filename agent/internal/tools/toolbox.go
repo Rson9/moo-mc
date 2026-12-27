@@ -902,6 +902,12 @@ func (tb *Toolbox) ambientEnv() map[string]any {
 			}
 		}
 	}
+	usedSlots := 0
+	for i := 9; i <= 44; i++ {
+		if tb.World.Inv[i].Count > 0 && tb.World.Inv[i].Name != "" {
+			usedSlots++
+		}
+	}
 	tb.World.Mu.RUnlock()
 
 	feetBlk := tb.World.GetBlockName(px, py, pz)
@@ -954,6 +960,14 @@ func (tb *Toolbox) ambientEnv() map[string]any {
 	}
 	if dim != "" && dim != "overworld" {
 		env["dim"] = dim
+	}
+	if usedSlots >= 36 {
+		env["invFull"] = true
+	} else if usedSlots >= 30 {
+		env["invUsed"] = fmt.Sprintf("%d/36", usedSlots)
+	}
+	if evs := tb.drainReflexEvents(); len(evs) > 0 {
+		env["reflex"] = evs
 	}
 	return env
 }

@@ -387,6 +387,7 @@ func (a *MooAgent) runReflexTick(
 	}
 	if closestThreat != nil && closestDist <= engageRadius && hp >= 8 && armed && time.Since(*lastDefendAt) >= 2*time.Second {
 		*lastDefendAt = time.Now()
+		beforeInv := w.InvSummary()
 		res := tb.Use(ctx, map[string]any{
 			"action": "attack",
 			"target": fmt.Sprintf("entity:%d", closestThreat.ID),
@@ -398,7 +399,26 @@ func (a *MooAgent) runReflexTick(
 		}
 		var msg string
 		if defeated {
+			afterInv := w.InvSummary()
+			var gained []string
+			for k, v := range afterInv {
+				if diff := v - beforeInv[k]; diff > 0 {
+					gained = append(gained, fmt.Sprintf("%s×%d", k, diff))
+				}
+			}
+			remDrops := 0
+			if ds, ok := res["drops"].([]map[string]any); ok {
+				remDrops = len(ds)
+			}
 			msg = fmt.Sprintf("自主反击并击杀 %s (%s)", closestThreat.TypeName, mode)
+			if len(gained) > 0 {
+				msg += "，已拾取 " + strings.Join(gained, "、")
+			}
+			if remDrops > 0 {
+				msg += fmt.Sprintf("（地面仍有 %d 处掉落物）", remDrops)
+			} else {
+				msg += "（地面无剩余掉落）"
+			}
 		} else {
 			msg = fmt.Sprintf("自主反击 %s (%s, 距离 %.1fm)", closestThreat.TypeName, mode, closestDist)
 		}

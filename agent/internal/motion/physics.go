@@ -279,13 +279,13 @@ func (ctl *Controller) isHangingOverDropOrLava(pos Vec3) bool {
 		return false
 	}
 	// Standing edge-over-air or edge-over-lava: check if drop >= 3 or lava within 3 blocks down.
-	// Water is a safe landing (never treat a water pool as a lethal cliff).
+	// Water and climbables (ladder/vine/scaffolding) are safe landings, never lethal cliffs.
 	for d := 1; d <= 3; d++ {
 		n := ctl.world.GetBlockName(bx, by-d, bz)
 		if n == "lava" || n == "fire" || n == "soul_fire" {
 			return true
 		}
-		if n == "water" || (n != "" && !world.IsPassable(n)) {
+		if n == "water" || world.IsClimbable(n) || (n != "" && !world.IsPassable(n)) {
 			return false
 		}
 	}
