@@ -15,11 +15,42 @@ import (
 )
 
 var liquidItems = map[string]bool{
-	"bucket":       true,
-	"water_bucket": true,
-	"lava_bucket":  true,
-	"glass_bottle": true,
-	"fishing_rod":  true,
+	"bucket":             true,
+	"water_bucket":       true,
+	"lava_bucket":        true,
+	"powder_snow_bucket": true,
+	"glass_bottle":       true,
+	"fishing_rod":        true,
+}
+
+func holdUseDuration(itemName string) time.Duration {
+	switch itemName {
+	case "brush":
+		return 4800 * time.Millisecond
+	case "crossbow":
+		return 1350 * time.Millisecond
+	case "spyglass", "goat_horn":
+		return 1000 * time.Millisecond
+	default:
+		return 0
+	}
+}
+
+func (tb *Toolbox) writeSignLines(bx, by, bz int, text string) {
+	rawLines := strings.Split(text, "\n")
+	var lines [4]string
+	for i := 0; i < 4 && i < len(rawLines); i++ {
+		lines[i] = truncateRunes(strings.TrimSpace(rawLines[i]), 32)
+	}
+	_ = tb.Client.WritePacket(pk.Marshal(
+		proto.C2SPlaySignUpdate,
+		pk.Long(world.EncodeBlockPos(bx, by, bz)),
+		pk.Boolean(true), // front text
+		pk.String(lines[0]),
+		pk.String(lines[1]),
+		pk.String(lines[2]),
+		pk.String(lines[3]),
+	))
 }
 
 func (tb *Toolbox) Use(ctx context.Context, args map[string]any) map[string]any {
@@ -940,7 +971,7 @@ func weaponAttackCooldown(held string) time.Duration {
 }
 
 func shouldUseBowAttack(targetType string, initDist, dy float64, canShoot, wantBow, wantMelee bool) bool {
-	if !canShoot || wantMelee || targetType == "enderman" {
+	if !canShoot || wantMelee || targetType == "enderman" || targetType == "breeze" {
 		return false
 	}
 	if wantBow {
@@ -1003,7 +1034,9 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 
 	px, py, pz := tb.World.Pos()
 	initDist := dist3(target.X, target.Y, target.Z, px, py, pz)
-	if shouldUseBowAttack(target.TypeName, initDist, target.Y-py, canShoot, wantBow, wantMelee) {
+	// Wither becomes arrow-immune below 50% HP (Wither Armor phase).
+	witherShielded := target.TypeName == "wither" && tb.World.BossHealth("wither") >= 0 && tb.World.BossHealth("wither") < 0.5
+	if !witherShielded && shouldUseBowAttack(target.TypeName, initDist, target.Y-py, canShoot, wantBow, wantMelee) {
 		shots := int(numArg(args, "count", 3))
 		if shots < 1 {
 			shots = 1
@@ -1461,7 +1494,17 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 			tb.syncInventoryNow()
 			return map[string]any{"ok": true, "action": "activate_item_on_block", "block": fresh, "pos": [3]int{bx, by, bz}, "item": equipped, "heldNow": tb.World.HeldItem().Name}
 		}
+		if fresh == "respawn_anchor" && tb.World.DimName() != "the_nether" {
+			return map[string]any{
+				"ok":     false,
+				"reason": "wrong_dimension",
+				"block":  fresh,
+				"pos":    [3]int{bx, by, bz},
+				"hint":   "在主世界或末地使用充能的重生锚会直接爆炸！仅下界可安全使用重生锚。",
+			}
+		}
 		stateBefore := tb.World.GetBlockState(bx, by, bz)
+		aboveBefore := tb.World.GetBlockState(bx, by+1, bz)
 		heldBefore := tb.World.HeldItem()
 		_ = tb.Client.WritePacket(pk.Marshal(
 			proto.C2SPlayUseItemOn, pk.VarInt(0),
@@ -1470,11 +1513,15 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 			pk.Boolean(false), pk.Boolean(false), pk.VarInt(tb.Ctrl.NextSeq()),
 		))
 		time.Sleep(250 * time.Millisecond)
+		if text := strArg(args, "text"); text != "" && strings.Contains(fresh, "sign") {
+			tb.writeSignLines(bx, by, bz, text)
+		}
 		stateAfter := tb.World.GetBlockState(bx, by, bz)
+		aboveAfter := tb.World.GetBlockState(bx, by+1, bz)
 		heldAfter := tb.World.HeldItem()
-		blockChanged := stateAfter != stateBefore
-		itemChanged := heldAfter.Name != heldBefore.Name || heldAfter.Count != heldBefore.Count
-		if equipped != "" && !blockChanged && !itemChanged {
+		blockChanged := stateAfter != stateBefore || aboveAfter != aboveBefore
+		itemChanged := heldAfter.Name != heldBefore.Name || heldAfter.Count != heldBefore.Count || heldAfter.Damage != heldBefore.Damage || heldAfter.HasComps != heldBefore.HasComps
+		if equipped != "" && !blockChanged && !itemChanged && equipped != "compass" {
 			return map[string]any{
 				"ok":        false,
 				"reason":    "no_effect",
@@ -1533,6 +1580,29 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 		}
 		if dur := drinkDuration(held); dur > 0 {
 			return tb.drinkHeldItem(ctx, held, dur)
+		}
+		// Hold-and-release items (crossbow load, brush archaeology, spyglass, goat_horn) so we never
+		// leave the player stuck in slow-walk using state!
+		if holdDur := holdUseDuration(held); holdDur > 0 {
+			tb.World.Mu.RLock()
+			yaw, pitch := tb.World.Yaw, tb.World.Pitch
+			tb.World.Mu.RUnlock()
+			tb.World.Mu.Lock()
+			tb.World.UsingMainHand = true
+			tb.World.Mu.Unlock()
+			defer func() {
+				tb.World.Mu.Lock()
+				tb.World.UsingMainHand = false
+				tb.World.Mu.Unlock()
+			}()
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(yaw), pk.Float(pitch)))
+			select {
+			case <-ctx.Done():
+			case <-time.After(holdDur):
+			}
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+			time.Sleep(100 * time.Millisecond)
+			return map[string]any{"ok": true, "action": "hold_use_item", "item": held}
 		}
 		tb.World.Mu.RLock()
 		yaw, pitch := tb.World.Yaw, tb.World.Pitch

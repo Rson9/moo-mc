@@ -780,6 +780,17 @@ func (m *Movements) GetNeighbors(node BlockPos) []Move {
 	m.getMoveDown(node, &neighbors)
 	m.getMoveUp(node, &neighbors)
 
+	// Filter out neighbors outside active world border.
+	if len(neighbors) > 0 && m.w != nil {
+		kept := neighbors[:0]
+		for _, mv := range neighbors {
+			if m.w.InWorldBorder(float64(mv.pos.X)+0.5, float64(mv.pos.Z)+0.5) {
+				kept = append(kept, mv)
+			}
+		}
+		neighbors = kept
+	}
+
 	// Apply Baritone-style hostile mob avoidance cost field to each neighbor.
 	if len(m.Avoidance) > 0 {
 		for i := range neighbors {

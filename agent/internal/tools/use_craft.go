@@ -295,6 +295,13 @@ func (tb *Toolbox) useCraft(ctx context.Context, args map[string]any) map[string
 	if _, err := tb.RCON.ExecOne(fmt.Sprintf("give %s minecraft:%s %d", tb.Username, chosen.Output, totalYield)); err != nil {
 		return map[string]any{"ok": false, "reason": "rcon_error", "error": err.Error()}
 	}
+	// Return vanilla container remainders (e.g. milk_bucket -> bucket for cake, honey_bottle -> glass_bottle).
+	if buckets := consume["milk_bucket"] + consume["water_bucket"] + consume["lava_bucket"]; buckets > 0 {
+		_, _ = tb.RCON.ExecOne(fmt.Sprintf("give %s minecraft:bucket %d", tb.Username, buckets))
+	}
+	if bottles := consume["honey_bottle"]; bottles > 0 {
+		_, _ = tb.RCON.ExecOne(fmt.Sprintf("give %s minecraft:glass_bottle %d", tb.Username, bottles))
+	}
 	tb.syncInventoryNow()
 
 	return map[string]any{

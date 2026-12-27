@@ -1,6 +1,7 @@
 package world
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -10,6 +11,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
+
+	pk "github.com/Tnze/go-mc/net/packet"
+	"github.com/google/uuid"
 )
 
 // Weather returns "thunder", "rain", or "clear".
@@ -137,6 +142,8 @@ func ToolMaxDurability(name string) int32 {
 		return 59
 	case strings.HasPrefix(name, "stone_"):
 		return 131
+	case strings.HasPrefix(name, "copper_") && !strings.HasSuffix(name, "_helmet") && !strings.HasSuffix(name, "_chestplate") && !strings.HasSuffix(name, "_leggings") && !strings.HasSuffix(name, "_boots"):
+		return 190
 	case strings.HasPrefix(name, "iron_") && !strings.HasSuffix(name, "_helmet") && !strings.HasSuffix(name, "_chestplate") && !strings.HasSuffix(name, "_leggings") && !strings.HasSuffix(name, "_boots"):
 		return 250
 	case strings.HasPrefix(name, "golden_") && !strings.HasSuffix(name, "_helmet") && !strings.HasSuffix(name, "_chestplate") && !strings.HasSuffix(name, "_leggings") && !strings.HasSuffix(name, "_boots"):
@@ -161,6 +168,10 @@ func ToolMaxDurability(name string) int32 {
 		return 250
 	case name == "mace":
 		return 500
+	case name == "elytra":
+		return 432
+	case name == "brush":
+		return 64
 	default:
 		return 0
 	}
@@ -219,6 +230,126 @@ func parseSNBTEnchants(obj string) map[string]int {
 		return nil
 	}
 	return out
+}
+
+// IsItemOnCooldown reports whether an item (e.g. "shield", "ender_pearl") is currently on server cooldown.
+func (w *World) IsItemOnCooldown(itemName string) bool {
+	key := strings.TrimPrefix(itemName, "minecraft:")
+	w.Mu.RLock()
+	until, ok := w.ItemCooldowns[key]
+	w.Mu.RUnlock()
+	return ok && time.Now().Before(until)
+}
+
+// InWorldBorder reports whether (x, z) is safely inside the active world border (with 2-block margin).
+func (w *World) InWorldBorder(x, z float64) bool {
+	w.Mu.RLock()
+	cx, cz, r := w.BorderCenterX, w.BorderCenterZ, w.BorderRadius
+	w.Mu.RUnlock()
+	if r <= 0 {
+		return true
+	}
+	lim := r - 2.0
+	if lim < 1 {
+		lim = r
+	}
+	return math.Abs(x-cx) <= lim && math.Abs(z-cz) <= lim
+}
+
+// BootEnchantLevel returns the level of an enchantment on worn boots (slot 8), e.g. "depth_strider", "soul_speed".
+func (w *World) BootEnchantLevel(ench string) int {
+	w.Mu.RLock()
+	defer w.Mu.RUnlock()
+	if w.Inv[8].Count <= 0 || w.Inv[8].Enchants == nil {
+		return 0
+	}
+	return w.Inv[8].Enchants[ench]
+}
+
+// LeggingEnchantLevel returns the level of an enchantment on worn leggings (slot 7), e.g. "swift_sneak".
+func (w *World) LeggingEnchantLevel(ench string) int {
+	w.Mu.RLock()
+	defer w.Mu.RUnlock()
+	if w.Inv[7].Count <= 0 || w.Inv[7].Enchants == nil {
+		return 0
+	}
+	return w.Inv[7].Enchants[ench]
+}
+
+// BossHealth returns the health ratio (0.0..1.0) of any active boss bar whose title matches keyword, or -1.
+func (w *World) BossHealth(keyword string) float32 {
+	kw := strings.ToLower(keyword)
+	w.Mu.RLock()
+	defer w.Mu.RUnlock()
+	for _, b := range w.BossBars {
+		if kw == "" || strings.Contains(strings.ToLower(b.Title), kw) {
+			return b.Health
+		}
+	}
+	return -1
+}
+
+func (w *World) handleBossEvent(data []byte) {
+	r := bytes.NewReader(data)
+	var id pk.UUID
+	var action pk.VarInt
+	if _, err := id.ReadFrom(r); err != nil {
+		return
+	}
+	if _, err := action.ReadFrom(r); err != nil {
+		return
+	}
+	uid := uuid.UUID(id)
+	switch action {
+	case 0: // Add: title (NBT text component) + health (float)
+		// Parse health cleanly only if we can read the title or skip; for safety store entry with health=1.0
+		// and update exact health on Action 2 (Update Health).
+		w.Mu.Lock()
+		if w.BossBars == nil {
+			w.BossBars = make(map[uuid.UUID]BossBar)
+		}
+		w.BossBars[uid] = BossBar{Title: extractTextComponentPlain(data[17:]), Health: 1.0}
+		w.Mu.Unlock()
+	case 1: // Remove
+		w.Mu.Lock()
+		delete(w.BossBars, uid)
+		w.Mu.Unlock()
+	case 2: // Update Health
+		var hp pk.Float
+		if _, err := hp.ReadFrom(r); err == nil {
+			w.Mu.Lock()
+			if b, ok := w.BossBars[uid]; ok {
+				b.Health = float32(hp)
+				w.BossBars[uid] = b
+			}
+			w.Mu.Unlock()
+		}
+	}
+}
+
+// extractTextComponentPlain extracts readable ASCII/UTF-8 text from an anonymous NBT text component payload.
+func extractTextComponentPlain(data []byte) string {
+	// Fast safe scan: find printable string chunks inside NBT compound/string without crashing on binary tags.
+	if len(data) < 3 {
+		return ""
+	}
+	// Tag_String = 0x08: [0x08][u16 len][bytes]
+	if data[0] == 0x08 && len(data) >= 3 {
+		n := int(data[1])<<8 | int(data[2])
+		if n > 0 && 3+n <= len(data) {
+			return strings.TrimSpace(string(data[3 : 3+n]))
+		}
+	}
+	// Search for "text" key inside NBT compound: [0x08][0x00 0x04]"text"[u16 len][bytes]
+	needle := []byte{0x08, 0x00, 0x04, 't', 'e', 'x', 't'}
+	if idx := bytes.Index(data, needle); idx >= 0 && idx+len(needle)+2 <= len(data) {
+		off := idx + len(needle)
+		n := int(data[off])<<8 | int(data[off+1])
+		if n > 0 && off+2+n <= len(data) {
+			return strings.TrimSpace(string(data[off+2 : off+2+n]))
+		}
+	}
+	return ""
 }
 
 func parseSNBTPotion(obj string) string {

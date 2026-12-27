@@ -118,7 +118,7 @@ func lethalHazardReason(w *world.World, activeTool string) string {
 	ix, iy, iz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
 	feet := w.GetBlockName(ix, iy, iz)
 	head := w.GetBlockName(ix, iy+1, iz)
-	if feet == "lava" || head == "lava" {
+	if (feet == "lava" || head == "lava") && w.EffectLevel(world.EffectFireResistance) == 0 {
 		return "岩浆"
 	}
 	if feet == "water" || head == "water" {
@@ -230,13 +230,30 @@ func (a *MooAgent) runReflexTick(
 	feetBlk := w.GetBlockName(ix, iy, iz)
 	headBlk := w.GetBlockName(ix, iy+1, iz)
 
-	// 1. Hazard escape: lava / fire / drowning.
+	// 0c. Cure lethal/debilitating status effects (Wither / Mining Fatigue / Levitation / Poison)
+	// using milk_bucket (or honey_bottle for Poison) when available!
+	if w.EffectLevel(world.EffectWither) > 0 || w.EffectLevel(world.EffectMiningFatigue) > 0 || w.EffectLevel(world.EffectLevitation) > 0 {
+		if tb.DrinkForReflex(ctx, "milk_bucket") {
+			a.Log("SYS", "[REFLEX] 检测到凋灵/挖掘疲劳/飘浮负面状态，自动喝牛奶清除")
+			tb.RecordReflexEvent("自动喝牛奶清除负面状态")
+			return
+		}
+	} else if w.EffectLevel(world.EffectPoison) > 0 {
+		if tb.DrinkForReflex(ctx, "honey_bottle") || tb.DrinkForReflex(ctx, "milk_bucket") {
+			a.Log("SYS", "[REFLEX] 检测到中毒状态，自动饮用蜂蜜/牛奶解毒")
+			tb.RecordReflexEvent("自动解毒")
+			return
+		}
+	}
+
+	// 1. Hazard escape: lava / fire / drowning (skip fire/lava panic when Fire Resistance is active).
 	w.Mu.RLock()
 	onFire := w.OnFire
 	w.Mu.RUnlock()
-	inFireOrLava := feetBlk == "lava" || headBlk == "lava" || feetBlk == "fire" || headBlk == "fire" || feetBlk == "soul_fire"
+	hasFireRes := w.EffectLevel(world.EffectFireResistance) > 0
+	inFireOrLava := !hasFireRes && (feetBlk == "lava" || headBlk == "lava" || feetBlk == "fire" || headBlk == "fire" || feetBlk == "soul_fire")
 	// In Overworld, use water_bucket at feet to extinguish fire/lava immediately, then scoop it back up!
-	if (inFireOrLava || onFire) && w.DimName() == "overworld" && feetBlk != "water" && time.Since(*lastHazardLogAt) > 4*time.Second {
+	if (inFireOrLava || (onFire && !hasFireRes)) && w.DimName() == "overworld" && feetBlk != "water" && time.Since(*lastHazardLogAt) > 4*time.Second {
 		if wbSlot := findHotbarSlotByName(w, "water_bucket"); wbSlot >= 0 {
 			*lastHazardLogAt = time.Now()
 			a.Log("SYS", "[REFLEX] 着火/触岩浆，自动脚下倒水灭火并收回水桶")
@@ -328,7 +345,20 @@ func (a *MooAgent) runReflexTick(
 		}
 	}
 
-	// 2. Low-HP / outmatched / close-creeper-without-shield retreat.
+	// 2. Low-HP / outmatched / Warden / close-creeper-without-shield retreat.
+	// Never melee-fight a Warden autonomously: sneak and quietly back away!
+	if closestThreat != nil && closestThreat.TypeName == "warden" {
+		if time.Since(*lastRetreatAt) >= 4*time.Second {
+			*lastRetreatAt = time.Now()
+			a.Log("SYS", "[REFLEX] 检测到监守者 (warden)，潜行静默撤离")
+			tb.RecordReflexEvent("检测到监守者，已潜行撤离")
+			tb.Ctrl.SetSneak(true)
+			invGoal := motion.NewGoalInvert(int(math.Floor(closestThreat.X)), int(math.Floor(closestThreat.Y)), int(math.Floor(closestThreat.Z)), 18.0)
+			_ = tb.Ctrl.GotoGoal(ctx, invGoal, nil, 0, 3500*time.Millisecond)
+			tb.Ctrl.SetSneak(false)
+		}
+		return
+	}
 	armed := hasCombatWeapon(tb)
 	shouldRetreat := closestThreat != nil &&
 		((hp < 8 && closestDist <= 10.0) ||
@@ -569,7 +599,7 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 		eyeY := py + 1.62
 		usingMainHand := w.UsingMainHand || w.DigActive
 		shieldRaised := w.ReflexShieldUp
-		hasOffhandShield := w.Inv[45].Count > 0 && w.Inv[45].Name == "shield"
+		hasOffhandShield := w.Inv[45].Count > 0 && w.Inv[45].Name == "shield" && !w.IsItemOnCooldown("shield")
 		heldName := w.Inv[36+w.HeldSlot].Name
 
 		var nearFireball *world.Entity

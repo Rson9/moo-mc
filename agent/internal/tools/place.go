@@ -327,19 +327,23 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 	yawDeg := tb.World.Yaw
 	tb.World.Mu.RUnlock()
 
-	isSeed := strings.Contains(heldName, "seed") || heldName == "carrot" || heldName == "potato"
+	isSeed := strings.Contains(heldName, "seed") || heldName == "carrot" || heldName == "potato" || heldName == "pitcher_pod" || heldName == "nether_wart"
+	soilBlock := "farmland"
+	if heldName == "nether_wart" {
+		soilBlock = "soul_sand"
+	}
 	var tx, ty, tz int
 	if isSeed {
 		foundSoil := false
 		if hasXYZ(args) {
 			rx, ry, rz := int(math.Round(numArg(args, "x", 0))), int(math.Round(numArg(args, "y", 0))), int(math.Round(numArg(args, "z", 0)))
-			if world.IsAir(tb.World.GetBlockName(rx, ry, rz)) && tb.World.GetBlockName(rx, ry-1, rz) == "farmland" {
+			if world.IsAir(tb.World.GetBlockName(rx, ry, rz)) && tb.World.GetBlockName(rx, ry-1, rz) == soilBlock {
 				tx, ty, tz = rx, ry, rz
 				foundSoil = true
 			}
 		}
 		if !foundSoil {
-			for _, s := range tb.findBlocksByKeyword("farmland", 6, 24) {
+			for _, s := range tb.findBlocksByKeyword(soilBlock, 6, 24) {
 				if world.IsAir(tb.World.GetBlockName(s[0], s[1]+1, s[2])) {
 					tx, ty, tz = s[0], s[1]+1, s[2]
 					foundSoil = true
@@ -462,6 +466,25 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 		time.Sleep(80 * time.Millisecond)
 	}
 
+	isEntityItem := strings.HasSuffix(heldName, "_boat") || strings.HasSuffix(heldName, "_raft") ||
+		strings.Contains(heldName, "minecart") || heldName == "armor_stand" ||
+		heldName == "item_frame" || heldName == "glow_item_frame" || heldName == "painting"
+	heldCountBefore := tb.World.HeldItem().Count
+	if isEntityItem && (strings.HasSuffix(heldName, "_boat") || strings.HasSuffix(heldName, "_raft")) && tb.World.GetBlockName(tx, ty-1, tz) == "water" {
+		// Boats are placed by activating on water surface via C2SPlayUseItem.
+		tb.Ctrl.LookAt(float64(tx)+0.5, float64(ty)-0.2, float64(tz)+0.5)
+		time.Sleep(60 * time.Millisecond)
+		tb.World.Mu.RLock()
+		byaw, bpitch := tb.World.Yaw, tb.World.Pitch
+		tb.World.Mu.RUnlock()
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(byaw), pk.Float(bpitch)))
+		time.Sleep(300 * time.Millisecond)
+		tb.syncInventoryNow()
+		if tb.World.HeldItem().Count < heldCountBefore || tb.World.HeldItem().Name != heldName {
+			return map[string]any{"ok": true, "placed": heldName, "pos": [3]int{tx, ty, tz}}
+		}
+	}
+
 	_ = tb.Client.WritePacket(pk.Marshal(
 		proto.C2SPlayUseItemOn,
 		pk.VarInt(0),
@@ -478,6 +501,9 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 	for i := 0; i < 6; i++ {
 		time.Sleep(50 * time.Millisecond)
 		if cur := tb.World.GetBlockName(tx, ty, tz); cur != prevBlk {
+			if signText := strArg(args, "text"); signText != "" && strings.Contains(cur, "sign") {
+				tb.writeSignLines(tx, ty, tz, signText)
+			}
 			spx, spy, spz := tb.World.Pos()
 			selfPos := [3]int{int(math.Floor(spx)), int(math.Floor(spy)), int(math.Floor(spz))}
 			return map[string]any{
@@ -489,6 +515,12 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 					"pos":    selfPos,
 					"around": tb.localAround(selfPos),
 				},
+			}
+		}
+		if isEntityItem {
+			h := tb.World.HeldItem()
+			if h.Count < heldCountBefore || h.Name != heldName {
+				return map[string]any{"ok": true, "placed": heldName, "pos": [3]int{tx, ty, tz}}
 			}
 		}
 	}

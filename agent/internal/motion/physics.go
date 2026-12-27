@@ -171,9 +171,10 @@ type Controller struct {
 	target        *Vec3
 	blockOps      *BlockOps
 	onTickReflex  func()
-	forceSneak    bool
-	lastSneakSent bool
-	seq           int32
+	forceSneak     bool
+	lastSneakSent  bool
+	lastSprintSent bool
+	seq            int32
 	tickNum    int64
 	paused        bool
 	tempPaused    bool
@@ -1228,7 +1229,7 @@ func (ctl *Controller) moveEntity(pos, vel *Vec3, dx, dy, dz float64, onGround *
 		int(math.Floor(math.Floor(pos.Y)-0.5)),
 		int(math.Floor(pos.Z)),
 	)
-	if blockBelow == "soul_sand" {
+	if blockBelow == "soul_sand" && ctl.world.BootEnchantLevel("soul_speed") == 0 {
 		vel.X *= SoulSandSpeed
 		vel.Z *= SoulSandSpeed
 	} else if blockBelow == "honey_block" {
@@ -1309,6 +1310,37 @@ func (ctl *Controller) step() {
 		vel.Z = 0
 	}
 
+	// Vehicle / Boat / Mount steering: when riding an entity, send C2SPlayPlayerInput
+	// directional bits (+ C2SPlayPaddleBoat for boats) instead of on-foot walking physics.
+	ctl.world.Mu.RLock()
+	ridingID := ctl.world.RidingID
+	var ridingType string
+	if ridingID != 0 {
+		if re, ok := ctl.world.Entities[ridingID]; ok && re != nil {
+			ridingType = re.TypeName
+		}
+	}
+	ctl.world.Mu.RUnlock()
+	if ridingID != 0 && ctl.client != nil {
+		var inFlags byte
+		paddleL, paddleR := false, false
+		if tgt != nil {
+			dx, dz := tgt.X-pos.X, tgt.Z-pos.Z
+			if math.Hypot(dx, dz) > 0.8 {
+				desiredYaw := float32(-math.Atan2(dx, dz) * 180.0 / math.Pi)
+				yaw = stepAngleDeg(yaw, desiredYaw, 20.0)
+				inFlags |= 0x01 // forward
+				paddleL, paddleR = true, true
+			}
+		}
+		_ = ctl.client.WritePacket(pk.Marshal(proto.C2SPlayPlayerInput, pk.UnsignedByte(inFlags)))
+		if strings.HasSuffix(ridingType, "_boat") || strings.HasSuffix(ridingType, "_raft") {
+			_ = ctl.client.WritePacket(pk.Marshal(proto.C2SPlayPaddleBoat, pk.Boolean(paddleL), pk.Boolean(paddleR)))
+		}
+		_ = ctl.client.WritePacket(pk.Marshal(proto.C2SPlayClientTickEnd))
+		return
+	}
+
 	// Derive control inputs from target waypoint
 	var ctrl controlInput
 	ctl.mu.Lock()
@@ -1340,6 +1372,13 @@ func (ctl *Controller) step() {
 					fwd *= dist / 0.2
 				}
 				ctrl.forward = fwd
+				// Auto-sprint during normal travel when hungry enough (>6) and aligned with target.
+				ctl.world.Mu.RLock()
+				curFood := ctl.world.Food
+				ctl.world.Mu.RUnlock()
+				if fwd >= 0.85 && dist > 1.2 && curFood > 6 && !inWater && !inLava && !onClimb {
+					ctrl.sprint = true
+				}
 			}
 		}
 
@@ -1427,8 +1466,28 @@ func (ctl *Controller) step() {
 	strafe := ctrl.strafe
 	forward := ctrl.forward
 	if ctrl.sneak {
-		strafe *= SneakSpeed
-		forward *= SneakSpeed
+		ctrl.sprint = false
+		sneakMul := SneakSpeed
+		if swiftLvl := ctl.world.LeggingEnchantLevel("swift_sneak"); swiftLvl > 0 {
+			sneakMul = math.Min(1.0, SneakSpeed+0.15*float64(swiftLvl))
+		}
+		strafe *= sneakMul
+		forward *= sneakMul
+	}
+
+	// Sync sprinting state with server via C2SPlayPlayerCommand (3=START_SPRINTING, 4=STOP_SPRINTING).
+	if ctl.client != nil && ctrl.sprint != ctl.lastSprintSent {
+		ctl.world.Mu.RLock()
+		eid := ctl.world.EntityID
+		ctl.world.Mu.RUnlock()
+		if eid != 0 {
+			act := int32(4)
+			if ctrl.sprint {
+				act = 3
+			}
+			_ = ctl.client.WritePacket(pk.Marshal(proto.C2SPlayPlayerCommand, pk.VarInt(eid), pk.VarInt(act), pk.VarInt(0)))
+			ctl.lastSprintSent = ctrl.sprint
+		}
 	}
 
 	// moveEntityWithHeading (1:1 prismarine-physics)
@@ -1437,14 +1496,46 @@ func (ctl *Controller) step() {
 		lastY := pos.Y
 		inertia := LavaInertia
 		liqGrav := LavaGravity
+		liqAccel := LiquidAccel
 		if inWater {
 			inertia = WaterInertia
 			if ctl.world.EffectLevel(world.EffectDolphinsGrace) > 0 {
 				inertia = 0.96
 			}
+			// Vanilla Depth Strider (boots enchant 1..3): interpolates water movement up to land walking speed!
+			if dsLvl := ctl.world.BootEnchantLevel("depth_strider"); dsLvl > 0 {
+				strider := math.Min(3.0, float64(dsLvl))
+				if !onGround {
+					strider *= 0.5
+				}
+				if strider > 0 {
+					inertia += (0.54600006 - inertia) * strider / 3.0
+					liqAccel += (PlayerSpeed - liqAccel) * strider / 3.0
+				}
+			}
 			liqGrav = WaterGravity
 		}
-		applyHeading(&vel, yaw, strafe, forward, LiquidAccel)
+		applyHeading(&vel, yaw, strafe, forward, liqAccel)
+		// Vanilla bubble_column vertical buoyancy/drag.
+		if feetBlk := ctl.world.GetBlockName(int(math.Floor(pos.X)), int(math.Floor(pos.Y)), int(math.Floor(pos.Z))); feetBlk == "bubble_column" {
+			// Check block below column to distinguish soul_sand (upward) vs magma_block (downward).
+			dragDown := false
+			for dy := 1; dy <= 16; dy++ {
+				b := ctl.world.GetBlockName(int(math.Floor(pos.X)), int(math.Floor(pos.Y))-dy, int(math.Floor(pos.Z)))
+				if b == "magma_block" {
+					dragDown = true
+					break
+				}
+				if b != "bubble_column" {
+					break
+				}
+			}
+			if dragDown {
+				vel.Y = math.Max(-0.3, vel.Y-0.03)
+			} else {
+				vel.Y = math.Min(0.7, vel.Y+0.06)
+			}
+		}
 		ctl.mu.Lock()
 	forceSneak := ctl.forceSneak
 	ctl.mu.Unlock()
@@ -1484,6 +1575,12 @@ func (ctl *Controller) step() {
 			attrSpeed := PlayerSpeed
 			if ctrl.sprint {
 				attrSpeed *= 1.0 + SprintSpeed
+			}
+			// Vanilla Soul Speed (boots enchant 1..3) on soul_sand / soul_soil!
+			if (blockUnder == "soul_sand" || blockUnder == "soul_soil") {
+				if ssLvl := ctl.world.BootEnchantLevel("soul_speed"); ssLvl > 0 {
+					attrSpeed += 0.03 * (1.0 + 0.35*float64(ssLvl))
+				}
 			}
 			if spd := ctl.world.EffectLevel(world.EffectSpeed); spd > 0 {
 				attrSpeed *= 1.0 + 0.2*float64(spd)

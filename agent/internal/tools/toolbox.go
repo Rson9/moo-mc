@@ -116,6 +116,22 @@ func (tb *Toolbox) EquipOffhandForReflex(itemName string) bool {
 	return ok
 }
 
+// DrinkForReflex drinks a specific item (e.g. milk_bucket / honey_bottle) without re-locking ActionMu.
+func (tb *Toolbox) DrinkForReflex(ctx context.Context, itemName string) bool {
+	slot := tb.ensureInHotbar(func(n string) bool { return n == itemName })
+	if slot < 0 {
+		return false
+	}
+	tb.selectHotbar(slot)
+	dur := drinkDuration(itemName)
+	if dur <= 0 {
+		return false
+	}
+	res := tb.drinkHeldItem(ctx, itemName, dur)
+	ok, _ := res["ok"].(bool)
+	return ok
+}
+
 // EnsureHotbarInvariants keeps at least 1 disposable scaffold stack in the hotbar when available
 // in slots 9..35 (stationary-safe, Baritone InventoryBehavior invariant).
 func (tb *Toolbox) EnsureHotbarInvariants() {

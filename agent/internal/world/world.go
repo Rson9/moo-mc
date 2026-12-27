@@ -151,6 +151,19 @@ type World struct {
 	LastOverlayAt  time.Time
 	UsingMainHand  bool
 	ReflexShieldUp bool
+
+	// Protocol-synced cooldowns, boss bars, world border & movement attribute
+	ItemCooldowns map[string]time.Time
+	BossBars      map[uuid.UUID]BossBar
+	BorderCenterX float64
+	BorderCenterZ float64
+	BorderRadius  float64 // 0 = unset/unlimited
+	MovementSpeed float64 // 0 = vanilla default 0.1
+}
+
+type BossBar struct {
+	Title  string
+	Health float32 // 0.0..1.0
 }
 
 type DirtySectionEntry struct {
@@ -172,15 +185,19 @@ func (w *World) recordDirtySectionLocked(cx int32, sy int, cz int32) {
 
 // MC 26.4.1 minecraft:mob_effect protocol IDs (verified from registries.json).
 const (
-	EffectSpeed         int32 = 0
-	EffectSlowness      int32 = 1
-	EffectHaste         int32 = 2
-	EffectMiningFatigue int32 = 3
-	EffectJumpBoost     int32 = 7
-	EffectLevitation    int32 = 24
-	EffectSlowFalling   int32 = 27
-	EffectConduitPower  int32 = 28
-	EffectDolphinsGrace int32 = 29
+	EffectSpeed          int32 = 0
+	EffectSlowness       int32 = 1
+	EffectHaste          int32 = 2
+	EffectMiningFatigue  int32 = 3
+	EffectJumpBoost      int32 = 7
+	EffectFireResistance int32 = 11
+	EffectWaterBreathing int32 = 12
+	EffectPoison         int32 = 18
+	EffectWither         int32 = 19
+	EffectLevitation     int32 = 24
+	EffectSlowFalling    int32 = 27
+	EffectConduitPower   int32 = 28
+	EffectDolphinsGrace  int32 = 29
 )
 
 func (w *World) EffectLevel(effectID int32) int {
@@ -772,6 +789,103 @@ func (w *World) HandlePacket(p pk.Packet) {
 		w.OpenSlots = nil
 		w.OpenWindowProps = nil
 		w.Mu.Unlock()
+
+	case proto.S2CPlayCooldown:
+		var (
+			group pk.Identifier
+			ticks pk.VarInt
+		)
+		if err := p.Scan(&group, &ticks); err == nil {
+			key := strings.TrimPrefix(string(group), "minecraft:")
+			w.Mu.Lock()
+			if w.ItemCooldowns == nil {
+				w.ItemCooldowns = make(map[string]time.Time)
+			}
+			if ticks <= 0 {
+				delete(w.ItemCooldowns, key)
+			} else {
+				w.ItemCooldowns[key] = time.Now().Add(time.Duration(ticks) * 50 * time.Millisecond)
+			}
+			w.Mu.Unlock()
+		}
+
+	case proto.S2CPlaySetActionBarText, proto.S2CPlaySetTitleText:
+		if text := extractTextComponentPlain(p.Data); text != "" {
+			w.Mu.Lock()
+			w.LastOverlayMsg = text
+			w.LastOverlayAt = time.Now()
+			w.Mu.Unlock()
+		}
+
+	case proto.S2CPlayAddEntityMotion:
+		var (
+			eid pk.VarInt
+			dx  pk.Double
+			dy  pk.Double
+			dz  pk.Double
+		)
+		if err := p.Scan(&eid, &dx, &dy, &dz); err == nil {
+			w.Mu.Lock()
+			if w.EntityID != 0 && int32(eid) == w.EntityID {
+				w.VX += float64(dx)
+				w.VY += float64(dy)
+				w.VZ += float64(dz)
+			}
+			w.Mu.Unlock()
+		}
+
+	case proto.S2CPlayMoveVehicle:
+		var (
+			vx, vy, vz pk.Double
+			vyaw, vpit pk.Float
+		)
+		if err := p.Scan(&vx, &vy, &vz, &vyaw, &vpit); err == nil {
+			w.Mu.Lock()
+			w.X, w.Y, w.Z = float64(vx), float64(vy), float64(vz)
+			w.Yaw, w.Pitch = float32(vyaw), float32(vpit)
+			w.LastTeleportAt = time.Now()
+			w.Mu.Unlock()
+		}
+
+	case proto.S2CPlayInitializeBorder:
+		var (
+			cx, cz, oldDia, newDia pk.Double
+		)
+		if err := p.Scan(&cx, &cz, &oldDia, &newDia); err == nil {
+			w.Mu.Lock()
+			w.BorderCenterX = float64(cx)
+			w.BorderCenterZ = float64(cz)
+			w.BorderRadius = float64(newDia) / 2.0
+			w.Mu.Unlock()
+		}
+
+	case proto.S2CPlaySetBorderCenter:
+		var cx, cz pk.Double
+		if err := p.Scan(&cx, &cz); err == nil {
+			w.Mu.Lock()
+			w.BorderCenterX = float64(cx)
+			w.BorderCenterZ = float64(cz)
+			w.Mu.Unlock()
+		}
+
+	case proto.S2CPlaySetBorderSize:
+		var dia pk.Double
+		if err := p.Scan(&dia); err == nil {
+			w.Mu.Lock()
+			w.BorderRadius = float64(dia) / 2.0
+			w.Mu.Unlock()
+		}
+
+	case proto.S2CPlaySetBorderLerpSize:
+		var oldDia, newDia pk.Double
+		if err := p.Scan(&oldDia, &newDia); err == nil {
+			w.Mu.Lock()
+			w.BorderRadius = float64(newDia) / 2.0
+			w.Mu.Unlock()
+		}
+
+	case proto.S2CPlayBossEvent:
+		w.handleBossEvent(p.Data)
 
 	case proto.S2CPlayUpdateMobEffect:
 		var (

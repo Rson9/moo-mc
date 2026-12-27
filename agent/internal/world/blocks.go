@@ -12,7 +12,7 @@ var HostileNames = map[string]bool{
 	"zombie_villager": true, "breeze": true, "blaze": true, "ghast": true, "magma_cube": true,
 	"piglin_brute": true, "wither_skeleton": true, "ravager": true, "evoker": true, "vex": true,
 	"warden": true, "silverfish": true, "endermite": true, "guardian": true, "elder_guardian": true,
-	"hoglin": true, "zoglin": true, "shulker": true, "wither": true, "ender_dragon": true,
+	"hoglin": true, "zoglin": true, "shulker": true, "wither": true, "ender_dragon": true, "creaking": true,
 }
 
 var FoodNames = map[string]bool{
@@ -20,9 +20,10 @@ var FoodNames = map[string]bool{
 	"cooked_salmon": true, "cooked_cod": true, "cooked_rabbit": true, "golden_carrot": true,
 	"golden_apple": true, "enchanted_golden_apple": true, "bread": true, "baked_potato": true, "apple": true, "carrot": true,
 	"melon_slice": true, "sweet_berries": true, "glow_berries": true, "pumpkin_pie": true,
-	"cookie": true, "dried_kelp": true, "mushroom_stew": true, "beetroot_soup": true,
-	"rabbit_stew": true, "honey_bottle": true, "beef": true, "porkchop": true, "chicken": true,
-	"mutton": true, "cod": true, "salmon": true, "potato": true, "beetroot": true, "rotten_flesh": true,
+	"cookie": true, "dried_kelp": true, "mushroom_stew": true, "beetroot_soup": true, "suspicious_stew": true,
+	"rabbit_stew": true, "honey_bottle": true, "chorus_fruit": true, "beef": true, "porkchop": true, "chicken": true,
+	"mutton": true, "rabbit": true, "cod": true, "salmon": true, "tropical_fish": true, "pufferfish": true,
+	"potato": true, "beetroot": true, "rotten_flesh": true,
 }
 
 var FuelNames = map[string]bool{
@@ -60,6 +61,7 @@ func IsBed(name string) bool {
 
 func IsContainer(name string) bool {
 	return name == "chest" || name == "trapped_chest" || name == "barrel" ||
+		name == "ender_chest" || name == "hopper" || name == "dispenser" || name == "dropper" || name == "crafter" ||
 		name == "copper_chest" || strings.HasSuffix(name, "_copper_chest") ||
 		strings.HasSuffix(name, "shulker_box")
 }
@@ -191,6 +193,8 @@ func ParseToolInfo(heldItem string) (toolKind uint8, tier uint8, mult float64) {
 		tier, mult = TierDiamond, 8.0
 	case strings.HasPrefix(item, "iron_"):
 		tier, mult = TierIron, 6.0
+	case strings.HasPrefix(item, "copper_"):
+		tier, mult = TierStone, 5.0
 	case strings.HasPrefix(item, "stone_"):
 		tier, mult = TierStone, 4.0
 	case strings.HasPrefix(item, "wooden_"):
