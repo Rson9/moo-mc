@@ -70,7 +70,7 @@ func IsLightTransmittingState(stateID int32) bool {
 	}
 	name := proto.BlockNameByState(stateID)
 	if name == "snow" {
-		layers := proto.BlockFlagsByState(stateID) & proto.BlockFlagSnowMask
+		layers := (proto.BlockFlagsByState(stateID) & proto.BlockFlagSnowMask) >> proto.BlockFlagSnowShift
 		if layers >= 8 {
 			return false
 		}
@@ -89,7 +89,7 @@ func IsBlockingLOSState(stateID int32) bool {
 	}
 	name := proto.BlockNameByState(stateID)
 	if name == "snow" {
-		layers := proto.BlockFlagsByState(stateID) & proto.BlockFlagSnowMask
+		layers := (proto.BlockFlagsByState(stateID) & proto.BlockFlagSnowMask) >> proto.BlockFlagSnowShift
 		return layers >= 8
 	}
 	return world.IsSolid(name)

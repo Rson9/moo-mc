@@ -13,6 +13,7 @@ var HostileNames = map[string]bool{
 	"piglin_brute": true, "wither_skeleton": true, "ravager": true, "evoker": true, "vex": true,
 	"warden": true, "silverfish": true, "endermite": true, "guardian": true, "elder_guardian": true,
 	"hoglin": true, "zoglin": true, "shulker": true, "wither": true, "ender_dragon": true, "creaking": true,
+	"parched": true, "frostbite": true, "sulfur_cube": true, "camel_husk": true, "zombie_nautilus": true, "illusioner": true, "giant": true,
 }
 
 var FoodNames = map[string]bool{
@@ -47,8 +48,31 @@ func IsClimbable(name string) bool {
 		strings.HasSuffix(name, "_vines") || strings.HasSuffix(name, "_vines_plant")
 }
 
+func IsAnyDoor(name string) bool {
+	return strings.HasSuffix(name, "_door")
+}
+
 func IsDoor(name string) bool {
 	return strings.HasSuffix(name, "_door") && name != "iron_door"
+}
+
+// IsDamageHazard is the single source of truth for blocks that deal direct contact damage.
+func IsDamageHazard(name string) bool {
+	switch name {
+	case "lava", "lava_cauldron", "fire", "soul_fire", "campfire", "soul_campfire",
+		"magma_block", "cactus", "sweet_berry_bush", "wither_rose", "pointed_dripstone":
+		return true
+	}
+	return false
+}
+
+// IsMovementTrap is the single source of truth for blocks that immobilize or trigger severe hazards.
+func IsMovementTrap(name string) bool {
+	switch name {
+	case "powder_snow", "cobweb", "sculk_shrieker":
+		return true
+	}
+	return false
 }
 
 func IsFenceGate(name string) bool {
@@ -71,7 +95,10 @@ func IsFurnace(name string) bool {
 }
 
 func IsPassable(name string) bool {
-	if IsAir(name) || IsLiquid(name) || IsClimbable(name) {
+	if IsAir(name) || IsLiquid(name) || IsClimbable(name) || IsReplaceable(name) {
+		return true
+	}
+	if name == "candle" || name == "moving_piston" {
 		return true
 	}
 	// Potted plants (e.g. potted_oak_sapling, potted_red_tulip) are solid flower pots, NOT passable saplings/tulips.

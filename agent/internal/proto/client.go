@@ -174,10 +174,14 @@ func (c *Client) handshakeAndLogin(host string, port uint16) error {
 			}
 
 		case S2CLoginApplyOptions:
+			var opts pk.Byte
+			if err := p.Scan(&opts); err != nil {
+				return fmt.Errorf("scan apply_options: %w", err)
+			}
 			if err := c.WritePacket(pk.Marshal(C2SLoginOptionsApplied)); err != nil {
 				return fmt.Errorf("send options applied: %w", err)
 			}
-			if pendingThreshold >= 0 {
+			if opts&0x02 != 0 && pendingThreshold >= 0 { // ConnectionOptionsPacket.FLAG_COMPRESSION
 				c.conn.SetThreshold(pendingThreshold)
 				if c.Debug {
 					log.Printf("[LOGIN] applied compression threshold=%d", pendingThreshold)
@@ -189,6 +193,10 @@ func (c *Client) handshakeAndLogin(host string, port uint16) error {
 			var u pk.UUID
 			var name pk.String
 			_ = p.Scan(&u, &name)
+			var opts byte
+			if len(p.Data) > 0 {
+				opts = p.Data[len(p.Data)-1]
+			}
 			if name != "" {
 				c.Username = string(name)
 			}
@@ -196,7 +204,7 @@ func (c *Client) handshakeAndLogin(host string, port uint16) error {
 			if err := c.WritePacket(pk.Marshal(C2SLoginLoginAcknowledged)); err != nil {
 				return fmt.Errorf("send login ack: %w", err)
 			}
-			if pendingThreshold >= 0 {
+			if opts&0x02 != 0 && pendingThreshold >= 0 {
 				c.conn.SetThreshold(pendingThreshold)
 				if c.Debug {
 					log.Printf("[LOGIN] applied compression threshold=%d after login_ack", pendingThreshold)

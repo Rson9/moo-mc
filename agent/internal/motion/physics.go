@@ -525,7 +525,7 @@ func blockCollisionBounds(name string, flags uint16) (minY, maxY float64, solid 
 		}
 		return 0, float64(layers-1) * 0.125, true
 	}
-	if world.IsDoor(name) {
+	if world.IsAnyDoor(name) {
 		if flags&proto.BlockFlagOpen != 0 {
 			return 0, 0, false
 		}
@@ -706,7 +706,7 @@ func doorClearCenterOffset(st int32) (float64, float64) {
 		return 0, 0
 	}
 	var bb AABB
-	if world.IsDoor(name) {
+	if world.IsAnyDoor(name) {
 		bb = doorCollisionBox(0, 0, 0, st)
 	} else if strings.HasSuffix(name, "_trapdoor") {
 		bb = trapdoorCollisionBox(0, 0, 0, st)
@@ -749,16 +749,16 @@ func blockCollisionHeight(name string) float64 {
 }
 
 func blockSlipperiness(name string) float64 {
-	switch name {
-	case "slime_block":
+	if name == "slime_block" {
 		return 0.8
-	case "ice", "packed_ice", "frosted_ice":
-		return 0.98
-	case "blue_ice":
-		return 0.989
-	default:
-		return DefaultSlipperiness
 	}
+	if name == "blue_ice" {
+		return 0.989
+	}
+	if name == "ice" || strings.HasSuffix(name, "_ice") {
+		return 0.98
+	}
+	return DefaultSlipperiness
 }
 
 func isWaterLike(name string) bool {
@@ -786,7 +786,7 @@ func (ctl *Controller) getSurroundingColliders(queryBB AABB) []blockCollider {
 				// Exact 1:1 vanilla Minecraft collision shapes for openable thin-slab blocks:
 				// doors (0.1875 thick, open & closed via facing+open+hinge), trapdoors (0.1875 horizontal/vertical),
 				// and fence gates (0.25 centered barrier when closed, empty when open).
-				if world.IsDoor(name) {
+				if world.IsAnyDoor(name) {
 					out = append(out, blockCollider{
 						bb: doorCollisionBox(bx, by, bz, st),
 						bx: bx, by: by, bz: bz,
@@ -1499,10 +1499,12 @@ func (ctl *Controller) step() {
 	}
 
 	// Evaluate forceSneak & cliff/lava edgeSneakGuard BEFORE sprint/sneak speed scaling and START_SPRINTING!
+	// Only engage edgeSneakGuard when idle (tgt == nil) so it protects against path-reset falloffs
+	// without locking the bot on a cliff edge when it is actively walking back onto solid ground!
 	ctl.mu.Lock()
 	forceSneakNow := ctl.forceSneak
 	ctl.mu.Unlock()
-	if forceSneakNow || (!inWater && !inLava && onGround && ctl.isHangingOverDropOrLava(pos)) {
+	if forceSneakNow || (tgt == nil && !inWater && !inLava && onGround && ctl.isHangingOverDropOrLava(pos)) {
 		ctrl.sneak = true
 	}
 
@@ -1510,8 +1512,13 @@ func (ctl *Controller) step() {
 	forward := ctrl.forward
 	if ctrl.sneak {
 		ctrl.sprint = false
+		ctl.world.Mu.RLock()
+		srvSneak := ctl.world.SneakingSpeed
+		ctl.world.Mu.RUnlock()
 		sneakMul := SneakSpeed
-		if swiftLvl := ctl.world.LeggingEnchantLevel("swift_sneak"); swiftLvl > 0 {
+		if srvSneak > 0 {
+			sneakMul = math.Min(1.0, srvSneak)
+		} else if swiftLvl := ctl.world.LeggingEnchantLevel("swift_sneak"); swiftLvl > 0 {
 			sneakMul = math.Min(1.0, SneakSpeed+0.15*float64(swiftLvl))
 		}
 		strafe *= sneakMul
@@ -1545,16 +1552,21 @@ func (ctl *Controller) step() {
 			if ctl.world.EffectLevel(world.EffectDolphinsGrace) > 0 {
 				inertia = 0.96
 			}
-			// Vanilla Depth Strider (boots enchant 1..3): interpolates water movement up to land walking speed!
-			if dsLvl := ctl.world.BootEnchantLevel("depth_strider"); dsLvl > 0 {
-				strider := math.Min(3.0, float64(dsLvl))
-				if !onGround {
-					strider *= 0.5
+			// Vanilla Depth Strider / server water_movement_efficiency (0..1): interpolates water movement up to land walking speed!
+			ctl.world.Mu.RLock()
+			wEff := ctl.world.WaterMovementEfficiency
+			ctl.world.Mu.RUnlock()
+			if wEff <= 0 {
+				if dsLvl := ctl.world.BootEnchantLevel("depth_strider"); dsLvl > 0 {
+					wEff = math.Min(1.0, float64(dsLvl)/3.0)
 				}
-				if strider > 0 {
-					inertia += (0.54600006 - inertia) * strider / 3.0
-					liqAccel += (PlayerSpeed - liqAccel) * strider / 3.0
-				}
+			}
+			if !onGround {
+				wEff *= 0.5
+			}
+			if wEff > 0 {
+				inertia += (0.54600006 - inertia) * wEff
+				liqAccel += (PlayerSpeed - liqAccel) * wEff
 			}
 			liqGrav = WaterGravity
 		}
@@ -1615,21 +1627,28 @@ func (ctl *Controller) step() {
 				int(math.Floor(pos.Y-1.0)),
 				int(math.Floor(pos.Z)),
 			)
+			ctl.world.Mu.RLock()
+			srvSpeed := ctl.world.MovementSpeed
+			ctl.world.Mu.RUnlock()
 			attrSpeed := PlayerSpeed
-			if ctrl.sprint {
-				attrSpeed *= 1.0 + SprintSpeed
-			}
-			// Vanilla Soul Speed (boots enchant 1..3) on soul_sand / soul_soil!
-			if (blockUnder == "soul_sand" || blockUnder == "soul_soil") {
-				if ssLvl := ctl.world.BootEnchantLevel("soul_speed"); ssLvl > 0 {
-					attrSpeed += 0.03 * (1.0 + 0.35*float64(ssLvl))
+			if srvSpeed > 0 {
+				// Server-authoritative movement_speed already includes Speed/Slowness/SoulSpeed/Sprinting modifiers!
+				attrSpeed = srvSpeed
+			} else {
+				if ctrl.sprint {
+					attrSpeed *= 1.0 + SprintSpeed
 				}
-			}
-			if spd := ctl.world.EffectLevel(world.EffectSpeed); spd > 0 {
-				attrSpeed *= 1.0 + 0.2*float64(spd)
-			}
-			if slow := ctl.world.EffectLevel(world.EffectSlowness); slow > 0 {
-				attrSpeed *= math.Max(0, 1.0-0.15*float64(slow))
+				if blockUnder == "soul_sand" || blockUnder == "soul_soil" {
+					if ssLvl := ctl.world.BootEnchantLevel("soul_speed"); ssLvl > 0 {
+						attrSpeed += 0.03 * (1.0 + 0.35*float64(ssLvl))
+					}
+				}
+				if spd := ctl.world.EffectLevel(world.EffectSpeed); spd > 0 {
+					attrSpeed *= 1.0 + 0.2*float64(spd)
+				}
+				if slow := ctl.world.EffectLevel(world.EffectSlowness); slow > 0 {
+					attrSpeed *= math.Max(0, 1.0-0.15*float64(slow))
+				}
 			}
 			inertia = blockSlipperiness(blockUnder) * 0.91
 			accel = attrSpeed * (0.1627714 / (inertia * inertia * inertia))

@@ -152,13 +152,22 @@ type World struct {
 	UsingMainHand  bool
 	ReflexShieldUp bool
 
-	// Protocol-synced cooldowns, boss bars, world border & movement attribute
-	ItemCooldowns map[string]time.Time
-	BossBars      map[uuid.UUID]BossBar
-	BorderCenterX float64
-	BorderCenterZ float64
-	BorderRadius  float64 // 0 = unset/unlimited
-	MovementSpeed float64 // 0 = vanilla default 0.1
+	// Protocol-synced cooldowns, boss bars, world border & server-authoritative attributes
+	ItemCooldowns           map[string]time.Time
+	BossBars                map[uuid.UUID]BossBar
+	BorderCenterX           float64
+	BorderCenterZ           float64
+	BorderRadius            float64 // 0 = unset/unlimited
+	MovementSpeed           float64 // 0 = vanilla default 0.1
+	SneakingSpeed           float64 // 0 = vanilla default 0.3
+	StepHeight              float64 // 0 = vanilla default 0.6
+	WaterMovementEfficiency float64 // 0 = vanilla default 0.0 (Depth Strider adds level/3)
+	BlockInteractionRange   float64 // 0 = vanilla default 4.5
+	EntityInteractionRange  float64 // 0 = vanilla default 3.0
+	DefaultSpawnDim         string
+	DefaultSpawnPos         [3]int
+	UseItemCompleteSeq      uint64
+	TotemPopSeq             uint64
 }
 
 type BossBar struct {
@@ -947,8 +956,138 @@ func (w *World) HandlePacket(p pk.Packet) {
 	case proto.S2CPlayDamageEvent:
 		w.handleDamageEvent(p.Data)
 
+	case proto.S2CPlayUpdateAttributes:
+		w.handleUpdateAttributes(p.Data)
+
+	case proto.S2CPlayPlayerRotation:
+		var (
+			yRot      pk.Float
+			relativeY pk.Boolean
+			xRot      pk.Float
+			relativeX pk.Boolean
+		)
+		if err := p.Scan(&yRot, &relativeY, &xRot, &relativeX); err == nil {
+			w.Mu.Lock()
+			if bool(relativeY) {
+				w.Yaw += float32(yRot)
+			} else {
+				w.Yaw = float32(yRot)
+			}
+			if bool(relativeX) {
+				w.Pitch += float32(xRot)
+			} else {
+				w.Pitch = float32(xRot)
+			}
+			w.Mu.Unlock()
+		}
+
+	case proto.S2CPlayEntityEvent:
+		var (
+			eid pk.Int
+			ev  pk.Byte
+		)
+		if err := p.Scan(&eid, &ev); err == nil {
+			w.Mu.Lock()
+			if w.EntityID != 0 && int32(eid) == w.EntityID {
+				switch ev {
+				case 9: // USE_ITEM_COMPLETE
+					w.UseItemCompleteSeq++
+				case 35: // PROTECTED_FROM_DEATH (Totem of Undying pop)
+					w.TotemPopSeq++
+				}
+			}
+			w.Mu.Unlock()
+		}
+
+	case proto.S2CPlaySetDefaultSpawnPosition:
+		var (
+			dim        pk.String
+			posLong    pk.Long
+			yaw, pitch pk.Float
+		)
+		if err := p.Scan(&dim, &posLong, &yaw, &pitch); err == nil {
+			sx, sy, sz := DecodeBlockPos(int64(posLong))
+			w.Mu.Lock()
+			w.DefaultSpawnDim = strings.TrimPrefix(string(dim), "minecraft:")
+			w.DefaultSpawnPos = [3]int{sx, sy, sz}
+			w.Mu.Unlock()
+		}
+
 	case proto.S2CPlayBlockEntityData:
 		w.handleBlockEntityData(p.Data)
+	}
+}
+
+func (w *World) handleUpdateAttributes(data []byte) {
+	r := bytes.NewReader(data)
+	var eid, count pk.VarInt
+	if _, err := eid.ReadFrom(r); err != nil {
+		return
+	}
+	w.Mu.RLock()
+	selfID := w.EntityID
+	w.Mu.RUnlock()
+	if selfID == 0 || int32(eid) != selfID {
+		return
+	}
+	if _, err := count.ReadFrom(r); err != nil || count < 0 || count > 128 {
+		return
+	}
+	w.Mu.Lock()
+	defer w.Mu.Unlock()
+	for i := 0; i < int(count); i++ {
+		var attrID pk.VarInt
+		var base pk.Double
+		var modCount pk.VarInt
+		if _, err := attrID.ReadFrom(r); err != nil {
+			return
+		}
+		if _, err := base.ReadFrom(r); err != nil {
+			return
+		}
+		if _, err := modCount.ReadFrom(r); err != nil || modCount < 0 || modCount > 1024 {
+			return
+		}
+		var addSum, multBaseSum float64
+		multTotal := 1.0
+		for j := 0; j < int(modCount); j++ {
+			var modID pk.String
+			var amt pk.Double
+			var op pk.VarInt
+			if _, err := modID.ReadFrom(r); err != nil {
+				return
+			}
+			if _, err := amt.ReadFrom(r); err != nil {
+				return
+			}
+			if _, err := op.ReadFrom(r); err != nil {
+				return
+			}
+			switch int32(op) {
+			case 0: // ADD_VALUE
+				addSum += float64(amt)
+			case 1: // ADD_MULTIPLIED_BASE
+				multBaseSum += float64(amt)
+			case 2: // ADD_MULTIPLIED_TOTAL
+				multTotal *= 1.0 + float64(amt)
+			}
+		}
+		v1 := float64(base) + addSum
+		val := (v1 + v1*multBaseSum) * multTotal
+		switch int32(attrID) {
+		case 8: // minecraft:block_interaction_range
+			w.BlockInteractionRange = val
+		case 13: // minecraft:entity_interaction_range
+			w.EntityInteractionRange = val
+		case 26: // minecraft:movement_speed
+			w.MovementSpeed = val
+		case 31: // minecraft:sneaking_speed
+			w.SneakingSpeed = val
+		case 33: // minecraft:step_height
+			w.StepHeight = val
+		case 37: // minecraft:water_movement_efficiency
+			w.WaterMovementEfficiency = val
+		}
 	}
 }
 
@@ -1302,10 +1441,23 @@ func (w *World) handleSetEntityData(data []byte) {
 			if _, err := r.ReadByte(); err != nil {
 				return
 			}
-		case 1, 12, 14, 15, 19, 20: // INT, DIRECTION, BLOCK_STATE, OPT_BLOCK_STATE, OPT_UNSIGNED_INT, POSE
+		case 1, 12, 14, 15, 19, 20,
+			21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+			35, 36, 37, 38, 42, 43: // INT, DIRECTION, BLOCK_STATE, OPT_BLOCK_STATE, OPT_UNSIGNED_INT, POSE, variants, states, HUMANOID_ARM, DYE_COLOR
 			var v pk.VarInt
 			if _, err := v.ReadFrom(r); err != nil {
 				return
+			}
+		case 13: // OPTIONAL_LIVING_ENTITY_REFERENCE (Bool + optional UUID)
+			var has pk.Boolean
+			if _, err := has.ReadFrom(r); err != nil {
+				return
+			}
+			if bool(has) {
+				var u pk.UUID
+				if _, err := u.ReadFrom(r); err != nil {
+					return
+				}
 			}
 		case 2: // LONG (VarLong)
 			var v pk.VarLong
@@ -1357,9 +1509,38 @@ func (w *World) handleSetEntityData(data []byte) {
 					return
 				}
 			}
-		case 17: // PARTICLES (skip when empty list count == 0)
+		case 16: // PARTICLE
+			if !skipParticleOption(r) {
+				return
+			}
+		case 17: // PARTICLES
 			var cnt pk.VarInt
-			if _, err := cnt.ReadFrom(r); err != nil || cnt > 0 {
+			if _, err := cnt.ReadFrom(r); err != nil || cnt < 0 || cnt > 64 {
+				return
+			}
+			for i := 0; i < int(cnt); i++ {
+				if !skipParticleOption(r) {
+					return
+				}
+			}
+		case 33: // OPTIONAL_GLOBAL_POS (Bool + optional (String dim, Long pos))
+			var has pk.Boolean
+			if _, err := has.ReadFrom(r); err != nil {
+				return
+			}
+			if bool(has) {
+				var dim pk.String
+				var pos pk.Long
+				if _, err := dim.ReadFrom(r); err != nil {
+					return
+				}
+				if _, err := pos.ReadFrom(r); err != nil {
+					return
+				}
+			}
+		case 34: // PAINTING_VARIANT (Holder: VarInt > 0 is registry ID; 0 is inline)
+			var id pk.VarInt
+			if _, err := id.ReadFrom(r); err != nil || id == 0 {
 				return
 			}
 		case 18: // VILLAGER_DATA (3 VarInts)
@@ -1377,6 +1558,39 @@ func (w *World) handleSetEntityData(data []byte) {
 		default:
 			return
 		}
+	}
+}
+
+func skipParticleOption(r *bytes.Reader) bool {
+	var pid pk.VarInt
+	if _, err := pid.ReadFrom(r); err != nil {
+		return false
+	}
+	switch int32(pid) {
+	case 28, 47, 53: // entity_effect, tinted_leaves, flash (ColorParticleOption: Int32)
+		var c pk.Int
+		_, err := c.ReadFrom(r)
+		return err == nil
+	case 15, 49: // dragon_breath (PowerParticleOption), sculk_charge: Float32
+		var f pk.Float
+		_, err := f.ReadFrom(r)
+		return err == nil
+	case 23, 57, 21: // effect, instant_effect (SpellParticleOption), dust: Int32 + Float32
+		var skip [8]byte
+		_, err := io.ReadFull(r, skip[:])
+		return err == nil
+	case 22: // dust_color_transition: Int32 + Int32 + Float32
+		var skip [12]byte
+		_, err := io.ReadFull(r, skip[:])
+		return err == nil
+	case 1, 2, 37, 121, 125, 115: // block*, falling_dust, dust_pillar, block_crumble, shriek: VarInt
+		var v pk.VarInt
+		_, err := v.ReadFrom(r)
+		return err == nil
+	case 58, 59, 60: // item, vibration, trail (complex): bail safely
+		return false
+	default: // ~110 SimpleParticleType entries: 0 extra bytes
+		return true
 	}
 }
 
@@ -2133,19 +2347,19 @@ func parseSNBTDamage(obj string) int32 {
 func ItemMaxDamage(name string) int32 {
 	n := strings.TrimPrefix(strings.ToLower(name), "minecraft:")
 	switch {
-	case strings.HasPrefix(n, "wooden_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword")):
+	case strings.HasPrefix(n, "wooden_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword") || strings.HasSuffix(n, "_spear")):
 		return 59
-	case strings.HasPrefix(n, "stone_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword")):
+	case strings.HasPrefix(n, "stone_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword") || strings.HasSuffix(n, "_spear")):
 		return 131
-	case strings.HasPrefix(n, "copper_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword")):
+	case strings.HasPrefix(n, "copper_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword") || strings.HasSuffix(n, "_spear")):
 		return 190
-	case strings.HasPrefix(n, "iron_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword")):
+	case strings.HasPrefix(n, "iron_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword") || strings.HasSuffix(n, "_spear")):
 		return 250
-	case strings.HasPrefix(n, "golden_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword")):
+	case strings.HasPrefix(n, "golden_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword") || strings.HasSuffix(n, "_spear")):
 		return 32
-	case strings.HasPrefix(n, "diamond_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword")):
+	case strings.HasPrefix(n, "diamond_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword") || strings.HasSuffix(n, "_spear")):
 		return 1561
-	case strings.HasPrefix(n, "netherite_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword")):
+	case strings.HasPrefix(n, "netherite_") && (strings.HasSuffix(n, "_pickaxe") || strings.HasSuffix(n, "_axe") || strings.HasSuffix(n, "_shovel") || strings.HasSuffix(n, "_hoe") || strings.HasSuffix(n, "_sword") || strings.HasSuffix(n, "_spear")):
 		return 2031
 	}
 	switch n {
@@ -2161,8 +2375,12 @@ func ItemMaxDamage(name string) int32 {
 		return 336
 	case "shears":
 		return 238
-	case "flint_and_steel", "fishing_rod", "brush":
+	case "flint_and_steel", "fishing_rod", "brush", "wolf_armor":
 		return 64
+	case "carrot_on_a_stick":
+		return 25
+	case "warped_fungus_on_a_stick":
+		return 100
 	case "elytra":
 		return 432
 	case "leather_helmet":

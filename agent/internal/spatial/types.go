@@ -249,18 +249,20 @@ func (e *Engine) GetHeightfieldAndGraph(box Box) (*Heightfield, *SpatialGraph) {
 // Pure physical block classification helpers (zero task-specific hardcoding).
 
 func IsHazardBlock(name string) bool {
-	return name == "lava" || name == "fire" || name == "soul_fire" ||
-		name == "campfire" || name == "soul_campfire" || name == "magma_block" ||
-		name == "cactus" || name == "sweet_berry_bush" || name == "wither_rose" ||
-		name == "pointed_dripstone"
+	return world.IsDamageHazard(name)
 }
 
 func IsCanopyBlock(name string) bool {
-	return strings.HasSuffix(name, "_leaves") || name == "mangrove_roots"
+	return strings.HasSuffix(name, "_leaves") ||
+		strings.HasSuffix(name, "_wart_block") ||
+		name == "shroomlight" ||
+		name == "red_mushroom_block" ||
+		name == "brown_mushroom_block" ||
+		name == "mangrove_roots"
 }
 
 func IsPortalBlock(name string) bool {
-	return world.IsDoor(name) || name == "iron_door" || world.IsFenceGate(name) ||
+	return world.IsAnyDoor(name) || world.IsFenceGate(name) ||
 		strings.HasSuffix(name, "_trapdoor") || world.IsClimbable(name)
 }
 

@@ -138,44 +138,7 @@ func (w *World) SaveVisitedChunks() {
 
 // ToolMaxDurability returns vanilla max durability for tools/weapons/armor (0 if not damageable).
 func ToolMaxDurability(name string) int32 {
-	switch {
-	case strings.HasPrefix(name, "wooden_"):
-		return 59
-	case strings.HasPrefix(name, "stone_"):
-		return 131
-	case strings.HasPrefix(name, "copper_") && !strings.HasSuffix(name, "_helmet") && !strings.HasSuffix(name, "_chestplate") && !strings.HasSuffix(name, "_leggings") && !strings.HasSuffix(name, "_boots"):
-		return 190
-	case strings.HasPrefix(name, "iron_") && !strings.HasSuffix(name, "_helmet") && !strings.HasSuffix(name, "_chestplate") && !strings.HasSuffix(name, "_leggings") && !strings.HasSuffix(name, "_boots"):
-		return 250
-	case strings.HasPrefix(name, "golden_") && !strings.HasSuffix(name, "_helmet") && !strings.HasSuffix(name, "_chestplate") && !strings.HasSuffix(name, "_leggings") && !strings.HasSuffix(name, "_boots"):
-		return 32
-	case strings.HasPrefix(name, "diamond_") && !strings.HasSuffix(name, "_helmet") && !strings.HasSuffix(name, "_chestplate") && !strings.HasSuffix(name, "_leggings") && !strings.HasSuffix(name, "_boots"):
-		return 1561
-	case strings.HasPrefix(name, "netherite_") && !strings.HasSuffix(name, "_helmet") && !strings.HasSuffix(name, "_chestplate") && !strings.HasSuffix(name, "_leggings") && !strings.HasSuffix(name, "_boots"):
-		return 2031
-	case name == "bow":
-		return 384
-	case name == "crossbow":
-		return 465
-	case name == "shield":
-		return 336
-	case name == "shears":
-		return 238
-	case name == "flint_and_steel":
-		return 64
-	case name == "fishing_rod":
-		return 64
-	case name == "trident":
-		return 250
-	case name == "mace":
-		return 500
-	case name == "elytra":
-		return 432
-	case name == "brush":
-		return 64
-	default:
-		return 0
-	}
+	return ItemMaxDamage(name)
 }
 
 // RemainingDurability returns remaining uses for a damageable item, or -1 if not applicable.

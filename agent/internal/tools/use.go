@@ -14,13 +14,9 @@ import (
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
-var liquidItems = map[string]bool{
-	"bucket":             true,
-	"water_bucket":       true,
-	"lava_bucket":        true,
-	"powder_snow_bucket": true,
-	"glass_bottle":       true,
-	"fishing_rod":        true,
+func isLiquidItem(name string) bool {
+	return name == "bucket" || strings.HasSuffix(name, "_bucket") ||
+		name == "glass_bottle" || name == "fishing_rod"
 }
 
 func holdUseDuration(itemName string) time.Duration {
@@ -1508,7 +1504,7 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 		}
 		tb.Ctrl.LookAt(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5)
 		time.Sleep(60 * time.Millisecond)
-		if !isBlockSwitch && (fresh == "water" || fresh == "lava" || liquidItems[held]) {
+		if !isBlockSwitch && (fresh == "water" || fresh == "lava" || isLiquidItem(held)) {
 			tb.World.Mu.RLock()
 			yaw, pitch := tb.World.Yaw, tb.World.Pitch
 			tb.World.Mu.RUnlock()

@@ -54,7 +54,7 @@ func (tb *Toolbox) nearbyDrops(radius float64) []map[string]any {
 }
 
 func isDropHazardBlock(name string) bool {
-	return name == "lava" || name == "fire" || name == "soul_fire" || name == "cactus" || name == "magma_block"
+	return world.IsDamageHazard(name)
 }
 
 // snapshotItemDropIDs records all item entity IDs already on the ground before an action begins,

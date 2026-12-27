@@ -574,11 +574,7 @@ func equipBestMeleeForReflex(tb *tools.Toolbox) {
 }
 
 func isHollowTrapBlock(name string) bool {
-	switch name {
-	case "hopper", "composter", "cauldron", "water_cauldron", "lava_cauldron", "powder_snow_cauldron":
-		return true
-	}
-	return false
+	return name == "hopper" || name == "composter" || name == "cauldron" || strings.HasSuffix(name, "_cauldron")
 }
 
 func isIncomingProjectileType(name string) bool {

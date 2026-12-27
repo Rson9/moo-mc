@@ -176,13 +176,7 @@ var (
 )
 
 func isBlockToAvoid(name string) bool {
-	switch name {
-	case "lava", "fire", "soul_fire", "cactus", "magma_block",
-		"sweet_berry_bush", "wither_rose", "campfire", "soul_campfire",
-		"powder_snow", "cobweb":
-		return true
-	}
-	return false
+	return world.IsDamageHazard(name) || world.IsMovementTrap(name)
 }
 
 func isCarpetLike(name string) bool {
@@ -264,28 +258,77 @@ func (m *Movements) getBlock(pos BlockPos, dx, dy, dz int) blockInfo {
 	}
 }
 
+// isSafeDiggableTerrain uses MC 26.4.1's generated BlockDigSpecs hardness + structural/functional
+// exclusions so ALL natural terrain & canopies across every biome are diggable without a fragile whitelist.
 func isSafeDiggableTerrain(name string) bool {
-	if strings.HasSuffix(name, "_leaves") {
+	if !world.IsSolid(name) {
+		return false
+	}
+	spec, ok := world.BlockDigSpecs[name]
+	if !ok || spec.Flags&world.DigFlagUnbreakable != 0 || spec.Hardness <= 0 || spec.Hardness > 3.5 {
+		return false
+	}
+	// Natural structure/terrain exceptions that end with _bricks or start with smooth_.
+	switch name {
+	case "smooth_basalt", "nether_bricks", "red_nether_bricks":
 		return true
+	}
+	// Exclude functional / player-built / valuable / hazardous prefixes & suffixes.
+	for _, pre := range []string{
+		"infested_", "potted_", "waxed_", "exposed_", "weathered_", "oxidized_",
+		"chiseled_", "polished_", "cut_", "cracked_", "smooth_", "stripped_",
+	} {
+		if strings.HasPrefix(name, pre) {
+			return false
+		}
+	}
+	for _, suf := range []string{
+		"_door", "_trapdoor", "_fence", "_fence_gate", "_wall", "_slab", "_stairs", "_bed",
+		"_sign", "_hanging_sign", "_banner", "_button", "_pressure_plate", "_rail", "_carpet",
+		"_planks", "_wool", "_concrete", "_concrete_powder", "_glazed_terracotta", "_glass",
+		"_glass_pane", "_bars", "_chain", "_grate", "_bulb", "_shulker_box", "_chest",
+		"_copper_chest", "_golem_statue", "_shelf", "_lantern", "_campfire", "_cauldron",
+		"_candle", "_candle_cake", "_head", "_skull", "_ore", "_anvil", "_bricks", "_tiles",
+		"_lightning_rod", "_amethyst_bud", "_copper", "_copper_block",
+	} {
+		if strings.HasSuffix(name, suf) {
+			return false
+		}
+	}
+	if world.IsContainer(name) || world.IsFurnace(name) || world.IsDamageHazard(name) || world.IsMovementTrap(name) {
+		return false
 	}
 	switch name {
-	case "stone", "cobblestone", "deepslate", "cobbled_deepslate",
-		"netherrack", "blackstone", "basalt", "smooth_basalt", "soul_sand", "soul_soil",
-		"dirt", "grass_block", "coarse_dirt", "rooted_dirt", "podzol", "mycelium",
-		"sand", "red_sand", "gravel", "clay", "mud", "packed_mud",
-		"andesite", "diorite", "granite", "tuff", "calcite", "dripstone_block",
-		"sandstone", "red_sandstone", "terracotta",
-		"nether_bricks", "red_nether_bricks", "end_stone",
-		"crimson_nylium", "warped_nylium", "warped_wart_block", "nether_wart_block",
-		"warped_stem", "crimson_stem", "shroomlight", "snow_block":
-		return true
+	case "ice", "frosted_ice", "brittle_ice", "icicle", "ice_crystal", "sulfur_spike", "tnt",
+		"suspicious_sand", "suspicious_gravel",
+		"crafting_table", "enchanting_table", "grindstone", "smithing_table", "stonecutter",
+		"loom", "cartography_table", "fletching_table", "brewing_stand", "bell", "composter",
+		"lectern", "cauldron", "beacon", "respawn_anchor", "lodestone", "conduit", "jukebox",
+		"note_block", "bookshelf", "beehive", "bee_nest", "spawner", "trial_spawner", "vault",
+		"sculk_sensor", "calibrated_sculk_sensor", "sculk_catalyst",
+		"piston", "sticky_piston", "piston_head", "moving_piston", "observer", "target",
+		"redstone_lamp", "daylight_detector", "repeater", "comparator", "lightning_rod",
+		"iron_bars", "iron_chain", "chain", "glass", "glass_pane", "tinted_glass", "end_rod",
+		"flower_pot", "decorated_pot", "cake", "candle", "candle_cake", "lantern", "campfire",
+		"dragon_egg", "turtle_egg", "sniffer_egg", "dried_ghast", "creaking_heart", "heavy_core",
+		"sea_lantern", "glowstone", "ochre_froglight", "verdant_froglight", "pearlescent_froglight",
+		"slime_block", "honey_block", "honeycomb_block", "hay_block", "dried_kelp_block",
+		"bone_block", "sponge", "wet_sponge", "lapis_block", "gold_block", "copper_block",
+		"quartz_block", "quartz_pillar", "purpur_block", "purpur_pillar", "prismarine",
+		"dark_prismarine", "bricks", "calcite_pillar", "gilded_blackstone", "bamboo_mosaic",
+		"bamboo_block", "melon", "pumpkin", "carved_pumpkin", "jack_o_lantern", "cocoa",
+		"chorus_plant", "chorus_flower", "amethyst_cluster", "budding_amethyst",
+		"farmland", "dirt_path", "test_block", "test_instance_block":
+		return false
 	}
-	return false
+	return true
 }
 
 func isFallingBlock(name string) bool {
-	return name == "sand" || name == "red_sand" || name == "gravel" ||
-		strings.HasSuffix(name, "_concrete_powder") || strings.Contains(name, "anvil")
+	return name == "sand" || strings.HasSuffix(name, "_sand") ||
+		name == "gravel" || strings.HasSuffix(name, "_gravel") ||
+		strings.HasSuffix(name, "_concrete_powder") || strings.Contains(name, "anvil") ||
+		name == "dragon_egg" || name == "pointed_dripstone" || name == "icicle"
 }
 
 // safeToBreak ensures digging never breaches adjacent lava/water pockets or triggers falling blocks.
