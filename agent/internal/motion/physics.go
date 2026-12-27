@@ -755,7 +755,7 @@ func blockSlipperiness(name string) float64 {
 	if name == "blue_ice" {
 		return 0.989
 	}
-	if name == "ice" || strings.HasSuffix(name, "_ice") {
+	if proto.BlockHasTag(name, proto.BlockTagIce) {
 		return 0.98
 	}
 	return DefaultSlipperiness

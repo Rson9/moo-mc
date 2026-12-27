@@ -3,6 +3,8 @@ package world
 import (
 	"math"
 	"strings"
+
+	"github.com/minorcell/moo-mc/agent/internal/proto"
 )
 
 var HostileNames = map[string]bool{
@@ -36,7 +38,7 @@ var FuelNames = map[string]bool{
 }
 
 func IsAir(name string) bool {
-	return name == "" || name == "air" || name == "cave_air" || name == "void_air"
+	return name == "" || proto.BlockHasTag(name, proto.BlockTagAir)
 }
 
 func IsLiquid(name string) bool {
@@ -44,26 +46,21 @@ func IsLiquid(name string) bool {
 }
 
 func IsClimbable(name string) bool {
-	return name == "ladder" || name == "vine" || name == "scaffolding" ||
-		strings.HasSuffix(name, "_vines") || strings.HasSuffix(name, "_vines_plant")
+	return proto.BlockHasTag(name, proto.BlockTagClimbable)
 }
 
 func IsAnyDoor(name string) bool {
-	return strings.HasSuffix(name, "_door")
+	return proto.BlockHasTag(name, proto.BlockTagDoor)
 }
 
 func IsDoor(name string) bool {
-	return strings.HasSuffix(name, "_door") && name != "iron_door"
+	return proto.BlockHasTag(name, proto.BlockTagInteractableDoor)
 }
 
-// IsDamageHazard is the single source of truth for blocks that deal direct contact damage.
+// IsDamageHazard is the single source of truth for blocks that deal direct contact damage
+// (derived from MC 26.4.1 vanilla tags: pathfinding/damaging, pathfinding/damage_cautious, fire, campfires + lava/magma).
 func IsDamageHazard(name string) bool {
-	switch name {
-	case "lava", "lava_cauldron", "fire", "soul_fire", "campfire", "soul_campfire",
-		"magma_block", "cactus", "sweet_berry_bush", "wither_rose", "pointed_dripstone":
-		return true
-	}
-	return false
+	return proto.BlockHasTag(name, proto.BlockTagDamaging)
 }
 
 // IsMovementTrap is the single source of truth for blocks that immobilize or trigger severe hazards.
@@ -76,68 +73,63 @@ func IsMovementTrap(name string) bool {
 }
 
 func IsFenceGate(name string) bool {
-	return strings.HasSuffix(name, "_fence_gate")
+	return proto.BlockHasTag(name, proto.BlockTagFenceGate)
 }
 
 func IsBed(name string) bool {
-	return strings.HasSuffix(name, "_bed")
+	return proto.BlockHasTag(name, proto.BlockTagBed)
 }
 
 func IsContainer(name string) bool {
-	return name == "chest" || name == "trapped_chest" || name == "barrel" ||
-		name == "ender_chest" || name == "hopper" || name == "dispenser" || name == "dropper" || name == "crafter" ||
-		name == "copper_chest" || strings.HasSuffix(name, "_copper_chest") ||
-		strings.HasSuffix(name, "shulker_box")
+	if proto.BlockHasTag(name, proto.BlockTagShulkerBox|proto.BlockTagCopperChest) {
+		return true
+	}
+	switch name {
+	case "chest", "trapped_chest", "barrel", "ender_chest", "hopper", "dispenser", "dropper", "crafter":
+		return true
+	}
+	return false
 }
 
 func IsFurnace(name string) bool {
 	return name == "furnace" || name == "blast_furnace" || name == "smoker"
 }
 
+const passableBlockTags = proto.BlockTagAir |
+	proto.BlockTagClimbable |
+	proto.BlockTagReplaceable |
+	proto.BlockTagFire |
+	proto.BlockTagCrop |
+	proto.BlockTagRail |
+	proto.BlockTagSign |
+	proto.BlockTagButton |
+	proto.BlockTagPressurePlate |
+	proto.BlockTagBanner |
+	proto.BlockTagSapling |
+	proto.BlockTagFlower |
+	proto.BlockTagCarpet |
+	proto.BlockTagCandle |
+	proto.BlockTagCoralPlant
+
 func IsPassable(name string) bool {
-	if IsAir(name) || IsLiquid(name) || IsClimbable(name) || IsReplaceable(name) {
+	if name == "" || IsLiquid(name) || proto.BlockHasTag(name, passableBlockTags) {
 		return true
 	}
-	if name == "candle" || name == "moving_piston" {
-		return true
-	}
-	// Potted plants (e.g. potted_oak_sapling, potted_red_tulip) are solid flower pots, NOT passable saplings/tulips.
+	// Potted plants (e.g. potted_oak_sapling) are solid flower pots, NOT passable saplings/flowers.
 	if strings.HasPrefix(name, "potted_") {
 		return false
 	}
 	switch name {
-	case "short_grass", "tall_grass", "fern", "large_fern", "dead_bush", "seagrass", "tall_seagrass",
-		"kelp", "kelp_plant", "torch", "wall_torch", "soul_torch", "soul_wall_torch", "redstone_torch",
-		"redstone_wall_torch", "copper_torch", "copper_wall_torch", "redstone_wire", "lever", "tripwire", "tripwire_hook", "snow",
-		"sugar_cane", "wheat", "carrots", "potatoes", "beetroots", "sweet_berry_bush",
-		"dandelion", "poppy", "blue_orchid", "allium", "azure_bluet", "oxeye_daisy", "cornflower",
-		"lily_of_the_valley", "sunflower", "lilac", "rose_bush", "peony", "pink_petals",
+	case "torch", "wall_torch", "soul_torch", "soul_wall_torch", "redstone_torch",
+		"redstone_wall_torch", "copper_torch", "copper_wall_torch", "redstone_wire", "lever",
+		"tripwire", "tripwire_hook", "snow", "sugar_cane", "sweet_berry_bush",
 		"red_mushroom", "brown_mushroom", "crimson_fungus", "warped_fungus", "cobweb",
-		"rail", "powered_rail", "detector_rail", "activator_rail", "fire", "soul_fire",
-		"moss_carpet", "pale_moss_carpet", "leaf_litter", "wildflowers", "firefly_bush",
-		"light", "structure_void", "bush", "cactus_flower", "string", "glow_lichen",
-		"hanging_roots", "sculk_vein", "small_dripleaf", "pale_hanging_moss", "spore_blossom",
-		"pitcher_plant", "torchflower", "wither_rose", "short_dry_grass", "tall_dry_grass",
-		"nether_portal", "end_portal", "end_gateway", "powder_snow",
-		"crimson_roots", "warped_roots", "nether_sprouts", "nether_wart",
-		"melon_stem", "attached_melon_stem", "pumpkin_stem", "attached_pumpkin_stem",
-		"pitcher_crop", "torchflower_crop", "closed_eyeblossom", "open_eyeblossom",
-		"golden_dandelion", "red_shrub", "mangrove_propagule", "big_dripleaf_stem",
-		"frogspawn", "resin_clump", "shelf_mushroom":
-		return true
-	}
-	if strings.HasSuffix(name, "_carpet") ||
-		strings.HasSuffix(name, "_pressure_plate") ||
-		strings.HasSuffix(name, "_button") ||
-		strings.HasSuffix(name, "_sign") ||
-		strings.HasSuffix(name, "_hanging_sign") ||
-		strings.HasSuffix(name, "_banner") ||
-		strings.HasSuffix(name, "_sapling") ||
-		strings.HasSuffix(name, "_tulip") ||
-		strings.HasSuffix(name, "_coral") ||
-		strings.HasSuffix(name, "_coral_fan") ||
-		strings.HasSuffix(name, "_coral_wall_fan") ||
-		strings.HasSuffix(name, "_candle") {
+		"light", "structure_void", "string", "small_dripleaf", "pale_hanging_moss", "spore_blossom",
+		"nether_portal", "end_portal", "end_gateway", "powder_snow", "nether_wart",
+		"attached_melon_stem", "attached_pumpkin_stem", "big_dripleaf_stem",
+		"frogspawn", "resin_clump", "shelf_mushroom", "moving_piston",
+		"kelp", "kelp_plant", "seagrass", "tall_seagrass", "leaf_litter",
+		"firefly_bush", "sculk_vein":
 		return true
 	}
 	return false
@@ -148,15 +140,15 @@ func IsSolid(name string) bool {
 }
 
 func IsFenceOrWall(name string) bool {
-	return strings.HasSuffix(name, "_fence") || strings.HasSuffix(name, "_wall")
+	return proto.BlockHasTag(name, proto.BlockTagFence|proto.BlockTagWall)
 }
 
 func IsSlab(name string) bool {
-	return strings.HasSuffix(name, "_slab")
+	return proto.BlockHasTag(name, proto.BlockTagSlab)
 }
 
 func IsStair(name string) bool {
-	return strings.HasSuffix(name, "_stairs")
+	return proto.BlockHasTag(name, proto.BlockTagStairs)
 }
 
 // BlockHeight returns the collision height of a block in [0, 1.5] for AABB collision.
@@ -195,7 +187,7 @@ func BlockHeight(name string) float64 {
 
 // IsReplaceable reports whether placing a block at this position replaces the existing block (MC 26.4.1 #minecraft:replaceable).
 func IsReplaceable(name string) bool {
-	if IsAir(name) || IsLiquid(name) {
+	if IsAir(name) || IsLiquid(name) || proto.BlockHasTag(name, proto.BlockTagReplaceable) {
 		return true
 	}
 	if spec, ok := BlockDigSpecs[name]; ok {

@@ -325,10 +325,7 @@ func isSafeDiggableTerrain(name string) bool {
 }
 
 func isFallingBlock(name string) bool {
-	return name == "sand" || strings.HasSuffix(name, "_sand") ||
-		name == "gravel" || strings.HasSuffix(name, "_gravel") ||
-		strings.HasSuffix(name, "_concrete_powder") || strings.Contains(name, "anvil") ||
-		name == "dragon_egg" || name == "pointed_dripstone" || name == "icicle"
+	return proto.BlockHasTag(name, proto.BlockTagFalling)
 }
 
 // safeToBreak ensures digging never breaches adjacent lava/water pockets or triggers falling blocks.

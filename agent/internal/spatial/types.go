@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -253,8 +254,7 @@ func IsHazardBlock(name string) bool {
 }
 
 func IsCanopyBlock(name string) bool {
-	return strings.HasSuffix(name, "_leaves") ||
-		strings.HasSuffix(name, "_wart_block") ||
+	return proto.BlockHasTag(name, proto.BlockTagLeaves|proto.BlockTagWartBlock) ||
 		name == "shroomlight" ||
 		name == "red_mushroom_block" ||
 		name == "brown_mushroom_block" ||
@@ -262,8 +262,7 @@ func IsCanopyBlock(name string) bool {
 }
 
 func IsPortalBlock(name string) bool {
-	return world.IsAnyDoor(name) || world.IsFenceGate(name) ||
-		strings.HasSuffix(name, "_trapdoor") || world.IsClimbable(name)
+	return proto.BlockHasTag(name, proto.BlockTagDoor|proto.BlockTagFenceGate|proto.BlockTagTrapdoor|proto.BlockTagClimbable)
 }
 
 func IsNotableFunctionalBlock(name string) bool {

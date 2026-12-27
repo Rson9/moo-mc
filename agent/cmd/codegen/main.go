@@ -1,10 +1,13 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"go/format"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -656,20 +659,276 @@ func StatePropsMap(stateID int32) map[string]any {
 	return writeFormatted(filepath.Join(outDir, "state_props_gen.go"), buf.Bytes())
 }
 
+type tagFile struct {
+	Values []json.RawMessage `json:"values"`
+}
+
+func resolveJarTags(jarPath string) (map[string]map[string]map[string]bool, error) {
+	zr, err := zip.OpenReader(jarPath)
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+
+	rawTags := map[string]map[string][]string{
+		"block":       {},
+		"item":        {},
+		"entity_type": {},
+	}
+	for _, f := range zr.File {
+		if !strings.HasPrefix(f.Name, "data/minecraft/tags/") || !strings.HasSuffix(f.Name, ".json") {
+			continue
+		}
+		rest := strings.TrimPrefix(f.Name, "data/minecraft/tags/")
+		slash := strings.IndexByte(rest, '/')
+		if slash <= 0 {
+			continue
+		}
+		kind := rest[:slash]
+		if _, ok := rawTags[kind]; !ok {
+			continue
+		}
+		tagName := strings.TrimSuffix(rest[slash+1:], ".json")
+		rc, err := f.Open()
+		if err != nil {
+			return nil, err
+		}
+		data, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			return nil, err
+		}
+		var tf tagFile
+		if err := json.Unmarshal(data, &tf); err != nil {
+			continue
+		}
+		vals := make([]string, 0, len(tf.Values))
+		for _, rm := range tf.Values {
+			var s string
+			if err := json.Unmarshal(rm, &s); err == nil {
+				vals = append(vals, s)
+				continue
+			}
+			var obj struct {
+				ID string `json:"id"`
+			}
+			if err := json.Unmarshal(rm, &obj); err == nil && obj.ID != "" {
+				vals = append(vals, obj.ID)
+			}
+		}
+		rawTags[kind][tagName] = vals
+	}
+
+	resolved := map[string]map[string]map[string]bool{
+		"block":       {},
+		"item":        {},
+		"entity_type": {},
+	}
+	var resolve func(kind, tag string, seen map[string]bool) map[string]bool
+	resolve = func(kind, tag string, seen map[string]bool) map[string]bool {
+		if cached, ok := resolved[kind][tag]; ok {
+			return cached
+		}
+		if seen[tag] {
+			return nil
+		}
+		seen[tag] = true
+		out := map[string]bool{}
+		for _, v := range rawTags[kind][tag] {
+			if strings.HasPrefix(v, "#minecraft:") {
+				sub := resolve(kind, strings.TrimPrefix(v, "#minecraft:"), seen)
+				for k := range sub {
+					out[k] = true
+				}
+			} else if strings.HasPrefix(v, "minecraft:") {
+				out[strings.TrimPrefix(v, "minecraft:")] = true
+			}
+		}
+		resolved[kind][tag] = out
+		return out
+	}
+
+	for kind, m := range rawTags {
+		for tag := range m {
+			resolve(kind, tag, map[string]bool{})
+		}
+	}
+	return resolved, nil
+}
+
+func genTags(jarPath, outDir string) error {
+	resolved, err := resolveJarTags(jarPath)
+	if err != nil {
+		return err
+	}
+
+	type tagSpec struct {
+		constName string
+		tags      []string
+		extras    []string
+	}
+
+	blockSpecs := []tagSpec{
+		{"BlockTagAir", []string{"air"}, nil},
+		{"BlockTagClimbable", []string{"climbable"}, nil},
+		{"BlockTagDoor", []string{"doors"}, nil},
+		{"BlockTagInteractableDoor", []string{"mob_interactable_doors"}, nil},
+		{"BlockTagFenceGate", []string{"fence_gates"}, nil},
+		{"BlockTagFence", []string{"fences"}, nil},
+		{"BlockTagWall", []string{"walls"}, nil},
+		{"BlockTagTrapdoor", []string{"trapdoors"}, nil},
+		{"BlockTagBed", []string{"beds"}, nil},
+		{"BlockTagSlab", []string{"slabs"}, nil},
+		{"BlockTagStairs", []string{"stairs"}, nil},
+		{"BlockTagLeaves", []string{"leaves"}, nil},
+		{"BlockTagWartBlock", []string{"wart_blocks"}, nil},
+		{"BlockTagLog", []string{"logs"}, nil},
+		{"BlockTagShulkerBox", []string{"shulker_boxes"}, nil},
+		{"BlockTagCauldron", []string{"cauldrons"}, nil},
+		{"BlockTagFire", []string{"fire"}, nil},
+		{"BlockTagCampfire", []string{"campfires"}, nil},
+		{"BlockTagIce", []string{"ice"}, nil},
+		{"BlockTagReplaceable", []string{"replaceable"}, nil},
+		{"BlockTagCrop", []string{"crops"}, nil},
+		{"BlockTagOre", []string{"ores"}, nil},
+		{"BlockTagDamaging", []string{"pathfinding/damaging", "pathfinding/damage_cautious", "fire", "campfires"}, []string{"lava", "lava_cauldron", "magma_block"}},
+		{"BlockTagRail", []string{"rails"}, nil},
+		{"BlockTagSign", []string{"all_signs", "all_hanging_signs"}, nil},
+		{"BlockTagButton", []string{"buttons"}, nil},
+		{"BlockTagPressurePlate", []string{"pressure_plates"}, nil},
+		{"BlockTagBanner", []string{"banners"}, nil},
+		{"BlockTagSapling", []string{"saplings"}, nil},
+		{"BlockTagFlower", []string{"flowers"}, nil},
+		{"BlockTagCarpet", []string{"wool_carpets"}, []string{"moss_carpet", "pale_moss_carpet"}},
+		{"BlockTagCandle", []string{"candles"}, nil},
+		{"BlockTagCoralPlant", []string{"corals", "coral_plants", "wall_corals"}, nil},
+		{"BlockTagCopperChest", []string{"copper_chests"}, nil},
+		{"BlockTagMineablePickaxe", []string{"mineable/pickaxe"}, nil},
+		{"BlockTagMineableAxe", []string{"mineable/axe"}, nil},
+		{"BlockTagMineableShovel", []string{"mineable/shovel"}, nil},
+		{"BlockTagMineableHoe", []string{"mineable/hoe"}, nil},
+		{"BlockTagNeedsStoneTool", []string{"needs_stone_tool"}, nil},
+		{"BlockTagNeedsIronTool", []string{"needs_iron_tool"}, nil},
+		{"BlockTagNeedsDiamondTool", []string{"needs_diamond_tool"}, nil},
+		{"BlockTagFalling", []string{"sand", "concrete_powders", "anvil"}, []string{"gravel", "suspicious_gravel", "dragon_egg", "pointed_dripstone", "icicle"}},
+	}
+
+	itemSpecs := []tagSpec{
+		{"ItemTagPickaxe", []string{"pickaxes"}, nil},
+		{"ItemTagAxe", []string{"axes"}, nil},
+		{"ItemTagShovel", []string{"shovels"}, nil},
+		{"ItemTagHoe", []string{"hoes"}, nil},
+		{"ItemTagSword", []string{"swords"}, nil},
+		{"ItemTagSpear", []string{"spears"}, nil},
+		{"ItemTagHeadArmor", []string{"head_armor"}, nil},
+		{"ItemTagChestArmor", []string{"chest_armor"}, nil},
+		{"ItemTagLegArmor", []string{"leg_armor"}, nil},
+		{"ItemTagFootArmor", []string{"foot_armor"}, nil},
+		{"ItemTagArrow", []string{"arrows"}, nil},
+	}
+
+	entitySpecs := []tagSpec{
+		{"EntityTagImpactProjectile", []string{"impact_projectiles"}, nil},
+		{"EntityTagRedirectableProjectile", []string{"redirectable_projectile"}, nil},
+		{"EntityTagBoat", []string{"boat"}, nil},
+		{"EntityTagRaider", []string{"raiders"}, nil},
+		{"EntityTagUndead", []string{"undead"}, nil},
+		{"EntityTagSkeleton", []string{"skeletons"}, nil},
+		{"EntityTagZombie", []string{"zombies"}, nil},
+		{"EntityTagArthropod", []string{"arthropod"}, nil},
+		{"EntityTagAquatic", []string{"aquatic"}, nil},
+	}
+
+	buildBits := func(kind string, specs []tagSpec) map[string]uint64 {
+		out := map[string]uint64{}
+		for i, sp := range specs {
+			bit := uint64(1) << uint(i)
+			for _, t := range sp.tags {
+				for name := range resolved[kind][t] {
+					out[name] |= bit
+				}
+			}
+			for _, name := range sp.extras {
+				out[name] |= bit
+			}
+		}
+		return out
+	}
+
+	blockBits := buildBits("block", blockSpecs)
+	itemBits := buildBits("item", itemSpecs)
+	entityBits := buildBits("entity_type", entitySpecs)
+
+	var buf bytes.Buffer
+	buf.WriteString("// Code generated by cmd/codegen from MC 26.4.1 jar tags; DO NOT EDIT.\n\n")
+	buf.WriteString("package proto\n\n")
+
+	writeConsts := func(specs []tagSpec, typ string) {
+		buf.WriteString("const (\n")
+		for i, sp := range specs {
+			fmt.Fprintf(&buf, "\t%s %s = 1 << %d\n", sp.constName, typ, i)
+		}
+		buf.WriteString(")\n\n")
+	}
+	writeConsts(blockSpecs, "uint64")
+	writeConsts(itemSpecs, "uint32")
+	writeConsts(entitySpecs, "uint32")
+
+	writeMap := func(varName, typ string, m map[string]uint64) {
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		fmt.Fprintf(&buf, "var %s = map[string]%s{\n", varName, typ)
+		for _, k := range keys {
+			fmt.Fprintf(&buf, "\t%q: 0x%x,\n", k, m[k])
+		}
+		buf.WriteString("}\n\n")
+	}
+	writeMap("blockTagBits", "uint64", blockBits)
+	writeMap("itemTagBits", "uint32", itemBits)
+	writeMap("entityTagBits", "uint32", entityBits)
+
+	buf.WriteString(`func BlockTagBits(name string) uint64 { return blockTagBits[name] }
+func BlockHasTag(name string, tag uint64) bool { return blockTagBits[name]&tag != 0 }
+
+func ItemTagBits(name string) uint32 { return itemTagBits[name] }
+func ItemHasTag(name string, tag uint32) bool { return itemTagBits[name]&tag != 0 }
+
+func EntityTagBits(name string) uint32 { return entityTagBits[name] }
+func EntityHasTag(name string, tag uint32) bool { return entityTagBits[name]&tag != 0 }
+`)
+
+	return writeFormatted(filepath.Join(outDir, "tags_gen.go"), buf.Bytes())
+}
+
 func main() {
-	reportsDir := "data/reports"
-	outDir := "internal/proto"
-	if err := genPackets(reportsDir, outDir); err != nil {
+	reportsDir := flag.String("reports", "data/reports", "MC reports directory")
+	outDir := flag.String("out", "internal/proto", "output package directory")
+	jarPath := flag.String("jar", "/Users/mcell/Library/Application Support/minecraft/versions/26.4.1/26.4.1.jar", "MC 26.4.1 jar path for tag codegen")
+	flag.Parse()
+
+	if err := genPackets(*reportsDir, *outDir); err != nil {
 		fmt.Fprintf(os.Stderr, "genPackets: %v\n", err)
 		os.Exit(1)
 	}
-	if err := genRegistries(reportsDir, outDir); err != nil {
+	if err := genRegistries(*reportsDir, *outDir); err != nil {
 		fmt.Fprintf(os.Stderr, "genRegistries: %v\n", err)
 		os.Exit(1)
 	}
-	if err := genStateProps(reportsDir, outDir); err != nil {
+	if err := genStateProps(*reportsDir, *outDir); err != nil {
 		fmt.Fprintf(os.Stderr, "genStateProps: %v\n", err)
 		os.Exit(1)
+	}
+	if *jarPath != "" {
+		if _, err := os.Stat(*jarPath); err == nil {
+			if err := genTags(*jarPath, *outDir); err != nil {
+				fmt.Fprintf(os.Stderr, "genTags: %v\n", err)
+				os.Exit(1)
+			}
+			fmt.Println("Generated internal/proto/tags_gen.go from", *jarPath)
+		}
 	}
 	fmt.Println("Generated internal/proto/packets_gen.go, registries_gen.go, and state_props_gen.go")
 }

@@ -574,15 +574,11 @@ func equipBestMeleeForReflex(tb *tools.Toolbox) {
 }
 
 func isHollowTrapBlock(name string) bool {
-	return name == "hopper" || name == "composter" || name == "cauldron" || strings.HasSuffix(name, "_cauldron")
+	return name == "hopper" || name == "composter" || proto.BlockHasTag(name, proto.BlockTagCauldron)
 }
 
 func isIncomingProjectileType(name string) bool {
-	switch name {
-	case "arrow", "spectral_arrow", "small_fireball", "trident", "fireball", "dragon_fireball", "shulker_bullet", "wither_skull", "breeze_wind_charge", "wind_charge":
-		return true
-	}
-	return false
+	return proto.EntityHasTag(name, proto.EntityTagImpactProjectile) || name == "shulker_bullet"
 }
 
 // newTickReflex returns a lightweight 20Hz zero-lock reflex callback executed on every physics tick
