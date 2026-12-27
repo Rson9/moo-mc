@@ -77,14 +77,27 @@ func (tb *Toolbox) ObserveDispatch(args map[string]any) map[string]any {
 	}
 
 	if mode == "" {
-		// Unparameterized observe() defaults smoothly to mode="scan".
-		if _, hasBox := args["box"]; hasBox {
-			return map[string]any{"ok": false, "reason": "invalid_params", "hint": "传入 box 时请显式指定 mode（如 read / match / diff）。"}
+		_, hasBox := args["box"]
+		_, hasPos := args["pos"]
+		_, hasTo := args["to"]
+		_, hasBoxA := args["box_a"]
+		_, hasBoxB := args["box_b"]
+		_, hasSince := args["since"]
+		_, hasFloor := args["floor"]
+		_, hasVolume := args["volume"]
+		_, hasFootprint := args["footprint"]
+		switch {
+		case hasTo:
+			mode = "relate"
+		case hasBoxA || hasBoxB || hasSince || strings.EqualFold(strArg(args, "action"), "snapshot"):
+			mode = "diff"
+		case hasFloor || hasVolume || hasFootprint:
+			mode = "match"
+		case hasBox || hasPos || strArg(args, "ref") != "":
+			mode = "read"
+		default:
+			mode = "scan"
 		}
-		if _, hasTo := args["to"]; hasTo {
-			return map[string]any{"ok": false, "reason": "invalid_params", "hint": "传入 to 时请显式指定 mode=\"relate\"。"}
-		}
-		mode = "scan"
 	}
 
 	switch mode {
@@ -108,19 +121,48 @@ func (tb *Toolbox) ObserveDispatch(args map[string]any) map[string]any {
 }
 
 func parseInt3(v any) ([3]int, bool) {
-	arr, ok := v.([]any)
-	if !ok || len(arr) != 3 {
-		return [3]int{}, false
-	}
-	var out [3]int
-	for i := 0; i < 3; i++ {
-		f, ok := toFloat(arr[i])
-		if !ok {
+	switch x := v.(type) {
+	case []any:
+		if len(x) != 3 {
 			return [3]int{}, false
 		}
-		out[i] = int(math.Floor(f))
+		var out [3]int
+		for i := 0; i < 3; i++ {
+			f, ok := toFloat(x[i])
+			if !ok {
+				return [3]int{}, false
+			}
+			out[i] = int(math.Floor(f))
+		}
+		return out, true
+	case map[string]any:
+		fx, okX := toFloat(x["x"])
+		fy, okY := toFloat(x["y"])
+		fz, okZ := toFloat(x["z"])
+		if okX && okY && okZ {
+			return [3]int{int(math.Floor(fx)), int(math.Floor(fy)), int(math.Floor(fz))}, true
+		}
+		return [3]int{}, false
+	case string:
+		s := strings.TrimSpace(x)
+		s = strings.Trim(s, "[]()")
+		s = strings.ReplaceAll(s, ",", " ")
+		parts := strings.Fields(s)
+		if len(parts) != 3 {
+			return [3]int{}, false
+		}
+		var out [3]int
+		for i := 0; i < 3; i++ {
+			f, err := strconv.ParseFloat(parts[i], 64)
+			if err != nil {
+				return [3]int{}, false
+			}
+			out[i] = int(math.Floor(f))
+		}
+		return out, true
+	default:
+		return [3]int{}, false
 	}
-	return out, true
 }
 
 func parseBox6(v any) (spatial.Box, bool) {

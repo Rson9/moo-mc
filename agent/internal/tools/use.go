@@ -201,16 +201,18 @@ func calcBowAngles(eyeX, eyeY, eyeZ, targetX, targetY, targetZ float64) (yaw, pi
 
 func targetCenterHeight(typeName string) float64 {
 	switch typeName {
-	case "ghast":
+	case "ghast", "ender_dragon":
 		return 2.0
-	case "ender_dragon":
-		return 2.0
-	case "enderman", "iron_golem", "wither":
-		return 1.6
-	case "phantom":
-		return 0.4
-	default:
+	case "enderman", "iron_golem", "wither", "wither_skeleton", "warden", "ravager", "horse", "donkey", "mule", "llama", "camel":
+		return 1.55
+	case "chicken", "rabbit", "silverfish", "endermite", "bat", "frog", "bee", "vex", "phantom", "cave_spider", "axolotl", "turtle", "cod", "salmon", "pufferfish", "tropical_fish", "parrot", "tadpole":
+		return 0.35
+	case "pig", "sheep", "wolf", "fox", "cat", "ocelot", "spider", "goat", "armadillo", "slime", "magma_cube", "sniffer":
+		return 0.55
+	case "cow", "mooshroom", "creeper", "blaze", "skeleton", "stray", "bogged", "zombie", "husk", "drowned", "piglin", "piglin_brute", "zombified_piglin", "witch", "pillager", "vindicator", "evoker", "villager", "wandering_trader", "allay", "breeze":
 		return 1.0
+	default:
+		return 0.9
 	}
 }
 
@@ -252,23 +254,29 @@ func (tb *Toolbox) findRangedTarget(maxDist float64, wanted string) *world.Entit
 	return best
 }
 
-func (tb *Toolbox) hasArrowsInInv() bool {
+func (tb *Toolbox) countArrowsInInv() int {
 	inv := tb.World.InvSummary()
-	for name, cnt := range inv {
-		if cnt > 0 && (name == "arrow" || name == "spectral_arrow" || name == "tipped_arrow") {
-			return true
-		}
-	}
-	return false
+	return inv["arrow"] + inv["spectral_arrow"] + inv["tipped_arrow"]
+}
+
+func (tb *Toolbox) hasArrowsInInv() bool {
+	return tb.countArrowsInInv() > 0
 }
 
 func (tb *Toolbox) useBowAttack(ctx context.Context, target *world.Entity, bowSlot int, maxShots int) map[string]any {
-	tb.selectHotbar(bowSlot)
-	time.Sleep(80 * time.Millisecond)
-
+	preDrops := tb.snapshotItemDropIDs()
 	shots := 0
+	var lastDist float64
+	lastEX, lastEY, lastEZ := target.X, target.Y, target.Z
+	var losBlocker any
+	losBlocked := false
+	selectedBow := false
+
 	for i := 0; i < maxShots; i++ {
 		if ctx.Err() != nil {
+			break
+		}
+		if tb.countArrowsInInv() <= 0 {
 			break
 		}
 		tb.World.Mu.RLock()
@@ -283,11 +291,40 @@ func (tb *Toolbox) useBowAttack(ctx context.Context, target *world.Entity, bowSl
 		if !exists {
 			break
 		}
-		if dist3(ex, ey, ez, px, py, pz) > 68 {
+		lastEX, lastEY, lastEZ = ex, ey, ez
+		lastDist = dist3(ex, ey, ez, px, py, pz)
+		if lastDist > 68 {
 			break
 		}
 
 		aimY := ey + targetCenterHeight(target.TypeName)
+		if tb.World != nil {
+			los := tb.spatialEngine().RaycastLOS(px, py+1.62, pz, int(math.Floor(ex)), int(math.Floor(aimY)), int(math.Floor(ez)))
+			if !los.Clear {
+				losBlocked = true
+				losBlocker = los.Blocker
+				if shots == 0 {
+					return map[string]any{
+						"ok":         false,
+						"reason":     "los_blocked",
+						"mode":       "bow",
+						"target":     target.TypeName,
+						"dist":       math.Round(lastDist*10) / 10,
+						"blocker":    los.Blocker,
+						"arrowsLeft": tb.countArrowsInInv(),
+						"hint":       "射击视线被方块遮挡，未盲射；请调整站位、挖开遮挡方块或走近用近战攻击。",
+					}
+				}
+				break
+			}
+		}
+
+		if !selectedBow {
+			tb.selectHotbar(bowSlot)
+			time.Sleep(80 * time.Millisecond)
+			selectedBow = true
+		}
+
 		yaw, pitch := calcBowAngles(px, py+1.62, pz, ex, aimY, ez)
 		tb.World.Mu.Lock()
 		tb.World.Yaw, tb.World.Pitch = yaw, pitch
@@ -342,14 +379,26 @@ doneBow:
 	_, stillAlive := tb.World.Entities[target.ID]
 	hp := int(math.Round(float64(tb.World.Health)))
 	tb.World.Mu.RUnlock()
-	return map[string]any{
-		"ok":       shots > 0 || !stillAlive,
-		"mode":     "bow",
-		"target":   target.TypeName,
-		"shots":    shots,
-		"defeated": !stillAlive,
-		"hp":       hp,
+	res := map[string]any{
+		"ok":         shots > 0 || !stillAlive,
+		"mode":       "bow",
+		"target":     target.TypeName,
+		"shots":      shots,
+		"defeated":   !stillAlive,
+		"hp":         hp,
+		"arrowsLeft": tb.countArrowsInInv(),
 	}
+	if losBlocked {
+		res["losBlocked"] = true
+		res["blocker"] = losBlocker
+	}
+	if !stillAlive && lastDist <= 10 && hp > 6 && tb.Ctrl != nil {
+		remaining := tb.collectNearbyDrops(ctx, lastEX, lastEY, lastEZ, 6.0, 5, preDrops)
+		if len(remaining) > 0 {
+			res["drops"] = remaining
+		}
+	}
+	return res
 }
 
 // weaponAttackCooldown returns exact vanilla MC 26.4.1 full-charge melee attack cooldown.
@@ -383,9 +432,30 @@ func weaponAttackCooldown(held string) time.Duration {
 	}
 }
 
+func shouldUseBowAttack(targetType string, initDist, dy float64, canShoot, wantBow, wantMelee bool) bool {
+	if !canShoot || wantMelee || targetType == "enderman" {
+		return false
+	}
+	if wantBow {
+		return true
+	}
+	switch targetType {
+	case "ghast", "ender_dragon", "phantom":
+		return true
+	}
+	// Prefer melee when target is within melee reach (including close blazes),
+	// never letting a stale bow left in hand hijack close-quarters combat.
+	if initDist <= 4.8 && math.Abs(dy) <= 2.5 {
+		return false
+	}
+	return true
+}
+
 func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[string]any {
 	wanted := strings.ToLower(strArg(args, "target"))
-	heldName := tb.World.HeldItem().Name
+	reqItem := normalizeItemKeyword(strArg(args, "item"))
+	wantBow := reqItem == "bow"
+	wantMelee := reqItem != "" && reqItem != "bow"
 	bowSlot := tb.ensureInHotbar(func(n string) bool { return n == "bow" })
 	canShoot := bowSlot >= 0 && tb.hasArrowsInInv()
 
@@ -415,10 +485,18 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		return map[string]any{"ok": false, "reason": "no_target", "hint": "附近 64 格内没有可攻击目标。"}
 	}
 
+	if wantBow && target.TypeName == "enderman" {
+		return map[string]any{
+			"ok":     false,
+			"reason": "arrow_immune",
+			"target": "enderman",
+			"hint":   "末影人会瞬移躲避箭矢（免疫弓箭），请靠近后改用近战武器（剑/斧）攻击。",
+		}
+	}
+
 	px, py, pz := tb.World.Pos()
 	initDist := dist3(target.X, target.Y, target.Z, px, py, pz)
-	isFlyingMob := target.TypeName == "ghast" || target.TypeName == "ender_dragon" || target.TypeName == "phantom" || target.TypeName == "blaze"
-	if canShoot && (heldName == "bow" || isFlyingMob || initDist > 4.8 || math.Abs(target.Y-py) > 3.5) {
+	if shouldUseBowAttack(target.TypeName, initDist, target.Y-py, canShoot, wantBow, wantMelee) {
 		shots := int(numArg(args, "count", 3))
 		if shots < 1 {
 			shots = 1

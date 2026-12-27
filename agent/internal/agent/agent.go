@@ -355,14 +355,24 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 		authMu        sync.Mutex
 		lastAuthAt    time.Time
 		lastRespawnAt time.Time
+		recentDeaths  []time.Time
 	)
 	triggerRespawn := func(reason string) {
+		now := time.Now()
 		authMu.Lock()
-		if !lastRespawnAt.IsZero() && time.Since(lastRespawnAt) < 3*time.Second {
+		if !lastRespawnAt.IsZero() && now.Sub(lastRespawnAt) < 3*time.Second {
 			authMu.Unlock()
 			return
 		}
-		lastRespawnAt = time.Now()
+		lastRespawnAt = now
+		kept := recentDeaths[:0]
+		for _, ts := range recentDeaths {
+			if now.Sub(ts) <= 90*time.Second {
+				kept = append(kept, ts)
+			}
+		}
+		recentDeaths = append(kept, now)
+		deathLoop := len(recentDeaths) >= 2
 		authMu.Unlock()
 		a.Log("WARN", reason)
 		w.Mu.Lock()
@@ -371,6 +381,20 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 		deathDim := w.Dimension
 		deathBlk := w.GetBlockNameLocked(int(math.Floor(deathX)), int(math.Floor(deathY)), int(math.Floor(deathZ)))
 		deathBelow := w.GetBlockNameLocked(int(math.Floor(deathX)), int(math.Floor(deathY))-1, int(math.Floor(deathZ)))
+		hostileNearby := false
+		for _, e := range w.Entities {
+			if e == nil || e.ID == w.EntityID {
+				continue
+			}
+			if !world.HostileNames[e.TypeName] && e.TypeName != "ender_dragon" {
+				continue
+			}
+			dx, dy, dz := e.X-deathX, e.Y-deathY, e.Z-deathZ
+			if dx*dx+dy*dy+dz*dz <= 14*14 {
+				hostileNearby = true
+				break
+			}
+		}
 		w.Mu.Unlock()
 		if deathDim == "" {
 			deathDim = "minecraft:overworld"
@@ -391,14 +415,17 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			}
 			time.Sleep(600 * time.Millisecond)
 			if inPlace && a.rcon != nil && a.rcon.Password != "" {
-				unsafe := deathY < -60 || deathBlk == "lava" || deathBelow == "lava" || deathBlk == "fire" || deathBlk == "soul_fire"
-				if !unsafe {
+				unsafeTerrain := deathY < -60 || deathBlk == "lava" || deathBelow == "lava" || deathBlk == "fire" || deathBlk == "soul_fire"
+				switch {
+				case unsafeTerrain:
+					a.Log("WARN", "死亡位置为岩浆/火焰/虚空，跳过原地重生以防死循环，已回出生点/床边。")
+				case hostileNearby || deathLoop:
+					a.Log("WARN", fmt.Sprintf("死亡点附近有敌对生物或短时间连续死亡（hostile=%v, loop=%v），跳过原地重生，已回出生点/床边。", hostileNearby, deathLoop))
+				default:
 					cmd := fmt.Sprintf("execute in %s run tp %s %.2f %.2f %.2f", deathDim, a.cfg.Username, deathX, deathY, deathZ)
 					if _, err := a.rcon.ExecOne(cmd); err == nil {
 						a.Log("SYS", fmt.Sprintf("已自动原地重生于 %s (%.1f, %.1f, %.1f)", deathDim, deathX, deathY, deathZ))
 					}
-				} else {
-					a.Log("WARN", "死亡位置为岩浆/虚空，跳过原地重生以防死循环，已回出生点/床边。")
 				}
 			}
 			time.Sleep(300 * time.Millisecond)
