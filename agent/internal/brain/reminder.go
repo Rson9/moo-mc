@@ -1,6 +1,7 @@
 package brain
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -138,13 +139,25 @@ func matchMacroStall(history []Message) string {
 		}
 		checked++
 		c, _ := m.Content.(string)
-		if strings.Contains(c, `"invDelta"`) || strings.Contains(c, `"gained"`) ||
-			strings.Contains(c, `"crafted"`) || strings.Contains(c, `"placed"`) ||
-			strings.Contains(c, `"arrived":true`) || strings.Contains(c, `"dimensionChanged":true`) {
-			return ""
+		var parsed struct {
+			OK               *bool          `json:"ok"`
+			InvDelta         map[string]any `json:"invDelta"`
+			Gained           map[string]any `json:"gained"`
+			Crafted          string         `json:"crafted"`
+			Placed           int            `json:"placed"`
+			Cleared          int            `json:"cleared"`
+			Arrived          bool           `json:"arrived"`
+			DimensionChanged bool           `json:"dimensionChanged"`
 		}
-		if strings.Contains(c, `"ok":false`) {
-			failures++
+		if json.Unmarshal([]byte(c), &parsed) == nil {
+			if len(parsed.InvDelta) > 0 || len(parsed.Gained) > 0 ||
+				parsed.Crafted != "" || parsed.Placed > 0 || parsed.Cleared > 0 ||
+				parsed.Arrived || parsed.DimensionChanged {
+				return ""
+			}
+			if parsed.OK != nil && !*parsed.OK {
+				failures++
+			}
 		}
 	}
 	if checked >= window && failures >= 4 {

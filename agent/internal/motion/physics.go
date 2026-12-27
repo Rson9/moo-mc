@@ -278,12 +278,13 @@ func (ctl *Controller) isHangingOverDropOrLava(pos Vec3) bool {
 		return false
 	}
 	// Standing edge-over-air or edge-over-lava: check if drop >= 3 or lava within 3 blocks down.
+	// Water is a safe landing (never treat a water pool as a lethal cliff).
 	for d := 1; d <= 3; d++ {
 		n := ctl.world.GetBlockName(bx, by-d, bz)
 		if n == "lava" || n == "fire" || n == "soul_fire" {
 			return true
 		}
-		if n != "" && !world.IsPassable(n) {
+		if n == "water" || (n != "" && !world.IsPassable(n)) {
 			return false
 		}
 	}
@@ -1447,10 +1448,9 @@ func (ctl *Controller) step() {
 		ctl.mu.Lock()
 	forceSneak := ctl.forceSneak
 	ctl.mu.Unlock()
-	if forceSneak || (onGround && ctl.isHangingOverDropOrLava(pos)) {
+	if forceSneak {
 		ctrl.sneak = true
 	}
-	ctl.applyLavaGuard(pos, &vel, onGround)
 	if ctl.client != nil && ctrl.sneak != ctl.lastSneakSent {
 		var inFlags byte
 		if ctrl.sneak {

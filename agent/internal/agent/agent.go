@@ -312,7 +312,6 @@ func (a *MooAgent) renderMilestones() string {
 	if w == nil {
 		return ""
 	}
-	inv := w.InvSummary()
 	w.Mu.RLock()
 	dim := strings.TrimPrefix(w.Dimension, "minecraft:")
 	if dim == "" {
@@ -330,16 +329,6 @@ func (a *MooAgent) renderMilestones() string {
 	parts = append(parts, fmt.Sprintf("维度=%s, 等级=%d, 已探区块=%d", dim, exp, w.VisitedChunkCount()))
 	if len(armor) > 0 {
 		parts = append(parts, "护甲=["+strings.Join(armor, ",")+"]")
-	}
-	keyItems := []string{"netherite_pickaxe", "diamond_pickaxe", "netherite_sword", "diamond_sword", "bow", "ender_eye", "blaze_rod", "ender_pearl", "obsidian", "water_bucket"}
-	var owned []string
-	for _, k := range keyItems {
-		if c := inv[k]; c > 0 {
-			owned = append(owned, fmt.Sprintf("%s×%d", k, c))
-		}
-	}
-	if len(owned) > 0 {
-		parts = append(parts, "关键物资=["+strings.Join(owned, ",")+"]")
 	}
 	return strings.Join(parts, "；")
 }

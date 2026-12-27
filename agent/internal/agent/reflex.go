@@ -59,12 +59,14 @@ func (a *MooAgent) reflexLoop(ctx context.Context, tb *tools.Toolbox) {
 					continue
 				}
 			}
-			// Non-destructive temporary pause for mid-journey eating at a movement safe-point.
-			if tb.ActiveToolName() == "go" && time.Since(lastEatAt) >= 8*time.Second && tb.Ctrl.SafeToCancel() {
+			// Non-destructive temporary pause for mid-journey eating at a movement safe-point
+			// (gated purely by main-hand free + movement safe-point, not hardcoded to a single tool name).
+			if time.Since(lastEatAt) >= 8*time.Second && tb.Ctrl.SafeToCancel() {
 				tb.World.Mu.RLock()
 				hp, food, posReady := tb.World.Health, tb.World.Food, tb.World.PositionReady
+				mainBusy := tb.World.UsingMainHand || tb.World.DigActive
 				tb.World.Mu.RUnlock()
-				if posReady && hp > 0 && (food <= 14 || (hp <= 15 && food < 20)) {
+				if posReady && !mainBusy && hp > 0 && (food <= 14 || (hp <= 15 && food < 20)) {
 					tb.Ctrl.PauseForTemporary()
 					ok := tb.ReflexEat(ctx)
 					tb.Ctrl.ResumeFromTemporary()

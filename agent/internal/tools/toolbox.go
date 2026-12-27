@@ -395,7 +395,7 @@ func Definitions() []ToolDef {
 					"type": "object",
 					"properties": map[string]any{
 						"description": desc,
-						"shape":       map[string]any{"type": "string", "enum": []string{"box", "hollow_box", "walls", "floor", "roof", "clear", "blocks"}},
+						"shape":       map[string]any{"type": "string", "enum": []string{"solid", "hollow", "walls", "clear", "blocks"}},
 						"item":        map[string]any{"type": "string", "description": "建筑方块名（shape=clear 时可省略）"},
 						"from":        map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "起始角坐标 [x1,y1,z1]"},
 						"to":          map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "对角坐标 [x2,y2,z2]"},

@@ -6,7 +6,9 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/minorcell/moo-mc/agent/internal/motion"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -39,9 +41,9 @@ func expandBuildPositions(shape string, from, to [3]int) [][3]int {
 			for z := minZ; z <= maxZ; z++ {
 				include := false
 				switch shape {
-				case "box", "clear", "floor", "roof", "wall":
+				case "solid", "box", "clear":
 					include = true
-				case "hollow_box":
+				case "hollow", "hollow_box":
 					onBoundary := x == minX || x == maxX || y == minY || y == maxY || z == minZ || z == maxZ
 					include = onBoundary
 				case "walls":
@@ -127,6 +129,18 @@ func (tb *Toolbox) Build(ctx context.Context, args map[string]any) map[string]an
 	var retryList [][3]int
 	stoppedReason := ""
 
+	digWithinReach := func(p [3]int) string {
+		cpx, cpy, cpz := tb.World.Pos()
+		if dist3(float64(p[0])+0.5, float64(p[1])+0.5, float64(p[2])+0.5, cpx, cpy+1.62, cpz) > 4.4 {
+			mv := tb.Ctrl.GotoGoal(ctx, motion.NewGoalLookAtBlock(p[0], p[1], p[2], 3.8), nil, 0, 8*time.Second)
+			if mv.Reason == "interrupted_by_damage" || mv.Reason == "interrupted_by_message" || mv.Reason == "cancelled" {
+				return mv.Reason
+			}
+		}
+		_, reason := tb.digBlockAt(ctx, p[0], p[1], p[2])
+		return reason
+	}
+
 	runPass := func(targets [][3]int, collectRetries bool) [][3]int {
 		var missed [][3]int
 		for _, p := range targets {
@@ -140,10 +154,10 @@ func (tb *Toolbox) Build(ctx context.Context, args map[string]any) map[string]an
 					skipped++
 					continue
 				}
-				_, reason := tb.digBlockAt(ctx, p[0], p[1], p[2])
+				reason := digWithinReach(p)
 				if reason == "" {
 					cleared++
-				} else if reason == "interrupted_by_damage" || reason == "interrupted_by_message" {
+				} else if reason == "interrupted_by_damage" || reason == "interrupted_by_message" || reason == "cancelled" {
 					stoppedReason = reason
 					break
 				} else if collectRetries {
@@ -159,8 +173,8 @@ func (tb *Toolbox) Build(ctx context.Context, args map[string]any) map[string]an
 			}
 			// Clear obstructing non-passable block first.
 			if !world.IsPassable(cur) {
-				_, reason := tb.digBlockAt(ctx, p[0], p[1], p[2])
-				if reason == "interrupted_by_damage" || reason == "interrupted_by_message" {
+				reason := digWithinReach(p)
+				if reason == "interrupted_by_damage" || reason == "interrupted_by_message" || reason == "cancelled" {
 					stoppedReason = reason
 					break
 				}

@@ -331,15 +331,11 @@ func (tb *Toolbox) activateEnderEye(ctx context.Context) map[string]any {
 	}
 
 	if goingDown {
-		res["hint"] = fmt.Sprintf("末影之眼向地下俯冲（终点 [%.0f,%.0f,%.0f]，dy=%.1f），要塞就在当前位置正下方！可直接在此处安全向下挖掘。", endPos[0], endPos[1], endPos[2], dy)
+		res["hint"] = fmt.Sprintf("末影之眼向地下俯冲（终点 [%.0f,%.0f,%.0f]，dy=%.1f）。", endPos[0], endPos[1], endPos[2], dy)
 	} else if horizDist >= 1.0 {
-		ux, uz := dx/horizDist, dz/horizDist
-		stepX := int(math.Round(px + ux*150))
-		stepZ := int(math.Round(pz + uz*150))
-		res["suggestedTargetXZ"] = [2]int{stepX, stepZ}
-		res["hint"] = fmt.Sprintf("末影之眼飞向 %s（方位角 %d°，水平位移 dx=%.1f, dz=%.1f）。建议先朝 [%d, %d] 方向前进约 150 格再投下一颗定位。", dirLabel, bearing, dx, dz, stepX, stepZ)
+		res["hint"] = fmt.Sprintf("末影之眼飞向 %s（方位角 %d°，水平位移 dx=%.1f, dz=%.1f）。", dirLabel, bearing, dx, dz)
 	} else {
-		res["hint"] = "末影之眼几乎在原地悬停，要塞可能就在脚下附近，可微调位置再投一颗确认。"
+		res["hint"] = "末影之眼几乎在原地悬停。"
 	}
 	return res
 }
