@@ -483,9 +483,12 @@ func (tb *Toolbox) chatSeq() uint64 {
 }
 
 // sortBatchDigPositions orders batch dig coordinates nearest-(x,z)-column-first,
-// and top-to-bottom (higher Y first) within each column so tunnels, walls, and columns
-// open progressively from the player outward instead of hitting blocked far blocks first.
-func sortBatchDigPositions(positions [][3]int, px, pz float64) {
+// and within each column by vertical distance from eye level (py + 1.62) ascending
+// (tie-breaking higher Y first). This single geometric invariant unifies upward tree
+// trunks (bottom-to-top from eye level), downward shafts (top-to-bottom), and 2-high
+// tunnels (head before feet) so nearer blocks are cleared before blocks behind them.
+func sortBatchDigPositions(positions [][3]int, px, py, pz float64) {
+	eyeY := py + 1.62
 	colDistSq := func(p [3]int) float64 {
 		dx := float64(p[0]) + 0.5 - px
 		dz := float64(p[2]) + 0.5 - pz
@@ -494,6 +497,11 @@ func sortBatchDigPositions(positions [][3]int, px, pz float64) {
 	sort.SliceStable(positions, func(i, j int) bool {
 		a, b := positions[i], positions[j]
 		if a[0] == b[0] && a[2] == b[2] {
+			ya := math.Abs(float64(a[1]) + 0.5 - eyeY)
+			yb := math.Abs(float64(b[1]) + 0.5 - eyeY)
+			if math.Abs(ya-yb) > 1e-6 {
+				return ya < yb
+			}
 			return a[1] > b[1]
 		}
 		da, db := colDistSq(a), colDistSq(b)
@@ -513,8 +521,8 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 	}
 
 	if positions := parseBatchPositions(args); len(positions) > 0 {
-		px, _, pz := tb.World.Pos()
-		sortBatchDigPositions(positions, px, pz)
+		px, py, pz := tb.World.Pos()
+		sortBatchDigPositions(positions, px, py, pz)
 		startChat := tb.chatSeq()
 		interruptedByChat := false
 		interruptedByDamage := false
@@ -535,7 +543,11 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 			if r["ok"] == true {
 				dug = append(dug, map[string]any{"pos": pos, "dug": r["dug"]})
 			} else {
-				failed = append(failed, map[string]any{"pos": pos, "reason": r["reason"]})
+				failEntry := map[string]any{"pos": pos, "reason": r["reason"]}
+				if blocker, ok := r["blocker"].(string); ok && blocker != "" {
+					failEntry["blocker"] = blocker
+				}
+				failed = append(failed, failEntry)
 				if r["reason"] == "interrupted_by_chat" {
 					interruptedByChat = true
 					break
@@ -600,12 +612,14 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 			px, py, pz = tb.World.Pos()
 			d := math.Round(dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py+1.62, pz)*10) / 10
 			hint := "未能破坏该方块。"
+			blockerVal := ""
 			if reason == "out_of_reach" {
 				hint = fmt.Sprintf("目标距离 %.1f 格（上限 4.5 格），请先走近或先挖脚下/表层方块。", d)
 			} else if strings.HasPrefix(reason, "blocked_by_los") {
 				blockerInfo := strings.TrimPrefix(reason, "blocked_by_los:")
 				reason = "blocked_by_los"
 				if blockerInfo != "" && blockerInfo != "blocked_by_los" {
+					blockerVal = blockerInfo
 					hint = fmt.Sprintf("视线被 %s 挡住，无法隔墙挖掘；请先挖开挡路方块或绕过去。", blockerInfo)
 				} else {
 					hint = "视线被实心方块挡住，无法隔墙挖掘；请先挖开表层或挡路方块。"
@@ -613,7 +627,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 			} else if reason == "not_broken" {
 				hint = "服务端未确认方块被破坏（可能被挡住、距离过远或工具不对），请不要假设已挖通。"
 			}
-			return map[string]any{
+			res := map[string]any{
 				"ok":      false,
 				"reason":  reason,
 				"pos":     [3]int{bx, by, bz},
@@ -621,6 +635,10 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 				"dist":    d,
 				"hint":    hint,
 			}
+			if blockerVal != "" {
+				res["blocker"] = blockerVal
+			}
+			return res
 		}
 		// Batch mode skips per-block sleep & drop collection; batch caller collects once at the end.
 		if isBatch, _ := args["_batch"].(bool); isBatch {
@@ -681,7 +699,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 		maxCount = 12
 	}
 
-	cands := tb.findBlocksByKeyword(kw, 16, 24)
+	cands := tb.findBlocksByKeyword(kw, 32, 24)
 	// Filter out 3-minute failedBlocks blacklist and lava-adjacent blocks (Mindcraft danger check).
 	filtered := make([][3]int, 0, len(cands))
 	for _, p := range cands {

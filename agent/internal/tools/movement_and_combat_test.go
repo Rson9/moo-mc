@@ -448,9 +448,9 @@ func TestContainerAndWorkstationAndDigPlaceBuild(t *testing.T) {
 		t.Fatalf("expected iron_pickaxe for stone, got %q", tool)
 	}
 	posList := [][3]int{{5, 64, 5}, {1, 64, 1}, {1, 66, 1}, {1, 65, 1}}
-	sortBatchDigPositions(posList, 0.5, 0.5)
+	sortBatchDigPositions(posList, 0.5, 65.0, 0.5)
 	if posList[0] != [3]int{1, 66, 1} || posList[1] != [3]int{1, 65, 1} {
-		t.Fatalf("expected nearest column top-down first, got %+v", posList)
+		t.Fatalf("expected nearest column eye-level-first, got %+v", posList)
 	}
 	if r := tb.Dig(context.Background(), map[string]any{}); r["reason"] != "missing_target" {
 		t.Fatalf("expected missing_target, got %+v", r)

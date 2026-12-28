@@ -25,3 +25,25 @@ func TestEquipBestToolForRespectsValidHeldTool(t *testing.T) {
 		t.Fatalf("expected held slot to remain 1 (plain iron_shovel), got %d (%s)", w.HeldSlot, w.HeldItem().Name)
 	}
 }
+
+func TestSortBatchDigPositionsEyeLevelOrdering(t *testing.T) {
+	// Upward tree trunk from py=71 (eyeY=72.62): must clear eye-level & lower trunk before upper blocks.
+	trunk := [][3]int{{0, 76, 0}, {0, 75, 0}, {0, 74, 0}, {0, 73, 0}, {0, 72, 0}, {0, 71, 0}}
+	sortBatchDigPositions(trunk, 0.5, 71.0, 0.5)
+	wantTrunk := [][3]int{{0, 72, 0}, {0, 73, 0}, {0, 71, 0}, {0, 74, 0}, {0, 75, 0}, {0, 76, 0}}
+	for i := range wantTrunk {
+		if trunk[i] != wantTrunk[i] {
+			t.Fatalf("upward trunk order mismatch at %d: got %v, want %v", i, trunk, wantTrunk)
+		}
+	}
+
+	// Downward shaft from py=71 (eyeY=72.62): must dig top-to-bottom.
+	shaft := [][3]int{{0, 68, 0}, {0, 70, 0}, {0, 69, 0}}
+	sortBatchDigPositions(shaft, 0.5, 71.0, 0.5)
+	wantShaft := [][3]int{{0, 70, 0}, {0, 69, 0}, {0, 68, 0}}
+	for i := range wantShaft {
+		if shaft[i] != wantShaft[i] {
+			t.Fatalf("downward shaft order mismatch at %d: got %v, want %v", i, shaft, wantShaft)
+		}
+	}
+}
