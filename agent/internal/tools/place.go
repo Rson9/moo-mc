@@ -378,7 +378,8 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 		tz = int(math.Floor(pz + math.Cos(rad)*1.5))
 	}
 
-	if dist3(float64(tx)+0.5, float64(ty)+0.5, float64(tz)+0.5, px, py+1.62, pz) > 4.4 {
+	noMove, _ := args["_no_move"].(bool)
+	if !noMove && dist3(float64(tx)+0.5, float64(ty)+0.5, float64(tz)+0.5, px, py+1.62, pz) > 4.4 {
 		if mv := tb.Ctrl.Goto(ctx, float64(tx)+0.5, float64(ty), float64(tz)+0.5, 2.5, 0); mv.Reason == "interrupted_by_damage" {
 			return map[string]any{"ok": false, "reason": "interrupted_by_damage", "pos": [3]int{tx, ty, tz}, "hint": "走近放置点途中受到攻击，已中止。"}
 		}

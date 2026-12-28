@@ -12,7 +12,99 @@ import (
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
-const maxBuildBlocks = 128
+const (
+	maxBuildBlocks = 128
+	maxBuildBudget = 55 * time.Second
+)
+
+func (tb *Toolbox) hasSolidNeighbor(p [3]int) bool {
+	if tb.World == nil {
+		return true
+	}
+	dirs := [6][3]int{{0, -1, 0}, {0, 1, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}}
+	for _, d := range dirs {
+		if !world.IsPassable(tb.World.GetBlockName(p[0]+d[0], p[1]+d[1], p[2]+d[2])) {
+			return true
+		}
+	}
+	return false
+}
+
+func overlapsPlayerAABB(p [3]int, px, py, pz float64) bool {
+	return float64(p[0]) < px+0.3 && float64(p[0]+1) > px-0.3 &&
+		float64(p[1]) < py+1.8 && float64(p[1]+1) > py &&
+		float64(p[2]) < pz+0.3 && float64(p[2]+1) > pz-0.3
+}
+
+// pickNextBuildIdx selects the next block index from pending using Baritone BuilderProcess
+// principles:
+//  1. Always prefer blocks ALREADY within reach (<= 4.35m) in the lowest active layers
+//     ([minY, minY+1]) that have solid support and don't overlap the player's body -> zero walking.
+//  2. Otherwise pick the closest block in the lowest active layer to the player's CURRENT
+//     position (preferring blocks with solid support) so walls are traced continuously
+//     instead of ping-ponging across the room.
+func pickNextBuildIdx(
+	pending [][3]int,
+	px, py, pz float64,
+	isClear bool,
+	hasSupport func([3]int) bool,
+) (idx int, inReach bool) {
+	if len(pending) == 0 {
+		return -1, false
+	}
+	minY := pending[0][1]
+	for _, p := range pending[1:] {
+		if p[1] < minY {
+			minY = p[1]
+		}
+	}
+
+	bestInReach := -1
+	bestInReachScore := math.Inf(1)
+	bestMove := -1
+	bestMoveScore := math.Inf(1)
+
+	for i, p := range pending {
+		if p[1] > minY+1 {
+			continue
+		}
+		d := dist3(float64(p[0])+0.5, float64(p[1])+0.5, float64(p[2])+0.5, px, py+1.62, pz)
+		supported := isClear || hasSupport == nil || hasSupport(p)
+		overlap := !isClear && overlapsPlayerAABB(p, px, py, pz)
+
+		if d <= 4.35 && supported && !overlap {
+			// Prefer lower Y slightly so foundations always precede upper courses, then nearest.
+			score := float64(p[1]-minY)*1.2 + d
+			if score < bestInReachScore {
+				bestInReachScore = score
+				bestInReach = i
+			}
+		}
+
+		// For movement targets, stick strictly to minY (unless all minY lack support).
+		if p[1] == minY {
+			score := d
+			if !supported {
+				score += 50.0
+			}
+			if overlap {
+				score += 6.0
+			}
+			if score < bestMoveScore {
+				bestMoveScore = score
+				bestMove = i
+			}
+		}
+	}
+
+	if bestInReach >= 0 {
+		return bestInReach, true
+	}
+	if bestMove >= 0 {
+		return bestMove, false
+	}
+	return 0, false
+}
 
 func parsePos3(v any) ([3]int, bool) {
 	arr, ok := v.([]any)
@@ -112,110 +204,183 @@ func (tb *Toolbox) Build(ctx context.Context, args map[string]any) map[string]an
 		}
 	}
 
-	// Sort bottom-up by Y, then nearest-first within each layer so lower layers provide support for upper layers.
-	px, py, pz := tb.World.Pos()
-	sort.Slice(positions, func(i, j int) bool {
-		if positions[i][1] != positions[j][1] {
-			return positions[i][1] < positions[j][1]
-		}
-		di := dist3(float64(positions[i][0])+0.5, float64(positions[i][1]), float64(positions[i][2])+0.5, px, py, pz)
-		dj := dist3(float64(positions[j][0])+0.5, float64(positions[j][1]), float64(positions[j][2])+0.5, px, py, pz)
-		return di < dj
-	})
-
 	placed := 0
 	cleared := 0
 	skipped := 0
-	var retryList [][3]int
 	stoppedReason := ""
+	startChat := tb.chatSeq()
+	deadline := time.Now().Add(maxBuildBudget)
 
-	digWithinReach := func(p [3]int) string {
-		cpx, cpy, cpz := tb.World.Pos()
-		if dist3(float64(p[0])+0.5, float64(p[1])+0.5, float64(p[2])+0.5, cpx, cpy+1.62, cpz) > 4.4 {
-			mv := tb.Ctrl.GotoGoal(ctx, motion.NewGoalLookAtBlock(p[0], p[1], p[2], 3.8), nil, 0, 8*time.Second)
-			if mv.Reason == "interrupted_by_damage" || mv.Reason == "interrupted_by_message" || mv.Reason == "cancelled" {
-				return mv.Reason
-			}
-		}
-		_, reason := tb.digBlockAt(ctx, p[0], p[1], p[2])
-		return reason
-	}
-
-	runPass := func(targets [][3]int, collectRetries bool) [][3]int {
-		var missed [][3]int
-		for _, p := range targets {
-			if ctx.Err() != nil {
-				stoppedReason = "cancelled"
-				break
-			}
-			cur := tb.World.GetBlockName(p[0], p[1], p[2])
-			if isClear {
-				if world.IsPassable(cur) {
-					skipped++
-					continue
-				}
-				reason := digWithinReach(p)
-				if reason == "" {
-					cleared++
-				} else if reason == "interrupted_by_damage" || reason == "interrupted_by_message" || reason == "cancelled" {
-					stoppedReason = reason
-					break
-				} else if collectRetries {
-					missed = append(missed, p)
-				}
-				continue
-			}
-
-			// Already built with matching block.
-			if cur == item || (strings.Contains(cur, item) && !world.IsPassable(cur)) {
+	// Pre-filter already-satisfied blocks so pending holds only actual work.
+	pending := make([][3]int, 0, len(positions))
+	for _, p := range positions {
+		cur := tb.World.GetBlockName(p[0], p[1], p[2])
+		if isClear {
+			if world.IsPassable(cur) {
 				skipped++
 				continue
 			}
-			// Clear obstructing non-passable block first.
-			if !world.IsPassable(cur) {
-				reason := digWithinReach(p)
-				if reason == "interrupted_by_damage" || reason == "interrupted_by_message" || reason == "cancelled" {
-					stoppedReason = reason
-					break
-				}
-				if reason == "" {
-					cleared++
-				}
-			}
-			// Place target block (reuses Place's hotbar refill, support face scoring & step-back).
-			res := tb.Place(ctx, map[string]any{
-				"item": item,
-				"x":    float64(p[0]),
-				"y":    float64(p[1]),
-				"z":    float64(p[2]),
-			})
-			if ok, _ := res["ok"].(bool); ok {
-				placed++
-			} else {
-				reason, _ := res["reason"].(string)
-				if reason == "no_item" || reason == "interrupted_by_damage" || reason == "interrupted_by_message" {
-					stoppedReason = reason
-					break
-				}
-				if collectRetries {
-					missed = append(missed, p)
-				}
-			}
+		} else if cur == item || (strings.Contains(cur, item) && !world.IsPassable(cur)) {
+			skipped++
+			continue
 		}
-		return missed
+		pending = append(pending, p)
 	}
 
-	retryList = runPass(positions, true)
-	var finalFailed [][3]int
-	if stoppedReason == "" && len(retryList) > 0 {
-		// Second diff-retry pass: blocks that previously lacked adjacent support often have support now.
-		finalFailed = runPass(retryList, true)
-	} else {
-		finalFailed = retryList
+	removePending := func(idx int) {
+		last := len(pending) - 1
+		pending[idx] = pending[last]
+		pending = pending[:last]
+	}
+
+	moveTowardPending := func() (interrupted string) {
+		px, py, pz := tb.World.Pos()
+		minY := pending[0][1]
+		for _, p := range pending[1:] {
+			if p[1] < minY {
+				minY = p[1]
+			}
+		}
+		type cand struct {
+			p     [3]int
+			score float64
+		}
+		var cands []cand
+		for _, p := range pending {
+			if p[1] != minY {
+				continue
+			}
+			d := dist3(float64(p[0])+0.5, float64(p[1])+0.5, float64(p[2])+0.5, px, py+1.62, pz)
+			s := d
+			if !isClear && !tb.hasSolidNeighbor(p) {
+				s += 50.0
+			}
+			cands = append(cands, cand{p: p, score: s})
+		}
+		if len(cands) == 0 {
+			return ""
+		}
+		sort.Slice(cands, func(i, j int) bool { return cands[i].score < cands[j].score })
+		k := len(cands)
+		if k > 8 {
+			k = 8
+		}
+		goals := make([]motion.Goal, 0, k)
+		for i := 0; i < k; i++ {
+			p := cands[i].p
+			goals = append(goals, motion.NewGoalLookAtBlock(p[0], p[1], p[2], 3.8))
+		}
+		mv := tb.Ctrl.GotoGoal(ctx, motion.GoalCompositeAny{Goals: goals}, nil, 0, 4*time.Second)
+		if mv.Reason == "interrupted_by_damage" || mv.Reason == "interrupted_by_message" || mv.Reason == "cancelled" {
+			return mv.Reason
+		}
+		return ""
+	}
+
+	var deferred [][3]int
+	for len(pending) > 0 {
+		if ctx.Err() != nil {
+			stoppedReason = "cancelled"
+			break
+		}
+		if tb.chatSeq() != startChat {
+			stoppedReason = "interrupted_by_chat"
+			break
+		}
+		if time.Now().After(deadline) {
+			stoppedReason = "time_budget"
+			break
+		}
+
+		px, py, pz := tb.World.Pos()
+		idx, inReach := pickNextBuildIdx(pending, px, py, pz, isClear, tb.hasSolidNeighbor)
+		if idx < 0 {
+			break
+		}
+
+		if !inReach {
+			if intr := moveTowardPending(); intr != "" {
+				stoppedReason = intr
+				break
+			}
+			px, py, pz = tb.World.Pos()
+			idx, inReach = pickNextBuildIdx(pending, px, py, pz, isClear, tb.hasSolidNeighbor)
+			if idx < 0 {
+				break
+			}
+			if !inReach {
+				// Target still unreachable after pathfinding; defer it instead of pacing forever.
+				deferred = append(deferred, pending[idx])
+				removePending(idx)
+				continue
+			}
+		}
+
+		p := pending[idx]
+		removePending(idx)
+
+		cur := tb.World.GetBlockName(p[0], p[1], p[2])
+		if isClear {
+			if world.IsPassable(cur) {
+				skipped++
+				continue
+			}
+			_, reason := tb.digBlockAt(ctx, p[0], p[1], p[2])
+			if reason == "" {
+				cleared++
+			} else if reason == "interrupted_by_damage" || reason == "interrupted_by_message" || reason == "cancelled" {
+				stoppedReason = reason
+				pending = append(pending, p)
+				break
+			} else {
+				deferred = append(deferred, p)
+			}
+			continue
+		}
+
+		if cur == item || (strings.Contains(cur, item) && !world.IsPassable(cur)) {
+			skipped++
+			continue
+		}
+		if !world.IsPassable(cur) {
+			_, reason := tb.digBlockAt(ctx, p[0], p[1], p[2])
+			if reason == "interrupted_by_damage" || reason == "interrupted_by_message" || reason == "cancelled" {
+				stoppedReason = reason
+				pending = append(pending, p)
+				break
+			}
+			if reason == "" {
+				cleared++
+			}
+		}
+
+		res := tb.Place(ctx, map[string]any{
+			"item":     item,
+			"x":        float64(p[0]),
+			"y":        float64(p[1]),
+			"z":        float64(p[2]),
+			"_no_move": true,
+		})
+		if ok, _ := res["ok"].(bool); ok {
+			placed++
+		} else {
+			reason, _ := res["reason"].(string)
+			if reason == "no_item" || reason == "interrupted_by_damage" || reason == "interrupted_by_message" {
+				stoppedReason = reason
+				pending = append(pending, p)
+				break
+			}
+			deferred = append(deferred, p)
+		}
+	}
+
+	finalFailed := append(deferred, pending...)
+	if placed > 0 || cleared > 0 {
+		tb.syncInventoryNow()
 	}
 
 	out := map[string]any{
-		"ok":        stoppedReason == "" && (placed > 0 || cleared > 0 || (skipped == len(positions) && len(finalFailed) == 0)),
+		"ok":        (stoppedReason == "" || stoppedReason == "time_budget") && (placed > 0 || cleared > 0 || (skipped == len(positions) && len(finalFailed) == 0)),
 		"shape":     shape,
 		"total":     len(positions),
 		"placed":    placed,
