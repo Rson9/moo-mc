@@ -104,6 +104,7 @@ type MooAgent struct {
 	telemetry     rcon.Telemetry
 	triggerCh     chan struct{}
 	lastIMAt        time.Time
+	lastWebViewAt   time.Time
 	lastHurtEventAt time.Time
 	viewMu          sync.Mutex
 	viewCache     map[string]cachedView
@@ -995,28 +996,20 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 				waitSec := 3 + rand.Intn(3)
 				a.sleepOrWake(ctx, tb.World, time.Duration(waitSec)*time.Second)
 			} else {
-				// Rest between bursts (or after concluding reply) while staying < 220s to keep 5-min prompt cache warm!
+				// Rest between bursts (or after concluding reply) using config.json idle_min_sec..idle_max_sec
+				// (clamped <= 180s to keep 5-min prompt cache warm).
 				idleBurstSteps = 0
 				a.mu.RLock()
 				minS, maxS := a.cfg.IdleMinSec, a.cfg.IdleMaxSec
 				a.mu.RUnlock()
-				if minS < 20 {
-					minS = 20
+				if minS < 10 {
+					minS = 10
 				}
 				if maxS < minS {
-					maxS = minS + 30
+					maxS = minS + 15
 				}
-				hasTodo := a.todos != nil && strings.TrimSpace(a.todos.RenderForPrompt()) != ""
-				if !hasTodo {
-					if minS < 75 {
-						minS = 75
-					}
-					if maxS < 150 {
-						maxS = 150
-					}
-				}
-				if maxS > 220 {
-					maxS = 220
+				if maxS > 180 {
+					maxS = 180
 				}
 				if minS > maxS {
 					minS = maxS
@@ -1048,14 +1041,25 @@ func (a *MooAgent) applyInvincibleBuffs() {
 	})
 }
 
+func (a *MooAgent) touchWebViewer() {
+	a.mu.Lock()
+	a.lastWebViewAt = time.Now()
+	a.mu.Unlock()
+	select {
+	case a.triggerCh <- struct{}{}:
+	default:
+	}
+}
+
 func (a *MooAgent) hasActivePresence(w *world.World) bool {
 	if a.webViewers.Load() > 0 {
 		return true
 	}
 	a.mu.RLock()
+	recentWeb := !a.lastWebViewAt.IsZero() && time.Since(a.lastWebViewAt) <= 45*time.Second
 	recentIM := !a.lastIMAt.IsZero() && time.Since(a.lastIMAt) <= 10*time.Minute
 	a.mu.RUnlock()
-	if recentIM {
+	if recentWeb || recentIM {
 		return true
 	}
 	if w == nil {
@@ -1319,6 +1323,7 @@ func (a *MooAgent) startAPIServer(ctx context.Context) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		a.touchWebViewer()
 		_ = json.NewEncoder(w).Encode(a.snapshot())
 	})
 	mux.HandleFunc("/api/state", func(w http.ResponseWriter, r *http.Request) {
@@ -1327,15 +1332,19 @@ func (a *MooAgent) startAPIServer(ctx context.Context) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		a.touchWebViewer()
 		_ = json.NewEncoder(w).Encode(a.snapshot())
 	})
 	mux.HandleFunc("/api/stream", func(w http.ResponseWriter, r *http.Request) {
+		a.touchWebViewer()
 		a.handleMJPEGStream(ctx, w, r)
 	})
 	mux.HandleFunc("/api/world/stream", func(w http.ResponseWriter, r *http.Request) {
+		a.touchWebViewer()
 		a.handleWorldStream(ctx, w, r)
 	})
 	mux.HandleFunc("/api/world/chunks", func(w http.ResponseWriter, r *http.Request) {
+		a.touchWebViewer()
 		a.handleWorldChunks(w, r)
 	})
 	mux.HandleFunc("/api/skin", func(w http.ResponseWriter, r *http.Request) {
