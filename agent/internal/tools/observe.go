@@ -401,7 +401,15 @@ func (tb *Toolbox) observeScan(args map[string]any) map[string]any {
 		Dir    string  `json:"dir"`
 		Region string  `json:"region,omitempty"`
 	}
-	var entities []entView
+	isDistantLandmark := func(t string) bool {
+		switch t {
+		case "end_crystal", "ender_dragon", "wither", "ghast", "phantom", "warden", "elder_guardian":
+			return true
+		}
+		return false
+	}
+	var priorityEnts []entView
+	var normalEnts []entView
 	tb.World.Mu.RLock()
 	for _, e := range tb.World.Entities {
 		if e.ID == tb.World.EntityID {
@@ -410,11 +418,23 @@ func (tb *Toolbox) observeScan(args map[string]any) map[string]any {
 		d := math.Sqrt((e.X-float64(center[0]))*(e.X-float64(center[0])) +
 			(e.Y-float64(center[1]))*(e.Y-float64(center[1])) +
 			(e.Z-float64(center[2]))*(e.Z-float64(center[2])))
-		if d > float64(radius) {
+		landmark := isDistantLandmark(e.TypeName)
+		maxEntDist := float64(radius)
+		if landmark && maxEntDist < 100 {
+			maxEntDist = 100
+		}
+		if d > maxEntDist {
 			continue
 		}
 		ep := [3]int{int(math.Floor(e.X)), int(math.Floor(e.Y)), int(math.Floor(e.Z))}
-		if !vis.IsVisible(ep[0], ep[1], ep[2]) && !vis.IsVisible(ep[0], ep[1]+1, ep[2]) {
+		inScope := ep[0] >= win.MinX && ep[0] <= win.MaxX &&
+			ep[1] >= win.MinY && ep[1] <= win.MaxY &&
+			ep[2] >= win.MinZ && ep[2] <= win.MaxZ
+		if inScope {
+			if !vis.IsVisible(ep[0], ep[1], ep[2]) && !vis.IsVisible(ep[0], ep[1]+1, ep[2]) && !(landmark && vis.IsVisible(ep[0], ep[1]+2, ep[2])) {
+				continue
+			}
+		} else if !landmark {
 			continue
 		}
 		regRef := graph.CellToRegion[ep]
@@ -431,13 +451,28 @@ func (tb *Toolbox) observeScan(args map[string]any) map[string]any {
 		} else if e.ItemName != "" {
 			ev.Name = e.ItemName
 		}
-		entities = append(entities, ev)
+		if landmark || e.TypeName == "player" {
+			priorityEnts = append(priorityEnts, ev)
+		} else {
+			normalEnts = append(normalEnts, ev)
+		}
 	}
 	tb.World.Mu.RUnlock()
-	sort.Slice(entities, func(i, j int) bool { return entities[i].Dist < entities[j].Dist })
-	if len(entities) > 16 {
-		entities = entities[:16]
+	sort.Slice(priorityEnts, func(i, j int) bool { return priorityEnts[i].Dist < priorityEnts[j].Dist })
+	sort.Slice(normalEnts, func(i, j int) bool { return normalEnts[i].Dist < normalEnts[j].Dist })
+	const maxEntitiesOut = 16
+	var entities []entView
+	if len(priorityEnts) >= maxEntitiesOut {
+		entities = priorityEnts[:maxEntitiesOut]
+	} else {
+		entities = append(entities, priorityEnts...)
+		rem := maxEntitiesOut - len(entities)
+		if len(normalEnts) > rem {
+			normalEnts = normalEnts[:rem]
+		}
+		entities = append(entities, normalEnts...)
 	}
+	sort.Slice(entities, func(i, j int) bool { return entities[i].Dist < entities[j].Dist })
 
 	tb.World.Mu.RLock()
 	offhand := tb.World.Inv[45]

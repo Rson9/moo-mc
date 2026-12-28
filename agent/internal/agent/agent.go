@@ -92,6 +92,7 @@ type MooAgent struct {
 	onlineSince        time.Time
 	offlineSince       time.Time
 	lastBrainOKAt      time.Time
+	idleSleepingUntil  time.Time
 	consecutiveLLMErrs int
 	paused             bool
 	currentAction string
@@ -844,6 +845,7 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 
 	playerRetries := 0
 	continuingTools := false
+	idleBurstSteps := 0
 	for {
 		if ctx.Err() != nil {
 			return
@@ -983,29 +985,50 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 		hasPending := len(a.pendingInputs) > 0
 		a.mu.RUnlock()
 		if hasPending {
+			idleBurstSteps = 0
 			continue
 		}
 		if a.idleThrottleEnabled() && !a.hasActivePresence(tb.World) {
-			if calledTools {
-				// Finish multi-step tasks fluidly even when unmonitored (brief 3-5s pacing, never 40s mid-action).
+			idleBurstSteps++
+			if calledTools && idleBurstSteps < 4 {
+				// Burst-then-Rest: allow 3 consecutive tool turns with brief 3-5s pacing so mini-tasks finish cleanly.
 				waitSec := 3 + rand.Intn(3)
 				a.sleepOrWake(ctx, tb.World, time.Duration(waitSec)*time.Second)
 			} else {
-				// Between tasks (after concluding reply), enter longer idle cruise sleep to conserve tokens.
+				// Rest between bursts (or after concluding reply) while staying < 220s to keep 5-min prompt cache warm!
+				idleBurstSteps = 0
 				a.mu.RLock()
 				minS, maxS := a.cfg.IdleMinSec, a.cfg.IdleMaxSec
 				a.mu.RUnlock()
-				if minS < 30 {
-					minS = 30
+				if minS < 20 {
+					minS = 20
 				}
 				if maxS < minS {
 					maxS = minS + 30
 				}
+				hasTodo := a.todos != nil && strings.TrimSpace(a.todos.RenderForPrompt()) != ""
+				if !hasTodo {
+					if minS < 75 {
+						minS = 75
+					}
+					if maxS < 150 {
+						maxS = 150
+					}
+				}
+				if maxS > 220 {
+					maxS = 220
+				}
+				if minS > maxS {
+					minS = maxS
+				}
 				waitSec := minS + rand.Intn(maxS-minS+1)
 				a.sleepOrWake(ctx, tb.World, time.Duration(waitSec)*time.Second)
 			}
-		} else if !calledTools && interval > 0 {
-			a.sleepOrWake(ctx, tb.World, time.Duration(interval)*time.Second)
+		} else {
+			idleBurstSteps = 0
+			if !calledTools && interval > 0 {
+				a.sleepOrWake(ctx, tb.World, time.Duration(interval)*time.Second)
+			}
 		}
 	}
 }
@@ -1046,16 +1069,15 @@ func (a *MooAgent) hasActivePresence(w *world.World) bool {
 			return true
 		}
 	}
-	// Stay active in dangerous dimensions (Nether / End).
-	dim := strings.TrimPrefix(strings.TrimSpace(w.Dimension), "minecraft:")
-	if dim != "" && dim != "overworld" {
+	// Stay active during real combat or crisis (never blanket-disable throttle in Nether/End safe houses
+	// or minor scratches when 20Hz/4Hz reflex layer already handles survival).
+	if w.Retreating || (w.Health > 0 && w.Health <= 8) {
 		return true
 	}
-	// Stay active when injured.
-	if w.Health > 0 && w.Health < 18 {
+	if !w.LastDamageAt.IsZero() && time.Since(w.LastDamageAt) <= 20*time.Second {
 		return true
 	}
-	// Stay active when any hostile mob is within 16 blocks.
+	// Stay active when any hostile mob is within 12 blocks.
 	px, py, pz := w.X, w.Y, w.Z
 	for _, e := range w.Entities {
 		if e.ID == w.EntityID {
@@ -1063,7 +1085,7 @@ func (a *MooAgent) hasActivePresence(w *world.World) bool {
 		}
 		if world.HostileNames[e.TypeName] || e.TypeName == "ender_dragon" {
 			dx, dy, dz := e.X-px, e.Y-py, e.Z-pz
-			if dx*dx+dy*dy+dz*dz <= 16*16 {
+			if dx*dx+dy*dy+dz*dz <= 12*12 {
 				return true
 			}
 		}
@@ -1081,6 +1103,14 @@ func (a *MooAgent) idleThrottleEnabled() bool {
 // sleepOrWake waits up to dur, waking immediately on triggerCh (chat/IM/config toggle) or within 5s if a player joins MC.
 func (a *MooAgent) sleepOrWake(ctx context.Context, w *world.World, dur time.Duration) {
 	deadline := time.Now().Add(dur)
+	a.mu.Lock()
+	a.idleSleepingUntil = deadline
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.idleSleepingUntil = time.Time{}
+		a.mu.Unlock()
+	}()
 	for {
 		rem := time.Until(deadline)
 		if rem <= 0 {
@@ -1123,6 +1153,7 @@ func (a *MooAgent) watchdogLoop(ctx context.Context) {
 		model := a.cfg.Model
 		act := a.currentAction
 		lastOK := a.lastBrainOKAt
+		idleUntil := a.idleSleepingUntil
 		offlineSince := a.offlineSince
 		w := a.world
 		a.mu.RUnlock()
@@ -1132,7 +1163,8 @@ func (a *MooAgent) watchdogLoop(ctx context.Context) {
 			a.alerter.Trigger("mc_offline", "MC 服务器连接持续断开",
 				fmt.Sprintf("目标服务器: %s\n已持续离线: %v\n当前状态: %s", a.cfg.MCAddr, now.Sub(offlineSince).Round(time.Second), act))
 		}
-		if online && !paused && apiKey != "" && !lastOK.IsZero() && now.Sub(lastOK) >= 5*time.Minute {
+		isIdleSleeping := !idleUntil.IsZero() && now.Before(idleUntil.Add(30*time.Second))
+		if online && !paused && !isIdleSleeping && apiKey != "" && !lastOK.IsZero() && now.Sub(lastOK) >= 5*time.Minute {
 			stateDesc := "未知"
 			if w != nil {
 				w.Mu.RLock()
