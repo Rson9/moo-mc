@@ -156,7 +156,7 @@ func (tb *Toolbox) RunAdminCmd(args map[string]any) map[string]any {
 			out["hint"] = fmt.Sprintf("RCON 为服务端控制台上下文，没有 @s；请直接指定玩家名 %s（不要用 @s 或 @p）。", tb.Username)
 		} else if unstuckPos != nil {
 			out["unstuckTo"] = *unstuckPos
-			out["hint"] = "目标坐标卡在实心方块内，已自动微调到附近最近安全空位。"
+			out["hint"] = "目标坐标卡在实心方块内或悬空在半空中，已自动安全微调至附近地面空位（下次 tp 请直接选有实心方块的地面坐标）。"
 		}
 		return out
 	}
@@ -196,15 +196,18 @@ func (tb *Toolbox) RunAdminCmd(args map[string]any) map[string]any {
 func (tb *Toolbox) afterAdminCmdCheck(rawCmd string) (bool, *[3]int) {
 	lowerCmd := strings.ToLower(rawCmd)
 	lowerUser := strings.ToLower(tb.Username)
+	targetsSelf := strings.Contains(lowerCmd, lowerUser) || strings.Contains(lowerCmd, "@p") || strings.Contains(lowerCmd, "@a")
 	var unstuckPos *[3]int
-	if (strings.HasPrefix(lowerCmd, "tp ") || strings.HasPrefix(lowerCmd, "teleport ")) &&
-		strings.Contains(lowerCmd, lowerUser) {
+	isTP := strings.HasPrefix(lowerCmd, "tp ") || strings.HasPrefix(lowerCmd, "teleport ") ||
+		strings.Contains(lowerCmd, " run tp ") || strings.Contains(lowerCmd, " run teleport ")
+	if isTP && targetsSelf {
 		if adjusted, pos := tb.ensureUnstuckAfterTP(); adjusted {
 			unstuckPos = &pos
 		}
 	}
-	if (strings.HasPrefix(lowerCmd, "give ") || strings.HasPrefix(lowerCmd, "clear ") || strings.HasPrefix(lowerCmd, "item ")) &&
-		strings.Contains(lowerCmd, lowerUser) {
+	if (strings.HasPrefix(lowerCmd, "give ") || strings.HasPrefix(lowerCmd, "clear ") || strings.HasPrefix(lowerCmd, "item ") ||
+		strings.Contains(lowerCmd, " run give ") || strings.Contains(lowerCmd, " run clear ") || strings.Contains(lowerCmd, " run item ")) &&
+		targetsSelf {
 		return true, unstuckPos
 	}
 	return false, unstuckPos

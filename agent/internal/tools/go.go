@@ -307,8 +307,48 @@ func (tb *Toolbox) ensureUnstuckAfterTP() (bool, [3]int) {
 	}
 	feet := tb.World.GetBlockName(ix, iy, iz)
 	head := tb.World.GetBlockName(ix, iy+1, iz)
-	// Only rescue if feet or head is actually embedded in a solid block (not open air!).
-	if world.IsPassable(feet) && world.IsPassable(head) {
+	suffocating := !world.IsPassable(feet) || !world.IsPassable(head)
+
+	// Also detect mid-air teleportation (no solid ground or water within 3 blocks below),
+	// which would cause fatal fall damage (e.g. tp @p 42 95 20 in mid-air above End island).
+	midAir := false
+	if !suffocating && feet != "water" {
+		hasFloorNear := false
+		for dy := 1; dy <= 3; dy++ {
+			b := tb.World.GetBlockName(ix, iy-dy, iz)
+			if !world.IsPassable(b) || b == "water" {
+				hasFloorNear = true
+				break
+			}
+		}
+		midAir = !hasFloorNear
+	}
+	if !suffocating && !midAir {
+		return false, [3]int{}
+	}
+
+	// If teleported into mid-air, snap down onto the highest safe solid ground beneath (within 64 blocks).
+	if midAir {
+		for drop := 4; drop <= 64; drop++ {
+			cy := iy - drop
+			if cy < -60 {
+				break
+			}
+			for r := 0; r <= 2; r++ {
+				for dx := -r; dx <= r; dx++ {
+					for dz := -r; dz <= r; dz++ {
+						if r > 0 && dx != r && dx != -r && dz != r && dz != -r {
+							continue
+						}
+						if tb.isSafeStand(ix+dx, cy, iz+dz) {
+							_, _ = tb.RCON.ExecOne(fmt.Sprintf("tp %s %d %d %d", tb.Username, ix+dx, cy, iz+dz))
+							time.Sleep(150 * time.Millisecond)
+							return true, [3]int{ix + dx, cy, iz + dz}
+						}
+					}
+				}
+			}
+		}
 		return false, [3]int{}
 	}
 
