@@ -3,15 +3,19 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha1"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"go/format"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 type packetEntry struct {
@@ -1211,11 +1215,117 @@ var BlockDigSpecs = map[string]BlockDigSpec{
 	return writeFormatted(filepath.Join(worldDir, "blocks_hardness_gen.go"), buf.Bytes())
 }
 
+const mojangManifestURL = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
+
+// ensureOfficialMCJar downloads the official Minecraft client JAR for mcVersion from Mojang's
+// public piston-meta API into cacheDir/<mcVersion>.jar (with SHA1 verification) if not cached.
+func ensureOfficialMCJar(mcVersion, cacheDir string) (string, error) {
+	dst := filepath.Join(cacheDir, mcVersion+".jar")
+	if st, err := os.Stat(dst); err == nil && st.Size() > 0 {
+		return dst, nil
+	}
+	client := &http.Client{Timeout: 60 * time.Second}
+	resp, err := client.Get(mojangManifestURL)
+	if err != nil {
+		return "", fmt.Errorf("fetch Mojang version manifest: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("Mojang version manifest HTTP %d", resp.StatusCode)
+	}
+	var manifest struct {
+		Versions []struct {
+			ID  string `json:"id"`
+			URL string `json:"url"`
+		} `json:"versions"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&manifest); err != nil {
+		return "", fmt.Errorf("decode Mojang manifest: %w", err)
+	}
+	var verURL string
+	for _, v := range manifest.Versions {
+		if v.ID == mcVersion {
+			verURL = v.URL
+			break
+		}
+	}
+	if verURL == "" {
+		return "", fmt.Errorf("MC version %q not found in Mojang manifest", mcVersion)
+	}
+	vResp, err := client.Get(verURL)
+	if err != nil {
+		return "", fmt.Errorf("fetch version metadata %s: %w", verURL, err)
+	}
+	defer vResp.Body.Close()
+	var verMeta struct {
+		Downloads struct {
+			Client struct {
+				URL  string `json:"url"`
+				SHA1 string `json:"sha1"`
+			} `json:"client"`
+		} `json:"downloads"`
+	}
+	if err := json.NewDecoder(vResp.Body).Decode(&verMeta); err != nil {
+		return "", fmt.Errorf("decode version metadata: %w", err)
+	}
+	if verMeta.Downloads.Client.URL == "" {
+		return "", fmt.Errorf("missing client jar URL for MC %s", mcVersion)
+	}
+	fmt.Printf("Downloading official MC %s client jar from Mojang...\n", mcVersion)
+	jResp, err := client.Get(verMeta.Downloads.Client.URL)
+	if err != nil {
+		return "", fmt.Errorf("download client jar: %w", err)
+	}
+	defer jResp.Body.Close()
+	if jResp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("download client jar HTTP %d", jResp.StatusCode)
+	}
+	if err := os.MkdirAll(cacheDir, 0755); err != nil {
+		return "", err
+	}
+	tmp := dst + ".tmp"
+	f, err := os.Create(tmp)
+	if err != nil {
+		return "", err
+	}
+	h := sha1.New()
+	if _, err := io.Copy(io.MultiWriter(f, h), jResp.Body); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	if want := strings.ToLower(verMeta.Downloads.Client.SHA1); want != "" {
+		if got := hex.EncodeToString(h.Sum(nil)); got != want {
+			_ = os.Remove(tmp)
+			return "", fmt.Errorf("client jar SHA1 mismatch: got %s want %s", got, want)
+		}
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	return dst, nil
+}
+
 func main() {
 	reportsDir := flag.String("reports", "data/reports", "MC reports directory")
 	outDir := flag.String("out", "internal/proto", "output package directory")
-	jarPath := flag.String("jar", "/Users/mcell/Library/Application Support/minecraft/versions/26.4.1/26.4.1.jar", "MC 26.4.1 jar path for tag codegen")
+	mcVersion := flag.String("mc-version", "26.4.1", "Official Minecraft version (auto-fetched from Mojang piston-meta if -jar is empty)")
+	jarPath := flag.String("jar", "", "Optional local MC client jar path (defaults to auto-downloading official Mojang jar into data/cache/)")
 	flag.Parse()
+
+	resolvedJar := *jarPath
+	if resolvedJar == "" && *mcVersion != "" {
+		if p, err := ensureOfficialMCJar(*mcVersion, filepath.Join("data", "cache")); err != nil {
+			fmt.Fprintf(os.Stderr, "warn: could not auto-fetch MC %s jar (%v); skipping tag/hardness codegen\n", *mcVersion, err)
+		} else {
+			resolvedJar = p
+		}
+	}
 
 	if err := genPackets(*reportsDir, *outDir); err != nil {
 		fmt.Fprintf(os.Stderr, "genPackets: %v\n", err)
@@ -1229,13 +1339,13 @@ func main() {
 		fmt.Fprintf(os.Stderr, "genStateProps: %v\n", err)
 		os.Exit(1)
 	}
-	if *jarPath != "" {
-		if _, err := os.Stat(*jarPath); err == nil {
-			if err := genTags(*jarPath, *outDir); err != nil {
+	if resolvedJar != "" {
+		if _, err := os.Stat(resolvedJar); err == nil {
+			if err := genTags(resolvedJar, *outDir); err != nil {
 				fmt.Fprintf(os.Stderr, "genTags: %v\n", err)
 				os.Exit(1)
 			}
-			fmt.Println("Generated internal/proto/tags_gen.go from", *jarPath)
+			fmt.Println("Generated internal/proto/tags_gen.go from", resolvedJar)
 		}
 	}
 	if _, err := os.Stat(filepath.Join(*reportsDir, "blocks_props.json")); err == nil {
@@ -1244,9 +1354,9 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println("Generated internal/proto/runtime_props_gen.go")
-		if *jarPath != "" {
-			if _, err := os.Stat(*jarPath); err == nil {
-				if err := genBlocksHardness(*reportsDir, *jarPath, "internal/world"); err != nil {
+		if resolvedJar != "" {
+			if _, err := os.Stat(resolvedJar); err == nil {
+				if err := genBlocksHardness(*reportsDir, resolvedJar, "internal/world"); err != nil {
 					fmt.Fprintf(os.Stderr, "genBlocksHardness: %v\n", err)
 					os.Exit(1)
 				}

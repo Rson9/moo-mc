@@ -53,15 +53,17 @@ IMAGE_TAG=latest docker compose up -d --no-deps agent dashboard
 
 ```bash
 cd agent
-# 1. 使用 Minecraft 自带 JDK 运行 cmd/codegen/DumpProps.java 导出运行期真值 JSON
-# 2. 重新生成协议、注册表、Tag 位掩码与运行期属性表
-go run ./cmd/codegen
-# 3. 重新烘焙 3D 观测面板图集与模型数据
+# 1. 重新生成协议、注册表、Tag 位掩码与运行期属性表
+#    （未传 -jar 时自动从 Mojang 官方 piston-meta 下载对应版本客户端 JAR 到 data/cache/ 并校验 SHA1）
+go run ./cmd/codegen -mc-version 26.4.1
+
+# 2. 从自动缓存的官方 JAR 解压贴图/模型资源并烘焙 3D 观测面板图集
+unzip -oq data/cache/26.4.1.jar "assets/*" -d data/cache/mc_assets
 go run ./cmd/bakeassets \
   -blocks data/reports/blocks.json \
   -blocks-props data/reports/blocks_props.json \
   -state-light data/reports/state_light.json \
-  -assets /tmp/mc2641_assets \
+  -assets data/cache/mc_assets/assets \
   -out-atlas ../dashboard/static/mc/vanilla_atlas.png \
   -out-models ../dashboard/static/mc/vanilla_models.json
 ```

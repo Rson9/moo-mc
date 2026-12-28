@@ -928,7 +928,7 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 					strings.Contains(low, "limit exceeded")
 				if isQuotaOrAuth {
 					a.alerter.Trigger("llm_quota", "LLM 额度耗尽或限流报错",
-						fmt.Sprintf("模型: %s\n连续失败次数: %d\n错误信息: %s\n\n建议：检查 OpenCode Go 额度或在 /opt/moo-mc/agent-data/config.json 切换其他模型（热加载无需重启）。", curModel, errCount, err.Error()))
+						fmt.Sprintf("模型: %s\n连续失败次数: %d\n错误信息: %s\n\n建议：检查 OpenCode Go 额度或在 agent-data/config.json 切换其他模型（热加载无需重启）。", curModel, errCount, err.Error()))
 				} else if errCount >= 5 {
 					a.alerter.Trigger("llm_error", fmt.Sprintf("LLM 连续报错 %d 次", errCount),
 						fmt.Sprintf("模型: %s\n连续失败次数: %d\n最近错误: %s", curModel, errCount, err.Error()))
