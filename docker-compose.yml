@@ -22,6 +22,7 @@ services:
     mem_limit: 5120m
 
   agent:
+    image: "ghcr.io/minorcell/moo-mc-agent:${IMAGE_TAG:-latest}"
     build: ./agent
     container_name: moo-agent
     restart: unless-stopped
@@ -56,6 +57,7 @@ services:
     mem_limit: 192m
 
   dashboard:
+    image: "ghcr.io/minorcell/moo-mc-dashboard:${IMAGE_TAG:-latest}"
     build: ./dashboard
     container_name: moo-dashboard
     restart: unless-stopped

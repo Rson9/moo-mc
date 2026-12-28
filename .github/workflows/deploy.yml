@@ -1,0 +1,75 @@
+name: Deploy
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Image tag to deploy (e.g. v0.1.0)"
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Image tag to deploy or rollback (e.g. v0.1.0 or latest)"
+        required: true
+        default: "latest"
+        type: string
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to Production VM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sync docker-compose.yml & roll out agent + dashboard
+        env:
+          VM_HOST: ${{ secrets.VM_HOST }}
+          VM_USER: ${{ secrets.VM_USER }}
+          VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
+          VM_DEPLOY_DIR: ${{ secrets.VM_DEPLOY_DIR || '/opt/moo-mc' }}
+          IMAGE_TAG: ${{ inputs.tag }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+        run: |
+          if [ -z "$VM_HOST" ] || [ -z "$VM_USER" ] || [ -z "$VM_SSH_KEY" ]; then
+            echo "::warning::VM_HOST / VM_USER / VM_SSH_KEY secrets not configured; skipping remote deploy."
+            exit 0
+          fi
+
+          mkdir -p ~/.ssh
+          printf '%s\n' "$VM_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -H "$VM_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+          scp -i ~/.ssh/id_deploy docker-compose.yml "${VM_USER}@${VM_HOST}:${VM_DEPLOY_DIR}/docker-compose.yml"
+
+          ssh -i ~/.ssh/id_deploy "${VM_USER}@${VM_HOST}" \
+            "IMAGE_TAG='${IMAGE_TAG}' VM_DEPLOY_DIR='${VM_DEPLOY_DIR}' GHCR_USER='${GHCR_USER}' GHCR_TOKEN='${GHCR_TOKEN}' bash -s" <<'EOF'
+          set -euo pipefail
+          cd "$VM_DEPLOY_DIR"
+
+          if [ -n "$GHCR_TOKEN" ]; then
+            echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin >/dev/null
+          fi
+
+          # Persist IMAGE_TAG in .env so manual restarts keep the deployed version.
+          if grep -q '^IMAGE_TAG=' .env; then
+            sed -i "s/^IMAGE_TAG=.*/IMAGE_TAG=${IMAGE_TAG}/" .env
+          else
+            echo "IMAGE_TAG=${IMAGE_TAG}" >> .env
+          fi
+
+          docker compose pull agent dashboard
+          # Never touch moo-mc game server (--no-deps).
+          docker compose up -d --no-deps agent dashboard
+
+          sleep 3
+          docker ps --format 'table {{.Names}}\t{{.Status}}'
+          curl -fsS -m 5 http://127.0.0.1:18080/api/overview >/dev/null
+          echo "Deploy verified: IMAGE_TAG=${IMAGE_TAG}"
+          EOF

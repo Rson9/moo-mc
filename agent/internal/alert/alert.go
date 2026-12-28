@@ -6,6 +6,7 @@ import (
 	"mime"
 	"net"
 	"net/smtp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -146,7 +147,7 @@ func (n *Notifier) SendNow(title, body string) error {
 }
 
 func (n *Notifier) sendSMTP(subject, body string) error {
-	addr := fmt.Sprintf("%s:%d", n.cfg.SMTPHost, n.cfg.SMTPPort)
+	addr := net.JoinHostPort(n.cfg.SMTPHost, strconv.Itoa(n.cfg.SMTPPort))
 	tlsCfg := &tls.Config{ServerName: n.cfg.SMTPHost}
 	dialer := &net.Dialer{Timeout: 15 * time.Second}
 

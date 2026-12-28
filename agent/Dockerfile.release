@@ -1,0 +1,6 @@
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates tzdata
+ENV TZ=Asia/Shanghai
+COPY moo-agent /usr/local/bin/moo-agent
+EXPOSE 18081
+ENTRYPOINT ["/usr/local/bin/moo-agent"]
