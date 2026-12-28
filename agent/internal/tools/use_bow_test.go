@@ -116,8 +116,8 @@ func TestUseBowAttackRejectsBlockedLOS(t *testing.T) {
 	if ok, _ := res["ok"].(bool); ok {
 		t.Fatalf("expected ok=false when LOS is blocked by wall, got %+v", res)
 	}
-	if res["reason"] != "los_blocked" {
-		t.Fatalf("expected reason=los_blocked, got %+v", res)
+	if res["reason"] != "arc_blocked" && res["reason"] != "los_blocked" {
+		t.Fatalf("expected reason=arc_blocked, got %+v", res)
 	}
 }
 
@@ -170,17 +170,24 @@ func TestBowArcBlockedByLowCeilingAndVelocityLead(t *testing.T) {
 			break
 		}
 	}
-	// Build a low 2-block ceiling at y=66 from z=0..25: straight LOS at y=65.62 is clear,
-	// but a 24-block bow shot arcs above y=66 and clips the ceiling!
+	// Build a low 2-block ceiling at y=66 from z=0..38: straight LOS at y=65.62 is clear,
+	// while a 36-block vanilla bow parabola peaks above y=66.0 and clips the ceiling!
+	secs2 := make([]*world.Section, world.OverworldSections)
+	for i := range secs2 {
+		secs2[i] = &world.Section{}
+	}
+	ch2 := &world.Chunk{X: 0, Z: 2, MinY: world.OverworldMinY, Sections: secs2}
+	w.Chunks[world.ChunkKey{X: 0, Z: 2}] = ch2
 	for z := 0; z < 16; z++ {
 		ch0.SetBlockState(0, 66, z, brickID)
-	}
-	for z := 0; z < 10; z++ {
 		ch1.SetBlockState(0, 66, z, brickID)
 	}
+	for z := 0; z < 8; z++ {
+		ch2.SetBlockState(0, 66, z, brickID)
+	}
 
-	yaw, pitch := calcBowAngles(0.5, 65.62, 0.5, 0.5, 65.0, 24.5)
-	clear, blocker := checkBowArcClear(w, 0.5, 65.62, 0.5, yaw, pitch, 24.0)
+	yaw, pitch := calcBowAngles(0.5, 65.62, 0.5, 0.5, 65.0, 36.5)
+	clear, blocker := checkBowArcClear(w, 0.5, 65.62, 0.5, 0.5, 65.0, 36.5, yaw, pitch)
 	if clear || blocker == nil || blocker.Block != "nether_bricks" {
 		t.Fatalf("expected bow arc blocked by low nether_bricks ceiling, got clear=%v blocker=%+v", clear, blocker)
 	}

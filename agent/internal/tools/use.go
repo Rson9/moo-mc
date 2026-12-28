@@ -597,9 +597,114 @@ func (tb *Toolbox) useEat(ctx context.Context, args map[string]any) map[string]a
 	return map[string]any{"ok": true, "ate": ateName, "food": newFood}
 }
 
+// simulateBow2D steps vanilla MC full-draw arrow physics (v0=3.0, drag=0.99/tick, g=0.05/tick^2)
+// in the vertical plane (horiz distance r, vertical offset y from eyeY-0.1) and returns the arrow's
+// vertical height y when it reaches horizontal distance targetHoriz (with linear interpolation on the
+// crossing tick), plus whether it reached targetHoriz before falling well below targetY.
+func simulateBow2D(elevRad, targetHoriz, targetDY float64) (yAtTarget float64, flightTicks float64, reached bool) {
+	const v0 = 3.0
+	vr := math.Cos(elevRad) * v0
+	vy := math.Sin(elevRad) * v0
+	r, y := 0.0, -0.1
+	for tick := 1; tick <= 120; tick++ {
+		pr, py := r, y
+		r += vr
+		y += vy
+		if r >= targetHoriz {
+			frac := 1.0
+			if r > pr {
+				frac = (targetHoriz - pr) / (r - pr)
+			}
+			return py + (y-py)*frac, float64(tick-1) + frac, true
+		}
+		vr *= 0.99
+		vy = vy*0.99 - 0.05
+		if vr < 0.05 || (vy < 0 && y < targetDY-30) {
+			break
+		}
+	}
+	return y, 120, false
+}
+
+// solveBowElevation refines a vanilla drag+gravity elevation angle (radians) so the arrow
+// crosses targetHoriz at height targetDY (relative to eyeY). If highArc is false it solves
+// the flat/direct trajectory; if highArc is true it solves the lobbing trajectory over cover.
+func solveBowElevation(targetHoriz, targetDY float64, highArc bool) (float64, bool) {
+	const v = 3.0
+	const g = 0.05
+	v2 := v * v
+	v4 := v2 * v2
+	disc := v4 - g*(g*targetHoriz*targetHoriz+2*targetDY*v2)
+
+	// Bracket search over elevation angles using exact vanilla drag+gravity simulation.
+	// Find the elevation that maximizes y at targetHoriz (~45° in vacuum, ~40-44° with drag),
+	// then bisect either below it (low arc) or above it (high arc).
+	lo, hi := -85.0*math.Pi/180.0, 85.0*math.Pi/180.0
+	bestPeakAng := 42.0 * math.Pi / 180.0
+	bestPeakY := -1e9
+	for deg := -60.0; deg <= 82.0; deg += 4.0 {
+		ang := deg * math.Pi / 180.0
+		y, _, ok := simulateBow2D(ang, targetHoriz, targetDY)
+		if ok && y > bestPeakY {
+			bestPeakY = y
+			bestPeakAng = ang
+		}
+	}
+	if bestPeakY < targetDY-0.5 {
+		if disc >= 0 && !highArc {
+			return math.Atan((v2 - math.Sqrt(disc)) / (g * targetHoriz)), false
+		}
+		return bestPeakAng, false
+	}
+	if !highArc {
+		hi = bestPeakAng
+		// Find a lower bound whose y <= targetDY
+		for a := hi; a >= lo; a -= 4.0 * math.Pi / 180.0 {
+			y, _, ok := simulateBow2D(a, targetHoriz, targetDY)
+			if !ok || y <= targetDY {
+				lo = a
+				break
+			}
+		}
+		for iter := 0; iter < 16; iter++ {
+			mid := 0.5 * (lo + hi)
+			y, _, ok := simulateBow2D(mid, targetHoriz, targetDY)
+			if !ok || y < targetDY {
+				lo = mid
+			} else {
+				hi = mid
+			}
+		}
+		return 0.5 * (lo + hi), true
+	}
+	// High arc: y decreases as angle increases above bestPeakAng.
+	lo = bestPeakAng
+	for a := lo; a <= hi; a += 4.0 * math.Pi / 180.0 {
+		y, _, ok := simulateBow2D(a, targetHoriz, targetDY)
+		if !ok || y <= targetDY {
+			hi = a
+			break
+		}
+	}
+	for iter := 0; iter < 16; iter++ {
+		mid := 0.5 * (lo + hi)
+		y, _, ok := simulateBow2D(mid, targetHoriz, targetDY)
+		if ok && y > targetDY {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return 0.5 * (lo + hi), true
+}
+
 // calcBowAngles computes exact Minecraft (yaw, pitch) in degrees for a full-draw bow arrow
-// (v0 = 3.0 blocks/tick, gravity = 0.05 blocks/tick^2) with mild air-drag compensation.
+// using vanilla arrow physics (v0 = 3.0 blocks/tick, drag = 0.99/tick, gravity = 0.05 blocks/tick^2).
 func calcBowAngles(eyeX, eyeY, eyeZ, targetX, targetY, targetZ float64) (yaw, pitch float32) {
+	return calcBowAnglesArc(eyeX, eyeY, eyeZ, targetX, targetY, targetZ, false)
+}
+
+func calcBowAnglesArc(eyeX, eyeY, eyeZ, targetX, targetY, targetZ float64, highArc bool) (yaw, pitch float32) {
 	dx := targetX - eyeX
 	dy := targetY - eyeY
 	dz := targetZ - eyeZ
@@ -611,21 +716,7 @@ func calcBowAngles(eyeX, eyeY, eyeZ, targetX, targetY, targetZ float64) (yaw, pi
 		}
 		return yaw, 90
 	}
-	const v = 3.0
-	const g = 0.05
-	v2 := v * v
-	v4 := v2 * v2
-	disc := v4 - g*(g*horiz*horiz+2*dy*v2)
-	var angleRad float64
-	if disc >= 0 {
-		tanTheta := (v2 - math.Sqrt(disc)) / (g * horiz)
-		// Compensate slightly for 1%/tick aerodynamic drag at medium/long range.
-		tanTheta += 0.0055 * horiz * (horiz / 30.0)
-		angleRad = math.Atan(tanTheta)
-	} else {
-		// Out of optimal range: aim at 45° max-range elevation.
-		angleRad = math.Pi / 4.0
-	}
+	angleRad, _ := solveBowElevation(horiz, dy, highArc)
 	pitch = float32(-angleRad * 180.0 / math.Pi)
 	if pitch < -89 {
 		pitch = -89
@@ -636,11 +727,13 @@ func calcBowAngles(eyeX, eyeY, eyeZ, targetX, targetY, targetZ float64) (yaw, pi
 }
 
 // checkBowArcClear simulates the vanilla full-draw arrow parabola (v0=3.0, drag=0.99/tick, g=0.05/tick^2)
-// with 2 substeps per tick to verify the arrow will not clip a low ceiling or wall along its arc.
-func checkBowArcClear(w *world.World, eyeX, eyeY, eyeZ float64, yawDeg, pitchDeg float32, targetDist float64) (bool, *spatial.NotableBlock) {
+// with 2 substeps per tick to verify the arrow will not clip a ceiling, wall, or pillar rim along its actual arc.
+func checkBowArcClear(w *world.World, eyeX, eyeY, eyeZ, targetX, targetY, targetZ float64, yawDeg, pitchDeg float32) (bool, *spatial.NotableBlock) {
+	targetDist := dist3(targetX, targetY, targetZ, eyeX, eyeY, eyeZ)
 	if w == nil || targetDist <= 1.2 {
 		return true, nil
 	}
+	targetHoriz := math.Hypot(targetX-eyeX, targetZ-eyeZ)
 	yawRad := float64(yawDeg) * math.Pi / 180.0
 	pitchRad := float64(pitchDeg) * math.Pi / 180.0
 	const v0 = 3.0
@@ -649,21 +742,25 @@ func checkBowArcClear(w *world.World, eyeX, eyeY, eyeZ float64, yawDeg, pitchDeg
 	vz := math.Cos(yawRad) * math.Cos(pitchRad) * v0
 
 	x, y, z := eyeX, eyeY-0.1, eyeZ
-	stopDist := targetDist - 0.65
-	if stopDist < 0.5 {
-		return true, nil
+	stopHoriz := targetHoriz - 0.65
+	if stopHoriz < 0.3 {
+		stopHoriz = 0.3
 	}
-	maxTicks := int(math.Ceil(targetDist/2.3)) + 4
-	if maxTicks > 35 {
-		maxTicks = 35
+	maxTicks := int(math.Ceil(targetDist/1.6)) + 16
+	if maxTicks > 100 {
+		maxTicks = 100
 	}
+	const substeps = 6
 	for tick := 0; tick < maxTicks; tick++ {
-		for sub := 0; sub < 2; sub++ {
-			x += vx * 0.5
-			y += vy * 0.5
-			z += vz * 0.5
-			traveled := dist3(x, y, z, eyeX, eyeY-0.1, eyeZ)
-			if traveled >= stopDist {
+		for sub := 0; sub < substeps; sub++ {
+			x += vx / substeps
+			y += vy / substeps
+			z += vz / substeps
+			if dist3(x, y, z, targetX, targetY, targetZ) <= 0.9 {
+				return true, nil
+			}
+			horizTraveled := math.Hypot(x-eyeX, z-eyeZ)
+			if targetHoriz > 1.0 && horizTraveled >= stopHoriz {
 				return true, nil
 			}
 			bx, by, bz := int(math.Floor(x)), int(math.Floor(y)), int(math.Floor(z))
@@ -799,48 +896,45 @@ func (tb *Toolbox) useBowAttack(ctx context.Context, target *world.Entity, bowSl
 		}
 		lastEX, lastEY, lastEZ = ex, ey, ez
 		lastDist = dist3(ex, ey, ez, px, py, pz)
-		if lastDist > 68 {
+		if lastDist > 105 {
 			break
 		}
 
 		aimY := ey + targetCenterHeight(target.TypeName)
 		leadX, leadY, leadZ := leadBowTarget(ex, aimY, ez, evx, evy, evz, freshVel, lastDist)
-		yaw, pitch := calcBowAngles(px, py+1.62, pz, leadX, leadY, leadZ)
+		useHighArc := false
+		yaw, pitch := calcBowAnglesArc(px, py+1.62, pz, leadX, leadY, leadZ, false)
 		if tb.World != nil {
-			los := tb.spatialEngine().RaycastLOS(px, py+1.62, pz, int(math.Floor(ex)), int(math.Floor(aimY)), int(math.Floor(ez)))
-			if !los.Clear {
-				losBlocked = true
-				losBlocker = los.Blocker
-				if shots == 0 {
-					return map[string]any{
-						"ok":         false,
-						"reason":     "los_blocked",
-						"mode":       "bow",
-						"target":     target.TypeName,
-						"dist":       math.Round(lastDist*10) / 10,
-						"blocker":    los.Blocker,
-						"arrowsLeft": tb.countArrowsInInv(),
-						"hint":       "射击视线被方块遮挡，未盲射；请调整站位、挖开遮挡方块或走近用近战攻击。",
-					}
+			// Arrows travel in a parabolic arc, NOT a straight line: validate the actual ballistic
+			// trajectory directly (avoiding false los_blocked rejections from pillar rims / cover edges).
+			// If the direct low arc clips an obstacle at medium/long range, try a practical high-arc lob (<= 62°).
+			if arcClear, arcBlocker := checkBowArcClear(tb.World, px, py+1.62, pz, leadX, leadY, leadZ, yaw, pitch); !arcClear {
+				horiz := math.Hypot(leadX-px, leadZ-pz)
+				hy, hp := calcBowAnglesArc(px, py+1.62, pz, leadX, leadY, leadZ, true)
+				highClear := false
+				if horiz >= 10 && hp >= -62 {
+					highClear, _ = checkBowArcClear(tb.World, px, py+1.62, pz, leadX, leadY, leadZ, hy, hp)
 				}
-				break
-			}
-			if arcClear, arcBlocker := checkBowArcClear(tb.World, px, py+1.62, pz, yaw, pitch, lastDist); !arcClear {
-				losBlocked = true
-				losBlocker = arcBlocker
-				if shots == 0 {
-					return map[string]any{
-						"ok":         false,
-						"reason":     "arc_blocked",
-						"mode":       "bow",
-						"target":     target.TypeName,
-						"dist":       math.Round(lastDist*10) / 10,
-						"blocker":    arcBlocker,
-						"arrowsLeft": tb.countArrowsInInv(),
-						"hint":       "箭矢抛物线会被上方/前方方块挡住，请拉近距离、换开阔站位或挖开遮挡方块。",
+				if highClear {
+					yaw, pitch = hy, hp
+					useHighArc = true
+				} else {
+					losBlocked = true
+					losBlocker = arcBlocker
+					if shots == 0 {
+						return map[string]any{
+							"ok":         false,
+							"reason":     "arc_blocked",
+							"mode":       "bow",
+							"target":     target.TypeName,
+							"dist":       math.Round(lastDist*10) / 10,
+							"blocker":    arcBlocker,
+							"arrowsLeft": tb.countArrowsInInv(),
+							"hint":       "箭矢抛物线被方块遮挡，请换开阔站位或挖开遮挡方块。",
+						}
 					}
+					break
 				}
-				break
 			}
 		}
 
@@ -880,7 +974,7 @@ func (tb *Toolbox) useBowAttack(ctx context.Context, target *world.Entity, bowSl
 			tb.World.Mu.RUnlock()
 			liveDist := dist3(ex, ey, ez, px, py, pz)
 			leadX, leadY, leadZ = leadBowTarget(ex, ey+targetCenterHeight(target.TypeName), ez, evx, evy, evz, freshVel, liveDist)
-			yaw, pitch = calcBowAngles(px, py+1.62, pz, leadX, leadY, leadZ)
+			yaw, pitch = calcBowAnglesArc(px, py+1.62, pz, leadX, leadY, leadZ, useHighArc)
 			tb.World.Mu.Lock()
 			tb.World.Yaw, tb.World.Pitch = yaw, pitch
 			tb.World.Mu.Unlock()
@@ -978,11 +1072,11 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		}
 	}
 	if target == nil && canShoot {
-		target = tb.findRangedTarget(64, wanted)
+		target = tb.findRangedTarget(100, wanted)
 	}
 	if target == nil {
 		// Check if there IS a flying/distant target out of melee reach when lacking bow/arrows.
-		if far := tb.findRangedTarget(64, wanted); far != nil {
+		if far := tb.findRangedTarget(100, wanted); far != nil {
 			px, py, pz := tb.World.Pos()
 			return map[string]any{
 				"ok":     false,
@@ -993,7 +1087,7 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 				"hint":   "目标在空中或较远处，需要背包里有弓（bow）和箭（arrow）才能远程射击。",
 			}
 		}
-		return map[string]any{"ok": false, "reason": "no_target", "hint": "附近 64 格内没有可攻击目标。"}
+		return map[string]any{"ok": false, "reason": "no_target", "hint": "附近 100 格内没有可攻击目标。"}
 	}
 
 	if wantBow && target.TypeName == "enderman" {
