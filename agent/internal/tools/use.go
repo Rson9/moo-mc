@@ -1057,6 +1057,19 @@ func shouldUseBowAttack(targetType string, initDist, dy float64, canShoot, wantB
 }
 
 func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[string]any {
+	if tb.World != nil {
+		tb.World.Mu.RLock()
+		dead := tb.World.Health <= 0
+		tb.World.Mu.RUnlock()
+		if dead {
+			return map[string]any{
+				"ok":     false,
+				"reason": "dead",
+				"hp":     0,
+				"hint":   "当前已死亡，无法发起攻击。",
+			}
+		}
+	}
 	wanted := strings.ToLower(strArg(args, "target"))
 	reqItem := normalizeItemKeyword(strArg(args, "item"))
 	wantBow := reqItem == "bow"

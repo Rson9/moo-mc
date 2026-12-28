@@ -853,7 +853,10 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 			tb.World.Mu.RUnlock()
 		}
 
-		px, py, pz := tb.World.Pos()
+		var px, py, pz float64
+		if tb.World != nil {
+			px, py, pz = tb.World.Pos()
+		}
 		posBucket := [3]int{int(math.Round(px)), int(math.Round(py)), int(math.Round(pz))}
 		sig := normalizedToolSig(fn, raw)
 
@@ -897,7 +900,10 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 			if json.Unmarshal([]byte(out), &parsedOK) == nil && parsedOK.OK != nil {
 				outOK = *parsedOK.OK
 			}
-			npx, npy, npz := tb.World.Pos()
+			var npx, npy, npz float64
+			if tb.World != nil {
+				npx, npy, npz = tb.World.Pos()
+			}
 			newPos := [3]int{int(math.Round(npx)), int(math.Round(npy)), int(math.Round(npz))}
 			b.mu.Lock()
 			worldChanged := fn == "dig" || fn == "place" || fn == "build" || fn == "cmd"

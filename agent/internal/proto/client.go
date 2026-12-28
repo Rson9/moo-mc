@@ -428,9 +428,6 @@ func (c *Client) RunPlay(ctx context.Context) error {
 
 		case S2CPlayRespawn:
 			c.playerLoadedSent = false
-			if c.Handlers.OnRawPacket != nil {
-				c.Handlers.OnRawPacket(p)
-			}
 
 		case S2CPlaySetHealth:
 			var (

@@ -1032,10 +1032,13 @@ func parseBatchPositions(args map[string]any) [][3]int {
 			if len(v) < 3 {
 				continue
 			}
-			x := int(math.Floor(numArg(map[string]any{"v": v[0]}, "v", math.NaN())))
-			y := int(math.Floor(numArg(map[string]any{"v": v[1]}, "v", math.NaN())))
-			z := int(math.Floor(numArg(map[string]any{"v": v[2]}, "v", math.NaN())))
-			out = append(out, [3]int{x, y, z})
+			fx := numArg(map[string]any{"v": v[0]}, "v", math.NaN())
+			fy := numArg(map[string]any{"v": v[1]}, "v", math.NaN())
+			fz := numArg(map[string]any{"v": v[2]}, "v", math.NaN())
+			if math.IsNaN(fx) || math.IsNaN(fy) || math.IsNaN(fz) {
+				continue
+			}
+			out = append(out, [3]int{int(math.Floor(fx)), int(math.Floor(fy)), int(math.Floor(fz))})
 		case map[string]any:
 			if hasXYZ(v) {
 				out = append(out, [3]int{
@@ -1501,7 +1504,7 @@ func parseEntityRefID(kw string) (int32, bool) {
 	if !strings.HasPrefix(s, "entity:") {
 		return 0, false
 	}
-	id, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(s, "entity:")))
+	id, err := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(s, "entity:")), 10, 32)
 	if err != nil || id <= 0 {
 		return 0, false
 	}

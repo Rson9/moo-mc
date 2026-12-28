@@ -296,8 +296,8 @@ func (c *Client) ExecOne(cmd string) (string, error) {
 var (
 	reAvg        = regexp.MustCompile(`Average time per tick:\s*([\d.]+)ms`)
 	reP95        = regexp.MustCompile(`P95:\s*([\d.]+)ms`)
-	reDay        = regexp.MustCompile(`at\s+(\d+)\s+tick`)
-	reCount      = regexp.MustCompile(`Count:\s*(\d+)`)
+	reDay        = regexp.MustCompile(`(?i)(?:the time is|at)\s+(\d+)`)
+	reCount      = regexp.MustCompile(`(?i)count:\s*(\d+)`)
 	reTopCount   = regexp.MustCompile(`count:\s*(\d+)`)
 	reTopID      = regexp.MustCompile(`id:\s*"minecraft:([^"]+)"`)
 )
@@ -383,9 +383,12 @@ func stripNested(obj string) string {
 }
 
 func (c *Client) PollTelemetry() Telemetry {
+	if c == nil {
+		return Telemetry{Production: []ProductionItem{}}
+	}
 	cmds := map[string]string{
 		"tick":      "tick query",
-		"day":       "time query day",
+		"day":       "time query daytime",
 		"villagers": "execute if entity @e[type=minecraft:villager]",
 		"golems":    "execute if entity @e[type=minecraft:iron_golem]",
 	}

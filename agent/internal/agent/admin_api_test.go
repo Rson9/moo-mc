@@ -65,3 +65,120 @@ func TestAdminAPIAuthRateLimitAndHotReload(t *testing.T) {
 		t.Fatalf("unexpected persisted config: %+v", saved)
 	}
 }
+
+func TestAdminAPIEdgeCases(t *testing.T) {
+	// 1. Unconfigured AdminPassword -> 503 on login, config GET/POST, alert-test.
+	unconfigured := New(Config{DataDir: t.TempDir(), Model: "hy4-flash"})
+	for _, tc := range []struct {
+		name    string
+		handler func(http.ResponseWriter, *http.Request)
+		method  string
+		path    string
+		body    string
+	}{
+		{"login", unconfigured.handleAdminLogin, http.MethodPost, "/api/admin/login", `{"password":"x"}`},
+		{"config_get", unconfigured.handleAdminConfig, http.MethodGet, "/api/admin/config", ""},
+		{"alert_test", unconfigured.handleAdminAlertTest, http.MethodPost, "/api/admin/alert-test", ""},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(tc.body))
+		rr := httptest.NewRecorder()
+		tc.handler(rr, req)
+		if rr.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s: expected 503 when admin unconfigured, got %d (%s)", tc.name, rr.Code, rr.Body.String())
+		}
+	}
+
+	// 2. Configured admin without email alerter.
+	bot := New(Config{
+		DataDir:          t.TempDir(),
+		Model:            "hy4-flash",
+		ReasoningEffort:  "medium",
+		MaxContextTokens: 64000,
+		IdleMinSec:       20,
+		IdleMaxSec:       40,
+		AdminPassword:    "Secret#123",
+	})
+
+	// GET /api/admin/config -> 200
+	reqGet := httptest.NewRequest(http.MethodGet, "/api/admin/config", nil)
+	reqGet.RemoteAddr = "10.0.0.1:1111"
+	reqGet.Header.Set("X-Admin-Password", "Secret#123")
+	rrGet := httptest.NewRecorder()
+	bot.handleAdminConfig(rrGet, reqGet)
+	if rrGet.Code != http.StatusOK {
+		t.Fatalf("expected 200 on GET /api/admin/config, got %d: %s", rrGet.Code, rrGet.Body.String())
+	}
+	var getPayload struct {
+		OK           bool           `json:"ok"`
+		AlertEnabled bool           `json:"alertEnabled"`
+		ModelPresets []string       `json:"modelPresets"`
+		Config       map[string]any `json:"config"`
+	}
+	if err := json.Unmarshal(rrGet.Body.Bytes(), &getPayload); err != nil {
+		t.Fatalf("unmarshal GET config: %v", err)
+	}
+	if !getPayload.OK || getPayload.AlertEnabled || len(getPayload.ModelPresets) == 0 || getPayload.Config["model"] != "hy4-flash" {
+		t.Fatalf("unexpected GET /api/admin/config payload: %+v", getPayload)
+	}
+
+	// POST /api/admin/config with invalid JSON -> 400
+	reqBad := httptest.NewRequest(http.MethodPost, "/api/admin/config", bytes.NewBufferString(`{not-json`))
+	reqBad.RemoteAddr = "10.0.0.1:1111"
+	reqBad.Header.Set("X-Admin-Password", "Secret#123")
+	rrBad := httptest.NewRecorder()
+	bot.handleAdminConfig(rrBad, reqBad)
+	if rrBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid JSON, got %d: %s", rrBad.Code, rrBad.Body.String())
+	}
+
+	// POST /api/admin/config clamps idle_max_sec < idle_min_sec and updates paused.
+	reqClamp := httptest.NewRequest(http.MethodPost, "/api/admin/config", bytes.NewBufferString(`{"idle_min_sec":50,"idle_max_sec":10,"paused":true}`))
+	reqClamp.RemoteAddr = "10.0.0.1:1111"
+	reqClamp.Header.Set("X-Admin-Password", "Secret#123")
+	rrClamp := httptest.NewRecorder()
+	bot.handleAdminConfig(rrClamp, reqClamp)
+	if rrClamp.Code != http.StatusOK {
+		t.Fatalf("expected 200 on valid clamp POST, got %d", rrClamp.Code)
+	}
+	bot.mu.RLock()
+	if bot.cfg.IdleMinSec != 50 || bot.cfg.IdleMaxSec != 50 || !bot.paused {
+		t.Fatalf("expected clamped idle_max_sec=50 and paused=true, got min=%d max=%d paused=%v", bot.cfg.IdleMinSec, bot.cfg.IdleMaxSec, bot.paused)
+	}
+	bot.mu.RUnlock()
+
+	// POST /api/admin/alert-test with unconfigured alerter -> 400
+	reqAlert := httptest.NewRequest(http.MethodPost, "/api/admin/alert-test", nil)
+	reqAlert.RemoteAddr = "10.0.0.1:1111"
+	reqAlert.Header.Set("X-Admin-Password", "Secret#123")
+	rrAlert := httptest.NewRecorder()
+	bot.handleAdminAlertTest(rrAlert, reqAlert)
+	if rrAlert.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on unconfigured alert-test, got %d: %s", rrAlert.Code, rrAlert.Body.String())
+	}
+
+	// Method / OPTIONS / IP header extraction edge cases.
+	rrOpt := httptest.NewRecorder()
+	bot.handleAdminConfig(rrOpt, httptest.NewRequest(http.MethodOptions, "/api/admin/config", nil))
+	if rrOpt.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 for OPTIONS, got %d", rrOpt.Code)
+	}
+	reqDel := httptest.NewRequest(http.MethodDelete, "/api/admin/config", nil)
+	reqDel.RemoteAddr = "10.0.0.1:1111"
+	reqDel.Header.Set("X-Admin-Password", "Secret#123")
+	rrDel := httptest.NewRecorder()
+	bot.handleAdminConfig(rrDel, reqDel)
+	if rrDel.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for DELETE, got %d", rrDel.Code)
+	}
+
+	rXRI := httptest.NewRequest(http.MethodGet, "/", nil)
+	rXRI.Header.Set("X-Real-IP", "203.0.113.9")
+	if got := clientIPFromRequest(rXRI); got != "203.0.113.9" {
+		t.Fatalf("expected X-Real-IP 203.0.113.9, got %q", got)
+	}
+	rXFF := httptest.NewRequest(http.MethodGet, "/", nil)
+	rXFF.Header.Set("X-Forwarded-For", "198.51.100.7, 10.0.0.1")
+	if got := clientIPFromRequest(rXFF); got != "198.51.100.7" {
+		t.Fatalf("expected first XFF IP 198.51.100.7, got %q", got)
+	}
+}

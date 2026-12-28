@@ -1,5 +1,9 @@
 # moo-mc
 
+[![CI](https://github.com/minorcell/moo-mc/actions/workflows/ci.yml/badge.svg)](https://github.com/minorcell/moo-mc/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/minorcell/moo-mc)](https://github.com/minorcell/moo-mc/releases)
+[![codecov](https://codecov.io/gh/minorcell/moo-mc/graph/badge.svg?token=2G2LUub8EK)](https://codecov.io/gh/minorcell/moo-mc)
+
 Minecraft `26.4.1`（Protocol `779`）服务端、原生 Go 自主智能体（`moo`）与 Three.js 实时 3D 观测站的一体化仓库。
 
 ## 服务架构

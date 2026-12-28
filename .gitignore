@@ -5,6 +5,7 @@ agent/data/
 agent/logs/
 agent/moo-agent
 agent/moo-agent-linux-amd64*
+agent/coverage.out
 backups/
 node_modules/
 dashboard/dist/

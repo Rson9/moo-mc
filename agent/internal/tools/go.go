@@ -328,8 +328,9 @@ func (tb *Toolbox) ensureUnstuckAfterTP() (bool, [3]int) {
 	}
 
 	// If teleported into mid-air, snap down onto the highest safe solid ground beneath (within 64 blocks).
+	// Start at drop := 3 because a solid floor at iy-4 has standing air at cy = iy-3.
 	if midAir {
-		for drop := 4; drop <= 64; drop++ {
+		for drop := 3; drop <= 64; drop++ {
 			cy := iy - drop
 			if cy < -60 {
 				break
@@ -341,7 +342,7 @@ func (tb *Toolbox) ensureUnstuckAfterTP() (bool, [3]int) {
 							continue
 						}
 						if tb.isSafeStand(ix+dx, cy, iz+dz) {
-							_, _ = tb.RCON.ExecOne(fmt.Sprintf("tp %s %d %d %d", tb.Username, ix+dx, cy, iz+dz))
+							_, _ = tb.RCON.ExecOne(tb.tpCoordsCmd(float64(ix+dx)+0.5, float64(cy), float64(iz+dz)+0.5))
 							time.Sleep(150 * time.Millisecond)
 							return true, [3]int{ix + dx, cy, iz + dz}
 						}

@@ -32,25 +32,103 @@ var blockedAdminCommands = map[string]bool{
 	"forceload": true,
 }
 
+// splitCmdTokens splits a Minecraft command string by whitespace while keeping quoted strings
+// and [...] / {...} selector/NBT segments intact so keywords like "run" inside quotes/selectors
+// are never mistaken for top-level command delimiters.
+func splitCmdTokens(s string) []string {
+	var tokens []string
+	var cur strings.Builder
+	inQuote := byte(0)
+	bracketDepth := 0
+	braceDepth := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inQuote != 0 {
+			cur.WriteByte(c)
+			if c == '\\' && i+1 < len(s) {
+				i++
+				cur.WriteByte(s[i])
+				continue
+			}
+			if c == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			inQuote = c
+			cur.WriteByte(c)
+			continue
+		}
+		switch c {
+		case '[':
+			bracketDepth++
+			cur.WriteByte(c)
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+			cur.WriteByte(c)
+		case '{':
+			braceDepth++
+			cur.WriteByte(c)
+		case '}':
+			if braceDepth > 0 {
+				braceDepth--
+			}
+			cur.WriteByte(c)
+		case ' ', '\t':
+			if bracketDepth == 0 && braceDepth == 0 {
+				if cur.Len() > 0 {
+					tokens = append(tokens, cur.String())
+					cur.Reset()
+				}
+			} else {
+				cur.WriteByte(c)
+			}
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	if cur.Len() > 0 {
+		tokens = append(tokens, cur.String())
+	}
+	return tokens
+}
+
 // ValidateAdminCommand checks whether a Minecraft command is permitted.
-// Recursively unwraps `execute ... run <subcmd>` chains and blocks only server-admin commands.
+// Recursively unwraps `execute ... run <subcmd>` and `return run <subcmd>` chains
+// and blocks server-admin commands.
 func ValidateAdminCommand(raw string) (bool, string) {
 	cmd := strings.TrimSpace(raw)
-	cmd = strings.TrimPrefix(cmd, "/")
 	if cmd == "" {
 		return false, "empty_command"
 	}
 	if strings.ContainsAny(cmd, "\r\n") {
 		return false, "multiline_command_not_allowed"
 	}
+	cmd = strings.TrimLeft(cmd, "/")
+	if cmd == "" {
+		return false, "empty_command"
+	}
 
-	fields := strings.Fields(cmd)
-	for i := 0; i < 8 && len(fields) > 0; i++ {
-		head := strings.ToLower(stripNamespace(fields[0]))
+	fields := splitCmdTokens(cmd)
+	for len(fields) > 0 {
+		head := strings.ToLower(stripNamespace(strings.TrimLeft(fields[0], "/")))
+		if head == "" {
+			return false, "empty_subcommand"
+		}
 		if head == "execute" {
 			runIdx := -1
 			for j := 1; j < len(fields); j++ {
-				if strings.EqualFold(fields[j], "run") {
+				tok := strings.ToLower(fields[j])
+				// `execute (if|unless|store ...) score <target> <objective>` takes 2 positional names
+				// that could legally be named "run"; skip them before looking for the `run` clause.
+				if tok == "score" {
+					j += 2
+					continue
+				}
+				if tok == "run" {
 					runIdx = j
 					break
 				}
@@ -61,7 +139,7 @@ func ValidateAdminCommand(raw string) (bool, string) {
 			fields = fields[runIdx+1:]
 			continue
 		}
-		if head == "return" && len(fields) >= 3 && strings.EqualFold(fields[1], "run") {
+		if head == "return" && len(fields) >= 2 && strings.EqualFold(fields[1], "run") {
 			fields = fields[2:]
 			continue
 		}
@@ -71,7 +149,10 @@ func ValidateAdminCommand(raw string) (bool, string) {
 		return false, "empty_subcommand"
 	}
 
-	root := strings.ToLower(stripNamespace(fields[0]))
+	root := strings.ToLower(stripNamespace(strings.TrimLeft(fields[0], "/")))
+	if root == "" {
+		return false, "empty_subcommand"
+	}
 	if blockedAdminCommands[root] {
 		return false, fmt.Sprintf("server-admin command '%s' is reserved for the server owner", root)
 	}
@@ -195,8 +276,8 @@ func (tb *Toolbox) RunAdminCmd(args map[string]any) map[string]any {
 
 func (tb *Toolbox) afterAdminCmdCheck(rawCmd string) (bool, *[3]int) {
 	lowerCmd := strings.ToLower(rawCmd)
-	lowerUser := strings.ToLower(tb.Username)
-	targetsSelf := strings.Contains(lowerCmd, lowerUser) || strings.Contains(lowerCmd, "@p") || strings.Contains(lowerCmd, "@a")
+	lowerUser := strings.ToLower(strings.TrimSpace(tb.Username))
+	targetsSelf := (lowerUser != "" && strings.Contains(lowerCmd, lowerUser)) || strings.Contains(lowerCmd, "@p") || strings.Contains(lowerCmd, "@a")
 	var unstuckPos *[3]int
 	isTP := strings.HasPrefix(lowerCmd, "tp ") || strings.HasPrefix(lowerCmd, "teleport ") ||
 		strings.Contains(lowerCmd, " run tp ") || strings.Contains(lowerCmd, " run teleport ")
@@ -219,7 +300,7 @@ func (tb *Toolbox) previewFillCommand(rawCmd string) map[string]any {
 	fields := strings.Fields(rawCmd)
 	fillIdx := -1
 	for i, f := range fields {
-		if strings.ToLower(strings.TrimPrefix(f, "/")) == "fill" {
+		if strings.ToLower(stripNamespace(strings.TrimLeft(f, "/"))) == "fill" {
 			fillIdx = i
 			break
 		}

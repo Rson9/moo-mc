@@ -67,3 +67,64 @@ func TestConsecutiveObserveOnlyReminder(t *testing.T) {
 		t.Fatalf("expected clear after action tool, got names=%v rem=%q", names2, rem2)
 	}
 }
+
+func TestMacroStallReminderAndBuildSystemReminderEdges(t *testing.T) {
+	// Empty history or empty/nil rules return empty.
+	if rem, names := BuildSystemReminder(nil, DefaultReminderRules); rem != "" || names != nil {
+		t.Fatalf("expected empty on nil history, got %q %v", rem, names)
+	}
+	if rem, names := BuildSystemReminder([]Message{{Role: "user", Content: "hi"}}, []ReminderRule{{Name: "nil_match"}}); rem != "" || names != nil {
+		t.Fatalf("expected empty on nil Match func, got %q %v", rem, names)
+	}
+
+	// 6 non-exempt tool results with 4 failures and exempt tools interspersed -> triggers macro_stall.
+	hist := []Message{
+		{Role: "tool", Name: "dig", Content: `{"ok":false}`},
+		{Role: "tool", Name: "chat", Content: `{"ok":false}`}, // skipped exempt
+		{Role: "tool", Name: "dig", Content: `{"ok":false}`},
+		{Role: "tool", Name: "observe", Content: `{"ok":true}`},
+		{Role: "tool", Name: "im", Content: `{"ok":false}`}, // skipped exempt
+		{Role: "tool", Name: "place", Content: `{"ok":false}`},
+		{Role: "tool", Name: "go", Content: `{"ok":false,"arrived":false}`},
+		{Role: "tool", Name: "observe", Content: `{"ok":true}`},
+	}
+	rem, names := BuildSystemReminder(hist, DefaultReminderRules)
+	if len(names) != 1 || names[0] != "macro_stall" {
+		t.Fatalf("expected macro_stall, got names=%v rem=%q", names, rem)
+	}
+	if !strings.Contains(rem, "最近 6 次工具调用") {
+		t.Fatalf("unexpected macro_stall reminder: %q", rem)
+	}
+
+	// Any progress inside the last 6 non-exempt tool calls clears macro_stall.
+	progressPayloads := []string{
+		`{"ok":true,"invDelta":{"cobblestone":1}}`,
+		`{"ok":true,"gained":{"oak_log":2}}`,
+		`{"ok":true,"crafted":"stick"}`,
+		`{"ok":true,"placed":1}`,
+		`{"ok":true,"placed":"stone"}`,
+		`{"ok":true,"placed":["stone"]}`,
+		`{"ok":true,"cleared":2}`,
+		`{"ok":true,"arrived":true}`,
+		`{"ok":true,"dimensionChanged":true}`,
+	}
+	for _, p := range progressPayloads {
+		withProgress := append(append([]Message(nil), hist...), Message{Role: "tool", Name: "go", Content: p})
+		if r, n := BuildSystemReminder(withProgress, []ReminderRule{{Name: "macro_stall", Match: matchMacroStall}}); r != "" || len(n) != 0 {
+			t.Fatalf("expected progress payload %s to clear macro_stall, got %v %q", p, n, r)
+		}
+	}
+
+	// Fewer than 6 non-exempt tool calls never triggers macro_stall even if all fail.
+	shortFail := []Message{
+		{Role: "tool", Name: "dig", Content: `{"ok":false}`},
+		{Role: "tool", Name: "dig", Content: `{"ok":false}`},
+		{Role: "tool", Name: "dig", Content: `{"ok":false}`},
+		{Role: "tool", Name: "dig", Content: `{"ok":false}`},
+		{Role: "tool", Name: "todo", Content: `{"ok":false}`}, // exempt
+	}
+	if r, n := BuildSystemReminder(shortFail, []ReminderRule{{Name: "macro_stall", Match: matchMacroStall}}); r != "" || len(n) != 0 {
+		t.Fatalf("expected <6 non-exempt calls not to trigger, got %v %q", n, r)
+	}
+}
+

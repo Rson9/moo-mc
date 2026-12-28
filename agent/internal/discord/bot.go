@@ -203,6 +203,10 @@ func (b *Bot) downloadAttachment(rawURL, filename string) string {
 		return ""
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		b.log("WARN", fmt.Sprintf("Discord 下载附件失败: HTTP %d", resp.StatusCode))
+		return ""
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 25<<20))
 	if err != nil || len(data) == 0 {
 		return ""

@@ -2455,15 +2455,16 @@ func (w *World) SyncInventoryFromSNBT(snbt string) {
 		default:
 			continue
 		}
-		ench := parseSNBTEnchants(obj)
+		comps := extractOwnSNBTComponents(obj)
+		ench := parseSNBTEnchants(comps)
 		next[winSlot] = Slot{
 			Name:      name,
 			Count:     int32(cnt),
-			Damage:    parseSNBTDamage(obj),
-			Enchanted: len(ench) > 0 || strings.Contains(obj, `"minecraft:enchantments"`),
-			HasComps:  strings.Contains(top, "components:"),
+			Damage:    parseSNBTDamage(comps),
+			Enchanted: len(ench) > 0 || strings.Contains(comps, `"minecraft:enchantments"`),
+			HasComps:  comps != "" || strings.Contains(top, "components:"),
 			Enchants:  ench,
-			Potion:    parseSNBTPotion(obj),
+			Potion:    parseSNBTPotion(comps),
 		}
 	}
 	w.Inv = next
@@ -2471,16 +2472,165 @@ func (w *World) SyncInventoryFromSNBT(snbt string) {
 	w.Mu.Unlock()
 }
 
+// extractOwnSNBTComponents returns the item's direct `components:{...}` compound with
+// nested sub-item containers (`minecraft:container`, `minecraft:bundle_contents`,
+// `minecraft:charged_projectiles`, `minecraft:custom_data`) redacted so inner items
+// never leak enchants, damage, or potion effects onto the outer container slot.
+func extractOwnSNBTComponents(obj string) string {
+	comp := findTopLevelSNBTKeyCompound(obj, "components")
+	if comp == "" {
+		return ""
+	}
+	// Strip known nested-item / arbitrary-data component entries at depth 1 of components:{...}.
+	var out strings.Builder
+	out.Grow(len(comp))
+	depth := 0
+	inStr := false
+	skipUntilDepth := -1
+	for i := 0; i < len(comp); i++ {
+		c := comp[i]
+		if c == '"' && (i == 0 || comp[i-1] != '\\') {
+			if skipUntilDepth < 0 && depth == 1 && !inStr {
+				rest := comp[i:]
+				for _, nestedKey := range []string{
+					`"minecraft:container":`,
+					`"minecraft:bundle_contents":`,
+					`"minecraft:charged_projectiles":`,
+					`"minecraft:custom_data":`,
+				} {
+					if strings.HasPrefix(rest, nestedKey) {
+						skipUntilDepth = depth
+						break
+					}
+				}
+			}
+			inStr = !inStr
+			if skipUntilDepth < 0 {
+				out.WriteByte(c)
+			}
+			continue
+		}
+		if inStr {
+			if skipUntilDepth < 0 {
+				out.WriteByte(c)
+			}
+			continue
+		}
+		if c == '{' || c == '[' {
+			depth++
+			if skipUntilDepth < 0 {
+				out.WriteByte(c)
+			}
+			continue
+		}
+		if c == '}' || c == ']' {
+			if skipUntilDepth >= 0 && depth == skipUntilDepth {
+				skipUntilDepth = -1
+			}
+			depth--
+			if skipUntilDepth < 0 {
+				out.WriteByte(c)
+			}
+			continue
+		}
+		if skipUntilDepth >= 0 && depth == skipUntilDepth && c == ',' {
+			skipUntilDepth = -1
+			continue
+		}
+		if skipUntilDepth < 0 {
+			out.WriteByte(c)
+		}
+	}
+	return out.String()
+}
+
+// findTopLevelSNBTKeyCompound locates a direct top-level key `<key>:{...}` inside an SNBT
+// compound string (tracking brace/bracket nesting and quoted strings) and returns the balanced `{...}` value.
+func findTopLevelSNBTKeyCompound(snbt, key string) string {
+	start := strings.IndexByte(snbt, '{')
+	if start < 0 {
+		return ""
+	}
+	needle := key + ":"
+	quotedNeedle := `"` + key + `":`
+	depth := 0
+	inStr := false
+	for i := start; i < len(snbt); i++ {
+		c := snbt[i]
+		if c == '"' && (i == 0 || snbt[i-1] != '\\') {
+			if depth == 1 && !inStr && strings.HasPrefix(snbt[i:], quotedNeedle) {
+				if val := extractBalancedCompound(snbt[i+len(quotedNeedle):]); val != "" {
+					return val
+				}
+			}
+			inStr = !inStr
+			continue
+		}
+		if inStr {
+			continue
+		}
+		if c == '{' || c == '[' {
+			depth++
+			continue
+		}
+		if c == '}' || c == ']' {
+			depth--
+			if depth == 0 {
+				break
+			}
+			continue
+		}
+		if depth == 1 && strings.HasPrefix(snbt[i:], needle) {
+			prev := byte(',')
+			if i > start {
+				prev = snbt[i-1]
+			}
+			if prev == '{' || prev == ',' || prev == ' ' || prev == '\t' || prev == '\n' {
+				if val := extractBalancedCompound(snbt[i+len(needle):]); val != "" {
+					return val
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func extractBalancedCompound(s string) string {
+	s = strings.TrimLeft(s, " \t\n\r")
+	if len(s) == 0 || s[0] != '{' {
+		return ""
+	}
+	depth := 0
+	inStr := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '"' && (i == 0 || s[i-1] != '\\') {
+			inStr = !inStr
+			continue
+		}
+		if inStr {
+			continue
+		}
+		if c == '{' {
+			depth++
+		} else if c == '}' {
+			depth--
+			if depth == 0 {
+				return s[:i+1]
+			}
+		}
+	}
+	return ""
+}
+
 // SyncEquipmentFromSNBT updates worn armor (5..8) and offhand (45) from MC 26.4.1 `data get entity <user> equipment`.
 func (w *World) SyncEquipmentFromSNBT(snbt string) {
 	if snbt == "" {
 		return
 	}
-	idx := strings.IndexByte(snbt, '{')
-	if idx < 0 {
+	if strings.IndexByte(snbt, '{') < 0 {
 		return
 	}
-	inner := snbt[idx+1:]
 	slotMap := map[string]int{
 		"head":    5,
 		"chest":   6,
@@ -2494,17 +2644,11 @@ func (w *World) SyncEquipmentFromSNBT(snbt string) {
 		w.Inv[sIdx] = Slot{}
 	}
 	for key, winSlot := range slotMap {
-		needle := key + ":"
-		pos := strings.Index(inner, needle)
-		if pos < 0 {
+		obj := findTopLevelSNBTKeyCompound(snbt, key)
+		if obj == "" {
 			continue
 		}
-		sub := inner[pos+len(needle):]
-		objs := splitTopLevelSNBT(sub)
-		if len(objs) == 0 {
-			continue
-		}
-		top := stripNestedCompounds(objs[0])
+		top := stripNestedCompounds(obj)
 		mi := reSNBTID.FindStringSubmatch(top)
 		if len(mi) < 2 {
 			continue
@@ -2513,15 +2657,16 @@ func (w *World) SyncEquipmentFromSNBT(snbt string) {
 		if mc := reSNBTCount.FindStringSubmatch(top); len(mc) >= 2 {
 			cnt, _ = strconv.Atoi(mc[1])
 		}
-		ench := parseSNBTEnchants(objs[0])
+		comps := extractOwnSNBTComponents(obj)
+		ench := parseSNBTEnchants(comps)
 		w.Inv[winSlot] = Slot{
 			Name:      mi[1],
 			Count:     int32(cnt),
-			Damage:    parseSNBTDamage(objs[0]),
-			Enchanted: len(ench) > 0 || strings.Contains(objs[0], `"minecraft:enchantments"`),
-			HasComps:  strings.Contains(top, "components:"),
+			Damage:    parseSNBTDamage(comps),
+			Enchanted: len(ench) > 0 || strings.Contains(comps, `"minecraft:enchantments"`),
+			HasComps:  comps != "" || strings.Contains(top, "components:"),
 			Enchants:  ench,
-			Potion:    parseSNBTPotion(objs[0]),
+			Potion:    parseSNBTPotion(comps),
 		}
 	}
 }
