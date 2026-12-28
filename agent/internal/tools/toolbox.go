@@ -246,7 +246,7 @@ func Definitions() []ToolDef {
 						"pos":         map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "read 单格坐标 [x,y,z]"},
 						"box":         map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "read/match/diff 立方体范围 [x1,y1,z1,x2,y2,z2]"},
 						"ref":         map[string]any{"type": "string", "description": "read/match 对象引用（self / region:x,y,z / entity:<id>）"},
-						"repr":        map[string]any{"type": "string", "enum": []string{"boxes", "heightfield", "voxels"}, "description": "read 输出表示，默认 boxes（无损3D盒压缩）"},
+						"repr":        map[string]any{"type": "string", "enum": []string{"boxes", "heightfield", "voxels", "slice"}, "description": "read 输出表示，默认 boxes（无损3D盒压缩）；slice 为按 Y 层展开的 2D 字符平面切片，适合一眼核对围栏/墙体缺口与建筑对齐"},
 						"include_air": map[string]any{"type": "boolean", "description": "read 是否包含空气盒，默认 false"},
 						"footprint":   map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "match 所需尺寸 [dx,dy,dz]，默认 [1,2,1]"},
 						"floor":       map[string]any{"type": "string", "description": "match 地面条件（solid/liquid/any 或方块名）"},

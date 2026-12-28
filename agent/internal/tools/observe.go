@@ -570,8 +570,8 @@ func (tb *Toolbox) observeRead(args map[string]any) map[string]any {
 	if repr == "" {
 		repr = "boxes"
 	}
-	if repr != "boxes" && repr != "heightfield" && repr != "voxels" {
-		return map[string]any{"ok": false, "reason": "invalid_params", "hint": "read 模式的 repr 仅支持 boxes / heightfield / voxels。"}
+	if repr != "boxes" && repr != "heightfield" && repr != "voxels" && repr != "slice" {
+		return map[string]any{"ok": false, "reason": "invalid_params", "hint": "read 模式的 repr 仅支持 boxes / heightfield / voxels / slice。"}
 	}
 	includeAir := boolArg(args, "include_air", false)
 
@@ -795,6 +795,94 @@ func (tb *Toolbox) observeRead(args map[string]any) map[string]any {
 			out["truncated"] = true
 			out["omitted_columns"] = omitted
 		}
+		return out
+
+	case "slice":
+		dx := box.MaxX - box.MinX + 1
+		dy := box.MaxY - box.MinY + 1
+		dz := box.MaxZ - box.MinZ + 1
+		if dx*dz > 900 || dy > 8 {
+			return map[string]any{
+				"ok":     false,
+				"reason": "slice_too_large",
+				"box":    box.Array(),
+				"hint":   "slice 视图要求水平面积 ≤ 900 格且高度 ≤ 8 层（如 24×4×24），请缩小 box 后查看。",
+			}
+		}
+		// Count non-air visible block frequencies to assign deterministic single-char symbols.
+		counts := map[string]int{}
+		for y := box.MinY; y <= box.MaxY; y++ {
+			for z := box.MinZ; z <= box.MaxZ; z++ {
+				for x := box.MinX; x <= box.MaxX; x++ {
+					if !tb.World.HasChunkAt(x, z) || !vis.IsVisible(x, y, z) {
+						continue
+					}
+					b := tb.World.GetBlockName(x, y, z)
+					if !world.IsAir(b) {
+						counts[b]++
+					}
+				}
+			}
+		}
+		type blkFreq struct {
+			name string
+			cnt  int
+		}
+		freqs := make([]blkFreq, 0, len(counts))
+		for k, v := range counts {
+			freqs = append(freqs, blkFreq{name: k, cnt: v})
+		}
+		sort.Slice(freqs, func(i, j int) bool {
+			if freqs[i].cnt != freqs[j].cnt {
+				return freqs[i].cnt > freqs[j].cnt
+			}
+			return freqs[i].name < freqs[j].name
+		})
+		const palette = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+		symByBlock := make(map[string]byte, len(freqs))
+		legend := map[string]string{".": "air", "?": "occluded_or_unloaded"}
+		for i, f := range freqs {
+			var ch byte = '#'
+			if i < len(palette) {
+				ch = palette[i]
+				legend[string(ch)] = f.name
+			} else {
+				legend["#"] = "other_solid"
+			}
+			symByBlock[f.name] = ch
+		}
+		type sliceLayer struct {
+			Y    int      `json:"y"`
+			Rows []string `json:"rows"`
+		}
+		layers := make([]sliceLayer, 0, dy)
+		for y := box.MinY; y <= box.MaxY; y++ {
+			rows := make([]string, 0, dz)
+			for z := box.MinZ; z <= box.MaxZ; z++ {
+				var sb strings.Builder
+				sb.Grow(dx + 10)
+				fmt.Fprintf(&sb, "z=%d: ", z)
+				for x := box.MinX; x <= box.MaxX; x++ {
+					if !tb.World.HasChunkAt(x, z) || !vis.IsVisible(x, y, z) {
+						sb.WriteByte('?')
+						continue
+					}
+					b := tb.World.GetBlockName(x, y, z)
+					if world.IsAir(b) {
+						sb.WriteByte('.')
+					} else if ch, ok := symByBlock[b]; ok {
+						sb.WriteByte(ch)
+					} else {
+						sb.WriteByte('#')
+					}
+				}
+				rows = append(rows, sb.String())
+			}
+			layers = append(layers, sliceLayer{Y: y, Rows: rows})
+		}
+		out["x_range"] = [2]int{box.MinX, box.MaxX}
+		out["legend"] = legend
+		out["layers"] = layers
 		return out
 
 	case "voxels":
