@@ -677,7 +677,7 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 						}
 					}
 				}
-			} else if !isAuthNoise && !strings.HasPrefix(msg, "[Rcon") {
+			} else if !isAuthNoise && !strings.HasPrefix(msg, "[Rcon") && !strings.HasPrefix(lower, "chat.type.admin") && !strings.Contains(lower, "[rcon") {
 				a.recordGameChat("", msg, "sys")
 			}
 		},

@@ -243,13 +243,14 @@ func TestRunAdminCmdDryRunBatchAndMockRCON(t *testing.T) {
 		t.Fatalf("expected rcon_unavailable, got %+v", res)
 	}
 
-	// Single command fast path with @s hint
+	// Single command fast path: bare @s / @p are automatically rewritten to tb.Username so RCON never mis-targets another player
 	single := tb.RunAdminCmd(map[string]any{"command": "/say @s hello"})
-	if single["ok"] != true || single["command"] != "say @s hello" {
-		t.Fatalf("unexpected single result: %+v", single)
+	if single["ok"] != true || single["command"] != "say Moo_Agent hello" {
+		t.Fatalf("expected @s rewritten to Moo_Agent, got %+v", single)
 	}
-	if hint, _ := single["hint"].(string); !strings.Contains(hint, "Moo_Agent") {
-		t.Fatalf("expected @s hint mentioning Moo_Agent, got %+v", single)
+	tpSelf := tb.RunAdminCmd(map[string]any{"command": "tp @p 10 64 10"})
+	if tpSelf["ok"] != true || tpSelf["command"] != "tp Moo_Agent 10 64 10" {
+		t.Fatalf("expected @p rewritten to Moo_Agent, got %+v", tpSelf)
 	}
 
 	// Batch > maxBatchCommands (25 -> capped to 20) + give triggers inventory sync
@@ -268,8 +269,8 @@ func TestRunAdminCmdDryRunBatchAndMockRCON(t *testing.T) {
 	mu.Lock()
 	totalExecuted := len(*cmds)
 	mu.Unlock()
-	// 1 (say @s) + 20 (batch) + 2 (Inventory + equipment sync) = 23
-	if totalExecuted != 23 {
-		t.Fatalf("expected 23 RCON commands executed, got %d", totalExecuted)
+	// 1 (say @s) + 1 (tp @p) + 20 (batch) + 2 (Inventory + equipment sync) = 24
+	if totalExecuted != 24 {
+		t.Fatalf("expected 24 RCON commands executed, got %d", totalExecuted)
 	}
 }

@@ -168,6 +168,28 @@ func stripNamespace(s string) string {
 
 const maxBatchCommands = 20
 
+// rewriteSelfSelectors replaces bare `@s` and `@p` tokens with the bot's exact username
+// before executing over RCON. RCON runs at Overworld (0,0,0) with no entity context, so `@s`
+// always fails and bare `@p` targets whichever real player happens to be closest to spawn!
+func rewriteSelfSelectors(rawCmd, username string) string {
+	user := strings.TrimSpace(username)
+	if user == "" {
+		return rawCmd
+	}
+	tokens := splitCmdTokens(rawCmd)
+	changed := false
+	for i, tok := range tokens {
+		if tok == "@s" || tok == "@p" {
+			tokens[i] = user
+			changed = true
+		}
+	}
+	if !changed {
+		return rawCmd
+	}
+	return strings.Join(tokens, " ")
+}
+
 // RunAdminCmd executes one or a batch of Minecraft commands over a single RCON connection.
 func (tb *Toolbox) RunAdminCmd(args map[string]any) map[string]any {
 	var cmds []string
@@ -176,13 +198,13 @@ func (tb *Toolbox) RunAdminCmd(args map[string]any) map[string]any {
 			if s, ok := el.(string); ok {
 				s = strings.TrimPrefix(strings.TrimSpace(s), "/")
 				if s != "" {
-					cmds = append(cmds, s)
+					cmds = append(cmds, rewriteSelfSelectors(s, tb.Username))
 				}
 			}
 		}
 	}
 	if single := strings.TrimPrefix(strings.TrimSpace(strArg(args, "command")), "/"); single != "" {
-		cmds = append(cmds, single)
+		cmds = append(cmds, rewriteSelfSelectors(single, tb.Username))
 	}
 	if len(cmds) == 0 {
 		return map[string]any{"ok": false, "reason": "missing_command", "hint": "请传入 command 或 commands 数组"}
