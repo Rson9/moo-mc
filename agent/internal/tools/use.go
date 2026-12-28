@@ -1033,8 +1033,13 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 
 	tb.World.Mu.RLock()
 	startHP := tb.World.Health
+	startDeathSeq := tb.World.DeathSeq
 	tb.World.Mu.RUnlock()
 	preDrops := tb.snapshotItemDropIDs()
+
+	isStaticNonLiving := target.TypeName == "item_frame" || target.TypeName == "glow_item_frame" ||
+		target.TypeName == "painting" || target.TypeName == "armor_stand" || target.TypeName == "leash_knot"
+	attackDeadline := time.Now().Add(25 * time.Second)
 
 	hits := 0
 	lastHitAt := time.Now()
@@ -1042,9 +1047,10 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 	lastTargetPos := [3]int{int(math.Floor(target.X)), int(math.Floor(target.Y)), int(math.Floor(target.Z))}
 	lastMoveBlocked := false
 	lowHPStop := false
+	deadStop := false
 
-	// Natural combat termination: target defeated, target escaped, self low HP (<=6),
-	// or unable to land a hit for 4.5s continuously (no arbitrary 5s stop mid-fight).
+	// Natural combat termination: target defeated, self dead/respawned, target escaped, self low HP (<=6),
+	// non-living entity hit cap, 25s total combat cap, or unable to land a hit for 4.5s continuously.
 	for {
 		if ctx.Err() != nil {
 			break
@@ -1057,8 +1063,19 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		}
 		px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
 		curHP := tb.World.Health
+		curDeathSeq := tb.World.DeathSeq
 		tb.World.Mu.RUnlock()
 		if !exists {
+			break
+		}
+		if curHP <= 0 || curDeathSeq > startDeathSeq {
+			deadStop = true
+			break
+		}
+		if isStaticNonLiving && hits >= 2 {
+			break
+		}
+		if time.Now().After(attackDeadline) {
 			break
 		}
 		if curHP <= 6 && curHP < startHP && hits > 0 {
@@ -1158,7 +1175,11 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		remaining := tb.collectNearbyDrops(ctx, float64(lastTargetPos[0])+0.5, float64(lastTargetPos[1]), float64(lastTargetPos[2])+0.5, 6.0, 5, preDrops)
 		res["drops"] = remaining
 	}
-	if lowHPStop && stillAlive {
+	if deadStop {
+		res["ok"] = false
+		res["reason"] = "dead"
+		res["hint"] = "攻击过程中已死亡/重生，已中止攻击。"
+	} else if lowHPStop && stillAlive {
 		res["reason"] = "low_hp"
 		res["dist"] = math.Round(lastDist*10) / 10
 		res["targetPos"] = lastTargetPos

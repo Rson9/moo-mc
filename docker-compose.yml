@@ -42,6 +42,13 @@ services:
       AGENT_DATA_DIR: "/agent-data"
       DISCORD_BOT_TOKEN: "${DISCORD_BOT_TOKEN:-}"
       DISCORD_CHANNEL_ID: "${DISCORD_CHANNEL_ID:-}"
+      SMTP_HOST: "${SMTP_HOST:-}"
+      SMTP_PORT: "${SMTP_PORT:-465}"
+      SMTP_USER: "${SMTP_USER:-}"
+      SMTP_PASS: "${SMTP_PASS:-}"
+      SMTP_FROM: "${SMTP_FROM:-}"
+      ALERT_EMAIL_TO: "${ALERT_EMAIL_TO:-}"
+      ALERT_COOLDOWN_MIN: "${ALERT_COOLDOWN_MIN:-30}"
       API_PORT: "18081"
     volumes:
       - "${MC_DATA_DIR:-./data}/server.properties:/mc-data/server.properties:ro"

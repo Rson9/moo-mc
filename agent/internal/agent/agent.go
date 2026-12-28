@@ -18,6 +18,7 @@ import (
 	"time"
 
 	pk "github.com/Tnze/go-mc/net/packet"
+	"github.com/minorcell/moo-mc/agent/internal/alert"
 	"github.com/minorcell/moo-mc/agent/internal/brain"
 	"github.com/minorcell/moo-mc/agent/internal/discord"
 	"github.com/minorcell/moo-mc/agent/internal/maprender"
@@ -49,6 +50,13 @@ type Config struct {
 	DiscordToken     string
 	DiscordChannelID string
 	APIPort          int
+	AlertSMTPHost    string
+	AlertSMTPPort    int
+	AlertSMTPUser    string
+	AlertSMTPPass    string
+	AlertFrom        string
+	AlertTo          []string
+	AlertCooldownMin int
 }
 
 type LogEntry struct {
@@ -73,14 +81,19 @@ type MooAgent struct {
 	contacts *tools.ContactStore
 	brain    *brain.Brain
 	discord  *discord.Bot
+	alerter  *alert.Notifier
 
-	mu            sync.RWMutex
-	world         *world.World
-	client        *proto.Client
-	ctrl          *motion.Controller
-	toolbox       *tools.Toolbox
-	online        bool
-	paused        bool
+	mu                 sync.RWMutex
+	world              *world.World
+	client             *proto.Client
+	ctrl               *motion.Controller
+	toolbox            *tools.Toolbox
+	online             bool
+	onlineSince        time.Time
+	offlineSince       time.Time
+	lastBrainOKAt      time.Time
+	consecutiveLLMErrs int
+	paused             bool
 	currentAction string
 	logs          []LogEntry
 	gameChats     []GameChatMsg
@@ -291,6 +304,23 @@ func New(cfg Config) *MooAgent {
 	a.brain.SetMarkProvider(a.marks.RenderForPrompt)
 	a.brain.SetMilestoneProvider(a.renderMilestones)
 	a.ensureAndLoadRuntimeConfig()
+	cooldown := time.Duration(cfg.AlertCooldownMin) * time.Minute
+	if cooldown <= 0 {
+		cooldown = 30 * time.Minute
+	}
+	a.alerter = alert.New(alert.Config{
+		SMTPHost: cfg.AlertSMTPHost,
+		SMTPPort: cfg.AlertSMTPPort,
+		SMTPUser: cfg.AlertSMTPUser,
+		SMTPPass: cfg.AlertSMTPPass,
+		From:     cfg.AlertFrom,
+		To:       cfg.AlertTo,
+		Cooldown: cooldown,
+		OnLog:    a.Log,
+	})
+	if a.alerter.Enabled() {
+		a.Log("SYS", fmt.Sprintf("邮件告警已启用 -> %s (SMTP %s:%d, 冷却 %v)", strings.Join(cfg.AlertTo, ","), cfg.AlertSMTPHost, cfg.AlertSMTPPort, cooldown))
+	}
 	if cfg.DiscordToken != "" {
 		a.discord = discord.New(discord.Config{
 			Token:            cfg.DiscordToken,
@@ -351,6 +381,7 @@ func (a *MooAgent) Log(level, msg string) {
 func (a *MooAgent) Run(ctx context.Context) {
 	go a.startAPIServer(ctx)
 	go a.pollTelemetryLoop(ctx)
+	go a.watchdogLoop(ctx)
 	if a.discord != nil {
 		go a.discord.Run(ctx)
 	}
@@ -365,6 +396,9 @@ func (a *MooAgent) Run(ctx context.Context) {
 		}
 		a.mu.Lock()
 		a.online = false
+		if a.offlineSince.IsZero() {
+			a.offlineSince = time.Now()
+		}
 		a.currentAction = "断线重连中..."
 		a.mu.Unlock()
 		a.Log("SYS", "连接断开，12秒后重连...")
@@ -704,8 +738,14 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 	a.ctrl = ctrl
 	a.toolbox = tb
 	a.online = true
+	a.onlineSince = time.Now()
+	a.offlineSince = time.Time{}
+	a.lastBrainOKAt = time.Now()
 	a.currentAction = "已进服就绪"
 	a.mu.Unlock()
+	if a.alerter != nil {
+		a.alerter.Resolve("mc_offline", "MC 服务器连接已恢复", fmt.Sprintf("已重新直连 %s", a.cfg.MCAddr))
+	}
 
 	sessionCtx, cancel := context.WithCancel(parentCtx)
 	var wg sync.WaitGroup
@@ -869,6 +909,29 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 			continuingTools = false
 			a.Log("ERR", "Loop 执行异常: "+err.Error())
 			low := strings.ToLower(err.Error())
+			a.mu.Lock()
+			a.consecutiveLLMErrs++
+			errCount := a.consecutiveLLMErrs
+			curModel := a.cfg.Model
+			a.mu.Unlock()
+			if a.alerter != nil {
+				isQuotaOrAuth := strings.Contains(low, "http 429") ||
+					strings.Contains(low, "http 402") ||
+					strings.Contains(low, "http 401") ||
+					strings.Contains(low, "http 403") ||
+					strings.Contains(low, "quota") ||
+					strings.Contains(low, "insufficient") ||
+					strings.Contains(low, "balance") ||
+					strings.Contains(low, "rate limit") ||
+					strings.Contains(low, "limit exceeded")
+				if isQuotaOrAuth {
+					a.alerter.Trigger("llm_quota", "LLM 额度耗尽或限流报错",
+						fmt.Sprintf("模型: %s\n连续失败次数: %d\n错误信息: %s\n\n建议：检查 OpenCode Go 额度或在 /opt/moo-mc/agent-data/config.json 切换其他模型（热加载无需重启）。", curModel, errCount, err.Error()))
+				} else if errCount >= 5 {
+					a.alerter.Trigger("llm_error", fmt.Sprintf("LLM 连续报错 %d 次", errCount),
+						fmt.Sprintf("模型: %s\n连续失败次数: %d\n最近错误: %s", curModel, errCount, err.Error()))
+				}
+			}
 			if !errors.Is(err, context.DeadlineExceeded) &&
 				(strings.Contains(low, "http 400") ||
 					strings.Contains(low, "context_length") ||
@@ -893,6 +956,16 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 			case <-time.After(3 * time.Second):
 			}
 			continue
+		}
+		a.mu.Lock()
+		a.lastBrainOKAt = time.Now()
+		a.consecutiveLLMErrs = 0
+		curModel := a.cfg.Model
+		a.mu.Unlock()
+		if a.alerter != nil {
+			a.alerter.Resolve("llm_quota", "LLM 调用已恢复正常", fmt.Sprintf("当前模型: %s", curModel))
+			a.alerter.Resolve("llm_error", "LLM 调用已恢复正常", fmt.Sprintf("当前模型: %s", curModel))
+			a.alerter.Resolve("agent_stall", "Agent 思考循环已恢复正常", fmt.Sprintf("当前模型: %s", curModel))
 		}
 		playerRetries = 0
 		continuingTools = calledTools
@@ -1027,6 +1100,48 @@ func (a *MooAgent) sleepOrWake(ctx context.Context, w *world.World, dur time.Dur
 			if !a.idleThrottleEnabled() || a.hasActivePresence(w) {
 				return
 			}
+		}
+	}
+}
+
+func (a *MooAgent) watchdogLoop(ctx context.Context) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if a.alerter == nil || !a.alerter.Enabled() {
+			continue
+		}
+		a.mu.RLock()
+		online := a.online
+		paused := a.paused
+		apiKey := a.cfg.APIKey
+		model := a.cfg.Model
+		act := a.currentAction
+		lastOK := a.lastBrainOKAt
+		offlineSince := a.offlineSince
+		w := a.world
+		a.mu.RUnlock()
+
+		now := time.Now()
+		if !online && !offlineSince.IsZero() && now.Sub(offlineSince) >= 3*time.Minute {
+			a.alerter.Trigger("mc_offline", "MC 服务器连接持续断开",
+				fmt.Sprintf("目标服务器: %s\n已持续离线: %v\n当前状态: %s", a.cfg.MCAddr, now.Sub(offlineSince).Round(time.Second), act))
+		}
+		if online && !paused && apiKey != "" && !lastOK.IsZero() && now.Sub(lastOK) >= 5*time.Minute {
+			stateDesc := "未知"
+			if w != nil {
+				w.Mu.RLock()
+				stateDesc = fmt.Sprintf("HP=%.0f Food=%d Pos=[%.0f,%.0f,%.0f] Dim=%s", w.Health, w.Food, w.X, w.Y, w.Z, w.Dimension)
+				w.Mu.RUnlock()
+			}
+			a.alerter.Trigger("agent_stall", "Agent 思考停滞超过 5 分钟",
+				fmt.Sprintf("已停滞时长: %v\n当前模型: %s\n卡住动作: %s\n世界状态: %s\n\n可能原因：某工具执行卡住、网络挂起或模型接口无响应。",
+					now.Sub(lastOK).Round(time.Second), model, act, stateDesc))
 		}
 	}
 }
@@ -1257,6 +1372,34 @@ func (a *MooAgent) startAPIServer(ctx context.Context) {
 		w.Header().Set("Content-Type", "image/png")
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write(pngBytes)
+	})
+	mux.HandleFunc("/api/alert/test", func(w http.ResponseWriter, r *http.Request) {
+		setCORS(w)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if a.alerter == nil || !a.alerter.Enabled() {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "email alert not configured"})
+			return
+		}
+		a.mu.RLock()
+		model := a.cfg.Model
+		act := a.currentAction
+		online := a.online
+		a.mu.RUnlock()
+		body := fmt.Sprintf("这是一封来自 moo-agent 的测试告警邮件。\n\n在线状态: %v\n当前模型: %s\n当前动作: %s\n", online, model, act)
+		if err := a.alerter.SendNow("[测试] 邮件告警连通性验证", body); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	})
 	mux.HandleFunc("/api/control", func(w http.ResponseWriter, r *http.Request) {
 		setCORS(w)

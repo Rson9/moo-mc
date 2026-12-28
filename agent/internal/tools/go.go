@@ -434,21 +434,26 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 		if e == nil {
 			return map[string]any{"ok": false, "reason": "target_not_found", "hint": "附近 36 格内没找到目标，先 observe 看看。"}
 		}
-		// Continuously re-track moving targets in 3.5s legs until arrival, target lost, stuck, or damage interrupt.
+		// Continuously re-track moving targets in 3.5s legs until arrival, target lost, death, stuck, damage interrupt, or 30s cap.
 		var res motion.GotoResult
+		chaseDeadline := time.Now().Add(30 * time.Second)
 		for {
+			if time.Now().After(chaseDeadline) {
+				break
+			}
 			res = tb.Ctrl.Goto(ctx, e.X, e.Y, e.Z, 2.2, 3500*time.Millisecond)
 			if res.Arrived || ctx.Err() != nil || res.Reason == "stuck" || res.Reason == "no_path" || res.Reason == "interrupted_by_damage" || res.Reason == "interrupted_by_message" {
 				break
 			}
 			tb.World.Mu.RLock()
+			dead := tb.World.Health <= 0
 			cur, ok := tb.World.Entities[e.ID]
 			if ok {
 				cp := *cur
 				e = &cp
 			}
 			tb.World.Mu.RUnlock()
-			if !ok {
+			if dead || !ok {
 				break
 			}
 		}

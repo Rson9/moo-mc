@@ -14,6 +14,7 @@ import (
 
 	pk "github.com/Tnze/go-mc/net/packet"
 	"github.com/minorcell/moo-mc/agent/internal/agent"
+	"github.com/minorcell/moo-mc/agent/internal/alert"
 	"github.com/minorcell/moo-mc/agent/internal/motion"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/tools"
@@ -67,6 +68,13 @@ func main() {
 		DiscordToken:     os.Getenv("DISCORD_BOT_TOKEN"),
 		DiscordChannelID: os.Getenv("DISCORD_CHANNEL_ID"),
 		APIPort:          envInt("API_PORT", 18081),
+		AlertSMTPHost:    os.Getenv("SMTP_HOST"),
+		AlertSMTPPort:    envInt("SMTP_PORT", 465),
+		AlertSMTPUser:    os.Getenv("SMTP_USER"),
+		AlertSMTPPass:    os.Getenv("SMTP_PASS"),
+		AlertFrom:        os.Getenv("SMTP_FROM"),
+		AlertTo:          alert.ParseRecipients(os.Getenv("ALERT_EMAIL_TO")),
+		AlertCooldownMin: envInt("ALERT_COOLDOWN_MIN", 30),
 	}
 
 	bot := agent.New(cfg)
