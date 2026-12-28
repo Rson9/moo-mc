@@ -2,10 +2,13 @@ package motion
 
 import (
 	"testing"
+	"time"
 
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
+
+const testThinkTimeout = 5 * time.Second
 
 func blockStateID(t *testing.T, name string) int32 {
 	t.Helper()
@@ -55,7 +58,7 @@ func TestPathfinderDigThroughTerrainAndLavaSafety(t *testing.T) {
 
 	// 1. Walk-only fails to cross wall.
 	mWalk := newDefaultMovements(w)
-	resWalk := newAStar(Move{pos: start}, mWalk, goal, defaultThinkTimeout, 2000).compute()
+	resWalk := newAStar(Move{pos: start}, mWalk, goal, testThinkTimeout, 2000).compute()
 	if resWalk.status == "success" {
 		t.Fatal("walk-only movements should not pass through solid netherrack wall")
 	}
@@ -63,7 +66,7 @@ func TestPathfinderDigThroughTerrainAndLavaSafety(t *testing.T) {
 	// 2. CanDig succeeds and records blocks to break.
 	mDig := newDefaultMovements(w)
 	mDig.CanDig = true
-	resDig := newAStar(Move{pos: start}, mDig, goal, defaultThinkTimeout, 2000).compute()
+	resDig := newAStar(Move{pos: start}, mDig, goal, testThinkTimeout, 2000).compute()
 	if resDig.status != "success" {
 		t.Fatalf("CanDig movements should dig through netherrack wall, got status=%s", resDig.status)
 	}
@@ -106,7 +109,7 @@ func TestPathfinderBridgeOverLavaGap(t *testing.T) {
 
 	mPlace := newDefaultMovements(w)
 	mPlace.CanPlace = true
-	res := newAStar(Move{pos: start}, mPlace, goal, defaultThinkTimeout, 3000).compute()
+	res := newAStar(Move{pos: start}, mPlace, goal, testThinkTimeout, 3000).compute()
 	if res.status != "success" {
 		t.Fatalf("CanPlace should bridge over 2-block lava gap, got status=%s", res.status)
 	}
@@ -139,7 +142,7 @@ func TestPathfinderPillarUpToHighLedge(t *testing.T) {
 	mTower := newDefaultMovements(w)
 	mTower.CanPlace = true
 	mTower.Allow1By1Towers = true
-	res := newAStar(Move{pos: start}, mTower, goal, defaultThinkTimeout, 3000).compute()
+	res := newAStar(Move{pos: start}, mTower, goal, testThinkTimeout, 3000).compute()
 	if res.status != "success" {
 		t.Fatalf("Allow1By1Towers should pillar up to y=68 ledge, got status=%s", res.status)
 	}
@@ -192,7 +195,7 @@ func TestPathfinderBridgeOverWaterAndMagmaSafety(t *testing.T) {
 	mPlace := newDefaultMovements(w)
 	mPlace.CanPlace = true
 	mPlace.CanDig = true
-	res := newAStar(Move{pos: BlockPos{X: 3, Y: 64, Z: 8}}, mPlace, newGoalNear(8.5, 64, 8.5, 0.5), defaultThinkTimeout, 3000).compute()
+	res := newAStar(Move{pos: BlockPos{X: 3, Y: 64, Z: 8}}, mPlace, newGoalNear(8.5, 64, 8.5, 0.5), testThinkTimeout, 3000).compute()
 	if res.status != "success" {
 		t.Fatalf("CanPlace should bridge over water channel, got status=%s", res.status)
 	}
