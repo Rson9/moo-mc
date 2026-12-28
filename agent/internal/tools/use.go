@@ -1227,8 +1227,50 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		}
 		lastMoveBlocked = false
 		tb.Ctrl.LookAt(ex, ey+1.0, ez)
-		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(target.ID)))
-		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+
+		// Pro melee technique selection:
+		// - Creepers: W-Tap sprint-reset knockback to keep fuse safely out of blast range.
+		// - Other living mobs: jump-crit (+50% vanilla damage when falling with !onGround && VY < 0 && !sprinting).
+		tb.World.Mu.RLock()
+		selfID := tb.World.EntityID
+		onGnd := tb.World.OnGround
+		spx, spy, spz := tb.World.X, tb.World.Y, tb.World.Z
+		tb.World.Mu.RUnlock()
+		ix, iy, iz := int(math.Floor(spx)), int(math.Floor(spy)), int(math.Floor(spz))
+		feetBlk := tb.World.GetBlockName(ix, iy, iz)
+		headroomOK := world.IsPassable(tb.World.GetBlockName(ix, iy+2, iz))
+
+		useWTap := !isStaticNonLiving && (target.TypeName == "creeper" || (d <= 2.2 && !headroomOK))
+		useCrit := !isStaticNonLiving && !useWTap && onGnd && headroomOK &&
+			!world.IsLiquid(feetBlk) && !world.IsClimbable(feetBlk) && tb.Ctrl != nil
+
+		if useWTap {
+			// W-Tap: brief START_SPRINTING right before attack for full vanilla sprint-knockback,
+			// then STOP_SPRINTING immediately so the next swing resets sprint-knockback too.
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerCommand, pk.VarInt(selfID), pk.VarInt(1), pk.VarInt(0)))
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(target.ID)))
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerCommand, pk.VarInt(selfID), pk.VarInt(2), pk.VarInt(0)))
+		} else if useCrit {
+			// Ensure not sprinting (vanilla forbids crits while sprinting), jump, wait until descending (VY < 0), then strike!
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerCommand, pk.VarInt(selfID), pk.VarInt(2), pk.VarInt(0)))
+			tb.Ctrl.Jump(140 * time.Millisecond)
+			critDeadline := time.Now().Add(260 * time.Millisecond)
+			for time.Now().Before(critDeadline) && ctx.Err() == nil {
+				tb.World.Mu.RLock()
+				falling := !tb.World.OnGround && tb.World.VY < -0.04
+				tb.World.Mu.RUnlock()
+				if falling {
+					break
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(target.ID)))
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+		} else {
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(target.ID)))
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+		}
 		tb.World.RecordSwing()
 		hits++
 		lastHitAt = time.Now()

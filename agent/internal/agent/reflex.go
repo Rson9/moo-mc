@@ -129,6 +129,9 @@ func lethalHazardReason(w *world.World, activeTool string) string {
 	if (feet == "lava" || head == "lava") && w.EffectLevel(world.EffectFireResistance) == 0 {
 		return "岩浆"
 	}
+	if isSuffocatingBlock(head) {
+		return "窒息"
+	}
 	if feet == "water" || head == "water" {
 		depth := waterDepthAbove(w, ix, iy, iz)
 		preemptAir := int32(30 + depth*18)
@@ -260,6 +263,52 @@ func (a *MooAgent) runReflexTick(
 	ix, iy, iz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
 	feetBlk := w.GetBlockName(ix, iy, iz)
 	headBlk := w.GetBlockName(ix, iy+1, iz)
+
+	// 0b2. Suffocation rescue: if head is buried in a full solid block (falling gravel/sand/stone),
+	// immediately switch to best shovel/pickaxe and dig the head block open!
+	if isSuffocatingBlock(headBlk) {
+		if time.Since(*lastHazardLogAt) > 2*time.Second {
+			*lastHazardLogAt = time.Now()
+			msg := fmt.Sprintf("头部被 %s 埋压窒息，自动抬头挖开脱险", headBlk)
+			a.Log("SYS", "[REFLEX] "+msg)
+			tb.RecordReflexEvent(msg)
+		}
+		tb.Ctrl.Stop()
+		if slot := findBestDigToolForBlock(w, headBlk); slot >= 0 {
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlaySetCarriedItem, pk.Short(slot)))
+			w.Mu.Lock()
+			w.HeldSlot = slot
+			w.Mu.Unlock()
+		}
+		w.Mu.Lock()
+		w.DigActive = true
+		curYaw := w.Yaw
+		heldName := w.Inv[36+w.HeldSlot].Name
+		w.Mu.Unlock()
+		defer func() {
+			w.Mu.Lock()
+			w.DigActive = false
+			w.Mu.Unlock()
+		}()
+		tb.Ctrl.LookAngles(curYaw, -88.0)
+		packed := world.EncodeBlockPos(ix, iy+1, iz)
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(proto.PlayerActionStartDestroyBlock), pk.Long(packed), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+		digMs := world.DigDurationMs(headBlk, heldName)
+		if digMs > 2400 {
+			digMs = 2400
+		}
+		deadline := time.Now().Add(time.Duration(digMs+120) * time.Millisecond)
+		for time.Now().Before(deadline) && ctx.Err() == nil {
+			if !isSuffocatingBlock(w.GetBlockName(ix, iy+1, iz)) {
+				break
+			}
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+			time.Sleep(120 * time.Millisecond)
+		}
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(proto.PlayerActionStopDestroyBlock), pk.Long(packed), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+		return
+	}
 
 	// 0c. Cure lethal/debilitating status effects (Wither / Mining Fatigue / Levitation / Poison)
 	// using milk_bucket (or honey_bottle for Poison) when available!
@@ -828,6 +877,11 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 		lastFireballSwingAt time.Time
 		lastDriveByAt       time.Time
 		lastHollowJumpAt    time.Time
+		lastClutchAt        time.Time
+		lastPearlRescueAt   time.Time
+		clutchScoopAt       time.Time
+		clutchScoopPending  bool
+		clutchPrevSlot      = -1
 		shieldUpUntil       time.Time
 		lastShieldLogAt     time.Time
 		prevProjPos         = make(map[int32][3]float64)
@@ -852,11 +906,17 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 			return
 		}
 		px, py, pz := w.X, w.Y, w.Z
+		vy := w.VY
+		onGround := w.OnGround
+		curYaw, curPitch := w.Yaw, w.Pitch
+		curSlot := w.HeldSlot
+		dim := strings.TrimPrefix(strings.TrimSpace(w.Dimension), "minecraft:")
 		eyeY := py + 1.62
 		usingMainHand := w.UsingMainHand || w.DigActive
 		shieldRaised := w.ReflexShieldUp
 		retreating := w.Retreating
 		hasOffhandShield := w.Inv[45].Count > 0 && w.Inv[45].Name == "shield" && !w.IsItemOnCooldownLocked("shield", now) && !retreating
+		pearlReady := !w.IsItemOnCooldownLocked("ender_pearl", now)
 		heldName := w.Inv[36+w.HeldSlot].Name
 
 		var nearFireball *world.Entity
@@ -869,6 +929,7 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 		bestAimerDist := 18.0
 		var driveByHostile *world.Entity
 		bestDriveByDist := 3.2
+		var nearbyEndermen []world.Entity
 		seenProj := make(map[int32]bool, len(prevProjPos))
 
 		for _, e := range w.Entities {
@@ -877,6 +938,9 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 			}
 			dx, dy, dz := e.X-px, e.Y-eyeY, e.Z-pz
 			d := math.Sqrt(dx*dx + dy*dy + dz*dz)
+			if e.TypeName == "enderman" && d <= 32.0 && !w.IsHostileEntityLocked(e, now) {
+				nearbyEndermen = append(nearbyEndermen, *e)
+			}
 			if proto.EntityHasTag(e.TypeName, proto.EntityTagRedirectableProjectile) && d < bestFBDist {
 				bestFBDist = d
 				cp := *e
@@ -930,6 +994,99 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 		for id := range prevProjPos {
 			if !seenProj[id] {
 				delete(prevProjPos, id)
+			}
+		}
+
+		// 0. Complete pending MLG water/powder-snow scoop once safely landed.
+		if clutchScoopPending && now.After(clutchScoopAt) {
+			feetBlk := w.GetBlockName(int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz)))
+			if onGround || feetBlk == "water" || feetBlk == "powder_snow" || now.After(clutchScoopAt.Add(1200*time.Millisecond)) {
+				clutchScoopPending = false
+				if feetBlk == "water" || feetBlk == "powder_snow" {
+					w.Mu.Lock()
+					w.Pitch = 90.0
+					w.Mu.Unlock()
+					_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayMovePlayerRot, pk.Float(curYaw), pk.Float(90.0), pk.Byte(1)))
+					_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(curYaw), pk.Float(90.0)))
+				}
+				if clutchPrevSlot >= 0 && clutchPrevSlot < 9 && clutchPrevSlot != curSlot {
+					_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlaySetCarriedItem, pk.Short(clutchPrevSlot)))
+					w.Mu.Lock()
+					w.HeldSlot = clutchPrevSlot
+					w.Mu.Unlock()
+				}
+				clutchPrevSlot = -1
+			}
+		}
+
+		// 0b. High-fall survival: MLG water/cushion clutch when solid ground is 1..4 blocks below,
+		// OR Ender Pearl rescue when falling into void / deep abyss with no floor below!
+		if !onGround && vy < -0.45 && !usingMainHand {
+			ix, iy, iz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
+			feetBlk := w.GetBlockName(ix, iy, iz)
+			inSafeMedium := feetBlk == "water" || feetBlk == "cobweb" || feetBlk == "powder_snow" || world.IsClimbable(feetBlk)
+			if !inSafeMedium {
+				// 0b-1. MLG Clutch when landing surface is 1..4 blocks below and falling fast enough to take damage.
+				if vy < -0.55 && now.Sub(lastClutchAt) >= 1500*time.Millisecond {
+					if landY, ok := findFallLandingBlock(w, ix, iy, iz, 4); ok {
+						if cSlot, cItem := findClutchHotbarSlot(w, dim == "the_nether"); cSlot >= 0 {
+							lastClutchAt = now
+							clutchPrevSlot = curSlot
+							if cSlot != curSlot {
+								_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlaySetCarriedItem, pk.Short(cSlot)))
+								w.Mu.Lock()
+								w.HeldSlot = cSlot
+								w.Mu.Unlock()
+							}
+							w.Mu.Lock()
+							w.Pitch = 90.0
+							w.Mu.Unlock()
+							_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayMovePlayerRot, pk.Float(curYaw), pk.Float(90.0), pk.Byte(0)))
+							_ = tb.Client.WritePacket(pk.Marshal(
+								proto.C2SPlayUseItemOn, pk.VarInt(0),
+								pk.Long(world.EncodeBlockPos(ix, landY, iz)),
+								pk.VarInt(1), pk.Float(0.5), pk.Float(1.0), pk.Float(0.5),
+								pk.Boolean(false), pk.Boolean(false), pk.VarInt(tb.Ctrl.NextSeq()),
+							))
+							if cItem == "water_bucket" || cItem == "powder_snow_bucket" {
+								_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(curYaw), pk.Float(90.0)))
+								clutchScoopPending = true
+								clutchScoopAt = now.Add(250 * time.Millisecond)
+							}
+							msg := fmt.Sprintf("高空坠落触发落地自救 (%s)", cItem)
+							a.Log("SYS", "[REFLEX] "+msg)
+							tb.RecordReflexEvent(msg)
+							return
+						}
+					}
+				}
+				// 0b-2. Void / deep-cliff Ender Pearl rescue when there is NO floor within 12 blocks below.
+				isVoidDanger := (dim == "the_end" && py < 48) || vy < -0.65
+				if isVoidDanger && pearlReady && now.Sub(lastPearlRescueAt) >= 1500*time.Millisecond {
+					if _, hasFloor := findFallLandingBlock(w, ix, iy, iz, 12); !hasFloor {
+						if pSlot := findHotbarSlotByName(w, "ender_pearl"); pSlot >= 0 {
+							if tx, ty, tz, ok := findPearlRescueTarget(w, px, py, pz); ok {
+								lastPearlRescueAt = now
+								pYaw, pPitch := calcPearlAngles(px, eyeY, pz, tx, ty, tz)
+								if pSlot != curSlot {
+									_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlaySetCarriedItem, pk.Short(pSlot)))
+									w.Mu.Lock()
+									w.HeldSlot = pSlot
+									w.Mu.Unlock()
+								}
+								w.Mu.Lock()
+								w.Yaw, w.Pitch = pYaw, pPitch
+								w.Mu.Unlock()
+								_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayMovePlayerRot, pk.Float(pYaw), pk.Float(pPitch), pk.Byte(0)))
+								_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(pYaw), pk.Float(pPitch)))
+								msg := fmt.Sprintf("坠落深渊/虚空，自动投掷末影珍珠拉回 [%.0f,%.0f,%.0f]", tx, ty, tz)
+								a.Log("SYS", "[REFLEX] "+msg)
+								tb.RecordReflexEvent(msg)
+								return
+							}
+						}
+					}
+				}
 			}
 		}
 
@@ -1024,7 +1181,177 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 				lastHollowJumpAt = now
 			}
 		}
+
+		// 5. Passive Enderman gaze avoidance: gently pitch gaze down if our look vector
+		// is about to sweep across an unprovoked enderman's eyes during travel/idle.
+		if len(nearbyEndermen) > 0 && !usingMainHand && !shieldRaised && activeTool != "use" {
+			if shouldAvoidEndermanGaze(px, eyeY, pz, curYaw, curPitch, nearbyEndermen) {
+				w.Mu.Lock()
+				w.Pitch = 24.0
+				w.Mu.Unlock()
+			}
+		}
 	}
+}
+
+func isSuffocatingBlock(name string) bool {
+	if name == "" || world.IsAir(name) || world.IsPassable(name) || !world.IsSolid(name) {
+		return false
+	}
+	if p, ok := proto.BlockProps(name); ok {
+		return p.FullCube
+	}
+	return false
+}
+
+func findBestDigToolForBlock(w *world.World, blk string) int {
+	w.Mu.RLock()
+	defer w.Mu.RUnlock()
+	bestSlot := -1
+	bestMs := world.DigDurationMs(blk, "")
+	for i := 0; i < 9; i++ {
+		sl := w.Inv[36+i]
+		if sl.Count <= 0 || sl.Name == "" {
+			continue
+		}
+		ms := world.DigDurationMs(blk, sl.Name)
+		if ms < bestMs {
+			bestMs = ms
+			bestSlot = i
+		}
+	}
+	return bestSlot
+}
+
+// findFallLandingBlock scans 1..maxDepth blocks directly below (ix, iy, iz) for a solid landing block.
+// Returns (landingBlockY, true) if solid ground is found without water cushioning above it.
+func findFallLandingBlock(w *world.World, ix, iy, iz, maxDepth int) (int, bool) {
+	if w == nil || !w.HasChunkAt(ix, iz) {
+		return 0, false
+	}
+	for dy := 1; dy <= maxDepth; dy++ {
+		by := iy - dy
+		b := w.GetBlockName(ix, by, iz)
+		if b == "water" || b == "cobweb" || b == "powder_snow" {
+			return 0, false
+		}
+		if world.IsSolid(b) {
+			return by, true
+		}
+	}
+	return 0, false
+}
+
+// findClutchHotbarSlot picks the highest-priority fall-clutch item in hotbar (0..8).
+func findClutchHotbarSlot(w *world.World, isNether bool) (int, string) {
+	order := []string{"water_bucket", "powder_snow_bucket", "slime_block", "cobweb", "hay_block"}
+	if isNether {
+		order = []string{"powder_snow_bucket", "slime_block", "cobweb", "hay_block"}
+	}
+	w.Mu.RLock()
+	defer w.Mu.RUnlock()
+	for _, want := range order {
+		for i := 0; i < 9; i++ {
+			if w.Inv[36+i].Count > 0 && w.Inv[36+i].Name == want {
+				return i, want
+			}
+		}
+	}
+	return -1, ""
+}
+
+// findPearlRescueTarget finds the nearest safe standable solid ledge within 4..24 blocks
+// (at or above py-2) to throw an ender pearl toward when falling into the void/abyss.
+func findPearlRescueTarget(w *world.World, px, py, pz float64) (float64, float64, float64, bool) {
+	if w == nil {
+		return 0, 0, 0, false
+	}
+	ix, iy, iz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
+	bestDist2 := 1e9
+	var bx, by, bz float64
+	found := false
+	for r := 4; r <= 24; r += 2 {
+		for deg := 0.0; deg < 360.0; deg += 22.5 {
+			ang := deg * math.Pi / 180.0
+			tx := ix + int(math.Round(math.Cos(ang)*float64(r)))
+			tz := iz + int(math.Round(math.Sin(ang)*float64(r)))
+			if !w.HasChunkAt(tx, tz) {
+				continue
+			}
+			for dy := -2; dy <= 12; dy++ {
+				ty := iy + dy
+				below := w.GetBlockName(tx, ty-1, tz)
+				feet := w.GetBlockName(tx, ty, tz)
+				head := w.GetBlockName(tx, ty+1, tz)
+				if !world.IsSolid(below) || world.IsDamageHazard(below) ||
+					!world.IsPassable(feet) || world.IsDamageHazard(feet) || feet == "lava" ||
+					!world.IsPassable(head) || head == "lava" {
+					continue
+				}
+				d2 := float64((tx-ix)*(tx-ix) + (ty-iy)*(ty-iy) + (tz-iz)*(tz-iz))
+				if d2 < bestDist2 {
+					bestDist2 = d2
+					bx, by, bz = float64(tx)+0.5, float64(ty)+0.5, float64(tz)+0.5
+					found = true
+				}
+			}
+		}
+		if found {
+			break
+		}
+	}
+	return bx, by, bz, found
+}
+
+// calcPearlAngles computes vanilla ender-pearl launch (yaw, pitch) for v0=1.5, g=0.03.
+func calcPearlAngles(eyeX, eyeY, eyeZ, tx, ty, tz float64) (float32, float32) {
+	dx, dy, dz := tx-eyeX, ty-eyeY, tz-eyeZ
+	horiz := math.Hypot(dx, dz)
+	yaw := float32(math.Atan2(-dx, dz) * 180.0 / math.Pi)
+	if horiz < 0.5 {
+		return yaw, -45
+	}
+	const v, g = 1.5, 0.03
+	v2 := v * v
+	disc := v2*v2 - g*(g*horiz*horiz+2*dy*v2)
+	var angleRad float64
+	if disc >= 0 {
+		angleRad = math.Atan((v2 - math.Sqrt(disc)) / (g * horiz))
+	} else {
+		angleRad = math.Pi / 4.0
+	}
+	pitch := float32(-angleRad * 180.0 / math.Pi)
+	if pitch < -85 {
+		pitch = -85
+	} else if pitch > 85 {
+		pitch = 85
+	}
+	return yaw, pitch
+}
+
+// shouldAvoidEndermanGaze reports whether the player's current look vector is pointed
+// within ~18 degrees of an unprovoked enderman's eyes (vanilla aggro cone).
+func shouldAvoidEndermanGaze(px, eyeY, pz float64, yawDeg, pitchDeg float32, endermen []world.Entity) bool {
+	if pitchDeg >= 18.0 || len(endermen) == 0 {
+		return false
+	}
+	yawRad := float64(yawDeg) * math.Pi / 180.0
+	pitchRad := float64(pitchDeg) * math.Pi / 180.0
+	lx := -math.Sin(yawRad) * math.Cos(pitchRad)
+	ly := -math.Sin(pitchRad)
+	lz := math.Cos(yawRad) * math.Cos(pitchRad)
+	for _, e := range endermen {
+		dx, dy, dz := e.X-px, (e.Y+2.55)-eyeY, e.Z-pz
+		dist := math.Sqrt(dx*dx + dy*dy + dz*dz)
+		if dist < 1.0 || dist > 32.0 {
+			continue
+		}
+		dot := (lx*dx + ly*dy + lz*dz) / dist
+		if dot > 0.95 {
+			return true
+		}
+	}
+	return false
 }
 
 func waterDepthAbove(w *world.World, ix, iy, iz int) int {
