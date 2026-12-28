@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
@@ -252,7 +253,12 @@ func (tb *Toolbox) useCraft(ctx context.Context, args map[string]any) map[string
 		if tempTablePos != nil {
 			defer func() {
 				_, _ = tb.digBlockAt(ctx, tempTablePos[0], tempTablePos[1], tempTablePos[2])
+				select {
+				case <-ctx.Done():
+				case <-time.After(150 * time.Millisecond):
+				}
 				tb.collectNearbyDrops(ctx, float64(tempTablePos[0])+0.5, float64(tempTablePos[1]), float64(tempTablePos[2])+0.5, 4.0, 2, nil)
+				tb.syncInventoryNow()
 			}()
 		}
 		if mv := tb.Ctrl.Goto(ctx, float64(tables[0][0])+0.5, float64(tables[0][1]), float64(tables[0][2])+0.5, 2.5, 0); mv.Reason == "interrupted_by_damage" {
