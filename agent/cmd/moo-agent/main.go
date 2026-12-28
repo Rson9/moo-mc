@@ -68,6 +68,7 @@ func main() {
 		DiscordToken:     os.Getenv("DISCORD_BOT_TOKEN"),
 		DiscordChannelID: os.Getenv("DISCORD_CHANNEL_ID"),
 		APIPort:          envInt("API_PORT", 18081),
+		AdminPassword:    os.Getenv("ADMIN_PASSWORD"),
 		AlertSMTPHost:    os.Getenv("SMTP_HOST"),
 		AlertSMTPPort:    envInt("SMTP_PORT", 465),
 		AlertSMTPUser:    os.Getenv("SMTP_USER"),

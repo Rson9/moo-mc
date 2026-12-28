@@ -50,6 +50,7 @@ services:
       SMTP_FROM: "${SMTP_FROM:-}"
       ALERT_EMAIL_TO: "${ALERT_EMAIL_TO:-}"
       ALERT_COOLDOWN_MIN: "${ALERT_COOLDOWN_MIN:-30}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-}"
       API_PORT: "18081"
     volumes:
       - "${MC_DATA_DIR:-./data}/server.properties:/mc-data/server.properties:ro"

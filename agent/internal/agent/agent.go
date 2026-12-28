@@ -50,6 +50,7 @@ type Config struct {
 	DiscordToken     string
 	DiscordChannelID string
 	APIPort          int
+	AdminPassword    string
 	AlertSMTPHost    string
 	AlertSMTPPort    int
 	AlertSMTPUser    string
@@ -79,9 +80,10 @@ type MooAgent struct {
 	marks    *tools.MarkStore
 	todos    *tools.TodoStore
 	contacts *tools.ContactStore
-	brain    *brain.Brain
-	discord  *discord.Bot
-	alerter  *alert.Notifier
+	brain      *brain.Brain
+	discord    *discord.Bot
+	alerter    *alert.Notifier
+	adminGuard *adminGuard
 
 	mu                 sync.RWMutex
 	world              *world.World
@@ -291,6 +293,7 @@ func New(cfg Config) *MooAgent {
 		telemetry:     rcon.Telemetry{Production: []rcon.ProductionItem{}},
 		triggerCh:     make(chan struct{}, 4),
 		streams:       newStreamHub(),
+		adminGuard:    newAdminGuard(),
 	}
 	a.brain = brain.New(brain.Config{
 		BaseURL:          cfg.BaseURL,
@@ -1317,6 +1320,9 @@ func (a *MooAgent) snapshot() map[string]any {
 func (a *MooAgent) startAPIServer(ctx context.Context) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/config/idle-throttle", a.handleIdleThrottle)
+	mux.HandleFunc("/api/admin/login", a.handleAdminLogin)
+	mux.HandleFunc("/api/admin/config", a.handleAdminConfig)
+	mux.HandleFunc("/api/admin/alert-test", a.handleAdminAlertTest)
 	mux.HandleFunc("/api/overview", func(w http.ResponseWriter, r *http.Request) {
 		setCORS(w)
 		if r.Method == http.MethodOptions {
