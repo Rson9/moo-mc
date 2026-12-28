@@ -158,19 +158,34 @@ func (tb *Toolbox) collectNearbyDrops(ctx context.Context, cx, cy, cz, radius fl
 			movedAny = true
 			continue
 		}
-		// Fast direct steering for close flat drops (no A* / fullStop overhead per item);
-		// fallback to A* Goto for farther or elevated drops.
-		if bestDist <= 4.2 && math.Abs(bestY-py) <= 0.75 {
+		// Fast direct steering for close flat drops OR shallow-water diving when already swimming
+		// with plenty of air (physics.go wantDive sinks cleanly to vacuum sunken drops, then Stop()
+		// resumes idle water-treading back to the surface).
+		tb.World.Mu.RLock()
+		airLeft := tb.World.Air
+		tb.World.Mu.RUnlock()
+		playerBlk := tb.World.GetBlockName(int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz)))
+		dropBlk := tb.World.GetBlockName(bx, by, bz)
+		shallowDive := (playerBlk == "water" || dropBlk == "water") && airLeft >= 100 && bestDist <= 4.5 && bestY <= py+0.75 && py-bestY <= 3.0
+		if (bestDist <= 4.2 && math.Abs(bestY-py) <= 0.75) || shallowDive {
 			tgt := motion.Vec3{X: bestX, Y: bestY, Z: bestZ}
 			tb.Ctrl.SetTarget(&tgt)
 			movedAny = true
-			deadline := time.Now().Add(850 * time.Millisecond)
+			waitDur := 850 * time.Millisecond
+			if shallowDive {
+				waitDur = 1400 * time.Millisecond
+			}
+			deadline := time.Now().Add(waitDur)
 			for time.Now().Before(deadline) && ctx.Err() == nil && tb.chatSeq() == startChat {
 				tb.World.Mu.RLock()
 				e, stillThere := tb.World.Entities[bestID]
 				curX, curY, curZ := tb.World.X, tb.World.Y, tb.World.Z
+				curAir := tb.World.Air
 				tb.World.Mu.RUnlock()
 				if !stillThere || e == nil {
+					break
+				}
+				if shallowDive && curAir < 80 {
 					break
 				}
 				if dist3(curX, curY, curZ, e.X, e.Y, e.Z) <= 1.05 {
@@ -213,6 +228,18 @@ func (tb *Toolbox) hasAdjacentLava(x, y, z int) bool {
 	}
 	for _, off := range [][3]int{{0, 1, 0}, {0, -1, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}} {
 		if tb.World.GetBlockName(x+off[0], y+off[1], z+off[2]) == "lava" {
+			return true
+		}
+	}
+	return false
+}
+
+func (tb *Toolbox) hasAdjacentWater(x, y, z int) bool {
+	if tb.World == nil {
+		return false
+	}
+	for _, off := range [][3]int{{0, 1, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}} {
+		if tb.World.GetBlockName(x+off[0], y+off[1], z+off[2]) == "water" {
 			return true
 		}
 	}
@@ -767,15 +794,21 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 		eyeY := py + 1.62
 		for i, p := range remaining {
 			d := dist3(float64(p[0])+0.5, float64(p[1])+0.5, float64(p[2])+0.5, px, eyeY, pz)
+			// Baritone MineProcess rule: heavily prefer dry blocks over submerged/water-adjacent blocks
+			// to avoid 5x-25x underwater mining slowdown whenever dry alternatives exist.
+			waterPen := 0.0
+			if tb.hasAdjacentWater(p[0], p[1], p[2]) {
+				waterPen = 24.0
+			}
 			if d <= 4.4 {
 				// Prefer blocks closest to eye level (clears reachable trunk/vein cleanly before walking away).
-				score := math.Abs(float64(p[1])+0.5-eyeY)*0.5 + d
+				score := math.Abs(float64(p[1])+0.5-eyeY)*0.5 + d + waterPen
 				if score < bestInReachDist {
 					bestInReachDist = score
 					bestInReach = i
 				}
-			} else if d < bestFarDist {
-				bestFarDist = d
+			} else if d+waterPen < bestFarDist {
+				bestFarDist = d + waterPen
 				bestFar = i
 			}
 		}
