@@ -925,6 +925,7 @@
     <div class="cam-controls">
       <button id="btnPov" class="btn active" type="button">第一人称</button>
       <button id="btnThird" class="btn" type="button">第三人称</button>
+      <button id="btnFree" class="btn" type="button">自由视角</button>
     </div>
   </div>
 
@@ -984,6 +985,7 @@
     const $tabLogs = document.getElementById("tabLogs");
     const $btnPov = document.getElementById("btnPov");
     const $btnThird = document.getElementById("btnThird");
+    const $btnFree = document.getElementById("btnFree");
     const $btnImmersive = document.getElementById("btnImmersive");
     const $btnFullscreen = document.getElementById("btnFullscreen");
     const $btnRestoreBar = document.getElementById("btnRestoreBar");
@@ -1209,9 +1211,11 @@
     }
 
     function renderHud(h) {
-      const posText = `${h.dim} · XYZ ${h.x}, ${h.y}, ${h.z}`;
+      const posText = h.mode === "free"
+        ? `${h.dim} · CAM ${h.camX}, ${h.camY}, ${h.camZ} · ${h.freeSpeed || 14}m/s`
+        : `${h.dim} · XYZ ${h.x}, ${h.y}, ${h.z}`;
       $hudPos.textContent = posText;
-      $mobilePos.textContent = `${h.x}, ${h.y}, ${h.z}`;
+      $mobilePos.textContent = h.mode === "free" ? `CAM ${h.camX}, ${h.camY}, ${h.camZ}` : `${h.x}, ${h.y}, ${h.z}`;
 
       const hpVal = Math.round(h.hp ?? 20);
       const foodVal = Math.round(h.food ?? 20);
@@ -1391,7 +1395,9 @@
     document.addEventListener("click", hideTooltip);
     window.addEventListener("keydown", (e) => {
       if (activeTab !== "view") return;
-      if (e.key === "e" || e.key === "E") toggleInv();
+      const ae = document.activeElement;
+      if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT" || ae.isContentEditable)) return;
+      if ((e.key === "e" || e.key === "E") && camMode !== "free") toggleInv();
       else if (e.key === "f" || e.key === "F") toggleFullscreen();
       else if (e.key === "h" || e.key === "H") setImmersive(!immersive);
       else if (e.key === "Escape") {
@@ -1424,13 +1430,18 @@
       viewer.setMode(m);
       $btnPov.classList.toggle("active", m === "pov");
       $btnThird.classList.toggle("active", m === "third");
+      $btnFree.classList.toggle("active", m === "free");
       $crosshair.style.display = activeTab === "view" && m === "pov" ? "block" : "none";
+      if (m === "free") {
+        showToast("自由视角：WASD 移动 · Space/Shift 升降 · 拖拽/双击锁定视角 · 滚轮调速 · R 回到 moo", 5200);
+      }
     }
 
     $tabView.addEventListener("click", () => selectTab("view"));
     $tabLogs.addEventListener("click", () => selectTab("logs"));
     $btnPov.addEventListener("click", () => selectMode("pov"));
     $btnThird.addEventListener("click", () => selectMode("third"));
+    $btnFree.addEventListener("click", () => selectMode("free"));
 
     const pad2 = (n) => String(n).padStart(2, "0");
     function formatLocalTime(ts) {

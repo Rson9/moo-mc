@@ -167,7 +167,7 @@ export class MooWebGLViewer {
     this.onSleepFade = opts.onSleepFade || (() => {});
     this.sleepFade = 0;
     this.sleepEyeOffset = 1.62;
-    this.mode = "pov"; // "pov" | "third"
+    this.mode = "pov"; // "pov" | "third" | "free"
     this.paused = false;
 
     // 16x16x16 section meshes, 15-bit visibility masks & compact 512-byte solid bitmasks
@@ -224,6 +224,14 @@ export class MooWebGLViewer {
     this.curOrbitDist = 5.5;
     this.dragging = false;
     this.lastMouse = { x: 0, y: 0 };
+
+    // Free-cam (God view): mouse drag / pointer-lock look + WASD/Space/Shift flight
+    this.freePos = new THREE.Vector3(0, 74, 0);
+    this.freeVel = new THREE.Vector3(0, 0, 0);
+    this.freeYaw = 0;
+    this.freePitch = -0.35;
+    this.freeSpeed = 14;
+    this.freeKeys = new Set();
 
     // Shadow anchor & on-demand shadow update throttling
     this.shadowAnchor = { x: NaN, y: NaN, z: NaN, qTick: -99999 };
@@ -750,7 +758,8 @@ export class MooWebGLViewer {
     };
 
     dom.addEventListener("pointerdown", (e) => {
-      if (this.mode !== "third") return;
+      if (this.mode !== "third" && this.mode !== "free") return;
+      if (this.mode === "free" && document.pointerLockElement === dom) return;
       activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       try {
         dom.setPointerCapture(e.pointerId);
@@ -764,9 +773,14 @@ export class MooWebGLViewer {
       }
     });
     dom.addEventListener("pointermove", (e) => {
-      if (this.mode !== "third" || !activePointers.has(e.pointerId)) return;
+      if (this.mode === "free" && document.pointerLockElement === dom) {
+        this.freeYaw += (e.movementX || 0) * 0.0028;
+        this.freePitch = Math.max(-1.52, Math.min(1.52, this.freePitch - (e.movementY || 0) * 0.0028));
+        return;
+      }
+      if ((this.mode !== "third" && this.mode !== "free") || !activePointers.has(e.pointerId)) return;
       activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      if (activePointers.size === 2) {
+      if (this.mode === "third" && activePointers.size === 2) {
         const dist = pinchDist();
         if (lastPinchDist > 0 && dist > 0) {
           const delta = lastPinchDist - dist;
@@ -779,8 +793,21 @@ export class MooWebGLViewer {
       const dx = e.clientX - this.lastMouse.x;
       const dy = e.clientY - this.lastMouse.y;
       this.lastMouse = { x: e.clientX, y: e.clientY };
-      this.orbitYaw += dx * 0.45;
-      this.orbitPitch = Math.max(-70, Math.min(80, this.orbitPitch + dy * 0.35));
+      if (this.mode === "third") {
+        this.orbitYaw += dx * 0.45;
+        this.orbitPitch = Math.max(-70, Math.min(80, this.orbitPitch + dy * 0.35));
+      } else if (this.mode === "free") {
+        this.freeYaw += dx * 0.0045;
+        this.freePitch = Math.max(-1.52, Math.min(1.52, this.freePitch - dy * 0.0038));
+      }
+    });
+    dom.addEventListener("dblclick", () => {
+      if (this.mode !== "free") return;
+      if (document.pointerLockElement === dom) {
+        document.exitPointerLock?.();
+      } else {
+        dom.requestPointerLock?.();
+      }
     });
     const endDrag = (e) => {
       activePointers.delete(e.pointerId);
@@ -801,22 +828,87 @@ export class MooWebGLViewer {
         if (this.mode === "third") {
           e.preventDefault();
           this.orbitDist = Math.max(2.0, Math.min(28, this.orbitDist + e.deltaY * 0.01));
+        } else if (this.mode === "free") {
+          e.preventDefault();
+          const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+          this.freeSpeed = Math.max(3, Math.min(64, this.freeSpeed * factor));
+          this._emitHud();
         }
       },
       { passive: false }
     );
+
+    const isEditable = (el) =>
+      !!el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable);
+    const FREE_MOVE_CODES = new Set([
+      "KeyW", "KeyS", "KeyA", "KeyD",
+      "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
+      "Space", "ShiftLeft", "ShiftRight",
+      "KeyE", "KeyQ", "KeyC",
+      "ControlLeft", "ControlRight", "AltLeft", "AltRight",
+    ]);
+    window.addEventListener("keydown", (e) => {
+      if (this.mode !== "free" || this.paused || isEditable(document.activeElement)) return;
+      if (e.code === "KeyR" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        this.resetFreeCam(false);
+        return;
+      }
+      if (FREE_MOVE_CODES.has(e.code)) {
+        if (e.code === "Space" || e.code.startsWith("Arrow")) e.preventDefault();
+        this.freeKeys.add(e.code);
+      }
+    });
+    window.addEventListener("keyup", (e) => {
+      this.freeKeys.delete(e.code);
+    });
+    window.addEventListener("blur", () => {
+      this.freeKeys.clear();
+    });
+  }
+
+  resetFreeCam(fromCurrentCamera = false) {
+    const tx = this.curPose.x;
+    const ty = this.curPose.y + 1.45;
+    const tz = this.curPose.z;
+    if (fromCurrentCamera) {
+      this.freePos.copy(this.camera.position);
+    } else {
+      const yawRad = ((this.curPose.yaw + 180) * Math.PI) / 180;
+      this.freePos.set(tx + Math.sin(yawRad) * 6.5, ty + 4.2, tz - Math.cos(yawRad) * 6.5);
+    }
+    const dx = tx - this.freePos.x;
+    const dy = ty - this.freePos.y;
+    const dz = tz - this.freePos.z;
+    const horiz = Math.hypot(dx, dz);
+    this.freeYaw = Math.atan2(-dx, dz);
+    this.freePitch = Math.max(-1.52, Math.min(1.52, Math.atan2(dy, Math.max(0.001, horiz))));
+    this.freeVel.set(0, 0, 0);
   }
 
   setMode(mode) {
-    this.mode = mode === "third" ? "third" : "pov";
+    const prevMode = this.mode;
+    if (mode === "third" || mode === "free") {
+      this.mode = mode;
+    } else {
+      this.mode = "pov";
+    }
+    if (prevMode === "free" && this.mode !== "free") {
+      this.freeKeys.clear();
+      if (document.pointerLockElement === this.renderer.domElement) {
+        document.exitPointerLock?.();
+      }
+    }
     if (this.mode === "third") {
       this.orbitYaw = this.curPose.yaw + 180;
       this.orbitPitch = 20;
       this.curOrbitDist = this.orbitDist;
+    } else if (this.mode === "free") {
+      this.resetFreeCam(prevMode === "third");
     }
-    this.mooAvatar.visible = this.mode === "third";
+    this.mooAvatar.visible = this.mode !== "pov";
     this.fpHand.visible = this.mode === "pov";
     this.shadowDirty = true;
+    this._emitHud();
   }
 
   setPaused(p) {
@@ -1459,10 +1551,15 @@ export class MooWebGLViewer {
 
   _emitHud() {
     this.onHud({
+      mode: this.mode,
       dim: this.worldMeta.dim,
       x: Math.floor(this.curPose.x),
       y: Math.floor(this.curPose.y),
       z: Math.floor(this.curPose.z),
+      camX: Math.floor(this.camera.position.x),
+      camY: Math.floor(this.camera.position.y),
+      camZ: Math.floor(this.camera.position.z),
+      freeSpeed: Math.round(this.freeSpeed),
       hp: this.worldMeta.hp,
       food: this.worldMeta.food,
       exp: this.worldMeta.exp,
@@ -1649,6 +1746,63 @@ export class MooWebGLViewer {
       const ez = this.curPose.z;
       this.camera.position.set(ex, ey, ez);
       this.camera.lookAt(ex + fx, ey + fy, ez + fz);
+    } else if (this.mode === "free") {
+      const cy = Math.cos(this.freeYaw);
+      const sy = Math.sin(this.freeYaw);
+      const cp = Math.cos(this.freePitch);
+      const sp = Math.sin(this.freePitch);
+      const fx = -sy * cp;
+      const fy = sp;
+      const fz = cy * cp;
+      const rx = -cy;
+      const rz = -sy;
+
+      let mx = 0;
+      let my = 0;
+      let mz = 0;
+      if (this.freeKeys.has("KeyW") || this.freeKeys.has("ArrowUp")) {
+        mx += fx;
+        my += fy;
+        mz += fz;
+      }
+      if (this.freeKeys.has("KeyS") || this.freeKeys.has("ArrowDown")) {
+        mx -= fx;
+        my -= fy;
+        mz -= fz;
+      }
+      if (this.freeKeys.has("KeyD") || this.freeKeys.has("ArrowRight")) {
+        mx += rx;
+        mz += rz;
+      }
+      if (this.freeKeys.has("KeyA") || this.freeKeys.has("ArrowLeft")) {
+        mx -= rx;
+        mz -= rz;
+      }
+      if (this.freeKeys.has("Space") || this.freeKeys.has("KeyE")) {
+        my += 1;
+      }
+      if (this.freeKeys.has("ShiftLeft") || this.freeKeys.has("ShiftRight") || this.freeKeys.has("KeyQ") || this.freeKeys.has("KeyC")) {
+        my -= 1;
+      }
+
+      const len = Math.hypot(mx, my, mz);
+      const boost = this.freeKeys.has("ControlLeft") || this.freeKeys.has("ControlRight") || this.freeKeys.has("AltLeft") || this.freeKeys.has("AltRight");
+      const speed = this.freeSpeed * (boost ? 2.4 : 1.0);
+      const tx = len > 1e-4 ? (mx / len) * speed : 0;
+      const ty = len > 1e-4 ? (my / len) * speed : 0;
+      const tz = len > 1e-4 ? (mz / len) * speed : 0;
+
+      const damp = Math.min(1, dt * 12);
+      this.freeVel.x += (tx - this.freeVel.x) * damp;
+      this.freeVel.y += (ty - this.freeVel.y) * damp;
+      this.freeVel.z += (tz - this.freeVel.z) * damp;
+
+      this.freePos.x += this.freeVel.x * dt;
+      this.freePos.y = Math.max(-96, Math.min(384, this.freePos.y + this.freeVel.y * dt));
+      this.freePos.z += this.freeVel.z * dt;
+
+      this.camera.position.copy(this.freePos);
+      this.camera.lookAt(this.freePos.x + fx, this.freePos.y + fy, this.freePos.z + fz);
     } else {
       const yr = (this.orbitYaw * Math.PI) / 180;
       const pr = (this.orbitPitch * Math.PI) / 180;
