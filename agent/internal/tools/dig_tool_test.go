@@ -47,3 +47,13 @@ func TestSortBatchDigPositionsEyeLevelOrdering(t *testing.T) {
 		}
 	}
 }
+
+func TestParseBlockerSpec(t *testing.T) {
+	name, x, y, z, ok := parseBlockerSpec("oak_leaves@[-767,73,493]")
+	if !ok || name != "oak_leaves" || x != -767 || y != 73 || z != 493 {
+		t.Fatalf("unexpected parseBlockerSpec result: ok=%v name=%q pos=[%d,%d,%d]", ok, name, x, y, z)
+	}
+	if _, _, _, _, ok := parseBlockerSpec("blocked_by_los"); ok {
+		t.Fatal("expected invalid spec to return ok=false")
+	}
+}

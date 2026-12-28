@@ -131,7 +131,7 @@ func (tb *Toolbox) collectNearbyDrops(ctx context.Context, cx, cy, cz, radius fl
 			if dist3(e.X, e.Y, e.Z, cx, cy, cz) > radius {
 				continue
 			}
-			if math.Abs(e.Y-py) > 2.5 {
+			if math.Abs(e.Y-py) > 3.5 {
 				continue
 			}
 			d := dist3(e.X, e.Y, e.Z, px, py, pz)
@@ -747,24 +747,82 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 	startChat := tb.chatSeq()
 	interruptedByChat := false
 	dug := 0
+	dugSinceCollect := 0
 	summary := map[string]int{}
 	lastReason := ""
-	for _, pos := range cands {
-		if dug >= maxCount {
-			break
+
+	remaining := make([][3]int, len(cands))
+	copy(remaining, cands)
+	removeRem := func(idx int) {
+		last := len(remaining) - 1
+		remaining[idx] = remaining[last]
+		remaining = remaining[:last]
+	}
+
+	pickNextDigCand := func(px, py, pz float64) (int, bool) {
+		bestInReach := -1
+		bestInReachDist := math.Inf(1)
+		bestFar := -1
+		bestFarDist := math.Inf(1)
+		eyeY := py + 1.62
+		for i, p := range remaining {
+			d := dist3(float64(p[0])+0.5, float64(p[1])+0.5, float64(p[2])+0.5, px, eyeY, pz)
+			if d <= 4.4 {
+				// Prefer blocks closest to eye level (clears reachable trunk/vein cleanly before walking away).
+				score := math.Abs(float64(p[1])+0.5-eyeY)*0.5 + d
+				if score < bestInReachDist {
+					bestInReachDist = score
+					bestInReach = i
+				}
+			} else if d < bestFarDist {
+				bestFarDist = d
+				bestFar = i
+			}
 		}
+		if bestInReach >= 0 {
+			return bestInReach, true
+		}
+		return bestFar, false
+	}
+
+	for dug < maxCount && len(remaining) > 0 {
 		if tb.chatSeq() != startChat {
 			interruptedByChat = true
 			lastReason = "interrupted_by_chat"
 			break
 		}
+		px, py, pz := tb.World.Pos()
+		idx, inReach := pickNextDigCand(px, py, pz)
+		if idx < 0 {
+			break
+		}
+		pos := remaining[idx]
+		removeRem(idx)
+
 		blk := tb.World.GetBlockName(pos[0], pos[1], pos[2])
 		if world.IsAir(blk) || world.IsLiquid(blk) {
 			continue
 		}
-		px, py, pz := tb.World.Pos()
-		if dist3(float64(pos[0])+0.5, float64(pos[1])+0.5, float64(pos[2])+0.5, px, py+1.62, pz) > 4.4 {
-			res := tb.Ctrl.Goto(ctx, float64(pos[0])+0.5, float64(pos[1]), float64(pos[2])+0.5, 2.8, 0)
+
+		if !inReach {
+			// Before leaving the current tree/vein (> 4.4m away), vacuum drops we just created here!
+			if dugSinceCollect > 0 {
+				select {
+				case <-ctx.Done():
+				case <-time.After(300 * time.Millisecond):
+				}
+				cpx, cpy, cpz := tb.World.Pos()
+				_ = tb.collectNearbyDrops(ctx, cpx, cpy, cpz, 6.5, 6, preDrops)
+				dugSinceCollect = 0
+			}
+			// Skip unreachable high canopy blocks (> 5 blocks above current feet) instead of pacing in circles.
+			px, py, pz = tb.World.Pos()
+			if float64(pos[1]) > py+5.2 {
+				tb.MarkBlockFailed(pos[0], pos[1], pos[2])
+				lastReason = "out_of_reach"
+				continue
+			}
+			res := tb.Ctrl.GotoGoal(ctx, motion.NewGoalLookAtBlock(pos[0], pos[1], pos[2], 3.8), nil, 0, 5*time.Second)
 			if res.Reason == "interrupted_by_damage" {
 				lastReason = res.Reason
 				break
@@ -774,9 +832,10 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 				lastReason = res.Reason
 				break
 			}
-			if !res.OK {
+			px, py, pz = tb.World.Pos()
+			if dist3(float64(pos[0])+0.5, float64(pos[1])+0.5, float64(pos[2])+0.5, px, py+1.62, pz) > 4.5 {
 				tb.MarkBlockFailed(pos[0], pos[1], pos[2])
-				lastReason = res.Reason
+				lastReason = "out_of_reach"
 				continue
 			}
 		}
@@ -785,12 +844,22 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 			break
 		}
 		dugName, reason := tb.digBlockAt(ctx, pos[0], pos[1], pos[2])
+		// Auto-clear obstructing leaves when chopping trees (Mindcraft/Baritone behavior).
+		if strings.HasPrefix(reason, "blocked_by_los:") {
+			blockerSpec := strings.TrimPrefix(reason, "blocked_by_los:")
+			if bName, bx, by, bz, ok := parseBlockerSpec(blockerSpec); ok && strings.HasSuffix(bName, "_leaves") {
+				if _, lErr := tb.digBlockAt(ctx, bx, by, bz); lErr == "" {
+					dugName, reason = tb.digBlockAt(ctx, pos[0], pos[1], pos[2])
+				}
+			}
+		}
 		if reason == "cancelled" {
 			lastReason = reason
 			break
 		}
 		if reason == "" {
 			dug++
+			dugSinceCollect++
 			summary[dugName]++
 		} else {
 			tb.MarkBlockFailed(pos[0], pos[1], pos[2])
@@ -809,12 +878,12 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 	}
 	select {
 	case <-ctx.Done():
-	case <-time.After(200 * time.Millisecond):
+	case <-time.After(350 * time.Millisecond):
 	}
 	var drops []map[string]any
 	if !interruptedByChat && lastReason != "interrupted_by_damage" {
 		px, py, pz := tb.World.Pos()
-		drops = tb.collectNearbyDrops(ctx, px, py, pz, 7.0, 6, preDrops)
+		drops = tb.collectNearbyDrops(ctx, px, py, pz, 8.0, 8, preDrops)
 	} else {
 		drops = tb.nearbyDrops(8.0)
 	}
@@ -836,6 +905,20 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 		out["hint"] = "收到玩家/频道新消息，已提前暂停剩余采集，请先查看并回应消息。"
 	}
 	return out
+}
+
+// parseBlockerSpec parses "oak_leaves@[-767,73,493]" returned by digBlockAt on blocked_by_los.
+func parseBlockerSpec(spec string) (string, int, int, int, bool) {
+	at := strings.Index(spec, "@[")
+	if at <= 0 || !strings.HasSuffix(spec, "]") {
+		return "", 0, 0, 0, false
+	}
+	name := spec[:at]
+	var x, y, z int
+	if n, err := fmt.Sscanf(spec[at+2:len(spec)-1], "%d,%d,%d", &x, &y, &z); err != nil || n != 3 {
+		return "", 0, 0, 0, false
+	}
+	return name, x, y, z, true
 }
 
 // revealedNeighbors inspects the 6 orthogonal neighbors of a freshly dug block (0ms, 6 reads)
