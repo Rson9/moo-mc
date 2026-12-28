@@ -273,6 +273,16 @@ func (tb *Toolbox) equipBestToolFor(blockName string) {
 	default:
 		return
 	}
+	// Respect the player's currently held tool if it already matches the required tool category,
+	// meets the block's harvest tier, and is not nearly broken. This preserves intentional
+	// Silk Touch vs Fortune vs plain tool choices (e.g. plain iron_shovel for snowballs/flint).
+	held := tb.World.HeldItem()
+	if held.Count > 0 && !world.IsNearlyBroken(held) && match(held.Name) {
+		_, heldTier, _ := world.ParseToolInfo(held.Name)
+		if heldTier >= spec.MinTier {
+			return
+		}
+	}
 	tiers := []string{"netherite_", "diamond_", "iron_", "copper_", "stone_", "golden_", "wooden_", ""}
 	// Fast check hotbar first without RCON, skipping nearly-broken valuable tools (Baritone itemSaver).
 	for _, tier := range tiers {
