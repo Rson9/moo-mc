@@ -138,7 +138,9 @@ func (b *Brain) RunStrategicPlan(ctx context.Context, snapshotText, plannerModel
 		{Role: "user", Content: snapshotText},
 	}
 
-	res, err := b.chatWithModel(ctx, model, effort, msgs, nil, "", 512, 60*time.Second)
+	// DeepSeek reasoner counts reasoning_content toward max_tokens; allow generous budget (4096)
+	// so thinking completes cleanly before emitting the short JSON plan.
+	res, err := b.chatWithModel(ctx, model, effort, msgs, nil, "", 4096, 90*time.Second)
 	if err != nil {
 		return StrategicPlan{}, err
 	}
