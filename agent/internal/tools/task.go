@@ -1104,11 +1104,33 @@ func (tb *Toolbox) hasInventoryMatch(substr string) bool {
 	return false
 }
 
-// findNearbySafeDrop finds the closest dropped item entity within maxDist blocks that is not in lava.
+// findNearbySafeDrop finds the closest pickable dropped item entity within maxDist blocks
+// that is not in lava/fire and was NOT intentionally dropped by us recently.
 func (tb *Toolbox) findNearbySafeDrop(maxDist float64) ([3]float64, bool) {
 	if tb.World == nil {
 		return [3]float64{}, false
 	}
+	// Snapshot recently-dropped items BEFORE acquiring World.Mu (strict lock hierarchy).
+	now := time.Now()
+	var droppedSet map[string]bool
+	justDroppedAny := false
+	tb.droppedMu.Lock()
+	for name, ts := range tb.recentDropped {
+		age := now.Sub(ts)
+		if age <= 30*time.Second {
+			if droppedSet == nil {
+				droppedSet = make(map[string]bool, len(tb.recentDropped))
+			}
+			droppedSet[name] = true
+			if age <= 5*time.Second {
+				justDroppedAny = true
+			}
+		} else {
+			delete(tb.recentDropped, name)
+		}
+	}
+	tb.droppedMu.Unlock()
+
 	tb.World.Mu.RLock()
 	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
 	bestD := maxDist
@@ -1116,6 +1138,15 @@ func (tb *Toolbox) findNearbySafeDrop(maxDist float64) ([3]float64, bool) {
 	found := false
 	for _, e := range tb.World.Entities {
 		if e == nil || e.TypeName != "item" {
+			continue
+		}
+		if e.ItemName != "" && droppedSet[e.ItemName] {
+			continue
+		}
+		if e.ItemName == "" && justDroppedAny {
+			continue
+		}
+		if !tb.canPickupItemLocked(e.ItemName) {
 			continue
 		}
 		if math.Abs(e.Y-py) > 3.0 {
