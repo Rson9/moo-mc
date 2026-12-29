@@ -832,6 +832,7 @@ function ingestChunk(raw, singleSectionMode = false) {
 
 let fetchBackoffUntil = 0;
 let lastMissingSweepAt = 0;
+let worldEpoch = 0;
 
 function broadcastToPeers(payload) {
   for (let i = 0; i < peerPorts.length; i++) {
@@ -878,14 +879,17 @@ async function pumpLoop() {
           pendingFetchSections.delete(k);
           inFlight.add("s:" + k);
         }
+        const reqEpoch = worldEpoch;
         fetchJsonWithTimeout(`/api/world/chunks?s=${encodeURIComponent(batch.join(";"))}`)
           .then((data) => {
+            if (reqEpoch !== worldEpoch) return;
             if (data && Array.isArray(data.chunks) && data.chunks.length > 0) {
               broadcastToPeers({ type: "ingest", single: true, chunks: data.chunks });
               for (const ch of data.chunks) ingestChunk(ch, true);
             }
           })
           .catch(() => {
+            if (reqEpoch !== worldEpoch) return;
             fetchBackoffUntil = Date.now() + 1200;
             for (const k of batch) {
               const [cx, , cz] = k.split(",");
@@ -909,8 +913,10 @@ async function pumpLoop() {
           pendingFetchChunks.delete(k);
           inFlight.add("c:" + k);
         }
+        const reqEpoch = worldEpoch;
         fetchJsonWithTimeout(`/api/world/chunks?c=${encodeURIComponent(batch.join(";"))}`)
           .then((data) => {
+            if (reqEpoch !== worldEpoch) return;
             const returned = new Set();
             if (data && Array.isArray(data.chunks) && data.chunks.length > 0) {
               broadcastToPeers({ type: "ingest", single: false, chunks: data.chunks });
@@ -923,6 +929,7 @@ async function pumpLoop() {
             const missing = batch.filter((k) => !returned.has(k) && desiredRevs.has(k));
             if (missing.length > 0) {
               setTimeout(() => {
+                if (reqEpoch !== worldEpoch) return;
                 for (const k of missing) {
                   if (desiredRevs.has(k) && !inFlight.has("c:" + k)) pendingFetchChunks.add(k);
                 }
@@ -930,6 +937,7 @@ async function pumpLoop() {
             }
           })
           .catch(() => {
+            if (reqEpoch !== worldEpoch) return;
             fetchBackoffUntil = Date.now() + 1200;
             for (const k of batch) {
               if (desiredRevs.has(k)) pendingFetchChunks.add(k);
@@ -1007,15 +1015,18 @@ self.onmessage = (ev) => {
   } else if (msg.type === "peerPort") {
     const port = ev.ports && ev.ports[0];
     if (port) {
-      if (workerId === 0) {
+      const isSender = msg.role ? msg.role === "sender" : workerId === 0;
+      if (isSender) {
         peerPorts.push(port);
       } else {
         port.onmessage = (pe) => handlePeerMessage(pe.data);
+        if (typeof port.start === "function") port.start();
       }
     }
   } else if (msg.type === "paused") {
     paused = !!msg.value;
   } else if (msg.type === "clear") {
+    worldEpoch++;
     chunks.clear();
     desiredRevs.clear();
     pendingFetchChunks.clear();

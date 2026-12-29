@@ -69,16 +69,16 @@ const _atmOut = {
 
 function computeAtmosphereZeroAlloc(dim, dayTime) {
   if (dim === "the_nether") {
-    _cSky.setHex(0x3b1212);
-    _cZenith.setHex(0x260909);
-    _cSun.setHex(0xff9966);
-    _cHemiSky.setHex(0xd96b43);
-    _cHemiGnd.setHex(0x3d1414);
+    _cSky.setHex(0x331616);
+    _cZenith.setHex(0x220c0c);
+    _cSun.setHex(0xffe4d0);
+    _cHemiSky.setHex(0xe8cec4);
+    _cHemiGnd.setHex(0x785048);
     _atmOut.warm = 0;
-    _atmOut.fogDensity = 0.014;
-    _atmOut.sunIntensity = 0.85;
-    _atmOut.hemiIntensity = 1.0;
-    _atmOut.ambient = 0.42;
+    _atmOut.fogDensity = 0.0072;
+    _atmOut.sunIntensity = 0.72;
+    _atmOut.hemiIntensity = 0.92;
+    _atmOut.ambient = 0.56;
     _atmOut.sunAngle = 0.95;
     _atmOut.dayFactor = 0.5;
     _atmOut.isOverworld = false;
@@ -143,7 +143,7 @@ function computeAtmosphereZeroAlloc(dim, dayTime) {
   _cHemiSky.copy(_cNightHemiSky).lerp(_cDayHemiSky, dayFactor);
   _cHemiGnd.copy(_cNightHemiGnd).lerp(_cDayHemiGnd, dayFactor);
 
-  _atmOut.fogDensity = 0.0068;
+  _atmOut.fogDensity = 0.0052;
   _atmOut.sunIntensity = 0.42 + 1.13 * dayFactor;
   _atmOut.hemiIntensity = 0.42 + 0.52 * dayFactor;
   _atmOut.ambient = 0.24 + 0.16 * dayFactor;
@@ -510,7 +510,7 @@ export class MooWebGLViewer {
 
     const workerReady = new Promise((resolve, reject) => {
       for (let i = 0; i < workerCount; i++) {
-        const w = new Worker("/mesher.worker.js?v=20261230a");
+        const w = new Worker("/mesher.worker.js?v=20261230b");
         w.onmessage = (ev) => {
           const msg = ev.data;
           if (!msg) return;
@@ -529,12 +529,7 @@ export class MooWebGLViewer {
       }
     });
 
-    // Connect Worker 0 directly to sibling Workers 1..N-1 via zero-main-thread MessageChannels
-    for (let i = 1; i < workerCount; i++) {
-      const ch = new MessageChannel();
-      workers[0].postMessage({ type: "peerPort" }, [ch.port1]);
-      workers[i].postMessage({ type: "peerPort" }, [ch.port2]);
-    }
+    // Initialize worker IDs first, then wire direct Worker 0 -> sibling MessageChannels with explicit roles
     for (let i = 0; i < workerCount; i++) {
       workers[i].postMessage({
         type: "init",
@@ -543,6 +538,11 @@ export class MooWebGLViewer {
         modelsUrl: "/mc/vanilla_models.json?v=20261228a",
         wasmUrl: "/mesher_core.wasm?v=20261230a",
       });
+    }
+    for (let i = 1; i < workerCount; i++) {
+      const ch = new MessageChannel();
+      workers[0].postMessage({ type: "peerPort", role: "sender" }, [ch.port1]);
+      workers[i].postMessage({ type: "peerPort", role: "receiver" }, [ch.port2]);
     }
 
     this.workers = workers;
@@ -1361,7 +1361,7 @@ export class MooWebGLViewer {
         const ncx = node.cx + BFS_DIRS[d][0];
         const nsy = node.sy + BFS_DIRS[d][1];
         const ncz = node.cz + BFS_DIRS[d][2];
-        if (Math.abs(ncx - camCX) > 6 || Math.abs(ncz - camCZ) > 6 || nsy < -4 || nsy > 20) continue;
+        if (Math.abs(ncx - camCX) > 10 || Math.abs(ncz - camCZ) > 10 || nsy < -4 || nsy > 20) continue;
 
         const nextKey = `${ncx},${nsy},${ncz}`;
         if (reachable.has(nextKey)) continue;
