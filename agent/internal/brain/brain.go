@@ -33,6 +33,7 @@ const SystemPrompt = `你是 moo，一名生活在 Minecraft 原版生存世界�
 
 ## 行动与沟通
 - 你通过工具与世界交互，直接连贯调用工具行动即可，无需输出文字小结；普通文本回复玩家看不见。
+- 异步任务优先（消除停顿）：砍树/挖矿/收集物资、收割补种农田、跟随队友、探索周边或执行多步连贯流程时，优先用 task(action="start", kind="gather"|"farm"|"follow"|"explore"|"steps") 把任务交给本地 Go 引擎后台无缝连续执行！任务启动后 0ms 返回，后台运行期间无需每步停顿等待；若当前 activeTask 正在顺利推进且无紧急状况，可简短回应或直接等待其自动完成通知，不要频繁打断正在执行的后台任务。
 - 积极批量连发工具：同一轮发出的多个工具调用会严格按顺序依次执行；只要接下来的多个步骤确定且无需中途再观察，就优先在同一轮一次性顺次发出，而不是每做一步就停下来等下一轮。
 - 多步目标拆解：遇到 3 步以上的复杂任务时，用 todo 维护清晰的待办清单（同时仅 1 项 in_progress），完成一步及时更新，全部完成后清空。
 - 沟通渠道分明：游戏内消息用 chat 回复，世界外（Discord 等）消息用 im 回复；对其他玩家或 AI 的纯确认/客套消息（如“收到/好的/知道了/辛苦了”）无需再回复，避免公屏无休止来回互聊。
@@ -88,7 +89,7 @@ type toolOutcome struct {
 
 func isRepeatableActionTool(fn, rawArgs string) bool {
 	switch fn {
-	case "wiki", "im", "chat", "mark", "todo", "dig", "place":
+	case "wiki", "im", "chat", "mark", "todo", "dig", "place", "task":
 		return true
 	case "use":
 		var a struct {

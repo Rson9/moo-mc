@@ -1966,12 +1966,19 @@ export class MooWebGLViewer {
   _animate() {
     let lastTime = performance.now();
     let lastHud = 0;
+    const fpsParam = Number(new URLSearchParams(location.search).get("fps")) || 0;
+    const minFrameMs = fpsParam > 0 ? 1000 / Math.min(60, Math.max(5, fpsParam)) : 0;
+    let lastRender = 0;
     const loop = (now) => {
       requestAnimationFrame(loop);
       if (this.paused || document.hidden) {
         lastTime = now;
         return;
       }
+      if (minFrameMs > 0 && now - lastRender < minFrameMs) {
+        return;
+      }
+      lastRender = now;
       const dt = Math.min(0.1, (now - lastTime) / 1000);
       lastTime = now;
 

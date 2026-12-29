@@ -46,6 +46,8 @@ type Toolbox struct {
 	IMBackend IMBackend
 	Username       string
 	OnAction       func(label string)
+	Tasks          *TaskRunner
+	sessionCtx     context.Context
 	ActionMu       sync.Mutex
 	activeCancelMu sync.Mutex
 	activeCancel   context.CancelFunc
@@ -162,16 +164,20 @@ func (tb *Toolbox) ActiveToolName() string {
 	return tb.activeToolName
 }
 
-// CancelActiveTool preempts any currently executing tool (used by survival reflex on lethal hazard).
+// CancelActiveTool preempts any currently executing tool or background task (used by survival reflex on lethal hazard).
 func (tb *Toolbox) CancelActiveTool() bool {
+	cancelled := false
+	if tb.Tasks != nil && tb.Tasks.Cancel() {
+		cancelled = true
+	}
 	tb.activeCancelMu.Lock()
 	fn := tb.activeCancel
 	tb.activeCancelMu.Unlock()
 	if fn != nil {
 		fn()
-		return true
+		cancelled = true
 	}
-	return false
+	return cancelled
 }
 
 // RecordReflexEvent appends a short survival reflex event to be surfaced in the next Heartbeat.
@@ -521,6 +527,7 @@ func Definitions() []ToolDef {
 				},
 			},
 		},
+		taskToolDef(desc),
 	}
 }
 
@@ -650,6 +657,14 @@ func (tb *Toolbox) Heartbeat() map[string]any {
 	if evs := tb.drainReflexEvents(); len(evs) > 0 {
 		out["reflex"] = evs
 	}
+	if tb.Tasks != nil {
+		if active := tb.Tasks.ActiveSummary(); active != nil {
+			out["activeTask"] = active
+		}
+		if tevs := tb.Tasks.DrainEvents(); len(tevs) > 0 {
+			out["taskEvents"] = tevs
+		}
+	}
 	return out
 }
 
@@ -658,22 +673,28 @@ func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) str
 }
 
 func (tb *Toolbox) ExecuteWithOptions(ctx context.Context, name string, rawArgs string, omitAround bool) string {
-	tb.ActionMu.Lock()
-	defer tb.ActionMu.Unlock()
+	nonPhysical := isNonPhysicalTool(name)
+	if !nonPhysical {
+		if tb.Tasks != nil && tb.Tasks.HasActive() {
+			tb.Tasks.CancelAndWait(2 * time.Second)
+		}
+		tb.ActionMu.Lock()
+		defer tb.ActionMu.Unlock()
 
-	toolCtx, cancelTool := context.WithCancel(ctx)
-	tb.activeCancelMu.Lock()
-	tb.activeCancel = cancelTool
-	tb.activeToolName = name
-	tb.activeCancelMu.Unlock()
-	defer func() {
+		toolCtx, cancelTool := context.WithCancel(ctx)
 		tb.activeCancelMu.Lock()
-		tb.activeCancel = nil
-		tb.activeToolName = ""
+		tb.activeCancel = cancelTool
+		tb.activeToolName = name
 		tb.activeCancelMu.Unlock()
-		cancelTool()
-	}()
-	ctx = toolCtx
+		defer func() {
+			tb.activeCancelMu.Lock()
+			tb.activeCancel = nil
+			tb.activeToolName = ""
+			tb.activeCancelMu.Unlock()
+			cancelTool()
+		}()
+		ctx = toolCtx
+	}
 
 	var args map[string]any
 	if strings.TrimSpace(rawArgs) != "" {
@@ -743,6 +764,8 @@ func (tb *Toolbox) ExecuteWithOptions(ctx context.Context, name string, rawArgs 
 		res = tb.IM(args)
 	case "wiki":
 		res = tb.Wiki(ctx, args)
+	case "task":
+		res = tb.Task(args)
 	default:
 		res = map[string]any{"ok": false, "reason": "unknown_tool:" + name}
 	}

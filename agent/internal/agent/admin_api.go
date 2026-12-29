@@ -356,3 +356,48 @@ func (a *MooAgent) handleAdminAlertTest(rw http.ResponseWriter, r *http.Request)
 	}
 	_ = json.NewEncoder(rw).Encode(map[string]any{"ok": true})
 }
+
+func (a *MooAgent) handleAdminDanmaku(rw http.ResponseWriter, r *http.Request) {
+	setAdminCORS(rw)
+	if r.Method == http.MethodOptions {
+		rw.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodPost {
+		rw.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Password string `json:"password"`
+		User     string `json:"user"`
+		Text     string `json:"text"`
+		Platform string `json:"platform"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		rw.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(rw).Encode(map[string]any{"ok": false, "error": "invalid_json"})
+		return
+	}
+	if !a.checkAdminAuth(rw, r, body.Password) {
+		return
+	}
+	user := strings.TrimSpace(body.User)
+	text := strings.TrimSpace(body.Text)
+	if text == "" {
+		rw.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(rw).Encode(map[string]any{"ok": false, "error": "empty_text"})
+		return
+	}
+	if user == "" {
+		user = "直播间观众"
+	}
+	platform := strings.TrimSpace(body.Platform)
+	if platform == "" {
+		platform = "抖音直播弹幕"
+	}
+	msg := fmt.Sprintf("[%s | 观众 %s] %s（请自然简短地回应观众，必要时在游戏里用 task 或工具照做）", platform, user, text)
+	a.Log("CHAT", fmt.Sprintf("[%s] %s: %s", platform, user, text))
+	a.bumpChatSeq()
+	a.enqueueInput(msg)
+	_ = json.NewEncoder(rw).Encode(map[string]any{"ok": true, "queued": true, "user": user, "text": text})
+}

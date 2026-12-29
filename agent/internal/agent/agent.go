@@ -752,12 +752,23 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 		Contacts:  a.contacts,
 		IMBackend: imBackend,
 		Username:  a.cfg.Username,
+		Tasks:     tools.NewTaskRunner(),
 		OnAction: func(label string) {
 			a.mu.Lock()
 			a.currentAction = label
 			a.mu.Unlock()
 		},
 	}
+	tb.Tasks.SetCallbacks(
+		func() {
+			select {
+			case a.triggerCh <- struct{}{}:
+			default:
+			}
+		},
+		tb.OnAction,
+		a.Log,
+	)
 	ctrl.SetBlockOps(tb.BlockOps())
 	ctrl.SetTickReflex(a.newTickReflex(tb))
 
@@ -777,6 +788,7 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 	}
 
 	sessionCtx, cancel := context.WithCancel(parentCtx)
+	tb.SetSessionContext(sessionCtx)
 	var wg sync.WaitGroup
 
 	wg.Add(1)
@@ -839,11 +851,20 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 		a.thinkLoop(sessionCtx, tb)
 	}()
 
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		a.idleLookLoop(sessionCtx, tb)
+	}()
+
 	if err := client.RunPlay(sessionCtx); err != nil && parentCtx.Err() == nil {
 		a.Log("WARN", "Play 会话结束: "+err.Error())
 	}
 
 	cancel()
+	if tb.Tasks != nil {
+		tb.Tasks.CancelAndWait(2 * time.Second)
+	}
 	_ = client.Close()
 	a.mu.Lock()
 	a.online = false
@@ -1016,6 +1037,19 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 			idleBurstSteps = 0
 			continue
 		}
+		// While an async background task is running smoothly and no new chat/danmaku arrived,
+		// pause LLM polling until the task finishes, a message/reflex wakes triggerCh, or 15s supervisor check-in.
+		if tb.HasActiveTask() {
+			idleBurstSteps = 0
+			continuingTools = false
+			select {
+			case <-ctx.Done():
+				return
+			case <-a.triggerCh:
+			case <-time.After(15 * time.Second):
+			}
+			continue
+		}
 		if a.idleThrottleEnabled() && !a.hasActivePresence(tb.World) {
 			idleBurstSteps++
 			if calledTools && idleBurstSteps < 4 {
@@ -1094,9 +1128,20 @@ func (a *MooAgent) hasActivePresence(w *world.World) bool {
 	}
 	w.Mu.RLock()
 	defer w.Mu.RUnlock()
-	// Stay active if another player is online.
+	// Stay active if another player is online (excluding configured bot names).
+	ignoreRaw := os.Getenv("IDLE_IGNORE_PLAYERS")
 	for _, name := range w.Players {
-		if name != "" && !strings.EqualFold(name, a.cfg.Username) {
+		if name == "" || strings.EqualFold(name, a.cfg.Username) {
+			continue
+		}
+		ignored := false
+		for _, ig := range strings.Split(ignoreRaw, ",") {
+			if ig = strings.TrimSpace(ig); ig != "" && strings.EqualFold(name, ig) {
+				ignored = true
+				break
+			}
+		}
+		if !ignored {
 			return true
 		}
 	}
@@ -1161,6 +1206,60 @@ func (a *MooAgent) sleepOrWake(ctx context.Context, w *world.World, dur time.Dur
 			if !a.idleThrottleEnabled() || a.hasActivePresence(w) {
 				return
 			}
+		}
+	}
+}
+
+// idleLookLoop adds subtle, natural head-tracking micro-movements while stationary
+// (e.g. waiting on an LLM response) so the character never appears frozen on livestreams.
+func (a *MooAgent) idleLookLoop(ctx context.Context, tb *tools.Toolbox) {
+	ticker := time.NewTicker(1800 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if tb == nil || tb.World == nil || tb.Ctrl == nil {
+			continue
+		}
+		if tb.ActiveToolName() != "" || tb.HasActiveTask() {
+			continue
+		}
+		w := tb.World
+		w.Mu.RLock()
+		ready := w.PositionReady && w.Health > 0 && !w.Retreating && !w.Sleeping
+		px, py, pz := w.X, w.Y, w.Z
+		curYaw := w.Yaw
+		var foundEntity bool
+		var tx, ty, tz float64
+		bestDistSq := 12.0 * 12.0
+		for _, e := range w.Entities {
+			if e == nil || e.ID == w.EntityID || e.TypeName == "item" {
+				continue
+			}
+			dx, dy, dz := e.X-px, e.Y-py, e.Z-pz
+			d2 := dx*dx + dy*dy + dz*dz
+			if e.TypeName == "player" {
+				d2 *= 0.25 // prioritize looking at nearby players
+			}
+			if d2 < bestDistSq {
+				bestDistSq = d2
+				foundEntity = true
+				tx, ty, tz = e.X, e.Y+1.35, e.Z
+			}
+		}
+		w.Mu.RUnlock()
+		if !ready {
+			continue
+		}
+		if foundEntity {
+			tb.Ctrl.LookAt(tx, ty, tz)
+		} else {
+			deltaYaw := float32((rand.Float64()*36.0 - 18.0))
+			pitch := float32((rand.Float64()*12.0 - 6.0))
+			tb.Ctrl.LookAngles(curYaw+deltaYaw, pitch)
 		}
 	}
 }
@@ -1347,6 +1446,7 @@ func (a *MooAgent) startAPIServer(ctx context.Context) {
 	mux.HandleFunc("/api/admin/login", a.handleAdminLogin)
 	mux.HandleFunc("/api/admin/config", a.handleAdminConfig)
 	mux.HandleFunc("/api/admin/alert-test", a.handleAdminAlertTest)
+	mux.HandleFunc("/api/admin/danmaku", a.handleAdminDanmaku)
 	mux.HandleFunc("/api/overview", func(w http.ResponseWriter, r *http.Request) {
 		setCORS(w)
 		if r.Method == http.MethodOptions {

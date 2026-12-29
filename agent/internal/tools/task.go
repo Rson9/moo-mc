@@ -1,0 +1,922 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/minorcell/moo-mc/agent/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/world"
+)
+
+// TaskSnapshot is a JSON-friendly read-only view of an async background task.
+type TaskSnapshot struct {
+	ID             string         `json:"task_id"`
+	Kind           string         `json:"kind"`
+	Label          string         `json:"label"`
+	Status         string         `json:"status"` // running | completed | failed | cancelled
+	Progress       string         `json:"progress"`
+	CompletedSteps int            `json:"completed_steps"`
+	TotalSteps     int            `json:"total_steps,omitempty"`
+	ElapsedSec     float64        `json:"elapsed_sec"`
+	Summary        string         `json:"summary,omitempty"`
+	InvDelta       map[string]int `json:"inv_delta,omitempty"`
+}
+
+// TaskRunner coordinates a single non-blocking background task goroutine for the agent.
+// Physical world actions inside the task acquire Toolbox.ActionMu per step so foreground
+// actions or 20Hz survival reflexes can preempt the background task cleanly without deadlocks.
+type TaskRunner struct {
+	mu       sync.Mutex
+	seq      atomic.Uint64
+	active   *runningTask
+	last     *TaskSnapshot
+	events   []string
+	onWake   func()
+	onAction func(label string)
+	onLog    func(level, msg string)
+}
+
+type runningTask struct {
+	id         string
+	kind       string
+	label      string
+	startedAt  time.Time
+	cancel     context.CancelFunc
+	done       chan struct{}
+	progress   string
+	doneSteps  int
+	totalSteps int
+}
+
+func NewTaskRunner() *TaskRunner {
+	return &TaskRunner{}
+}
+
+func (tr *TaskRunner) SetCallbacks(onWake func(), onAction func(string), onLog func(level, msg string)) {
+	tr.mu.Lock()
+	tr.onWake = onWake
+	tr.onAction = onAction
+	tr.onLog = onLog
+	tr.mu.Unlock()
+}
+
+// HasActive reports whether a background task is currently executing.
+func (tr *TaskRunner) HasActive() bool {
+	if tr == nil {
+		return false
+	}
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return tr.active != nil
+}
+
+// Cancel interrupts any active background task without blocking (safe for 20Hz reflex loop).
+func (tr *TaskRunner) Cancel() bool {
+	if tr == nil {
+		return false
+	}
+	tr.mu.Lock()
+	rt := tr.active
+	tr.mu.Unlock()
+	if rt == nil {
+		return false
+	}
+	rt.cancel()
+	return true
+}
+
+// CancelAndWait cancels any running background task and waits up to timeout for it to exit.
+func (tr *TaskRunner) CancelAndWait(timeout time.Duration) bool {
+	if tr == nil {
+		return false
+	}
+	tr.mu.Lock()
+	rt := tr.active
+	tr.mu.Unlock()
+	if rt == nil {
+		return false
+	}
+	rt.cancel()
+	if timeout <= 0 {
+		return true
+	}
+	select {
+	case <-rt.done:
+	case <-time.After(timeout):
+	}
+	return true
+}
+
+// ActiveSummary returns a concise snapshot for Heartbeat when a task is running, or nil if idle.
+func (tr *TaskRunner) ActiveSummary() map[string]any {
+	if tr == nil {
+		return nil
+	}
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if tr.active == nil {
+		return nil
+	}
+	out := map[string]any{
+		"task_id":         tr.active.id,
+		"kind":            tr.active.kind,
+		"label":           tr.active.label,
+		"status":          "running",
+		"progress":        tr.active.progress,
+		"completed_steps": tr.active.doneSteps,
+		"elapsed_sec":     math.Round(time.Since(tr.active.startedAt).Seconds()*10) / 10,
+	}
+	if tr.active.totalSteps > 0 {
+		out["total_steps"] = tr.active.totalSteps
+	}
+	return out
+}
+
+// Status returns the active task snapshot if running, otherwise the most recent completed task.
+func (tr *TaskRunner) Status() *TaskSnapshot {
+	if tr == nil {
+		return nil
+	}
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if tr.active != nil {
+		return &TaskSnapshot{
+			ID:             tr.active.id,
+			Kind:           tr.active.kind,
+			Label:          tr.active.label,
+			Status:         "running",
+			Progress:       tr.active.progress,
+			CompletedSteps: tr.active.doneSteps,
+			TotalSteps:     tr.active.totalSteps,
+			ElapsedSec:     math.Round(time.Since(tr.active.startedAt).Seconds()*10) / 10,
+		}
+	}
+	if tr.last != nil {
+		cp := *tr.last
+		return &cp
+	}
+	return nil
+}
+
+// DrainEvents returns and clears completed/failed/cancelled task notifications.
+func (tr *TaskRunner) DrainEvents() []string {
+	if tr == nil {
+		return nil
+	}
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if len(tr.events) == 0 {
+		return nil
+	}
+	out := tr.events
+	tr.events = nil
+	return out
+}
+
+func (tr *TaskRunner) updateProgress(id string, doneSteps, totalSteps int, progress string) {
+	tr.mu.Lock()
+	if tr.active != nil && tr.active.id == id {
+		tr.active.doneSteps = doneSteps
+		if totalSteps > 0 {
+			tr.active.totalSteps = totalSteps
+		}
+		if progress != "" {
+			tr.active.progress = progress
+		}
+	}
+	onAct := tr.onAction
+	tr.mu.Unlock()
+	if onAct != nil && progress != "" {
+		onAct(truncateRunes(progress, 36))
+	}
+}
+
+func (tr *TaskRunner) start(parentCtx context.Context, kind, label string, maxDur time.Duration, totalSteps int, fn func(ctx context.Context, id string) (status string, summary string, invDelta map[string]int)) TaskSnapshot {
+	// Preempt any prior background task cleanly before starting the new one.
+	tr.CancelAndWait(2 * time.Second)
+
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if maxDur <= 0 {
+		maxDur = 90 * time.Second
+	}
+	if maxDur > 180*time.Second {
+		maxDur = 180 * time.Second
+	}
+	taskCtx, cancel := context.WithTimeout(parentCtx, maxDur)
+	id := fmt.Sprintf("task-%d", tr.seq.Add(1))
+	now := time.Now()
+	rt := &runningTask{
+		id:         id,
+		kind:       kind,
+		label:      label,
+		startedAt:  now,
+		cancel:     cancel,
+		done:       make(chan struct{}),
+		progress:   label,
+		totalSteps: totalSteps,
+	}
+
+	tr.mu.Lock()
+	tr.active = rt
+	onAct := tr.onAction
+	onLog := tr.onLog
+	tr.mu.Unlock()
+
+	if onAct != nil && label != "" {
+		onAct(truncateRunes(label, 36))
+	}
+	if onLog != nil {
+		onLog("SYS", fmt.Sprintf("[TASK %s] 启动异步任务 (%s): %s", id, kind, label))
+	}
+
+	go func() {
+		defer func() {
+			cancel()
+			close(rt.done)
+		}()
+		status, summary, invDelta := fn(taskCtx, id)
+		if status == "" {
+			if taskCtx.Err() != nil {
+				status = "cancelled"
+			} else {
+				status = "completed"
+			}
+		}
+		elapsed := math.Round(time.Since(now).Seconds()*10) / 10
+		tr.mu.Lock()
+		doneSteps := rt.doneSteps
+		totSteps := rt.totalSteps
+		snap := &TaskSnapshot{
+			ID:             id,
+			Kind:           kind,
+			Label:          label,
+			Status:         status,
+			Progress:       rt.progress,
+			CompletedSteps: doneSteps,
+			TotalSteps:     totSteps,
+			ElapsedSec:     elapsed,
+			Summary:        summary,
+			InvDelta:       invDelta,
+		}
+		if tr.active == rt {
+			tr.active = nil
+		}
+		tr.last = snap
+		ev := fmt.Sprintf("后台任务 %s(%s) %s，耗时 %.1fs：%s", id, kind, status, elapsed, summary)
+		tr.events = append(tr.events, ev)
+		if len(tr.events) > 6 {
+			tr.events = tr.events[len(tr.events)-6:]
+		}
+		onWake := tr.onWake
+		onLog := tr.onLog
+		tr.mu.Unlock()
+
+		if onLog != nil {
+			onLog("SYS", fmt.Sprintf("[TASK %s] %s (%.1fs): %s", id, status, elapsed, summary))
+		}
+		if onWake != nil {
+			onWake()
+		}
+	}()
+
+	return TaskSnapshot{
+		ID:         id,
+		Kind:       kind,
+		Label:      label,
+		Status:     "running",
+		Progress:   label,
+		TotalSteps: totalSteps,
+		ElapsedSec: 0,
+	}
+}
+
+func (tb *Toolbox) ensureTasks() *TaskRunner {
+	tb.activeCancelMu.Lock()
+	defer tb.activeCancelMu.Unlock()
+	if tb.Tasks == nil {
+		tb.Tasks = NewTaskRunner()
+	}
+	return tb.Tasks
+}
+
+// SetSessionContext binds the session-scoped context used as parent for async background tasks.
+func (tb *Toolbox) SetSessionContext(ctx context.Context) {
+	tb.activeCancelMu.Lock()
+	tb.sessionCtx = ctx
+	tb.activeCancelMu.Unlock()
+}
+
+func (tb *Toolbox) getSessionContext() context.Context {
+	tb.activeCancelMu.Lock()
+	ctx := tb.sessionCtx
+	tb.activeCancelMu.Unlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+// HasActiveTask reports whether an async background task is running on this toolbox.
+func (tb *Toolbox) HasActiveTask() bool {
+	if tb == nil || tb.Tasks == nil {
+		return false
+	}
+	return tb.Tasks.HasActive()
+}
+
+// runPhysicalStep executes one atomic physical tool step under tb.ActionMu with cancellation wiring.
+func (tb *Toolbox) runPhysicalStep(ctx context.Context, name string, args map[string]any) map[string]any {
+	if ctx.Err() != nil {
+		return map[string]any{"ok": false, "reason": "cancelled"}
+	}
+	tb.ActionMu.Lock()
+	defer tb.ActionMu.Unlock()
+	if ctx.Err() != nil {
+		return map[string]any{"ok": false, "reason": "cancelled"}
+	}
+
+	stepCtx, cancelStep := context.WithCancel(ctx)
+	tb.activeCancelMu.Lock()
+	tb.activeCancel = cancelStep
+	tb.activeToolName = "task:" + name
+	tb.activeCancelMu.Unlock()
+	defer func() {
+		tb.activeCancelMu.Lock()
+		tb.activeCancel = nil
+		tb.activeToolName = ""
+		tb.activeCancelMu.Unlock()
+		cancelStep()
+	}()
+
+	switch name {
+	case "go":
+		return tb.Go(stepCtx, args)
+	case "dig":
+		return tb.Dig(stepCtx, args)
+	case "place":
+		return tb.Place(stepCtx, args)
+	case "use":
+		return tb.Use(stepCtx, args)
+	case "build":
+		return tb.Build(stepCtx, args)
+	case "chat":
+		msg := truncateRunes(strArg(args, "message"), 100)
+		if msg == "" || tb.Client == nil {
+			return map[string]any{"ok": false, "reason": "empty"}
+		}
+		if err := tb.Client.SendChat(msg); err != nil {
+			return map[string]any{"ok": false, "error": err.Error()}
+		}
+		return map[string]any{"ok": true, "said": msg}
+	default:
+		return map[string]any{"ok": false, "reason": "unsupported_step_tool:" + name}
+	}
+}
+
+func (tb *Toolbox) taskDeathOrCrisis(startDeathSeq uint64) (bool, string) {
+	if tb.World == nil {
+		return false, ""
+	}
+	tb.World.Mu.RLock()
+	defer tb.World.Mu.RUnlock()
+	if tb.World.DeathSeq > startDeathSeq {
+		return true, "角色已死亡重生，自动中止后台任务"
+	}
+	if tb.World.Retreating || (tb.World.Health > 0 && tb.World.Health <= 7) {
+		return true, fmt.Sprintf("低血量/遇险自救中 (HP=%d)，自动中止后台任务", world.DisplayHP(tb.World.Health))
+	}
+	return false, ""
+}
+
+// Task dispatches or manages non-blocking background survival tasks so the AI brain stays free
+// to observe, chat, and react while the local Go engine executes multi-step work seamlessly.
+func (tb *Toolbox) Task(args map[string]any) map[string]any {
+	tr := tb.ensureTasks()
+	action := strings.ToLower(strings.TrimSpace(strArg(args, "action")))
+	if action == "" {
+		action = "status"
+	}
+	switch action {
+	case "status":
+		snap := tr.Status()
+		if snap == nil {
+			return map[string]any{"ok": true, "active": false, "status": "idle"}
+		}
+		return map[string]any{"ok": true, "active": snap.Status == "running", "task": snap}
+
+	case "cancel":
+		if !tr.HasActive() {
+			return map[string]any{"ok": true, "cancelled": false, "hint": "当前没有运行中的后台任务"}
+		}
+		tr.CancelAndWait(2 * time.Second)
+		return map[string]any{"ok": true, "cancelled": true, "last": tr.Status()}
+
+	case "start":
+		kind := strings.ToLower(strings.TrimSpace(strArg(args, "kind")))
+		label := strings.TrimSpace(strArg(args, "description"))
+		maxSec := intArg(args, "max_sec", 90)
+		if maxSec < 10 {
+			maxSec = 10
+		}
+		if maxSec > 180 {
+			maxSec = 180
+		}
+		maxDur := time.Duration(maxSec) * time.Second
+		parentCtx := tb.getSessionContext()
+
+		switch kind {
+		case "gather":
+			target := strings.TrimSpace(strArg(args, "target"))
+			if target == "" {
+				return map[string]any{"ok": false, "reason": "missing_target", "hint": "gather 任务需要指定 target（如 oak_log / log / coal_ore / iron_ore / stone）"}
+			}
+			count := intArg(args, "count", 8)
+			if count < 1 {
+				count = 1
+			}
+			if count > 32 {
+				count = 32
+			}
+			radius := intArg(args, "radius", 28)
+			if radius < 6 {
+				radius = 6
+			}
+			if radius > 48 {
+				radius = 48
+			}
+			if label == "" {
+				label = fmt.Sprintf("后台采集 %s x%d", target, count)
+			}
+			snap := tr.start(parentCtx, "gather", label, maxDur, count, func(ctx context.Context, id string) (string, string, map[string]int) {
+				return tb.runGatherTask(ctx, tr, id, target, count, radius)
+			})
+			return map[string]any{"ok": true, "task": snap, "hint": "后台采集已启动，无需等待完成；你可以自由聊天/观察或等待任务完成通知。"}
+
+		case "farm":
+			crop := strings.TrimSpace(strArg(args, "target"))
+			if crop == "" {
+				crop = "wheat"
+			}
+			radius := intArg(args, "radius", 16)
+			if radius < 6 {
+				radius = 6
+			}
+			if radius > 28 {
+				radius = 28
+			}
+			if label == "" {
+				label = fmt.Sprintf("后台收割并补种 %s", crop)
+			}
+			snap := tr.start(parentCtx, "farm", label, maxDur, 0, func(ctx context.Context, id string) (string, string, map[string]int) {
+				return tb.runFarmTask(ctx, tr, id, crop, radius)
+			})
+			return map[string]any{"ok": true, "task": snap, "hint": "后台农田收种任务已启动，成熟作物将自动收割并补种。"}
+
+		case "follow":
+			target := strings.TrimSpace(strArg(args, "target"))
+			if target == "" {
+				return map[string]any{"ok": false, "reason": "missing_target", "hint": "follow 任务需要指定目标玩家名（如 moo）"}
+			}
+			dist := intArg(args, "distance", 4)
+			if dist < 2 {
+				dist = 2
+			}
+			if dist > 12 {
+				dist = 12
+			}
+			if label == "" {
+				label = fmt.Sprintf("后台跟随 %s", target)
+			}
+			snap := tr.start(parentCtx, "follow", label, maxDur, 0, func(ctx context.Context, id string) (string, string, map[string]int) {
+				return tb.runFollowTask(ctx, tr, id, target, float64(dist))
+			})
+			return map[string]any{"ok": true, "task": snap, "hint": "后台跟随已启动，期间可随时聊天或 cancel。"}
+
+		case "explore":
+			dir := strings.TrimSpace(strArg(args, "direction"))
+			hops := intArg(args, "count", 4)
+			if hops < 1 {
+				hops = 1
+			}
+			if hops > 8 {
+				hops = 8
+			}
+			if label == "" {
+				label = "后台漫游探索周边"
+			}
+			snap := tr.start(parentCtx, "explore", label, maxDur, hops, func(ctx context.Context, id string) (string, string, map[string]int) {
+				return tb.runExploreTask(ctx, tr, id, dir, hops)
+			})
+			return map[string]any{"ok": true, "task": snap, "hint": "后台探索已启动，角色会持续漫游并在结束后汇报发现。"}
+
+		case "steps":
+			rawSteps, ok := args["steps"].([]any)
+			if !ok || len(rawSteps) == 0 {
+				return map[string]any{"ok": false, "reason": "missing_steps", "hint": "steps 任务需要提供非空步骤数组 steps: [{\"tool\":\"go\",\"args\":{...}}, ...]"}
+			}
+			if len(rawSteps) > 16 {
+				rawSteps = rawSteps[:16]
+			}
+			type stepSpec struct {
+				Tool string
+				Args map[string]any
+			}
+			parsed := make([]stepSpec, 0, len(rawSteps))
+			for _, rs := range rawSteps {
+				m, ok := rs.(map[string]any)
+				if !ok {
+					continue
+				}
+				tn := strings.ToLower(strings.TrimSpace(strArg(m, "tool")))
+				if tn == "" {
+					tn = strings.ToLower(strings.TrimSpace(strArg(m, "name")))
+				}
+				if tn == "" {
+					continue
+				}
+				a, _ := m["args"].(map[string]any)
+				if a == nil {
+					a = map[string]any{}
+				}
+				parsed = append(parsed, stepSpec{Tool: tn, Args: a})
+			}
+			if len(parsed) == 0 {
+				return map[string]any{"ok": false, "reason": "no_valid_steps"}
+			}
+			if label == "" {
+				label = fmt.Sprintf("后台顺序执行 %d 步动作", len(parsed))
+			}
+			snap := tr.start(parentCtx, "steps", label, maxDur, len(parsed), func(ctx context.Context, id string) (string, string, map[string]int) {
+				var startDeath uint64
+				var beforeInv map[string]int
+				if tb.World != nil {
+					tb.World.Mu.RLock()
+					startDeath = tb.World.DeathSeq
+					tb.World.Mu.RUnlock()
+					beforeInv = tb.World.InvSummary()
+				}
+				doneCount := 0
+				consecFail := 0
+				lastHint := ""
+				for i, st := range parsed {
+					if ctx.Err() != nil {
+						return "cancelled", fmt.Sprintf("执行 %d/%d 步后被取消", doneCount, len(parsed)), tb.diffInvSafe(beforeInv)
+					}
+					if abort, why := tb.taskDeathOrCrisis(startDeath); abort {
+						return "cancelled", why, tb.diffInvSafe(beforeInv)
+					}
+					stepDesc := strArg(st.Args, "description")
+					if stepDesc == "" {
+						stepDesc = fmt.Sprintf("执行步骤 %d/%d (%s)", i+1, len(parsed), st.Tool)
+					}
+					tr.updateProgress(id, doneCount, len(parsed), stepDesc)
+					res := tb.runPhysicalStep(ctx, st.Tool, st.Args)
+					okVal, hasOK := res["ok"].(bool)
+					if hasOK && !okVal {
+						consecFail++
+						lastHint, _ = res["reason"].(string)
+						if consecFail >= 2 {
+							return "failed", fmt.Sprintf("第 %d/%d 步(%s)连续失败(%s)", i+1, len(parsed), st.Tool, lastHint), tb.diffInvSafe(beforeInv)
+						}
+					} else {
+						consecFail = 0
+						doneCount++
+					}
+					tr.updateProgress(id, doneCount, len(parsed), stepDesc)
+				}
+				return "completed", fmt.Sprintf("已完成 %d/%d 步动作", doneCount, len(parsed)), tb.diffInvSafe(beforeInv)
+			})
+			return map[string]any{"ok": true, "task": snap, "hint": "后台多步队列已启动，将无缝连续执行。"}
+
+		default:
+			return map[string]any{
+				"ok":     false,
+				"reason": "unknown_kind:" + kind,
+				"hint":   "支持的 kind：gather / farm / follow / explore / steps",
+			}
+		}
+
+	default:
+		return map[string]any{"ok": false, "reason": "unknown_action:" + action}
+	}
+}
+
+func (tb *Toolbox) diffInvSafe(before map[string]int) map[string]int {
+	if tb.World == nil || before == nil {
+		return nil
+	}
+	delta := diffInvSummary(before, tb.World.InvSummary())
+	if len(delta) == 0 {
+		return nil
+	}
+	return delta
+}
+
+func (tb *Toolbox) runGatherTask(ctx context.Context, tr *TaskRunner, id, target string, want, radius int) (string, string, map[string]int) {
+	var startDeath uint64
+	var beforeInv map[string]int
+	if tb.World != nil {
+		tb.World.Mu.RLock()
+		startDeath = tb.World.DeathSeq
+		tb.World.Mu.RUnlock()
+		beforeInv = tb.World.InvSummary()
+	}
+
+	dugTotal := 0
+	emptyTries := 0
+	for dugTotal < want {
+		if ctx.Err() != nil {
+			return "cancelled", fmt.Sprintf("已采集 %s %d/%d 后中止", target, dugTotal, want), tb.diffInvSafe(beforeInv)
+		}
+		if abort, why := tb.taskDeathOrCrisis(startDeath); abort {
+			return "cancelled", fmt.Sprintf("%s（已采 %d/%d）", why, dugTotal, want), tb.diffInvSafe(beforeInv)
+		}
+		batch := want - dugTotal
+		if batch > 4 {
+			batch = 4
+		}
+		tr.updateProgress(id, dugTotal, want, fmt.Sprintf("采集 %s (%d/%d)", target, dugTotal, want))
+		res := tb.runPhysicalStep(ctx, "dig", map[string]any{
+			"target": target,
+			"count":  batch,
+			"radius": radius,
+		})
+		dugCount := 0
+		if v, ok := res["dug_count"].(int); ok {
+			dugCount = v
+		} else if v, ok := res["count"].(int); ok {
+			dugCount = v
+		} else if arr, ok := res["dug"].([]any); ok {
+			dugCount = len(arr)
+		} else if s, ok := res["dug"].(string); ok && s != "" {
+			dugCount = 1
+		}
+		if dugCount > 0 {
+			dugTotal += dugCount
+			emptyTries = 0
+			tr.updateProgress(id, dugTotal, want, fmt.Sprintf("已采集 %s (%d/%d)", target, dugTotal, want))
+			continue
+		}
+		reason, _ := res["reason"].(string)
+		if reason == "inv_full" || reason == "no_tool" || reason == "wrong_tool" || reason == "respawned" {
+			return "failed", fmt.Sprintf("采集中止(%s)，已采 %d/%d", reason, dugTotal, want), tb.diffInvSafe(beforeInv)
+		}
+		emptyTries++
+		if emptyTries >= 2 {
+			if dugTotal > 0 {
+				return "completed", fmt.Sprintf("附近可采 %s 已耗尽，共采集 %d 个", target, dugTotal), tb.diffInvSafe(beforeInv)
+			}
+			return "failed", fmt.Sprintf("附近 %d 格未找到可采集的 %s (%s)", radius, target, reason), tb.diffInvSafe(beforeInv)
+		}
+	}
+	return "completed", fmt.Sprintf("采集完成：%s x%d", target, dugTotal), tb.diffInvSafe(beforeInv)
+}
+
+func cropSeedItem(crop string) (cropBlock string, maxAge string, seedItem string) {
+	switch strings.ToLower(strings.TrimSpace(crop)) {
+	case "carrots", "carrot":
+		return "carrots", "7", "carrot"
+	case "potatoes", "potato":
+		return "potatoes", "7", "potato"
+	case "beetroots", "beetroot":
+		return "beetroots", "3", "beetroot_seeds"
+	default:
+		return "wheat", "7", "wheat_seeds"
+	}
+}
+
+func (tb *Toolbox) runFarmTask(ctx context.Context, tr *TaskRunner, id, crop string, radius int) (string, string, map[string]int) {
+	if tb.World == nil {
+		return "failed", "world_not_ready", nil
+	}
+	cropBlock, maxAge, seedItem := cropSeedItem(crop)
+	tb.World.Mu.RLock()
+	startDeath := tb.World.DeathSeq
+	px, py, pz := int(math.Floor(tb.World.X)), int(math.Floor(tb.World.Y)), int(math.Floor(tb.World.Z))
+	var mature [][3]int
+	for dx := -radius; dx <= radius; dx++ {
+		for dz := -radius; dz <= radius; dz++ {
+			for dy := -3; dy <= 3; dy++ {
+				bx, by, bz := px+dx, py+dy, pz+dz
+				if tb.World.GetBlockNameLocked(bx, by, bz) != cropBlock {
+					continue
+				}
+				st := tb.World.GetBlockStateLocked(bx, by, bz)
+				props := proto.StatePropsMap(st)
+				if props["age"] == maxAge {
+					mature = append(mature, [3]int{bx, by, bz})
+				}
+			}
+		}
+	}
+	tb.World.Mu.RUnlock()
+	beforeInv := tb.World.InvSummary()
+
+	if len(mature) == 0 {
+		return "completed", fmt.Sprintf("附近 %d 格内暂无成熟 %s（age=%s）", radius, cropBlock, maxAge), nil
+	}
+	sort.Slice(mature, func(i, j int) bool {
+		di := (mature[i][0]-px)*(mature[i][0]-px) + (mature[i][2]-pz)*(mature[i][2]-pz)
+		dj := (mature[j][0]-px)*(mature[j][0]-px) + (mature[j][2]-pz)*(mature[j][2]-pz)
+		return di < dj
+	})
+	if len(mature) > 24 {
+		mature = mature[:24]
+	}
+
+	harvested := 0
+	replanted := 0
+	for i, pos := range mature {
+		if ctx.Err() != nil {
+			return "cancelled", fmt.Sprintf("农田任务中止：已收割 %d、补种 %d", harvested, replanted), tb.diffInvSafe(beforeInv)
+		}
+		if abort, why := tb.taskDeathOrCrisis(startDeath); abort {
+			return "cancelled", fmt.Sprintf("%s（已收割 %d、补种 %d）", why, harvested, replanted), tb.diffInvSafe(beforeInv)
+		}
+		tr.updateProgress(id, i, len(mature), fmt.Sprintf("收割补种 %s (%d/%d)", cropBlock, i+1, len(mature)))
+		digRes := tb.runPhysicalStep(ctx, "dig", map[string]any{
+			"x": float64(pos[0]), "y": float64(pos[1]), "z": float64(pos[2]),
+		})
+		if okv, _ := digRes["ok"].(bool); okv {
+			harvested++
+			placeRes := tb.runPhysicalStep(ctx, "place", map[string]any{
+				"item": seedItem,
+				"x":    float64(pos[0]), "y": float64(pos[1]), "z": float64(pos[2]),
+			})
+			if pok, _ := placeRes["ok"].(bool); pok {
+				replanted++
+			}
+		}
+	}
+	tr.updateProgress(id, harvested, len(mature), fmt.Sprintf("已收割 %d、补种 %d", harvested, replanted))
+	return "completed", fmt.Sprintf("农田收种完成：收割 %s %d 格，补种 %d 格", cropBlock, harvested, replanted), tb.diffInvSafe(beforeInv)
+}
+
+func (tb *Toolbox) runFollowTask(ctx context.Context, tr *TaskRunner, id, targetPlayer string, keepDist float64) (string, string, map[string]int) {
+	if tb.World == nil {
+		return "failed", "world_not_ready", nil
+	}
+	tb.World.Mu.RLock()
+	startDeath := tb.World.DeathSeq
+	tb.World.Mu.RUnlock()
+
+	moves := 0
+	for {
+		if ctx.Err() != nil {
+			return "completed", fmt.Sprintf("结束跟随 %s（共跟进 %d 次）", targetPlayer, moves), nil
+		}
+		if abort, why := tb.taskDeathOrCrisis(startDeath); abort {
+			return "cancelled", why, nil
+		}
+
+		var found bool
+		var tx, ty, tz float64
+		px, py, pz := tb.World.Pos()
+		tb.World.Mu.RLock()
+		for _, e := range tb.World.Entities {
+			if e != nil && e.TypeName == "player" && strings.EqualFold(e.PlayerName, targetPlayer) {
+				found = true
+				tx, ty, tz = e.X, e.Y, e.Z
+				break
+			}
+		}
+		tb.World.Mu.RUnlock()
+
+		if !found {
+			tr.updateProgress(id, moves, 0, fmt.Sprintf("等待 %s 进入视野", targetPlayer))
+			select {
+			case <-ctx.Done():
+				return "completed", fmt.Sprintf("结束跟随 %s", targetPlayer), nil
+			case <-time.After(2 * time.Second):
+			}
+			continue
+		}
+		d := dist3(px, py, pz, tx, ty, tz)
+		if d > keepDist+1.5 {
+			tr.updateProgress(id, moves, 0, fmt.Sprintf("跟随 %s (相距 %.0fm)", targetPlayer, d))
+			tb.runPhysicalStep(ctx, "go", map[string]any{
+				"x": math.Floor(tx), "y": math.Floor(ty), "z": math.Floor(tz),
+				"radius": keepDist,
+			})
+			moves++
+		} else {
+			tr.updateProgress(id, moves, 0, fmt.Sprintf("在 %s 身边待命 (%.1fm)", targetPlayer, d))
+			select {
+			case <-ctx.Done():
+				return "completed", fmt.Sprintf("跟随 %s 完成（共跟进 %d 次）", targetPlayer, moves), nil
+			case <-time.After(1500 * time.Millisecond):
+			}
+		}
+	}
+}
+
+func (tb *Toolbox) runExploreTask(ctx context.Context, tr *TaskRunner, id, dir string, hops int) (string, string, map[string]int) {
+	var startDeath uint64
+	if tb.World != nil {
+		tb.World.Mu.RLock()
+		startDeath = tb.World.DeathSeq
+		tb.World.Mu.RUnlock()
+	}
+	done := 0
+	for i := 0; i < hops; i++ {
+		if ctx.Err() != nil {
+			return "cancelled", fmt.Sprintf("探索中止（已推进 %d/%d 段）", done, hops), nil
+		}
+		if abort, why := tb.taskDeathOrCrisis(startDeath); abort {
+			return "cancelled", why, nil
+		}
+		tr.updateProgress(id, done, hops, fmt.Sprintf("探索周边 (%d/%d)", i+1, hops))
+		goArgs := map[string]any{"mode": "explore"}
+		if dir != "" {
+			goArgs["direction"] = dir
+		}
+		res := tb.runPhysicalStep(ctx, "go", goArgs)
+		if okv, _ := res["ok"].(bool); okv {
+			done++
+		}
+	}
+	return "completed", fmt.Sprintf("周边探索完成（推进 %d/%d 段）", done, hops), nil
+}
+
+// isNonPhysicalTool returns true for read-only / communication / task-management tools
+// that can safely run concurrently while an async background physical task is executing.
+func isNonPhysicalTool(name string) bool {
+	switch name {
+	case "observe", "chat", "im", "mark", "todo", "timer", "wiki", "task":
+		return true
+	}
+	return false
+}
+
+// MarshalTaskToolDef returns the OpenAI tool schema for the async task dispatcher.
+func taskToolDef(desc map[string]any) ToolDef {
+	return ToolDef{
+		Type: "function",
+		Function: ToolFunction{
+			Name:        "task",
+			Description: "异步后台任务调度器（非阻塞 0ms 返回！）：把多步采集/种田/跟随/探索或任意动作序列交给本地 Go 引擎后台连续无缝执行，彻底消除每步停顿；执行期间你可自由 observe/chat/im/todo，完成后自动唤醒通知你。",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"description": desc,
+					"action":      map[string]any{"type": "string", "enum": []string{"start", "status", "cancel"}, "description": "start=启动后台任务(自动取消旧任务), status=查看进度, cancel=立即中止"},
+					"kind":        map[string]any{"type": "string", "enum": []string{"gather", "farm", "follow", "explore", "steps"}, "description": "start 时必填：gather=自动循环采集方块并拾取, farm=自动收割成熟作物并补种, follow=持续跟随指定玩家, explore=持续探索周边, steps=后台无缝顺序执行多步工具队列"},
+					"target":      map[string]any{"type": "string", "description": "gather 目标方块(如 oak_log/log/coal_ore/iron_ore/stone)、farm 作物(wheat/carrots/potatoes/beetroots)、或 follow 目标玩家名(如 moo)"},
+					"count":       map[string]any{"type": "integer", "description": "gather 采集数量(1~32, 默认8) 或 explore 推进段数(1~8, 默认4)"},
+					"radius":      map[string]any{"type": "integer", "description": "搜索半径（gather 默认28，farm 默认16）"},
+					"distance":    map[string]any{"type": "integer", "description": "follow 保持距离（格，默认4）"},
+					"direction":   map[string]any{"type": "string", "description": "explore 可选方向（n/s/e/w/ne/nw/se/sw）"},
+					"max_sec":     map[string]any{"type": "integer", "description": "后台任务最长执行秒数（10~180，默认90）"},
+					"steps": map[string]any{
+						"type":        "array",
+						"description": "kind=steps 时的连续步骤数组（最多16步），每项 {\"tool\":\"go|dig|place|use|build|chat\", \"args\":{...}}",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"tool": map[string]any{"type": "string"},
+								"args": map[string]any{"type": "object"},
+							},
+							"required": []string{"tool", "args"},
+						},
+					},
+				},
+				"required": []string{"description", "action"},
+			},
+		},
+	}
+}
+
+func intArg(args map[string]any, key string, def int) int {
+	v, ok := args[key]
+	if !ok || v == nil {
+		return def
+	}
+	switch n := v.(type) {
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case float64:
+		return int(n)
+	case json.Number:
+		if i, err := n.Int64(); err == nil {
+			return int(i)
+		}
+	}
+	return def
+}
+
+// formatTaskArgsJSON is a small helper for debugging/testing task definitions.
+func formatTaskArgsJSON(m map[string]any) string {
+	b, _ := json.Marshal(m)
+	return string(b)
+}
