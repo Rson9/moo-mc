@@ -25,6 +25,7 @@ import (
 	"github.com/minorcell/moo-mc/agent/internal/motion"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/rcon"
+	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 	"github.com/minorcell/moo-mc/agent/internal/tools"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
@@ -191,6 +192,7 @@ func (a *MooAgent) enqueuePlayerChat(sender, body string) {
 		return
 	}
 	a.Log("CHAT", fmt.Sprintf("[游戏公屏] <%s> %s", s, body))
+	telemetry.Emit("chat", map[string]any{"dir": "in", "channel": "mc", "sender": s, "text": telemetry.TruncateRunes(body, 400)})
 	if a.shouldInterruptForGameChat(s, body) {
 		a.bumpChatSeq()
 	}
@@ -310,6 +312,8 @@ func New(cfg Config) *MooAgent {
 	}
 	cfg.DataDir = dataDir
 	cfg.IdleThrottle = true
+	telemetry.Init(dataDir)
+	telemetry.Emit("lifecycle", map[string]any{"kind": "boot", "username": cfg.Username, "model": cfg.Model})
 	a := &MooAgent{
 		cfg:           cfg,
 		rcon:          rcon.NewFromEnv(),
@@ -410,6 +414,9 @@ func (a *MooAgent) Log(level, msg string) {
 		a.logs = a.logs[len(a.logs)-150:]
 	}
 	a.mu.Unlock()
+	if strings.Contains(msg, "[REFLEX]") {
+		telemetry.Emit("reflex", map[string]any{"level": level, "msg": telemetry.TruncateRunes(msg, 300)})
+	}
 	log.Printf("[%s] %s", level, msg)
 }
 
@@ -495,6 +502,16 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			}
 		}
 		w.Mu.Unlock()
+		telemetry.Emit("vital", map[string]any{
+			"kind":           "death",
+			"reason":         reason,
+			"dim":            deathDim,
+			"pos":            [3]int{int(math.Floor(deathX)), int(math.Floor(deathY)), int(math.Floor(deathZ))},
+			"feet_blk":       deathBlk,
+			"below_blk":      deathBelow,
+			"hostile_nearby": hostileNearby,
+			"death_loop":     deathLoop,
+		})
 		if deathDim == "" {
 			deathDim = "minecraft:overworld"
 		} else if !strings.Contains(deathDim, ":") {
@@ -583,6 +600,9 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 				w.RecordDamageSampleLocked(prevHP - h.Health)
 			}
 			px, py, pz := int(math.Floor(w.X)), int(math.Floor(w.Y)), int(math.Floor(w.Z))
+			vyNow := w.VY
+			onGroundNow := w.OnGround
+			dimSnap := strings.TrimPrefix(w.Dimension, "minecraft:")
 			airNow := w.Air
 			onFireNow := w.OnFire
 			attackerID := w.LastDamageAttackerID
@@ -599,6 +619,41 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			}
 			w.Mu.Unlock()
 			if damaged {
+				feetBlkSnap := w.GetBlockName(px, py, pz)
+				belowBlkSnap := w.GetBlockName(px, py-1, pz)
+				eyeBlkSnap := w.GetBlockName(px, int(math.Floor(float64(py)+1.62)), pz)
+				activeToolSnap := ""
+				activeTaskSnap := ""
+				a.mu.RLock()
+				curTB := a.toolbox
+				a.mu.RUnlock()
+				if curTB != nil {
+					activeToolSnap = curTB.ActiveToolName()
+					if curTB.Tasks != nil {
+						if ts := curTB.Tasks.Status(); ts != nil && ts.Status == "running" {
+							activeTaskSnap = ts.Kind
+						}
+					}
+				}
+				telemetry.Emit("vital", map[string]any{
+					"kind":        "damage",
+					"dim":         dimSnap,
+					"pos":         [3]int{px, py, pz},
+					"vy":          math.Round(vyNow*1000) / 1000,
+					"on_ground":   onGroundNow,
+					"below_blk":   belowBlkSnap,
+					"feet_blk":    feetBlkSnap,
+					"eye_blk":     eyeBlkSnap,
+					"hp_before":   math.Round(float64(prevHP)*10) / 10,
+					"hp_after":    math.Round(float64(h.Health)*10) / 10,
+					"hp_delta":    math.Round(float64(h.Health-prevHP)*10) / 10,
+					"food":        h.Food,
+					"air":         airNow,
+					"on_fire":     onFireNow,
+					"attacker":    attackerName,
+					"active_tool": activeToolSnap,
+					"active_task": activeTaskSnap,
+				})
 				a.mu.Lock()
 				shouldNotify := time.Since(a.lastHurtEventAt) >= 1500*time.Millisecond || h.Health <= 6
 				if shouldNotify {
@@ -908,6 +963,7 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 	playerRetries := 0
 	continuingTools := false
 	burstSteps := 0
+	wakeReason := "startup"
 	const maxCommittedBurst = 16
 	for {
 		if ctx.Err() != nil {
@@ -967,7 +1023,9 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 
 		if len(queued) > 0 {
 			burstSteps = 0 // Fresh user/player/timer intent grants a fresh fast-burst budget!
+			wakeReason = "pending_input"
 		}
+		a.brain.SetNextWakeReason(wakeReason)
 
 		// Only call tb.Heartbeat() when pulse will actually be sent to the LLM,
 		// so reflexEvents are NEVER silently drained and discarded during continuingTools!
@@ -1063,6 +1121,7 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 		a.mu.RUnlock()
 		if hasPending {
 			burstSteps = 0
+			wakeReason = "pending_input"
 			continue
 		}
 
@@ -1076,7 +1135,16 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 			case <-ctx.Done():
 				return
 			case <-a.triggerCh:
+				a.mu.RLock()
+				recentWebTouch := time.Since(a.lastWebViewAt) < 1500*time.Millisecond && len(a.pendingInputs) == 0
+				a.mu.RUnlock()
+				if recentWebTouch && tb.HasActiveTask() {
+					wakeReason = "task_wait_web_poll"
+				} else {
+					wakeReason = "task_wait_trigger"
+				}
 			case <-time.After(30 * time.Second):
+				wakeReason = "task_wait_timeout"
 			}
 			continue
 		}
@@ -1087,6 +1155,7 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 		// like observe -> go -> pour obsidian -> chat complete seamlessly in seconds instead of minutes.
 		if calledTools && burstSteps < maxCommittedBurst {
 			burstSteps++
+			wakeReason = "burst_continue"
 			a.sleepOrWake(ctx, tb.World, 1500*time.Millisecond)
 			continue
 		}
@@ -1095,6 +1164,7 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 		// Entered cleanly ONLY when the LLM finished its intent (!calledTools) or completed its burst budget.
 		burstSteps = 0
 		continuingTools = false
+		wakeReason = "autonomous_window_exit"
 		a.mu.RLock()
 		minS, maxS := a.cfg.IdleMinSec, a.cfg.IdleMaxSec
 		a.mu.RUnlock()

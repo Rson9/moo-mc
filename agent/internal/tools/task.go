@@ -13,6 +13,7 @@ import (
 
 	"github.com/minorcell/moo-mc/agent/internal/motion"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -300,6 +301,9 @@ func (tr *TaskRunner) start(parentCtx context.Context, kind, label string, maxDu
 	if onLog != nil {
 		onLog("SYS", fmt.Sprintf("[TASK %s] 启动异步任务 (%s): %s", id, kind, label))
 	}
+	telemetry.Emit("task", map[string]any{
+		"phase": "start", "task_id": id, "kind": kind, "label": label, "total_steps": totalSteps,
+	})
 
 	go func() {
 		defer func() {
@@ -351,6 +355,18 @@ func (tr *TaskRunner) start(parentCtx context.Context, kind, label string, maxDu
 		if onLog != nil {
 			onLog("SYS", fmt.Sprintf("[TASK %s] %s (%.1fs): %s", id, status, elapsed, summary))
 		}
+		telemetry.Emit("task", map[string]any{
+			"phase":       "end",
+			"task_id":     id,
+			"kind":        kind,
+			"label":       label,
+			"status":      status,
+			"elapsed_sec": elapsed,
+			"done_steps":  doneSteps,
+			"total_steps": totSteps,
+			"summary":     summary,
+			"inv_delta":   invDelta,
+		})
 		if nextSpec != nil {
 			// Seamlessly launch the pre-queued lookahead task with 0ms pause!
 			go tr.start(parentCtx, nextSpec.kind, nextSpec.label, nextSpec.maxDur, nextSpec.totalSteps, nextSpec.fn)
@@ -1287,6 +1303,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 		)
 
 		// Evaluate all candidate local goals with unified Goal-Weight scoring + Colab GoalNet boost!
+		stepStart := time.Now()
 		goal := SelectBestCruiseGoal(
 			dim, focus, food, bp, underground,
 			usedSlots, lowestWeight,
@@ -1294,16 +1311,20 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			false,
 			tb.EdibleFoodCount(), invMap, hasNearbyTable,
 		)
+		ruleGoalKind, ruleGoalWeight := goal.Kind, goal.Weight
+		nnTopKind, nnTopProb := "", 0.0
 		// Blend trained neural policy preference when no P0 survival crisis (food <= 14) is active.
 		if food > 14 {
 			if nnProbs := PredictNeuralGoalScores(obsVec); nnProbs != nil {
-				bestNNKind := ""
-				bestNNProb := 0.42 // require confident neural recommendation
 				for k, p := range nnProbs {
-					if p > bestNNProb {
-						bestNNProb = p
-						bestNNKind = k
+					if p > nnTopProb {
+						nnTopProb = p
+						nnTopKind = k
 					}
+				}
+				bestNNKind := ""
+				if nnTopProb > 0.42 { // require confident neural recommendation
+					bestNNKind = nnTopKind
 				}
 				switch bestNNKind {
 				case "smelt_iron":
@@ -1330,9 +1351,27 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			}
 		}
 
-		// Record trajectory transition for ongoing Colab offline RL fine-tuning
+		// Record trajectory transition for ongoing Colab offline RL fine-tuning & structured telemetry
 		logTrace := func(act string, reward float32) {
 			AppendRLTrace(RLTraceEntry{TS: time.Now().Unix(), Dim: dim, Obs: obsVec, Action: act, Reward: reward})
+			telemetry.Emit("auto_step", map[string]any{
+				"cycle":       cycle,
+				"dim":         dim,
+				"pos":         [3]int{bp.X, bp.Y, bp.Z},
+				"hp":          math.Round(float64(hp)*10) / 10,
+				"food":        food,
+				"inv_used":    usedSlots,
+				"underground": underground,
+				"has_chest":   hasNearbyChest,
+				"rule_goal":   ruleGoalKind,
+				"rule_weight": math.Round(ruleGoalWeight*10) / 10,
+				"nn_top_goal": nnTopKind,
+				"nn_top_prob": math.Round(nnTopProb*1000) / 1000,
+				"chosen_goal": goal.Kind,
+				"action":      act,
+				"reward":      reward,
+				"dur_ms":      time.Since(stepStart).Milliseconds(),
+			})
 		}
 
 		switch goal.Kind {

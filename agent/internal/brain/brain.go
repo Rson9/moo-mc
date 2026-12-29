@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 	"github.com/minorcell/moo-mc/agent/internal/tools"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
@@ -126,6 +127,14 @@ type Brain struct {
 	milestoneProvider   func() string
 	worldMemoryProvider func() string
 	strategy            StrategicPlan
+	nextWakeReason      string
+}
+
+// SetNextWakeReason tags the upcoming Step() with the scheduler wake source for structured telemetry.
+func (b *Brain) SetNextWakeReason(reason string) {
+	b.mu.Lock()
+	b.nextWakeReason = reason
+	b.mu.Unlock()
 }
 
 func (b *Brain) SetTodoProvider(fn func() string) {
@@ -661,8 +670,17 @@ func (b *Brain) compactIfNeeded(ctx context.Context, _ int) {
 
 	checkpoint := buildCompactedMessage(realUserMsgs, activeTodos, savedMarks, milestones, summaryText)
 	b.mu.Lock()
+	beforeMsgs := len(snapshot)
 	b.lastPromptTokens = 0
 	b.history = []Message{checkpoint}
+	b.mu.Unlock()
+	telemetry.Emit("compaction", map[string]any{
+		"before_msgs":   beforeMsgs,
+		"real_user_cnt": len(realUserMsgs),
+		"summary_tok":   res.Usage.TotalTokens,
+		"latency_ms":    res.LatencyMs,
+	})
+	b.mu.Lock()
 	b.saveMemoryLocked()
 	b.mu.Unlock()
 	b.log("SYS", fmt.Sprintf("上下文触达压缩阈值，已生成交接摘要（保留 %d 条玩家原始指示，%d tok）", len(realUserMsgs), res.Usage.TotalTokens))
@@ -768,6 +786,27 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 	}
 	b.log("BRAIN", fmt.Sprintf("%s | %d tok (cache %d, %dms)", logAction, res.Usage.TotalTokens, res.Usage.CachedTokens, res.LatencyMs))
 
+	b.mu.Lock()
+	wakeReason := b.nextWakeReason
+	b.nextWakeReason = ""
+	histLen := len(b.history)
+	curModel := b.cfg.Model
+	b.mu.Unlock()
+	telemetry.Emit("brain_turn", map[string]any{
+		"wake_reason":   wakeReason,
+		"model":         curModel,
+		"tools":         names,
+		"reply_len":     len([]rune(strings.TrimSpace(res.Content))),
+		"prompt_tok":    res.Usage.PromptTokens,
+		"cached_tok":    res.Usage.CachedTokens,
+		"comp_tok":      res.Usage.CompletionTokens,
+		"total_tok":     res.Usage.TotalTokens,
+		"llm_ms":        res.LatencyMs,
+		"reminders":     reminderNames,
+		"history_len":   histLen,
+		"finish_reason": res.FinishReason,
+	})
+
 	var contentVal any = res.Content
 	if res.Content == "" {
 		contentVal = nil
@@ -826,6 +865,10 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 			out := fmt.Sprintf(`{"ok":false,"reason":"respawned","respawnPos":[%d,%d,%d],"hp":%d,"hint":"你已死亡并重生于当前位置，已取消先前的动作。"}`,
 				int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz)), rhp)
 			b.log("ACT", fmt.Sprintf("取消死前过期动作 (%s) -> %s", fn, out))
+			telemetry.Emit("tool_call", map[string]any{
+				"tool": fn, "desc": meta.Description, "args": telemetry.TruncateRunes(raw, 600),
+				"ok": false, "reason": "respawned", "aborted": "died_during_think", "dur_ms": 0,
+			})
 			stepMsgs = append(stepMsgs, Message{
 				Role:       "tool",
 				ToolCallID: tc.ID,
@@ -843,6 +886,10 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 			out := fmt.Sprintf(`{"ok":false,"reason":"crisis_reflex_active","pos":[%d,%d,%d],"hp":%d,"food":%d,"hint":"思考期间反射层已触发高危自救/撤退，已取消旧指令以防把你拉回危险区，请基于当前位置和血量重新决策。"}`,
 				int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz)), chp, cfood)
 			b.log("ACT", fmt.Sprintf("取消高危前过期动作 (%s) -> %s", fn, out))
+			telemetry.Emit("tool_call", map[string]any{
+				"tool": fn, "desc": meta.Description, "args": telemetry.TruncateRunes(raw, 600),
+				"ok": false, "reason": "crisis_reflex_active", "aborted": "crisis_during_think", "dur_ms": 0,
+			})
 			stepMsgs = append(stepMsgs, Message{
 				Role:       "tool",
 				ToolCallID: tc.ID,
@@ -854,6 +901,10 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 		if interruptedByDamage {
 			out := `{"ok":false,"reason":"interrupted_by_damage","hint":"本轮前序动作执行期间受到攻击或死亡，已中止剩余排队动作，请优先应对威胁。"}`
 			b.log("ACT", fmt.Sprintf("中止排队动作 (%s) -> %s", fn, out))
+			telemetry.Emit("tool_call", map[string]any{
+				"tool": fn, "desc": meta.Description, "args": telemetry.TruncateRunes(raw, 600),
+				"ok": false, "reason": "interrupted_by_damage", "aborted": "prev_damage", "dur_ms": 0,
+			})
 			stepMsgs = append(stepMsgs, Message{
 				Role:       "tool",
 				ToolCallID: tc.ID,
@@ -865,6 +916,10 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 		if interruptedByChat && fn != "chat" && fn != "im" {
 			out := `{"ok":false,"reason":"interrupted_by_chat","hint":"本轮前序动作期间收到玩家/频道新消息，已暂停剩余排队动作，请先查看并回应消息。"}`
 			b.log("ACT", fmt.Sprintf("暂停排队动作 (%s) -> %s", fn, out))
+			telemetry.Emit("tool_call", map[string]any{
+				"tool": fn, "desc": meta.Description, "args": telemetry.TruncateRunes(raw, 600),
+				"ok": false, "reason": "interrupted_by_chat", "aborted": "prev_chat", "dur_ms": 0,
+			})
 			stepMsgs = append(stepMsgs, Message{
 				Role:       "tool",
 				ToolCallID: tc.ID,
@@ -916,6 +971,13 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 		dup := failHits >= 2 || (maxSameHash >= 2 && !isRepeatableActionTool(fn, raw))
 		b.mu.Unlock()
 
+		var beforeHP float32
+		if tb.World != nil {
+			tb.World.Mu.RLock()
+			beforeHP = tb.World.Health
+			tb.World.Mu.RUnlock()
+		}
+		execStart := time.Now()
 		var out string
 		if dup {
 			out = `{"ok":false,"reason":"duplicate_call","hint":"你刚刚已经在同一片区域反复重复这个操作且没有新进展，请换一个目标或调整做法。"}`
@@ -955,6 +1017,46 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 			}
 			b.mu.Unlock()
 		}
+		execDurMs := time.Since(execStart).Milliseconds()
+		var parsedMeta struct {
+			OK     *bool  `json:"ok"`
+			Reason string `json:"reason"`
+		}
+		_ = json.Unmarshal([]byte(out), &parsedMeta)
+		recOK := true
+		if parsedMeta.OK != nil {
+			recOK = *parsedMeta.OK
+		}
+		var afterPos [3]int
+		var afterHP float32
+		var foodNow int32
+		var dimNow string
+		if tb.World != nil {
+			ax, ay, az := tb.World.Pos()
+			afterPos = [3]int{int(math.Floor(ax)), int(math.Floor(ay)), int(math.Floor(az))}
+			tb.World.Mu.RLock()
+			afterHP = tb.World.Health
+			foodNow = tb.World.Food
+			tb.World.Mu.RUnlock()
+			dimNow = tb.World.DimName()
+		}
+		telemetry.Emit("tool_call", map[string]any{
+			"tool":       fn,
+			"desc":       meta.Description,
+			"args":       telemetry.TruncateRunes(raw, 600),
+			"dur_ms":     execDurMs,
+			"ok":         recOK,
+			"reason":     parsedMeta.Reason,
+			"dup":        dup,
+			"dim":        dimNow,
+			"pos_before": [3]int{int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))},
+			"pos_after":  afterPos,
+			"hp_before":  math.Round(float64(beforeHP)*10) / 10,
+			"hp_after":   math.Round(float64(afterHP)*10) / 10,
+			"food":       foodNow,
+			"inv_used":   tb.InventoryUsedSlots(),
+			"out":        telemetry.TruncateRunes(out, 600),
+		})
 		shortOut := truncateRunes(out, 140)
 		if meta.Description != "" {
 			b.log("ACT", fmt.Sprintf("%s (%s) -> %s", meta.Description, fn, shortOut))
