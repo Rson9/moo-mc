@@ -130,3 +130,129 @@ func TestSelectBestCruiseGoalWeights(t *testing.T) {
 		t.Fatalf("expected drop_clutter when inventory full with low-weight stone, got %+v", g4)
 	}
 }
+
+func TestPlanOptimalToolPathFullScratchAndSmelt(t *testing.T) {
+	// Scenario A: Empty pockets, wants to mine iron_ore, nearby wood & stone exist!
+	// Optimal path must gather logs -> craft wooden_pickaxe -> gather stone -> craft stone_pickaxe!
+	planA := PlanOptimalToolPath(
+		map[string]int{},
+		WorldSupply{NearWoodDist: 6.0, NearStoneDist: 5.0},
+		"iron_ore",
+		4,
+	)
+	if !planA.Reachable || planA.TargetTool != "stone_pickaxe" {
+		t.Fatalf("expected full scratch path to stone_pickaxe for iron_ore, got %+v", planA)
+	}
+	hasLogGather, hasStoneGather := false, false
+	for _, st := range planA.Steps {
+		if st.Kind == "gather" && st.Item == "log" {
+			hasLogGather = true
+		}
+		if st.Kind == "gather" && st.Item == "stone" {
+			hasStoneGather = true
+		}
+	}
+	if !hasLogGather || !hasStoneGather {
+		t.Fatalf("expected gather log + gather stone in scratch path, got %+v", planA.Steps)
+	}
+
+	// Scenario B: Has stone_pickaxe + raw_iron + coal + cobblestone, wants to mine diamond_ore -> smelt raw_iron -> iron_pickaxe!
+	planB := PlanOptimalToolPath(
+		map[string]int{
+			"stone_pickaxe": 1,
+			"raw_iron":      4,
+			"coal":          3,
+			"cobblestone":   12,
+			"stick":         4,
+			"crafting_table": 1,
+		},
+		WorldSupply{},
+		"diamond_ore",
+		3,
+	)
+	if !planB.Reachable || planB.TargetTool != "iron_pickaxe" {
+		t.Fatalf("expected smelt+craft path to iron_pickaxe for diamond_ore, got %+v", planB)
+	}
+	hasSmelt := false
+	for _, st := range planB.Steps {
+		if st.Kind == "smelt" && st.Item == "raw_iron" {
+			hasSmelt = true
+		}
+	}
+	if !hasSmelt {
+		t.Fatalf("expected smelt step in diamond_ore optimal path, got %+v", planB.Steps)
+	}
+}
+
+func TestNetherGoldArmorAndBlastproofCobbleContextWeights(t *testing.T) {
+	var inv [46]world.Slot
+	inv[9] = world.Slot{Name: "golden_boots", Count: 1}
+	inv[10] = world.Slot{Name: "cobblestone", Count: 64}
+	inv[11] = world.Slot{Name: "cobblestone", Count: 64}
+
+	// Overworld: golden_boots is weak spare armor (18), 2nd cobble is surplus (24)
+	ow := ScoreInventorySlotsWithContext(inv, "overworld", "")
+	owMap := map[int]SlotUtility{}
+	for _, u := range ow {
+		owMap[u.SlotIdx] = u
+	}
+	if owMap[9].Weight >= 30 || owMap[11].Weight >= 35 {
+		t.Fatalf("expected low Overworld weights for spare gold boots/2nd cobble, got boots=%.1f cobble2=%.1f", owMap[9].Weight, owMap[11].Weight)
+	}
+
+	// Nether (not wearing gold): golden_boots jumps to 95 (Piglin disguise!), 2nd cobble jumps to 58 (blastproof bridge!)
+	ne := ScoreInventorySlotsWithContext(inv, "the_nether", "bridge")
+	neMap := map[int]SlotUtility{}
+	for _, u := range ne {
+		neMap[u.SlotIdx] = u
+	}
+	if neMap[9].Weight < 90 {
+		t.Fatalf("expected Nether gold boots weight >= 90, got %.1f", neMap[9].Weight)
+	}
+	if neMap[11].Weight < 50 {
+		t.Fatalf("expected Nether 2nd cobblestone weight >= 50, got %.1f", neMap[11].Weight)
+	}
+}
+
+func TestLoadTrainedMOOWWeightsAndInference(t *testing.T) {
+	b, err := LoadNeuralPolicyFile("../../../ml/policy_weights.bin")
+	if err != nil {
+		t.Fatalf("failed to load trained MOOW policy_weights.bin: %v", err)
+	}
+	SetNeuralPolicyForTest(b)
+	defer SetNeuralPolicyForTest(nil)
+
+	// Verify InvNet in Go reproduces cobblestone marginal curve + Nether gold armor boost!
+	var inv [46]world.Slot
+	inv[9] = world.Slot{Name: "golden_boots", Count: 1}
+	inv[10] = world.Slot{Name: "cobblestone", Count: 64}
+	inv[11] = world.Slot{Name: "cobblestone", Count: 64}
+	inv[12] = world.Slot{Name: "cobblestone", Count: 64}
+
+	ow := ScoreInventorySlotsWithContext(inv, "overworld", "")
+	owBySlot := map[int]float64{}
+	for _, u := range ow {
+		owBySlot[u.SlotIdx] = u.Weight
+	}
+	if owBySlot[10] < 65 || owBySlot[11] > 35 || owBySlot[12] > 12 {
+		t.Fatalf("unexpected neural Overworld cobble weights: s1=%.1f s2=%.1f s3=%.1f", owBySlot[10], owBySlot[11], owBySlot[12])
+	}
+
+	// Verify GoalNet inference returns a valid probability distribution summing to 1.0
+	var obs [nnGoalObsDim]float32
+	obs[0] = 0.5  // hp=10
+	obs[1] = 0.35 // food=7 (hungry!)
+	obs[3] = 1.0  // overworld
+	obs[15] = 0.8 // has food
+	probs := PredictNeuralGoalScores(obs)
+	if len(probs) != nnGoalNumActions {
+		t.Fatalf("expected %d action probabilities, got %d", nnGoalNumActions, len(probs))
+	}
+	sum := 0.0
+	for _, p := range probs {
+		sum += p
+	}
+	if sum < 0.99 || sum > 1.01 {
+		t.Fatalf("expected softmax sum ~1.0, got %.4f", sum)
+	}
+}

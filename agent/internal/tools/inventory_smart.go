@@ -54,9 +54,29 @@ func toolQualityScore(sl world.Slot) float64 {
 	return score
 }
 
+func isGoldArmorItem(name string) bool {
+	switch name {
+	case "golden_helmet", "golden_chestplate", "golden_leggings", "golden_boots":
+		return true
+	}
+	return false
+}
+
+// IsWearingGoldArmor reports whether at least one equipped armor slot (5..8) is golden armor
+// (required for Piglin neutrality in the Nether).
+func IsWearingGoldArmor(inv [46]world.Slot) bool {
+	for i := 5; i <= 8; i++ {
+		if inv[i].Count > 0 && isGoldArmorItem(inv[i].Name) {
+			return true
+		}
+	}
+	return false
+}
+
 // AutoEquipBestGear inspects player inventory (slots 9..44) and automatically equips strictly
 // superior armor into slots 5..8 (head/chest/legs/feet) and a shield/totem into empty offhand (45).
-// Must be called while holding ActionMu (or stationary during reflex/task maintenance).
+// In the Nether, automatically preserves or equips at least 1 gold armor piece (preferring boots/helmet
+// to minimize defense loss) so Piglins stay neutral!
 func (tb *Toolbox) AutoEquipBestGear() []string {
 	if tb == nil || tb.World == nil || tb.Client == nil {
 		return nil
@@ -73,8 +93,63 @@ func (tb *Toolbox) AutoEquipBestGear() []string {
 		{8, proto.ItemTagFootArmor, "feet"},
 	}
 
+	inNether := tb.World.DimName() == "the_nether"
 	var upgraded []string
+
+	// Nether Piglin disguise: if in the Nether and not wearing any gold armor, equip 1 gold piece first
+	// (preferring boots -> helmet -> leggings -> chestplate to sacrifice the least armor points).
+	protectedGoldSlot := -1
+	if inNether {
+		tb.World.Mu.RLock()
+		invSnap := tb.World.Inv
+		tb.World.Mu.RUnlock()
+		if !IsWearingGoldArmor(invSnap) {
+			goldPref := []struct {
+				dstIdx int
+				name   string
+				label  string
+			}{
+				{8, "golden_boots", "feet"},
+				{5, "golden_helmet", "head"},
+				{7, "golden_leggings", "legs"},
+				{6, "golden_chestplate", "chest"},
+			}
+			for _, gp := range goldPref {
+				srcIdx := -1
+				for i := 9; i <= 44; i++ {
+					if invSnap[i].Count > 0 && invSnap[i].Name == gp.name {
+						srcIdx = i
+						break
+					}
+				}
+				if srcIdx >= 0 {
+					if tb.movePlayerSlot(srcIdx, gp.dstIdx) {
+						upgraded = append(upgraded, gp.name+"->"+gp.label+"(piglin_disguise)")
+						protectedGoldSlot = gp.dstIdx
+					}
+					break
+				}
+			}
+		} else {
+			// Remember the single gold armor slot so normal defense upgrades don't strip our only gold piece!
+			goldCount := 0
+			lastGold := -1
+			for i := 5; i <= 8; i++ {
+				if invSnap[i].Count > 0 && isGoldArmorItem(invSnap[i].Name) {
+					goldCount++
+					lastGold = i
+				}
+			}
+			if goldCount == 1 {
+				protectedGoldSlot = lastGold
+			}
+		}
+	}
+
 	for _, sp := range specs {
+		if sp.dstIdx == protectedGoldSlot {
+			continue
+		}
 		tb.World.Mu.RLock()
 		cur := tb.World.Inv[sp.dstIdx]
 		curScore := armorSlotScore(cur)

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/minorcell/moo-mc/agent/internal/motion"
+	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -60,13 +61,13 @@ func planCraftRecursive(virt map[string]int, target string, want int, hasTable *
 		if invCountMatchesKey(virt, target) >= want {
 			return true
 		}
-		if tag == "planks" {
+		if tag == "planks" || tag == "wooden_tool_materials" {
 			// Try converting any carried log/stem into its matching planks recipe.
 			for _, rec := range survivalRecipes {
-				if !matchesRecipeKey(rec.Output, "#planks") || rec.NeedsTable {
+				if !matchesRecipeKey(rec.Output, target) || rec.NeedsTable {
 					continue
 				}
-				needCrafts := (want - invCountMatchesKey(virt, "#planks") + rec.Yield - 1) / rec.Yield
+				needCrafts := (want - invCountMatchesKey(virt, target) + rec.Yield - 1) / rec.Yield
 				if needCrafts <= 0 {
 					return true
 				}
@@ -108,8 +109,8 @@ func planCraftRecursive(virt map[string]int, target string, want int, hasTable *
 			if invCountMatchesKey(specVirt, ingKey) >= needTotal {
 				continue
 			}
-			// Only recurse on intermediate craftables (planks, stick, crafting_table).
-			if ingKey == "#planks" || ingKey == "stick" {
+			// Only recurse on intermediate craftables (planks, wooden_tool_materials, stick, crafting_table).
+			if ingKey == "#planks" || ingKey == "#wooden_tool_materials" || ingKey == "stick" {
 				if !planCraftRecursive(specVirt, ingKey, needTotal, &specTable, depth+1, &specSteps) {
 					allOK = false
 					break
@@ -130,6 +131,25 @@ func planCraftRecursive(virt map[string]int, target string, want int, hasTable *
 				continue
 			}
 			specTable = true
+		}
+
+		// Re-top-up any shared intermediate ingredient (#planks / stick) consumed by crafting_table or sub-steps.
+		for ingKey, perCraft := range rec.Ingredients {
+			needTotal := perCraft * needCrafts
+			if invCountMatchesKey(specVirt, ingKey) < needTotal {
+				if ingKey == "#planks" || ingKey == "#wooden_tool_materials" || ingKey == "stick" {
+					if !planCraftRecursive(specVirt, ingKey, needTotal, &specTable, depth+1, &specSteps) {
+						allOK = false
+						break
+					}
+				} else {
+					allOK = false
+					break
+				}
+			}
+		}
+		if !allOK {
+			continue
 		}
 
 		plan, errMsg := resolveCraftPlan(specVirt, rec, needCrafts)
@@ -271,35 +291,82 @@ func EvaluateToolForGoal(inv map[string]int, blockName string, expectedBlocks in
 	return best
 }
 
-// EnsureOptimalToolForTarget runs the GOAP tool-crafting evaluator and automatically executes
-// the prerequisite craft chain (including placing & reclaiming a crafting table via useCraft)
-// when crafting a tool is required or strictly faster for the target block goal.
+// HasLowDurabilityTool reports whether the player's best tool of kind has < 15% durability left,
+// enabling proactive replacement crafting before a pickaxe/axe snaps mid-operation.
+func HasLowDurabilityTool(inv [46]world.Slot, kind uint8) bool {
+	bestTier := uint8(0)
+	bestRemRatio := 1.0
+	found := false
+	for i := 9; i <= 44; i++ {
+		sl := inv[i]
+		if sl.Count <= 0 || sl.Name == "" {
+			continue
+		}
+		tk, tier, _ := world.ParseToolInfo(sl.Name)
+		if tk != kind {
+			continue
+		}
+		p, ok := proto.ItemProps(sl.Name)
+		if !ok || p.MaxDamage <= 0 {
+			continue
+		}
+		rem := float64(p.MaxDamage-sl.Damage) / float64(p.MaxDamage)
+		if rem < 0 {
+			rem = 0
+		}
+		if !found || tier > bestTier || (tier == bestTier && rem > bestRemRatio) {
+			found = true
+			bestTier = tier
+			bestRemRatio = rem
+		}
+	}
+	return found && bestRemRatio < 0.15
+}
+
+// CanSmeltIronForTool reports whether the agent carries enough raw_iron (>= 3), fuel (coal/charcoal),
+// and either a nearby/carried furnace or cobblestone (>= 8) to smelt iron ingots and craft an iron tool.
+func CanSmeltIronForTool(inv map[string]int, hasNearbyFurnace bool) (fuelItem string, needsCraftFurnace bool, ok bool) {
+	if inv["raw_iron"] < 3 {
+		return "", false, false
+	}
+	if inv["coal"] > 0 {
+		fuelItem = "coal"
+	} else if inv["charcoal"] > 0 {
+		fuelItem = "charcoal"
+	} else {
+		return "", false, false
+	}
+	if hasNearbyFurnace || inv["furnace"] > 0 {
+		return fuelItem, false, true
+	}
+	if inv["cobblestone"] >= 8 || inv["cobbled_deepslate"] >= 8 || inv["blackstone"] >= 8 {
+		return fuelItem, true, true
+	}
+	return "", false, false
+}
+
+// EnsureOptimalToolForTarget runs the full multi-step GOAP shortest-path planner
+// (gathering nearby wood/stone, crafting tables/furnaces/sticks, smelting raw_iron, and
+// crafting the minimum-total-time optimal tool) before mining blockName.
 func (tb *Toolbox) EnsureOptimalToolForTarget(ctx context.Context, blockName string, expectedBlocks int) (string, bool) {
 	if tb == nil || tb.World == nil {
 		return "", false
 	}
-	inv := tb.World.InvSummary()
-	hasNearbyTable := len(tb.findBlocksByKeyword("crafting_table", 12, 1)) > 0
-	dec := EvaluateToolForGoal(inv, blockName, expectedBlocks, hasNearbyTable)
-	if !dec.ShouldCraft || len(dec.Steps) == 0 {
+	// Prevent recursive re-entry when ExecuteOptimalToolPath performs prerequisite gathering.
+	if ctx.Value(ctxKeyInGoalPath{}) != nil {
 		return "", false
 	}
-
-	for _, st := range dec.Steps {
-		if ctx.Err() != nil {
-			return "", false
-		}
-		res := tb.useCraft(ctx, map[string]any{
-			"item":  st.Item,
-			"count": float64(st.Count),
-		})
-		if okv, _ := res["ok"].(bool); !okv {
-			return "", false
-		}
+	inv := tb.World.InvSummary()
+	supply := tb.ProbeWorldSupply()
+	plan := PlanOptimalToolPath(inv, supply, blockName, expectedBlocks)
+	if !plan.Reachable || len(plan.Steps) == 0 {
+		return "", false
 	}
-	tb.equipBestToolFor(blockName)
-	return dec.TargetTool, true
+	subCtx := context.WithValue(ctx, ctxKeyInGoalPath{}, true)
+	return tb.ExecuteOptimalToolPath(subCtx, plan, blockName)
 }
+
+type ctxKeyInGoalPath struct{}
 
 // CruiseGoalCandidate represents a scored local survival autopilot option.
 type CruiseGoalCandidate struct {

@@ -164,8 +164,40 @@ type AvoidanceZone struct {
 	Weight   float64
 }
 
-// buildHostileAvoidance snapshots nearby hostile entities into repulsion zones so A*
-// naturally routes around mobs instead of walking straight into them.
+func hasSimpleBlockLOSLocked(w *world.World, x0, y0, z0, x1, y1, z1 float64) bool {
+	dx, dy, dz := x1-x0, y1-y0, z1-z0
+	dist := math.Sqrt(dx*dx + dy*dy + dz*dz)
+	steps := int(math.Ceil(dist / 0.5))
+	if steps <= 1 {
+		return true
+	}
+	for i := 1; i < steps; i++ {
+		t := float64(i) / float64(steps)
+		bx := int(math.Floor(x0 + dx*t))
+		by := int(math.Floor(y0 + dy*t))
+		bz := int(math.Floor(z0 + dz*t))
+		if world.IsSolid(w.GetBlockNameLocked(bx, by, bz)) {
+			return false
+		}
+	}
+	return true
+}
+
+func isWearingGoldArmorLocked(w *world.World) bool {
+	for i := 5; i <= 8; i++ {
+		if w.Inv[i].Count > 0 {
+			switch w.Inv[i].Name {
+			case "golden_helmet", "golden_chestplate", "golden_leggings", "golden_boots":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// buildHostileAvoidance snapshots nearby hostile entities (plus un-disguised Nether piglins)
+// into LoS-weighted repulsion zones so A* naturally routes around visible threats without
+// over-reacting to mobs sealed behind solid walls.
 func buildHostileAvoidance(w *world.World, goalPos *BlockPos) []AvoidanceZone {
 	if w == nil {
 		return nil
@@ -173,10 +205,16 @@ func buildHostileAvoidance(w *world.World, goalPos *BlockPos) []AvoidanceZone {
 	w.Mu.RLock()
 	defer w.Mu.RUnlock()
 	px, py, pz := w.X, w.Y, w.Z
+	inNether := w.Dimension == "the_nether" || w.Dimension == "minecraft:the_nether"
+	wearingGold := isWearingGoldArmorLocked(w)
 	now := time.Now()
 	var zones []AvoidanceZone
 	for _, e := range w.Entities {
-		if !w.IsHostileEntityLocked(e, now) {
+		hostile := w.IsHostileEntityLocked(e, now)
+		if !hostile && inNether && !wearingGold && e.TypeName == "piglin" {
+			hostile = true
+		}
+		if !hostile {
 			continue
 		}
 		// Only care about hostiles within 40 blocks of the player.
@@ -193,9 +231,23 @@ func buildHostileAvoidance(w *world.World, goalPos *BlockPos) []AvoidanceZone {
 		}
 		r := 5.5
 		weight := 6.0
-		if e.TypeName == "creeper" {
+		switch e.TypeName {
+		case "creeper":
 			r = 7.0
+			weight = 14.0
+		case "warden":
+			r = 14.0
+			weight = 24.0
+		case "piglin_brute":
+			r = 8.0
 			weight = 12.0
+		case "ghast", "blaze":
+			r = 9.5
+			weight = 10.0
+		}
+		// Discount mobs occluded behind solid walls so the bot doesn't panic-detour around sealed rooms.
+		if !hasSimpleBlockLOSLocked(w, px, py+1.5, pz, e.X, e.Y+1.2, e.Z) {
+			weight *= 0.35
 		}
 		zones = append(zones, AvoidanceZone{
 			X:        e.X,

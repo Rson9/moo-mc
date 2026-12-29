@@ -1177,7 +1177,10 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 		dim := tb.World.DimName()
 		isOverworld := dim == "" || dim == "overworld"
 		tb.World.Mu.RLock()
+		hp := tb.World.Health
 		food := tb.World.Food
+		sat := tb.World.Saturation
+		dayTime := tb.World.DayTime
 		px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
 		invCopy := tb.World.Inv
 		tb.World.Mu.RUnlock()
@@ -1185,7 +1188,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 		bp := motion.BlockPos{X: int(math.Floor(px)), Y: int(math.Floor(py)), Z: int(math.Floor(pz))}
 		underground, _ := motion.IsUnderground(tb.World, bp)
 		usedSlots := tb.InventoryUsedSlots()
-		scoredInv := ScoreInventorySlots(invCopy)
+		scoredInv := ScoreInventorySlotsWithContext(invCopy, dim, focus)
 		lowestWeight := 100.0
 		if len(scoredInv) > 0 {
 			lowestWeight = scoredInv[0].Weight
@@ -1200,21 +1203,72 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			_, _, hasFoodAnimal = tb.findNearestFoodAnimal(32)
 		}
 		hasNearbyTable := len(tb.findBlocksByKeyword("crafting_table", 12, 1)) > 0
+		hasNearbyFurnace := len(tb.findBlocksByKeyword("furnace", 12, 1)) > 0
 		invMap := tb.World.InvSummary()
+		isNight := isOverworld && ((dayTime%24000+24000)%24000) >= 12500 && ((dayTime%24000+24000)%24000) <= 23000
 
-		// Evaluate all candidate local goals with unified Goal-Weight scoring!
+		// Extract 32-dim state vector for Colab-trained GoalNet inference & live trajectory logging.
+		obsVec := ExtractGoalFeatures(
+			dim, hp, float32(food), sat, bp, underground, isNight,
+			invCopy, invMap, usedSlots, lowestWeight,
+			hasNearbyTable, hasNearbyFurnace, hasNearbyChest, hasNearbyDrop,
+			hasFoodAnimal, false, true, isOverworld && !underground, 32.0,
+		)
+
+		// Evaluate all candidate local goals with unified Goal-Weight scoring + Colab GoalNet boost!
 		goal := SelectBestCruiseGoal(
 			dim, focus, food, bp, underground,
 			usedSlots, lowestWeight,
 			hasNearbyChest, hasNearbyDrop, hasFoodAnimal,
-			false, // mature crops checked directly when farm/survival selected
+			false,
 			tb.EdibleFoodCount(), invMap, hasNearbyTable,
 		)
+		// Blend trained neural policy preference when no P0 survival crisis (food <= 14) is active.
+		if food > 14 {
+			if nnProbs := PredictNeuralGoalScores(obsVec); nnProbs != nil {
+				bestNNKind := ""
+				bestNNProb := 0.42 // require confident neural recommendation
+				for k, p := range nnProbs {
+					if p > bestNNProb {
+						bestNNProb = p
+						bestNNKind = k
+					}
+				}
+				switch bestNNKind {
+				case "smelt_iron":
+					if _, _, ok := CanSmeltIronForTool(invMap, hasNearbyFurnace); ok {
+						goal = CruiseGoalCandidate{Kind: "smelt_iron", Weight: 85}
+					}
+				case "craft_tool":
+					if obsVec[31] > 0.5 {
+						goal = CruiseGoalCandidate{Kind: "craft_tool", Target: "stone", Weight: 86}
+					}
+				case "stash":
+					if hasNearbyChest && usedSlots >= 28 && lowestWeight < 35 {
+						goal = CruiseGoalCandidate{Kind: "stash", Weight: 84}
+					}
+				case "drop_clutter":
+					if !hasNearbyChest && usedSlots >= 34 && lowestWeight <= 12 {
+						goal = CruiseGoalCandidate{Kind: "drop_clutter", Weight: 80}
+					}
+				case "pickup_drop":
+					if hasNearbyDrop && usedSlots < 34 {
+						goal = CruiseGoalCandidate{Kind: "pickup_drop", Weight: 76}
+					}
+				}
+			}
+		}
+
+		// Record trajectory transition for ongoing Colab offline RL fine-tuning
+		logTrace := func(act string, reward float32) {
+			AppendRLTrace(RLTraceEntry{TS: time.Now().Unix(), Dim: dim, Obs: obsVec, Action: act, Reward: reward})
+		}
 
 		switch goal.Kind {
 		case "eat":
 			tr.updateProgress(id, actions, 0, "自动补充食物")
 			tb.runPhysicalStep(ctx, "use", map[string]any{"action": "eat"})
+			logTrace("eat", 2.0)
 			actions++
 			continue
 
@@ -1224,25 +1278,42 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			escRes := tb.Ctrl.GotoGoal(ctx, motion.NewGoalSurface(tb.World, bp.Y), nil, 0, 12*time.Second)
 			tb.ActionMu.Unlock()
 			if escRes.OK || escRes.Moved >= 4 {
+				logTrace("escape_surface", 2.2)
 				actions++
 				continue
 			}
 
 		case "craft_tool":
-			tr.updateProgress(id, actions, 0, "缺少趁手工具，自动制作工具")
+			tr.updateProgress(id, actions, 0, "缺少趁手工具，按最优路径自动制作")
 			tb.ActionMu.Lock()
 			crafted, ok := tb.EnsureOptimalToolForTarget(ctx, goal.Target, 8)
 			tb.ActionMu.Unlock()
 			if ok && crafted != "" {
 				tr.updateProgress(id, actions, 0, fmt.Sprintf("已现场制作 %s", crafted))
+				logTrace("craft_tool", 3.0)
 				actions++
 				continue
+			}
+
+		case "smelt_iron":
+			if fuel, craftFurnace, ok := CanSmeltIronForTool(invMap, hasNearbyFurnace); ok {
+				tr.updateProgress(id, actions, 0, "现场熔炼原铁升级工具")
+				if craftFurnace {
+					_ = tb.runPhysicalStep(ctx, "use", map[string]any{"action": "craft", "item": "furnace", "count": float64(1)})
+				}
+				res := tb.runPhysicalStep(ctx, "use", map[string]any{"action": "smelt", "item": "raw_iron", "fuel": fuel, "count": float64(3)})
+				if okv, _ := res["ok"].(bool); okv {
+					logTrace("smelt_iron", 2.5)
+					actions++
+					continue
+				}
 			}
 
 		case "stash":
 			tr.updateProgress(id, actions, 0, "按背包物品权重归类存箱")
 			st, _, _ := tb.runStashTask(ctx, tr, id)
 			if st == "completed" {
+				logTrace("stash", 2.2)
 				actions++
 				continue
 			}
@@ -1253,6 +1324,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			tb.ActionMu.Unlock()
 			if ok {
 				tr.updateProgress(id, actions, 0, fmt.Sprintf("背包已满，丢弃低权重冗余物品 %s", dropped))
+				logTrace("drop_clutter", 2.0)
 				actions++
 				continue
 			}
@@ -1264,6 +1336,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 				"radius": 0.8,
 			})
 			if okv, _ := res["ok"].(bool); okv {
+				logTrace("pickup_drop", 1.8)
 				actions++
 				continue
 			}
@@ -1271,6 +1344,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 		case "hunt":
 			st, _, _ := tb.runHuntTask(ctx, tr, id, 2, 32)
 			if st == "completed" {
+				logTrace("hunt", 2.0)
 				actions++
 				continue
 			}

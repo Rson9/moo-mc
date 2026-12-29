@@ -1,0 +1,496 @@
+package tools
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"math"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/minorcell/moo-mc/agent/internal/motion"
+	"github.com/minorcell/moo-mc/agent/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/world"
+)
+
+const (
+	nnGoalObsDim     = 32
+	nnGoalNumActions = 12
+	nnInvFeatDim     = 20
+	nnMagic          = "MOOW"
+	nnFormatVersion  = uint32(1)
+)
+
+// Canonical action table (1:1 synchronized with ml/zig_sim/mc_sim.zig).
+var nnGoalActionKinds = [nnGoalNumActions]string{
+	"eat",
+	"escape_surface",
+	"craft_tool",
+	"smelt_iron",
+	"stash",
+	"drop_clutter",
+	"pickup_drop",
+	"hunt",
+	"farm",
+	"gather_wood",
+	"gather_ore",
+	"explore",
+}
+
+type mlpLayer struct {
+	InDim  int
+	OutDim int
+	W      []float32 // row-major [OutDim * InDim]
+	B      []float32 // [OutDim]
+}
+
+type mlpNet struct {
+	Layers []mlpLayer
+}
+
+func (net *mlpNet) Forward(in []float32) []float32 {
+	cur := in
+	for li, lay := range net.Layers {
+		if len(cur) != lay.InDim {
+			return nil
+		}
+		out := make([]float32, lay.OutDim)
+		isLast := li == len(net.Layers)-1
+		for o := 0; o < lay.OutDim; o++ {
+			acc := lay.B[o]
+			row := lay.W[o*lay.InDim : (o+1)*lay.InDim]
+			for k := 0; k < lay.InDim; k++ {
+				acc += row[k] * cur[k]
+			}
+			if !isLast && acc < 0 {
+				acc = 0 // ReLU
+			}
+			out[o] = acc
+		}
+		cur = out
+	}
+	return cur
+}
+
+// NeuralPolicyBundle holds both trained lightweight neural networks loaded from policy_weights.bin:
+//  1) GoalNet (32 -> ... -> 12): scores high-level survival cruise goals
+//  2) InvNet  (20 -> ... -> 1):  scores contextual marginal inventory slot utility [0..1]
+type NeuralPolicyBundle struct {
+	GoalNet *mlpNet
+	InvNet  *mlpNet
+	Loaded  bool
+	Path    string
+	ModTime time.Time
+}
+
+var (
+	nnPolicyMu     sync.RWMutex
+	nnPolicyGlobal *NeuralPolicyBundle
+	nnLastCheckAt  time.Time
+)
+
+func readNetBin(data []byte, off *int) (*mlpNet, error) {
+	if *off+4 > len(data) {
+		return nil, errors.New("truncated layer count")
+	}
+	nLayers := int(binary.LittleEndian.Uint32(data[*off : *off+4]))
+	*off += 4
+	if nLayers <= 0 || nLayers > 8 {
+		return nil, errors.New("invalid layer count")
+	}
+	layers := make([]mlpLayer, nLayers)
+	for i := 0; i < nLayers; i++ {
+		if *off+8 > len(data) {
+			return nil, errors.New("truncated layer dims")
+		}
+		inD := int(binary.LittleEndian.Uint32(data[*off : *off+4]))
+		outD := int(binary.LittleEndian.Uint32(data[*off+4 : *off+8]))
+		*off += 8
+		if inD <= 0 || outD <= 0 || inD > 1024 || outD > 1024 {
+			return nil, errors.New("invalid layer dimensions")
+		}
+		wCount := inD * outD
+		needBytes := (wCount + outD) * 4
+		if *off+needBytes > len(data) {
+			return nil, errors.New("truncated layer weights")
+		}
+		w := make([]float32, wCount)
+		for k := 0; k < wCount; k++ {
+			w[k] = math.Float32frombits(binary.LittleEndian.Uint32(data[*off : *off+4]))
+			*off += 4
+		}
+		b := make([]float32, outD)
+		for k := 0; k < outD; k++ {
+			b[k] = math.Float32frombits(binary.LittleEndian.Uint32(data[*off : *off+4]))
+			*off += 4
+		}
+		layers[i] = mlpLayer{InDim: inD, OutDim: outD, W: w, B: b}
+	}
+	return &mlpNet{Layers: layers}, nil
+}
+
+// LoadNeuralPolicyFile parses a compact binary MOOW v1 weights file produced by ml/train_colab.py.
+func LoadNeuralPolicyFile(path string) (*NeuralPolicyBundle, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) < 12 || string(data[0:4]) != nnMagic {
+		return nil, errors.New("invalid MOOW magic header")
+	}
+	ver := binary.LittleEndian.Uint32(data[4:8])
+	if ver != nnFormatVersion {
+		return nil, errors.New("unsupported MOOW version")
+	}
+	off := 8
+	goalNet, err := readNetBin(data, &off)
+	if err != nil {
+		return nil, err
+	}
+	invNet, err := readNetBin(data, &off)
+	if err != nil {
+		return nil, err
+	}
+	if goalNet.Layers[0].InDim != nnGoalObsDim || goalNet.Layers[len(goalNet.Layers)-1].OutDim != nnGoalNumActions {
+		return nil, errors.New("goalNet shape mismatch")
+	}
+	if invNet.Layers[0].InDim != nnInvFeatDim || invNet.Layers[len(invNet.Layers)-1].OutDim != 1 {
+		return nil, errors.New("invNet shape mismatch")
+	}
+	var mt time.Time
+	if st, err := os.Stat(path); err == nil {
+		mt = st.ModTime()
+	}
+	return &NeuralPolicyBundle{
+		GoalNet: goalNet,
+		InvNet:  invNet,
+		Loaded:  true,
+		Path:    path,
+		ModTime: mt,
+	}, nil
+}
+
+func defaultWeightsPath() string {
+	if p := os.Getenv("MOO_NN_WEIGHTS_PATH"); p != "" {
+		return p
+	}
+	dir := os.Getenv("AGENT_DATA_DIR")
+	if dir == "" {
+		dir = "/agent-data"
+	}
+	return filepath.Join(dir, "policy_weights.bin")
+}
+
+// GetNeuralPolicy returns the hot-reloaded neural policy bundle if policy_weights.bin exists.
+func GetNeuralPolicy() *NeuralPolicyBundle {
+	nnPolicyMu.RLock()
+	cur := nnPolicyGlobal
+	fresh := time.Since(nnLastCheckAt) < 15*time.Second
+	nnPolicyMu.RUnlock()
+	if fresh {
+		return cur
+	}
+
+	nnPolicyMu.Lock()
+	defer nnPolicyMu.Unlock()
+	nnLastCheckAt = time.Now()
+	p := defaultWeightsPath()
+	st, err := os.Stat(p)
+	if err != nil {
+		return nnPolicyGlobal
+	}
+	if nnPolicyGlobal != nil && nnPolicyGlobal.Path == p && nnPolicyGlobal.ModTime.Equal(st.ModTime()) {
+		return nnPolicyGlobal
+	}
+	if bundle, err := LoadNeuralPolicyFile(p); err == nil {
+		nnPolicyGlobal = bundle
+	}
+	return nnPolicyGlobal
+}
+
+// SetNeuralPolicyForTest installs a neural policy bundle in memory (used by unit tests).
+func SetNeuralPolicyForTest(b *NeuralPolicyBundle) {
+	nnPolicyMu.Lock()
+	nnPolicyGlobal = b
+	nnLastCheckAt = time.Now()
+	nnPolicyMu.Unlock()
+}
+
+func clampF32(v, lo, hi float32) float32 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func logNormF32(cnt int, scale float32) float32 {
+	if cnt <= 0 {
+		return 0
+	}
+	return clampF32(float32(math.Log(float64(cnt)+1.0))/scale, 0, 1)
+}
+
+func sigmoidF32(x float32) float32 {
+	if x > 18 {
+		return 1
+	}
+	if x < -18 {
+		return 0
+	}
+	return float32(1.0 / (1.0 + math.Exp(-float64(x))))
+}
+
+// ExtractGoalFeatures builds the exact 32-dim observation vector consumed by GoalNet
+// (1:1 synchronized with ml/zig_sim/mc_sim.zig writeObs).
+func ExtractGoalFeatures(
+	dim string,
+	hp, food, saturation float32,
+	pos motion.BlockPos,
+	underground bool,
+	isNight bool,
+	invSlots [46]world.Slot,
+	invMap map[string]int,
+	usedSlots int,
+	lowestSlotWeight float64,
+	hasNearbyTable, hasNearbyFurnace, hasNearbyChest, hasNearbyDrop, hasFoodAnimal, hasMatureCrop, hasNearOre, hasNearWood bool,
+	nearestHostileDist float64,
+) [nnGoalObsDim]float32 {
+	var f [nnGoalObsDim]float32
+	f[0] = clampF32(hp/20.0, 0, 1)
+	f[1] = clampF32(food/20.0, 0, 1)
+	f[2] = clampF32(saturation/20.0, 0, 1)
+	if dim == "" || dim == "overworld" {
+		f[3] = 1
+	} else if dim == "the_nether" {
+		f[4] = 1
+	} else {
+		f[5] = 1
+	}
+	f[6] = clampF32(float32(pos.Y+64)/384.0, 0, 1)
+	if underground {
+		f[7] = 1
+	}
+	if isNight {
+		f[8] = 1
+	}
+	if IsWearingGoldArmor(invSlots) {
+		f[9] = 1
+	}
+	_, pickTier := bestCarriedToolForSpec(invMap, world.ToolPickaxe)
+	_, axeTier := bestCarriedToolForSpec(invMap, world.ToolAxe)
+	f[10] = float32(pickTier) / 4.0
+	if pickTier > 0 {
+		if HasLowDurabilityTool(invSlots, world.ToolPickaxe) {
+			f[11] = 0.08
+		} else {
+			f[11] = 0.85
+		}
+	}
+	f[12] = float32(axeTier) / 4.0
+	f[13] = clampF32(float32(usedSlots)/36.0, 0, 1)
+	f[14] = clampF32(float32(lowestSlotWeight)/100.0, 0, 1)
+
+	edible := 0
+	for k, v := range invMap {
+		if v > 0 && foodPriority(k) >= 10 {
+			edible += v
+		}
+	}
+	wood := 0
+	cobble := 0
+	for k, v := range invMap {
+		if v <= 0 {
+			continue
+		}
+		if isWoodMaterial(k) {
+			wood += v
+		} else if isBulkTerrainBlock(k) {
+			cobble += v
+		}
+	}
+	f[15] = logNormF32(edible, 4.2)
+	f[16] = logNormF32(wood, 4.2)
+	f[17] = clampF32(float32(cobble)/(64.0*6.0), 0, 1)
+	f[18] = logNormF32(invMap["raw_iron"], 3.5)
+	f[19] = logNormF32(invMap["iron_ingot"], 3.5)
+	f[20] = logNormF32(invMap["coal"]+invMap["charcoal"], 4.2)
+	f[21] = logNormF32(invMap["diamond"], 3.0)
+	if hasNearbyTable || invMap["crafting_table"] > 0 {
+		f[22] = 1
+	}
+	if hasNearbyFurnace || invMap["furnace"] > 0 {
+		f[23] = 1
+	}
+	if hasNearbyChest {
+		f[24] = 1
+	}
+	if hasNearbyDrop {
+		f[25] = 1
+	}
+	if hasFoodAnimal {
+		f[26] = 1
+	}
+	if hasMatureCrop {
+		f[27] = 1
+	}
+	if hasNearOre {
+		f[28] = 1
+	}
+	if hasNearWood {
+		f[29] = 1
+	}
+	f[30] = clampF32(float32(nearestHostileDist)/40.0, 0, 1)
+	if dec := EvaluateToolForGoal(invMap, "stone", 8, hasNearbyTable); dec.ShouldCraft || HasLowDurabilityTool(invSlots, world.ToolPickaxe) {
+		f[31] = 1
+	}
+	return f
+}
+
+// PredictNeuralInvWeight evaluates InvNet on a single slot's 20-dim contextual feature vector
+// and returns weight in [0..100], or (-1, false) if no trained model is loaded.
+func PredictNeuralInvWeight(feats [nnInvFeatDim]float32) (float64, bool) {
+	b := GetNeuralPolicy()
+	if b == nil || !b.Loaded || b.InvNet == nil {
+		return -1, false
+	}
+	out := b.InvNet.Forward(feats[:])
+	if len(out) != 1 {
+		return -1, false
+	}
+	return float64(sigmoidF32(out[0])) * 100.0, true
+}
+
+// PredictNeuralGoalScores evaluates GoalNet on the 32-dim observation vector and returns
+// per-action scores indexed by action kind, or nil if no trained model is loaded.
+func PredictNeuralGoalScores(obs [nnGoalObsDim]float32) map[string]float64 {
+	b := GetNeuralPolicy()
+	if b == nil || !b.Loaded || b.GoalNet == nil {
+		return nil
+	}
+	logits := b.GoalNet.Forward(obs[:])
+	if len(logits) != nnGoalNumActions {
+		return nil
+	}
+	// Softmax to normalized probabilities [0..1]
+	maxL := logits[0]
+	for _, v := range logits[1:] {
+		if v > maxL {
+			maxL = v
+		}
+	}
+	var sum float64
+	probs := make([]float64, nnGoalNumActions)
+	for i, v := range logits {
+		p := math.Exp(float64(v - maxL))
+		probs[i] = p
+		sum += p
+	}
+	res := make(map[string]float64, nnGoalNumActions)
+	for i, k := range nnGoalActionKinds {
+		res[k] = probs[i] / sum
+	}
+	return res
+}
+
+// ExtractInvSlotFeatures builds the exact 20-dim feature vector for InvNet.
+func ExtractInvSlotFeatures(
+	sl world.Slot,
+	isBestTool bool,
+	stackRank int,
+	dim string,
+	activeGoal string,
+	usedSlots int,
+	wearingGold bool,
+) [nnInvFeatDim]float32 {
+	var f [nnInvFeatDim]float32
+	n := sl.Name
+	switch {
+	case isIrreplaceableRareItem(n):
+		f[0] = 1
+	case isBestTool:
+		f[1] = 1
+	case proto.ItemHasTag(n, proto.ItemTagPickaxe|proto.ItemTagAxe|proto.ItemTagShovel|proto.ItemTagHoe|proto.ItemTagSword|proto.ItemTagSpear):
+		f[2] = 1
+	case isGoldArmorItem(n):
+		f[3] = 1
+	case proto.ItemHasTag(n, proto.ItemTagHeadArmor|proto.ItemTagChestArmor|proto.ItemTagLegArmor|proto.ItemTagFootArmor):
+		f[4] = 1
+	case foodPriority(n) >= 10:
+		f[5] = 1
+	case isWoodMaterial(n):
+		f[6] = 1
+	case isValuableOreOrIngot(n):
+		f[7] = 1
+	case n == "cobblestone":
+		f[8] = 1
+	case isBulkTerrainBlock(n):
+		f[9] = 1
+	case n == "torch" || n == "soul_torch" || isEssentialUtilityItem(n):
+		f[10] = 1
+	case isLowValueClutter(n):
+		f[11] = 1
+	}
+	f[12] = clampF32(float32(stackRank)/4.0, 0, 1)
+	if sl.Enchanted {
+		f[13] = 1
+	}
+	durRatio := float32(1.0)
+	if p, ok := proto.ItemProps(n); ok && p.MaxDamage > 0 {
+		durRatio = clampF32(float32(p.MaxDamage-sl.Damage)/float32(p.MaxDamage), 0, 1)
+	}
+	f[14] = durRatio
+	f[15] = clampF32(float32(sl.Count)/64.0, 0, 1)
+	if dim == "the_nether" {
+		f[16] = 1
+	}
+	if activeGoal == "bridge" {
+		f[17] = 1
+	}
+	f[18] = clampF32(float32(usedSlots)/36.0, 0, 1)
+	if wearingGold {
+		f[19] = 1
+	}
+	return f
+}
+
+// RLTraceEntry is one compact real-world survival decision transition logged for Colab offline fine-tuning.
+type RLTraceEntry struct {
+	TS     int64               `json:"ts"`
+	Dim    string              `json:"dim"`
+	Obs    [nnGoalObsDim]float32 `json:"obs"`
+	Action string              `json:"action"`
+	Reward float32             `json:"reward"`
+}
+
+var rlTraceMu sync.Mutex
+
+// AppendRLTrace appends a compact JSONL decision transition to <AGENT_DATA_DIR>/rl_traces.jsonl
+// (soft-capped at 5MB to keep the bare-metal disk tiny).
+func AppendRLTrace(entry RLTraceEntry) {
+	dir := os.Getenv("AGENT_DATA_DIR")
+	if dir == "" {
+		return
+	}
+	path := filepath.Join(dir, "rl_traces.jsonl")
+	rlTraceMu.Lock()
+	defer rlTraceMu.Unlock()
+	if st, err := os.Stat(path); err == nil && st.Size() > 5*1024*1024 {
+		// Rotate once when > 5MB so we keep recent real traces without unbounded disk growth.
+		_ = os.Rename(path, path+".prev")
+	}
+	b, err := json.Marshal(entry)
+	if err != nil {
+		return
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.Write(append(b, '\n'))
+}

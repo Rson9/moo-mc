@@ -235,10 +235,20 @@ func (m *Movements) envPenalty(pos BlockPos) float64 {
 	if below == "soul_sand" || below == "honey_block" || below == "magma_block" {
 		pen += 1.6
 	}
+	if below == "farmland" {
+		// Avoid trampling players' farmland crops when a nearby path exists.
+		pen += 2.2
+	}
+	feet := m.w.GetBlockName(pos.X, pos.Y, pos.Z)
+	if feet == "powder_snow" || below == "powder_snow" {
+		pen += 8.0
+	}
 
+	isEnd := m.w.DimName() == "the_end"
 	// Inspect the 4 cardinal neighbors for lava/fire hazards and sheer cliffs (>= 4-block drop).
 	lavaNear := false
 	cliffEdges := 0
+	voidEdges := 0
 	for _, d := range cardinalDirections {
 		nx, nz := pos.X+d[0], pos.Z+d[1]
 		if !m.w.HasChunkAt(nx, nz) {
@@ -255,11 +265,26 @@ func (m *Movements) envPenalty(pos BlockPos) float64 {
 			b4 := m.w.GetBlockName(nx, pos.Y-4, nz)
 			if world.IsPassable(b3) && world.IsPassable(b4) {
 				cliffEdges++
+				if isEnd {
+					voidDrop := true
+					for dy := 5; dy <= 10; dy++ {
+						if !world.IsPassable(m.w.GetBlockName(nx, pos.Y-dy, nz)) {
+							voidDrop = false
+							break
+						}
+					}
+					if voidDrop {
+						voidEdges++
+					}
+				}
 			}
 		}
 	}
 	if lavaNear {
 		pen += 3.5
+	}
+	if voidEdges > 0 {
+		pen += 6.0 * float64(voidEdges)
 	}
 	if cliffEdges > 0 && cliffEdges < 4 {
 		// Mildly prefer wide safe terrain over scraping cliff/ledge edges without blocking narrow bridges.
@@ -280,7 +305,7 @@ func newDefaultMovements(w *world.World) *Movements {
 		CanPlace:                       false,
 		Allow1By1Towers:                false,
 		AllowSprinting:                 false,
-		AllowParkour:                   false,
+		AllowParkour:                   true,
 		CanOpenDoors:                   true,
 		MaxDropDown:                    defaultMaxDropDown,
 		InfiniteLiquidDropdownDistance: true,
@@ -960,6 +985,49 @@ func (m *Movements) getMoveWaterExit(node BlockPos, dir [2]int, neighbors *[]Mov
 	})
 }
 
+// getMoveParkour allows clean 1-block horizontal gap jumps (distance 2 along a cardinal axis)
+// when takeoff & landing footing are solid, headroom is clear, and the gap itself is open air/water
+// (not lava/void), avoiding unnecessary 12-cost scaffolding or long detours.
+func (m *Movements) getMoveParkour(node BlockPos, dir [2]int, neighbors *[]Move) {
+	if !m.AllowParkour {
+		return
+	}
+	cur := m.getBlock(node, 0, 0, 0)
+	if cur.liquid || cur.climbable || !m.getBlock(node, 0, -1, 0).physical {
+		return
+	}
+	// Require solid headroom above takeoff (y+2) and over the 1-block gap (y, y+1, y+2).
+	if !m.getBlock(node, 0, 2, 0).safe {
+		return
+	}
+	gapFloor := m.getBlock(node, dir[0], -1, dir[1])
+	if gapFloor.physical || gapFloor.name == "lava" {
+		return // already walkable or lava hazard below gap
+	}
+	if !m.getBlock(node, dir[0], 0, dir[1]).safe ||
+		!m.getBlock(node, dir[0], 1, dir[1]).safe ||
+		!m.getBlock(node, dir[0], 2, dir[1]).safe {
+		return
+	}
+	// Never parkour over an End void chasm.
+	if m.w != nil && m.w.DimName() == "the_end" && !m.getBlock(node, dir[0], -2, dir[1]).physical && !m.getBlock(node, dir[0], -3, dir[1]).physical {
+		return
+	}
+	landFloor := m.getBlock(node, dir[0]*2, -1, dir[1]*2)
+	if !landFloor.physical || landFloor.name == "farmland" {
+		return
+	}
+	landFeet := m.getBlock(node, dir[0]*2, 0, dir[1]*2)
+	landHead := m.getBlock(node, dir[0]*2, 1, dir[1]*2)
+	if !landFeet.safe || !landHead.safe || landFeet.liquid {
+		return
+	}
+	*neighbors = append(*neighbors, Move{
+		pos:  landFeet.pos,
+		cost: 2.6,
+	})
+}
+
 // GetNeighbors mirrors Movements.getNeighbors in lib/movements.js.
 func (m *Movements) GetNeighbors(node BlockPos) []Move {
 	neighbors := make([]Move, 0, 16)
@@ -969,6 +1037,7 @@ func (m *Movements) GetNeighbors(node BlockPos) []Move {
 		m.getMoveJumpUp(node, dir, &neighbors)
 		m.getMoveDropDown(node, dir, &neighbors)
 		m.getMoveWaterExit(node, dir, &neighbors)
+		m.getMoveParkour(node, dir, &neighbors)
 	}
 
 	for _, dir := range diagonalDirections {

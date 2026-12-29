@@ -102,11 +102,21 @@ func isLowValueClutter(name string) bool {
 		strings.HasSuffix(name, "_roots") || strings.HasSuffix(name, "_fungus")
 }
 
-// ScoreInventorySlots evaluates every occupied slot in main+hotbar (9..44) with a principled
-// marginal utility weight (0..100). Repeated bulk stacks (e.g. 2nd/3rd+ stack of cobblestone,
-// netherrack, dirt) experience steep diminishing returns so the agent knows when "stone" is
-// essential scaffold (1st stack = 72) vs stashable surplus (2nd stack = 24) vs clutter (3rd+ = 6).
+// ScoreInventorySlots evaluates every occupied slot in main+hotbar (9..44) with default Overworld context.
 func ScoreInventorySlots(inv [46]world.Slot) []SlotUtility {
+	return ScoreInventorySlotsWithContext(inv, "overworld", "")
+}
+
+// ScoreInventorySlotsWithContext evaluates every occupied slot in main+hotbar (9..44) with a
+// principled context-aware marginal utility weight (0..100). Repeated bulk stacks (e.g. 2nd/3rd+
+// stack of cobblestone, netherrack, dirt) experience steep diminishing returns, while dimension
+// and active task context dynamically boost gold armor in the Nether or blast-resistant stone
+// when bridging.
+func ScoreInventorySlotsWithContext(inv [46]world.Slot, dim string, activeGoal string) []SlotUtility {
+	inNether := dim == "the_nether"
+	isBridging := activeGoal == "bridge"
+	wearingGold := IsWearingGoldArmor(inv)
+	keptGoldDisguise := false
 	// 1. Identify best single tool/weapon per category so weaker duplicates get low weight.
 	toolCats := []uint32{
 		proto.ItemTagPickaxe,
@@ -179,6 +189,15 @@ func ScoreInventorySlots(inv [46]world.Slot) []SlotUtility {
 		cumScaffold += be.count
 	}
 
+	// Count occupied slots once for contextual neural inventory scoring.
+	usedSlots := 0
+	for i := 9; i <= 44; i++ {
+		if inv[i].Count > 0 && inv[i].Name != "" {
+			usedSlots++
+		}
+	}
+	hasNeuralInv := GetNeuralPolicy() != nil && GetNeuralPolicy().InvNet != nil
+
 	// Track cumulative stacks for diminishing-return consumables (food, wood, torches, sticks, arrows).
 	foodCum := 0
 	woodCum := 0
@@ -195,6 +214,7 @@ func ScoreInventorySlots(inv [46]world.Slot) []SlotUtility {
 		n := sl.Name
 		cnt := int(sl.Count)
 		u := SlotUtility{SlotIdx: i, Name: n, Count: cnt, Weight: 50, Reason: "general"}
+		stackRank := 0
 
 		switch {
 		case isIrreplaceableRareItem(n) || sl.Enchanted:
@@ -210,12 +230,19 @@ func ScoreInventorySlots(inv [46]world.Slot) []SlotUtility {
 			u.Reason = "obsolete_duplicate_tool"
 
 		case proto.ItemHasTag(n, proto.ItemTagHeadArmor|proto.ItemTagChestArmor|proto.ItemTagLegArmor|proto.ItemTagFootArmor):
-			// Any armor left in main inventory didn't beat equipped armor (AutoEquipBestGear handles upgrades).
-			u.Weight = 18
-			u.Reason = "spare_armor"
+			if inNether && !wearingGold && !keptGoldDisguise && isGoldArmorItem(n) {
+				keptGoldDisguise = true
+				u.Weight = 95
+				u.Reason = "nether_piglin_disguise"
+			} else {
+				// Any armor left in main inventory didn't beat equipped armor (AutoEquipBestGear handles upgrades).
+				u.Weight = 18
+				u.Reason = "spare_armor"
+			}
 
 		case isEssentialUtilityItem(n):
 			essentialSeen[n]++
+			stackRank = essentialSeen[n] - 1
 			if essentialSeen[n] == 1 {
 				u.Weight = 88
 				u.Reason = "essential_utility"
@@ -225,6 +252,7 @@ func ScoreInventorySlots(inv [46]world.Slot) []SlotUtility {
 			}
 
 		case foodPriority(n) >= 10:
+			stackRank = foodCum / 64
 			if foodCum < 64 {
 				u.Weight = 86
 				u.Reason = "primary_food"
@@ -238,6 +266,7 @@ func ScoreInventorySlots(inv [46]world.Slot) []SlotUtility {
 			foodCum += cnt
 
 		case isWoodMaterial(n):
+			stackRank = woodCum / 64
 			if woodCum < 64 {
 				u.Weight = 80
 				u.Reason = "craft_wood_reserve"
@@ -251,6 +280,7 @@ func ScoreInventorySlots(inv [46]world.Slot) []SlotUtility {
 			woodCum += cnt
 
 		case n == "torch" || n == "soul_torch":
+			stackRank = torchCum / 64
 			if torchCum < 64 {
 				u.Weight = 76
 				u.Reason = "primary_torches"
@@ -261,6 +291,7 @@ func ScoreInventorySlots(inv [46]world.Slot) []SlotUtility {
 			torchCum += cnt
 
 		case n == "stick":
+			stackRank = stickCum / 32
 			if stickCum < 32 {
 				u.Weight = 68
 				u.Reason = "craft_sticks"
@@ -276,13 +307,19 @@ func ScoreInventorySlots(inv [46]world.Slot) []SlotUtility {
 
 		case isBulkTerrainBlock(n):
 			tier := bulkTierBySlot[i]
+			stackRank = tier - 1
 			switch tier {
 			case 1:
 				u.Weight = 72
 				u.Reason = "primary_scaffold_stack"
 			case 2:
-				u.Weight = 24
-				u.Reason = "surplus_bulk_stack"
+				if (inNether || isBridging) && n == "cobblestone" {
+					u.Weight = 58
+					u.Reason = "nether_blastproof_scaffold"
+				} else {
+					u.Weight = 24
+					u.Reason = "surplus_bulk_stack"
+				}
 			default:
 				// Further discount non-cobblestone / partial filler stacks so junk drops before neat stacks.
 				u.Weight = 6
@@ -299,6 +336,14 @@ func ScoreInventorySlots(inv [46]world.Slot) []SlotUtility {
 		case isLowValueClutter(n):
 			u.Weight = 9
 			u.Reason = "low_value_clutter"
+		}
+
+		// When trained Colab InvNet weights are loaded, blend contextual neural score with hard safety anchors!
+		if hasNeuralInv && u.Reason != "rare_or_enchanted" && u.Reason != "nether_piglin_disguise" {
+			feats := ExtractInvSlotFeatures(sl, bestToolSlot[i], stackRank, dim, activeGoal, usedSlots, wearingGold)
+			if nnW, ok := PredictNeuralInvWeight(feats); ok {
+				u.Weight = nnW*0.70 + u.Weight*0.30
+			}
 		}
 
 		out = append(out, u)
@@ -327,7 +372,7 @@ func (tb *Toolbox) AutoDropLowestClutter(maxWeight float64) (droppedItem string,
 	invCopy := tb.World.Inv
 	tb.World.Mu.RUnlock()
 
-	scored := ScoreInventorySlots(invCopy)
+	scored := ScoreInventorySlotsWithContext(invCopy, tb.World.DimName(), "")
 	if len(scored) == 0 || scored[0].Weight > maxWeight {
 		return "", 0, false
 	}
