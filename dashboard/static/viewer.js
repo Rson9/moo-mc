@@ -167,7 +167,7 @@ export class MooWebGLViewer {
     this.onSleepFade = opts.onSleepFade || (() => {});
     this.sleepFade = 0;
     this.sleepEyeOffset = 1.62;
-    this.mode = "pov"; // "pov" | "third" | "free"
+    this.mode = "pov"; // "pov" | "third" | "follow" | "free"
     this.paused = false;
 
     // 16x16x16 section meshes, 15-bit visibility masks & compact 512-byte solid bitmasks
@@ -224,6 +224,17 @@ export class MooWebGLViewer {
     this.curOrbitDist = 5.5;
     this.dragging = false;
     this.lastMouse = { x: 0, y: 0 };
+
+    // Smart behind-the-back chase camera (livestream director cam)
+    this.followYaw = 0;
+    this.followPitch = 18;
+    this.followDist = 5.8;
+    this.curFollowDist = 5.8;
+    this.followManualYaw = 0;
+    this.followManualPitch = 0;
+    this.followLastDragMs = 0;
+    this.followLookTarget = new THREE.Vector3(0, 71.5, 0);
+    this.followLookReady = false;
 
     // Free-cam (God view): mouse drag / pointer-lock look + WASD/Space/Shift flight
     this.freePos = new THREE.Vector3(0, 74, 0);
@@ -758,7 +769,7 @@ export class MooWebGLViewer {
     };
 
     dom.addEventListener("pointerdown", (e) => {
-      if (this.mode !== "third" && this.mode !== "free") return;
+      if (this.mode !== "third" && this.mode !== "follow" && this.mode !== "free") return;
       if (this.mode === "free" && document.pointerLockElement === dom) return;
       activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       try {
@@ -778,13 +789,17 @@ export class MooWebGLViewer {
         this.freePitch = Math.max(-1.52, Math.min(1.52, this.freePitch - (e.movementY || 0) * 0.0028));
         return;
       }
-      if ((this.mode !== "third" && this.mode !== "free") || !activePointers.has(e.pointerId)) return;
+      if ((this.mode !== "third" && this.mode !== "follow" && this.mode !== "free") || !activePointers.has(e.pointerId)) return;
       activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      if (this.mode === "third" && activePointers.size === 2) {
+      if ((this.mode === "third" || this.mode === "follow") && activePointers.size === 2) {
         const dist = pinchDist();
         if (lastPinchDist > 0 && dist > 0) {
           const delta = lastPinchDist - dist;
-          this.orbitDist = Math.max(2.0, Math.min(28, this.orbitDist + delta * 0.04));
+          if (this.mode === "follow") {
+            this.followDist = Math.max(3.0, Math.min(16, this.followDist + delta * 0.04));
+          } else {
+            this.orbitDist = Math.max(2.0, Math.min(28, this.orbitDist + delta * 0.04));
+          }
         }
         lastPinchDist = dist;
         return;
@@ -796,6 +811,10 @@ export class MooWebGLViewer {
       if (this.mode === "third") {
         this.orbitYaw += dx * 0.45;
         this.orbitPitch = Math.max(-70, Math.min(80, this.orbitPitch + dy * 0.35));
+      } else if (this.mode === "follow") {
+        this.followManualYaw += dx * 0.45;
+        this.followManualPitch = Math.max(-35, Math.min(45, this.followManualPitch + dy * 0.3));
+        this.followLastDragMs = performance.now();
       } else if (this.mode === "free") {
         this.freeYaw += dx * 0.0045;
         this.freePitch = Math.max(-1.52, Math.min(1.52, this.freePitch - dy * 0.0038));
@@ -828,6 +847,9 @@ export class MooWebGLViewer {
         if (this.mode === "third") {
           e.preventDefault();
           this.orbitDist = Math.max(2.0, Math.min(28, this.orbitDist + e.deltaY * 0.01));
+        } else if (this.mode === "follow") {
+          e.preventDefault();
+          this.followDist = Math.max(3.0, Math.min(16, this.followDist + e.deltaY * 0.008));
         } else if (this.mode === "free") {
           e.preventDefault();
           const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
@@ -887,7 +909,7 @@ export class MooWebGLViewer {
 
   setMode(mode) {
     const prevMode = this.mode;
-    if (mode === "third" || mode === "free") {
+    if (mode === "third" || mode === "follow" || mode === "free") {
       this.mode = mode;
     } else {
       this.mode = "pov";
@@ -902,8 +924,15 @@ export class MooWebGLViewer {
       this.orbitYaw = this.curPose.yaw + 180;
       this.orbitPitch = 20;
       this.curOrbitDist = this.orbitDist;
+    } else if (this.mode === "follow") {
+      this.followYaw = this.curPose.visYaw;
+      this.followPitch = 18;
+      this.curFollowDist = this.followDist;
+      this.followManualYaw = 0;
+      this.followManualPitch = 0;
+      this.followLookReady = false;
     } else if (this.mode === "free") {
-      this.resetFreeCam(prevMode === "third");
+      this.resetFreeCam(prevMode === "third" || prevMode === "follow");
     }
     this.mooAvatar.visible = this.mode !== "pov";
     this.fpHand.visible = this.mode === "pov";
@@ -1803,6 +1832,105 @@ export class MooWebGLViewer {
 
       this.camera.position.copy(this.freePos);
       this.camera.lookAt(this.freePos.x + fx, this.freePos.y + fy, this.freePos.z + fz);
+    } else if (this.mode === "follow") {
+      const cx = this.curPose.x;
+      const cy = this.curPose.y + 1.5;
+      const cz = this.curPose.z;
+
+      // Detect whether Moo is indoors/underground (solid ceiling within 6 blocks) to tighten framing.
+      let underRoof = false;
+      const bx = Math.floor(cx);
+      const by = Math.floor(this.curPose.y);
+      const bz = Math.floor(cz);
+      for (let dy = 2; dy <= 6; dy++) {
+        if (this._isSolidAt(bx, by + dy, bz)) {
+          underRoof = true;
+          break;
+        }
+      }
+
+      // Gently decay temporary manual drag offset back behind Moo after 3.5s idle.
+      if (!this.dragging && now - this.followLastDragMs > 3500) {
+        const decay = Math.min(1, dt * 2.2);
+        this.followManualYaw += (0 - this.followManualYaw) * decay;
+        this.followManualPitch += (0 - this.followManualPitch) * decay;
+      }
+
+      const desiredDist = underRoof ? Math.min(this.followDist, 3.8) : this.followDist;
+      const desiredPitch = Math.max(-25, Math.min(60, (underRoof ? 12 : 20) + this.followManualPitch));
+      const baseYaw = this.curPose.visYaw + this.followManualYaw;
+
+      const probeClear = (yawDeg, pitchDeg, maxD) => {
+        const yr = (yawDeg * Math.PI) / 180;
+        const pr = (pitchDeg * Math.PI) / 180;
+        const dx = Math.sin(yr) * Math.cos(pr);
+        const dy = Math.sin(pr);
+        const dz = -Math.cos(yr) * Math.cos(pr);
+        const steps = Math.ceil(maxD / 0.25);
+        for (let i = 1; i <= steps; i++) {
+          const s = (i / steps) * maxD;
+          if (this._isSolidAt(Math.floor(cx + dx * s), Math.floor(cy + dy * s), Math.floor(cz + dz * s))) {
+            return Math.max(0.75, s - 0.35);
+          }
+        }
+        return maxD;
+      };
+
+      // If directly behind Moo's back is blocked by a wall, smartly drift to the clearest angle!
+      let targetYaw = baseYaw;
+      let bestClear = probeClear(baseYaw, desiredPitch, desiredDist);
+      if (!this.dragging && bestClear < Math.min(desiredDist * 0.6, 2.6)) {
+        const offsets = [-35, 35, -70, 70, -110, 110];
+        let bestScore = bestClear;
+        for (const off of offsets) {
+          const c = probeClear(baseYaw + off, desiredPitch, desiredDist);
+          const score = c - Math.abs(off) * 0.012;
+          if (score > bestScore + 0.35) {
+            bestScore = score;
+            bestClear = c;
+            targetYaw = baseYaw + off;
+          }
+        }
+      }
+
+      // Shortest-angle smooth damping so head twitches never jitter the livestream camera.
+      let yawDiff = ((targetYaw - this.followYaw + 540) % 360) - 180;
+      const yawRate = this.dragging ? 12 : (mooSpeed > 0.35 ? 3.4 : 1.7);
+      this.followYaw += yawDiff * Math.min(1, dt * yawRate);
+      this.followPitch += (desiredPitch - this.followPitch) * Math.min(1, dt * 4.5);
+
+      const finalClear = probeClear(this.followYaw, this.followPitch, desiredDist);
+      const distRate = finalClear < this.curFollowDist ? 14 : 4.5;
+      this.curFollowDist += (finalClear - this.curFollowDist) * Math.min(1, dt * distRate);
+
+      const yr = (this.followYaw * Math.PI) / 180;
+      const pr = (this.followPitch * Math.PI) / 180;
+      const dx = Math.sin(yr) * Math.cos(pr);
+      const dy = Math.sin(pr);
+      const dz = -Math.cos(yr) * Math.cos(pr);
+
+      this.camera.position.set(
+        cx + dx * this.curFollowDist,
+        cy + dy * this.curFollowDist,
+        cz + dz * this.curFollowDist
+      );
+
+      // Frame slightly ahead of Moo so both Moo and her target/build stay centered on screen.
+      const faceRad = (this.curPose.visYaw * Math.PI) / 180;
+      const lookAhead = underRoof ? 0.6 : 1.2;
+      const lx = cx - Math.sin(faceRad) * lookAhead;
+      const ly = cy + 0.1;
+      const lz = cz + Math.cos(faceRad) * lookAhead;
+      if (!this.followLookReady) {
+        this.followLookTarget.set(lx, ly, lz);
+        this.followLookReady = true;
+      } else {
+        const lk = Math.min(1, dt * 8);
+        this.followLookTarget.x += (lx - this.followLookTarget.x) * lk;
+        this.followLookTarget.y += (ly - this.followLookTarget.y) * lk;
+        this.followLookTarget.z += (lz - this.followLookTarget.z) * lk;
+      }
+      this.camera.lookAt(this.followLookTarget);
     } else {
       const yr = (this.orbitYaw * Math.PI) / 180;
       const pr = (this.orbitPitch * Math.PI) / 180;
