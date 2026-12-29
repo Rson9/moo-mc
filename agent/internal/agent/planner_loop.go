@@ -1,0 +1,233 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/minorcell/moo-mc/agent/internal/tools"
+)
+
+func (a *MooAgent) renderWorldMemory() string {
+	if a.worldMem == nil {
+		return ""
+	}
+	a.mu.RLock()
+	w := a.world
+	a.mu.RUnlock()
+	dim := "overworld"
+	var px, py, pz float64
+	if w != nil {
+		dim = w.DimName()
+		px, py, pz = w.Pos()
+	}
+	return a.worldMem.RenderForPrompt(dim, px, py, pz, 16)
+}
+
+func (a *MooAgent) buildStrategicSnapshot(tb *tools.Toolbox) string {
+	if tb == nil || tb.World == nil {
+		return ""
+	}
+	w := tb.World
+	dim := w.DimName()
+	px, py, pz := w.Pos()
+	w.Mu.RLock()
+	hp := w.Health
+	food := w.Food
+	expLvl := w.ExpLevel
+	var armorParts []string
+	for _, idx := range []int{5, 6, 7, 8, 45} {
+		if w.Inv[idx].Count > 0 && w.Inv[idx].Name != "" {
+			armorParts = append(armorParts, w.Inv[idx].Name)
+		}
+	}
+	w.Mu.RUnlock()
+
+	invMap := w.InvSummary()
+	type kv struct {
+		k string
+		v int
+	}
+	var invList []kv
+	for k, v := range invMap {
+		if v > 0 {
+			invList = append(invList, kv{k, v})
+		}
+	}
+	sort.Slice(invList, func(i, j int) bool {
+		if invList[i].v != invList[j].v {
+			return invList[i].v > invList[j].v
+		}
+		return invList[i].k < invList[j].k
+	})
+	var invStrs []string
+	for i := 0; i < len(invList) && i < 32; i++ {
+		invStrs = append(invStrs, fmt.Sprintf("%s×%d", invList[i].k, invList[i].v))
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "维度：%s | 位置：[%d,%d,%d] | HP=%.0f/20 | 饱食=%d/20 | 等级=%d | 背包占用=%d/36\n",
+		dim, int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz)), hp, food, expLvl, tb.InventoryUsedSlots())
+	if len(armorParts) > 0 {
+		sb.WriteString("已穿戴装备/副手：" + strings.Join(armorParts, ", ") + "\n")
+	} else {
+		sb.WriteString("已穿戴装备/副手：无\n")
+	}
+	sb.WriteString("背包物品：" + strings.Join(invStrs, ", ") + "\n")
+	if ms := strings.TrimSpace(a.renderMilestones()); ms != "" {
+		sb.WriteString("\n【成长里程碑】\n" + ms + "\n")
+	}
+	if wm := strings.TrimSpace(a.renderWorldMemory()); wm != "" {
+		sb.WriteString("\n【已知设施、矿脉与箱子记忆】\n" + wm + "\n")
+	}
+	if mk := strings.TrimSpace(a.marks.RenderForPrompt()); mk != "" {
+		sb.WriteString("\n【已保存地点书签】\n" + mk + "\n")
+	}
+	if td := strings.TrimSpace(a.todos.RenderForPrompt()); td != "" {
+		sb.WriteString("\n【当前待办】\n" + td + "\n")
+	}
+	a.mu.RLock()
+	if len(a.recentSummary) > 0 {
+		sb.WriteString("\n【最近行动小结】\n" + strings.Join(a.recentSummary, "\n") + "\n")
+	}
+	a.mu.RUnlock()
+	return sb.String()
+}
+
+// strategicPlannerLoop runs asynchronously in the background (slow brain) so high-level survival
+// strategy stays sharp and long-sighted while the fast brain keeps 280ms zero-stall reactivity.
+func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) {
+	// Wait briefly after login so initial chunks & inventory sync settle, then index POIs immediately.
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(20 * time.Second):
+	}
+	if a.worldMem != nil && tb != nil && tb.World != nil {
+		if added := a.worldMem.ScanLoadedChunks(tb.World); added > 0 {
+			a.Log("SYS", fmt.Sprintf("[MAP] 首次扫描已自动记住 %d 个设施/箱子/资源点", added))
+		}
+	}
+
+	// First strategic pass 15s later (35s after connect), then every planner_interval_min (default 8m).
+	firstDelay := 15 * time.Second
+	for {
+		a.mu.RLock()
+		intervalMin := a.cfg.PlannerIntervalMin
+		a.mu.RUnlock()
+		if intervalMin <= 0 {
+			intervalMin = 8
+		}
+		wait := time.Duration(intervalMin) * time.Minute
+		if firstDelay > 0 {
+			wait = firstDelay
+			firstDelay = 0
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+
+		a.mu.RLock()
+		paused := a.paused
+		apiKey := a.cfg.APIKey
+		plannerModel := a.cfg.PlannerModel
+		a.mu.RUnlock()
+		if paused || apiKey == "" || tb == nil || tb.World == nil {
+			continue
+		}
+		// Skip when nobody is watching/playing and idle-throttle is sleeping to save API cost.
+		if a.idleThrottleEnabled() && !a.hasActivePresence(tb.World) {
+			continue
+		}
+
+		if a.worldMem != nil {
+			a.worldMem.ScanLoadedChunks(tb.World)
+		}
+		snap := a.buildStrategicSnapshot(tb)
+		if snap == "" {
+			continue
+		}
+		plan, err := a.brain.RunStrategicPlan(ctx, snap, plannerModel, "")
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			a.Log("WARN", fmt.Sprintf("[PLANNER] 慢脑战略规划暂未更新: %v", err))
+			continue
+		}
+		a.Log("SYS", fmt.Sprintf("[PLANNER] 慢脑战略更新 (%s) -> 阶段「%s」: %s", plan.Model, plan.Stage, plan.Strategy))
+
+		// If the active todo list is empty or completely finished, seed it with the slow brain's steps.
+		curTodos := a.todos.List()
+		hasActiveTodo := false
+		for _, it := range curTodos {
+			if it.Status == "in_progress" || it.Status == "pending" {
+				hasActiveTodo = true
+				break
+			}
+		}
+		if !hasActiveTodo && len(plan.NextSteps) > 0 {
+			newItems := make([]tools.TodoItem, 0, len(plan.NextSteps))
+			for i, st := range plan.NextSteps {
+				status := "pending"
+				if i == 0 {
+					status = "in_progress"
+				}
+				newItems = append(newItems, tools.TodoItem{Text: st, Status: status})
+			}
+			_ = a.todos.Replace(newItems)
+		}
+	}
+}
+
+// handleMapMemory serves GET /api/map-memory for the dashboard's lightweight 2D exploration minimap.
+func (a *MooAgent) handleMapMemory(rw http.ResponseWriter, r *http.Request) {
+	setCORS(rw)
+	if r.Method == http.MethodOptions {
+		rw.WriteHeader(http.StatusNoContent)
+		return
+	}
+	rw.Header().Set("Content-Type", "application/json")
+
+	a.mu.RLock()
+	w := a.world
+	a.mu.RUnlock()
+
+	dim := "overworld"
+	pos := [3]int{0, 64, 0}
+	var yaw float32
+	var visited [][2]int32
+	if w != nil {
+		dim = w.DimName()
+		w.Mu.RLock()
+		pos = [3]int{int(math.Floor(w.X)), int(math.Floor(w.Y)), int(math.Floor(w.Z))}
+		yaw = w.Yaw
+		if vm := w.VisitedChunks[dim]; len(vm) > 0 {
+			visited = make([][2]int32, 0, len(vm))
+			for ck := range vm {
+				visited = append(visited, [2]int32{ck.X, ck.Z})
+			}
+		}
+		w.Mu.RUnlock()
+	}
+	var pois []tools.POI
+	if a.worldMem != nil {
+		pois = a.worldMem.List(dim)
+	}
+	_ = json.NewEncoder(rw).Encode(map[string]any{
+		"dim":           dim,
+		"pos":           pos,
+		"yaw":           yaw,
+		"visitedChunks": visited,
+		"pois":          pois,
+		"marks":         a.marks.List(),
+		"strategy":      a.brain.GetStrategyPlan(),
+	})
+}

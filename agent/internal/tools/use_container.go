@@ -221,8 +221,20 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 			}
 		}
 	}
+	if !found && tb.WorldMem != nil {
+		px, py, pz := tb.World.Pos()
+		if poi, ok := tb.WorldMem.FindNearest(tb.World.DimName(), px, py, pz, "chest", "", 40); ok {
+			bx, by, bz = poi.Pos[0], poi.Pos[1], poi.Pos[2]
+			if mv := tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 2.5, 0); mv.Reason == "interrupted_by_damage" {
+				return map[string]any{"ok": false, "reason": "interrupted_by_damage", "pos": [3]int{bx, by, bz}, "hint": "走近记忆中的箱子途中受到攻击，已中止。"}
+			}
+			if world.IsContainer(tb.World.GetBlockName(bx, by, bz)) {
+				found = true
+			}
+		}
+	}
 	if !found {
-		return map[string]any{"ok": false, "reason": "not_found", "hint": "附近 12 格内没找到箱子或木桶。"}
+		return map[string]any{"ok": false, "reason": "not_found", "hint": "附近 12 格（及已记忆 40 格范围）内没找到箱子或木桶。"}
 	}
 	px, py, pz := tb.World.Pos()
 	if dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py+1.62, pz) > 4.6 {
@@ -258,6 +270,9 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 		slots = append(slots, parseContainerSlotsAt(rawList[i], p)...)
 	}
 	total, items := summarizeSlots(slots)
+	if tb.WorldMem != nil {
+		tb.WorldMem.RecordChestContents(tb.World.DimName(), [3]int{bx, by, bz}, tb.World.GetBlockName(bx, by, bz), items)
+	}
 
 	switch op {
 	case "inspect":

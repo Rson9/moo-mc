@@ -26,6 +26,10 @@ var DefaultReminderRules = []ReminderRule{
 		Match: matchConsecutiveObserveOnly,
 	},
 	{
+		Name:  "redundant_status_polling",
+		Match: matchRedundantStatusPolling,
+	},
+	{
 		Name:  "macro_stall",
 		Match: matchMacroStall,
 	},
@@ -171,6 +175,63 @@ func matchMacroStall(history []Message) string {
 	}
 	if checked >= window && failures >= 4 {
 		return "最近 6 次工具调用中多次失败且没有产生实质推进（无背包变化、未抵达目标、未改动方块）。建议暂停当前做法，复盘根因后换一条路线、工具或拆解更小目标。"
+	}
+	return ""
+}
+
+func isReadOnlyPollingCall(tc ToolCall) bool {
+	switch tc.Function.Name {
+	case "observe":
+		return true
+	case "timer":
+		var a struct {
+			Action string `json:"action"`
+		}
+		if json.Unmarshal([]byte(tc.Function.Arguments), &a) == nil {
+			return a.Action == "" || strings.EqualFold(a.Action, "list")
+		}
+	case "task":
+		var a struct {
+			Action string `json:"action"`
+		}
+		if json.Unmarshal([]byte(tc.Function.Arguments), &a) == nil {
+			return a.Action == "" || strings.EqualFold(a.Action, "status")
+		}
+	case "use":
+		var a struct {
+			Op      string `json:"op"`
+			ChestOp string `json:"chest_op"`
+		}
+		if json.Unmarshal([]byte(tc.Function.Arguments), &a) == nil {
+			return strings.EqualFold(a.Op, "inspect") || strings.EqualFold(a.ChestOp, "inspect")
+		}
+	}
+	return false
+}
+
+// matchRedundantStatusPolling catches wasted loops where the model alternates between
+// observe / timer(list) / task(status) / use(inspect) for 3+ consecutive turns without acting.
+func matchRedundantStatusPolling(history []Message) string {
+	const window = 3
+	matched := 0
+	sawNonObserve := false
+	for i := len(history) - 1; i >= 0 && matched < window; i-- {
+		m := history[i]
+		if m.Role != "assistant" || len(m.ToolCalls) == 0 {
+			continue
+		}
+		for _, tc := range m.ToolCalls {
+			if !isReadOnlyPollingCall(tc) {
+				return ""
+			}
+			if tc.Function.Name != "observe" {
+				sawNonObserve = true
+			}
+		}
+		matched++
+	}
+	if matched >= window && sawNonObserve {
+		return "你已连续 3 轮只在轮询查看状态（observe/timer/inspect/task status）而未采取行动。定时器到点会自动唤醒你，无需反复查表；等待期间请直接调用 task(action=\"start\", kind=\"stash\"|\"hunt\"|\"gather\"|\"farm\"|\"auto\") 去清理背包、打猎、采集或推进主线。"
 	}
 	return ""
 }

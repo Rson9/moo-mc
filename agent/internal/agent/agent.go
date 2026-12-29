@@ -34,9 +34,11 @@ type Config struct {
 	Username         string
 	AuthPass         string
 	BaseURL          string
-	Model            string
-	ReasoningEffort  string
-	APIKey           string
+	Model              string
+	ReasoningEffort    string
+	PlannerModel       string
+	PlannerIntervalMin int
+	APIKey             string
 	SessionID        string
 	ThinkIntervalSec int
 	IdleThrottle     bool
@@ -78,6 +80,7 @@ type MooAgent struct {
 	cfg      Config
 	rcon     *rcon.Client
 	marks    *tools.MarkStore
+	worldMem *tools.WorldMemoryStore
 	todos    *tools.TodoStore
 	contacts *tools.ContactStore
 	brain      *brain.Brain
@@ -311,6 +314,7 @@ func New(cfg Config) *MooAgent {
 		cfg:           cfg,
 		rcon:          rcon.NewFromEnv(),
 		marks:         tools.NewMarkStore(filepath.Join(dataDir, "marks.json")),
+		worldMem:      tools.NewWorldMemoryStore(filepath.Join(dataDir, "world_memory.json")),
 		todos:         tools.NewTodoStore(filepath.Join(dataDir, "todos.json")),
 		contacts:      tools.NewContactStore(filepath.Join(dataDir, "contacts.json")),
 		currentAction: "初始化中",
@@ -327,11 +331,13 @@ func New(cfg Config) *MooAgent {
 		SessionID:        cfg.SessionID,
 		MaxContextTokens: cfg.MaxContextTokens,
 		MemoryPath:       filepath.Join(dataDir, "memory.json"),
+		StrategyPath:     filepath.Join(dataDir, "strategy.json"),
 		OnLog:            a.Log,
 	})
 	a.brain.SetTodoProvider(a.todos.RenderForPrompt)
 	a.brain.SetMarkProvider(a.marks.RenderForPrompt)
 	a.brain.SetMilestoneProvider(a.renderMilestones)
+	a.brain.SetWorldMemoryProvider(a.renderWorldMemory)
 	a.ensureAndLoadRuntimeConfig()
 	cooldown := time.Duration(cfg.AlertCooldownMin) * time.Minute
 	if cooldown <= 0 {
@@ -747,6 +753,7 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 		Ctrl:      ctrl,
 		RCON:      a.rcon,
 		Marks:     a.marks,
+		WorldMem:  a.worldMem,
 		Todos:     a.todos,
 		Timers:    timers,
 		Contacts:  a.contacts,
@@ -855,6 +862,12 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 	go func() {
 		defer wg.Done()
 		a.idleLookLoop(sessionCtx, tb)
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		a.strategicPlannerLoop(sessionCtx, tb)
 	}()
 
 	if err := client.RunPlay(sessionCtx); err != nil && parentCtx.Err() == nil {
@@ -1446,10 +1459,11 @@ func (a *MooAgent) snapshot() map[string]any {
 			"inv":              inv,
 			"recent":           recent,
 		},
-		"brain":  a.brain.GetMetrics(),
-		"server": telem,
-		"marks":  a.marks.List(),
-		"logs":   logsCopy,
+		"brain":    a.brain.GetMetrics(),
+		"strategy": a.brain.GetStrategyPlan(),
+		"server":   telem,
+		"marks":    a.marks.List(),
+		"logs":     logsCopy,
 	}
 }
 
@@ -1460,6 +1474,7 @@ func (a *MooAgent) startAPIServer(ctx context.Context) {
 	mux.HandleFunc("/api/admin/config", a.handleAdminConfig)
 	mux.HandleFunc("/api/admin/alert-test", a.handleAdminAlertTest)
 	mux.HandleFunc("/api/admin/danmaku", a.handleAdminDanmaku)
+	mux.HandleFunc("/api/map-memory", a.handleMapMemory)
 	mux.HandleFunc("/api/overview", func(w http.ResponseWriter, r *http.Request) {
 		setCORS(w)
 		if r.Method == http.MethodOptions {

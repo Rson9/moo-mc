@@ -616,6 +616,36 @@ func (tb *Toolbox) Task(args map[string]any) map[string]any {
 				return tb.runExploreTask(ctx, tr, id, dir, hops)
 			}, "后台探索已启动，角色会持续漫游并在结束后汇报发现。")
 
+		case "stash":
+			if label == "" {
+				label = "后台自动整理并存入多余杂物与旧工具"
+			}
+			return dispatch("stash", label, 1, func(ctx context.Context, id string) (string, string, map[string]int) {
+				return tb.runStashTask(ctx, tr, id)
+			}, "后台自动整理背包任务已启动，将把旧工具与多余杂物存入最近已知箱子。")
+
+		case "hunt":
+			count := intArg(args, "count", 3)
+			if count < 1 {
+				count = 1
+			}
+			if count > 8 {
+				count = 8
+			}
+			radius := intArg(args, "radius", 36)
+			if radius < 12 {
+				radius = 12
+			}
+			if radius > 56 {
+				radius = 56
+			}
+			if label == "" {
+				label = fmt.Sprintf("后台狩猎动物获取肉类 x%d", count)
+			}
+			return dispatch("hunt", label, count, func(ctx context.Context, id string) (string, string, map[string]int) {
+				return tb.runHuntTask(ctx, tr, id, count, radius)
+			}, "后台狩猎任务已启动，将自动寻找并击杀附近食用动物收集肉类。")
+
 		case "steps":
 			rawSteps, ok := args["steps"].([]any)
 			if !ok || len(rawSteps) == 0 {
@@ -1036,8 +1066,9 @@ func (tb *Toolbox) hasInventoryMatch(substr string) bool {
 	return false
 }
 
-// runAutoSurvivalTask runs a continuous local Go survival autopilot (eat, harvest mature crops,
-// gather nearby wood/ore matching available tools, or scout terrain) with zero LLM pauses.
+// runAutoSurvivalTask runs a continuous local Go survival autopilot (auto-equip, eat, stash full
+// inventory, hunt food when low, harvest mature crops, gather nearby wood/ore, or scout terrain)
+// with zero LLM pauses.
 func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, focus string, radius int) (string, string, map[string]int) {
 	if tb.World == nil {
 		return "failed", "world_not_ready", nil
@@ -1056,6 +1087,14 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			return "cancelled", why, tb.diffInvSafe(beforeInv)
 		}
 
+		// 0. Auto-equip best armor / shield & index newly loaded chunks into world memory
+		tb.ActionMu.Lock()
+		_ = tb.AutoEquipBestGear()
+		tb.ActionMu.Unlock()
+		if tb.WorldMem != nil {
+			tb.WorldMem.ScanLoadedChunks(tb.World)
+		}
+
 		// 1. Eat if hungry
 		tb.World.Mu.RLock()
 		food := tb.World.Food
@@ -1065,7 +1104,31 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			tb.runPhysicalStep(ctx, "use", map[string]any{"action": "eat"})
 		}
 
-		// 2. Check mature wheat/crops nearby when farming or general survival
+		// 2. If inventory is nearly full (>= 30/36) and a chest is known within 40 blocks, auto-stash clutter
+		if tb.InventoryUsedSlots() >= 30 && tb.WorldMem != nil {
+			px, py, pz := tb.World.Pos()
+			if _, ok := tb.WorldMem.FindNearest(tb.World.DimName(), px, py, pz, "chest", "", 40); ok {
+				tr.updateProgress(id, actions, 0, "背包将满，自动归类存箱")
+				st, _, _ := tb.runStashTask(ctx, tr, id)
+				if st == "completed" {
+					actions++
+					continue
+				}
+			}
+		}
+
+		// 3. If low on edible food (< 6) and passive food animals are visible nearby, hunt 2 animals
+		if (focus == "survival" || focus == "hunt") && tb.EdibleFoodCount() < 6 {
+			if _, _, ok := tb.findNearestFoodAnimal(32); ok {
+				st, _, _ := tb.runHuntTask(ctx, tr, id, 2, 32)
+				if st == "completed" {
+					actions++
+					continue
+				}
+			}
+		}
+
+		// 4. Check mature wheat/crops nearby when farming or general survival
 		if focus == "farm" || focus == "survival" {
 			_, summary, _ := tb.runFarmTask(ctx, tr, id, "wheat", 14)
 			if strings.Contains(summary, "收割") && !strings.Contains(summary, "暂无成熟") {
@@ -1074,7 +1137,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			}
 		}
 
-		// 3. Pick a productive gather target based on focus and equipped tools
+		// 5. Pick a productive gather target based on focus and equipped tools
 		var targets []string
 		hasPick := tb.hasInventoryMatch("pickaxe")
 		switch focus {
@@ -1119,7 +1182,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			continue
 		}
 
-		// 4. Otherwise smoothly roam/explore terrain so character never stands idle
+		// 6. Otherwise smoothly roam/explore terrain so character never stands idle
 		tr.updateProgress(id, actions, 0, "巡航探索周边地形")
 		res := tb.runPhysicalStep(ctx, "go", map[string]any{"mode": "explore"})
 		if okv, _ := res["ok"].(bool); okv {
@@ -1127,6 +1190,130 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 		}
 	}
 	return "completed", fmt.Sprintf("自主巡航一轮完成（共执行 %d 项动作）", actions), tb.diffInvSafe(beforeInv)
+}
+
+func (tb *Toolbox) runStashTask(ctx context.Context, tr *TaskRunner, id string) (string, string, map[string]int) {
+	if tb.World == nil {
+		return "failed", "world_not_ready", nil
+	}
+	tb.World.Mu.RLock()
+	startDeath := tb.World.DeathSeq
+	invCopy := tb.World.Inv
+	tb.World.Mu.RUnlock()
+	beforeInv := tb.World.InvSummary()
+
+	reqs := ComputeStashPlan(invCopy)
+	if len(reqs) == 0 {
+		return "completed", "背包已很整洁，暂无多余杂物或旧工具可存", nil
+	}
+	if abort, why := tb.taskDeathOrCrisis(startDeath); abort {
+		return "cancelled", why, nil
+	}
+
+	// Find nearest chest (in loaded chunks or remembered in WorldMem).
+	chestArgs := map[string]any{"action": "chest", "op": "put"}
+	itemsAny := make([]any, 0, len(reqs))
+	for _, r := range reqs {
+		itemsAny = append(itemsAny, map[string]any{"item": r.Item, "count": float64(r.Count)})
+	}
+	chestArgs["items"] = itemsAny
+
+	if tb.WorldMem != nil {
+		px, py, pz := tb.World.Pos()
+		if poi, ok := tb.WorldMem.FindNearest(tb.World.DimName(), px, py, pz, "chest", "", 48); ok {
+			chestArgs["x"] = float64(poi.Pos[0])
+			chestArgs["y"] = float64(poi.Pos[1])
+			chestArgs["z"] = float64(poi.Pos[2])
+		}
+	}
+
+	tr.updateProgress(id, 0, 1, fmt.Sprintf("前往箱子存入 %d 类多余物品", len(reqs)))
+	res := tb.runPhysicalStep(ctx, "use", chestArgs)
+	if okv, _ := res["ok"].(bool); okv {
+		tr.updateProgress(id, 1, 1, "背包整理存箱完成")
+		return "completed", fmt.Sprintf("已将多余杂物/旧工具存入箱子（当前背包 %d/36 格）", tb.InventoryUsedSlots()), tb.diffInvSafe(beforeInv)
+	}
+	reason, _ := res["reason"].(string)
+	return "failed", fmt.Sprintf("自动存箱失败: %s", reason), tb.diffInvSafe(beforeInv)
+}
+
+func isFoodAnimal(typeName string) bool {
+	switch typeName {
+	case "cow", "pig", "sheep", "chicken", "rabbit", "mooshroom":
+		return true
+	}
+	return false
+}
+
+func (tb *Toolbox) findNearestFoodAnimal(radius float64) (string, [3]float64, bool) {
+	if tb.World == nil {
+		return "", [3]float64{}, false
+	}
+	tb.World.Mu.RLock()
+	defer tb.World.Mu.RUnlock()
+	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+	bestD := radius
+	bestName := ""
+	var bestPos [3]float64
+	found := false
+	for _, e := range tb.World.Entities {
+		if e == nil || e.ID == tb.World.EntityID || !isFoodAnimal(e.TypeName) {
+			continue
+		}
+		d := dist3(px, py, pz, e.X, e.Y, e.Z)
+		if d < bestD {
+			bestD = d
+			bestName = e.TypeName
+			bestPos = [3]float64{e.X, e.Y, e.Z}
+			found = true
+		}
+	}
+	return bestName, bestPos, found
+}
+
+func (tb *Toolbox) runHuntTask(ctx context.Context, tr *TaskRunner, id string, count, radius int) (string, string, map[string]int) {
+	if tb.World == nil {
+		return "failed", "world_not_ready", nil
+	}
+	tb.World.Mu.RLock()
+	startDeath := tb.World.DeathSeq
+	tb.World.Mu.RUnlock()
+	beforeInv := tb.World.InvSummary()
+
+	hunted := 0
+	for attempts := 0; attempts < count*2 && hunted < count; attempts++ {
+		if ctx.Err() != nil {
+			return "cancelled", fmt.Sprintf("狩猎中止（已猎获 %d/%d 只）", hunted, count), tb.diffInvSafe(beforeInv)
+		}
+		if abort, why := tb.taskDeathOrCrisis(startDeath); abort {
+			return "cancelled", why, tb.diffInvSafe(beforeInv)
+		}
+		name, pos, ok := tb.findNearestFoodAnimal(float64(radius))
+		if !ok {
+			if hunted > 0 {
+				return "completed", fmt.Sprintf("狩猎完成（猎获 %d 只，附近已无更多食用动物）", hunted), tb.diffInvSafe(beforeInv)
+			}
+			return "completed", fmt.Sprintf("附近 %d 格内暂无牛/猪/羊/鸡可狩猎", radius), tb.diffInvSafe(beforeInv)
+		}
+		tr.updateProgress(id, hunted, count, fmt.Sprintf("追击并狩猎 %s (%d/%d)", name, hunted+1, count))
+		px, py, pz := tb.World.Pos()
+		if dist3(px, py, pz, pos[0], pos[1], pos[2]) > 4.0 {
+			_ = tb.runPhysicalStep(ctx, "go", map[string]any{
+				"x": math.Floor(pos[0]), "y": math.Floor(pos[1]), "z": math.Floor(pos[2]),
+				"radius": 2.5,
+			})
+		}
+		res := tb.runPhysicalStep(ctx, "use", map[string]any{"action": "attack", "target": name})
+		if okv, _ := res["ok"].(bool); okv {
+			hunted++
+			// Walk over the drop spot briefly to collect meat.
+			_ = tb.runPhysicalStep(ctx, "go", map[string]any{
+				"x": math.Floor(pos[0]), "y": math.Floor(pos[1]), "z": math.Floor(pos[2]),
+				"radius": 1.2,
+			})
+		}
+	}
+	return "completed", fmt.Sprintf("狩猎完成（共猎获 %d/%d 只）", hunted, count), tb.diffInvSafe(beforeInv)
 }
 
 func (tb *Toolbox) runExploreTask(ctx context.Context, tr *TaskRunner, id, dir string, hops int) (string, string, map[string]int) {
@@ -1179,7 +1366,7 @@ func taskToolDef(desc map[string]any) ToolDef {
 				"properties": map[string]any{
 					"description": desc,
 					"action":      map[string]any{"type": "string", "enum": []string{"start", "queue", "status", "cancel"}, "description": "start=立即启动后台任务(替换旧任务), queue=预排队下一任务(当前任务结束后0ms无缝接棒), status=查看进度, cancel=立即中止"},
-					"kind":        map[string]any{"type": "string", "enum": []string{"auto", "gather", "farm", "follow", "explore", "steps"}, "description": "start/queue 时必填：auto=自主持续生存巡航(吃/收种/采集/探索零停顿), gather=自动循环采集方块并拾取, farm=自动收割成熟作物并补种, follow=持续跟随指定玩家, explore=持续探索周边, steps=后台无缝顺序执行多步工具队列"},
+					"kind":        map[string]any{"type": "string", "enum": []string{"auto", "gather", "farm", "follow", "explore", "stash", "hunt", "steps"}, "description": "start/queue 时必填：auto=自主持续生存巡航(自动换装/存箱/狩猎/收种/采集/探索), gather=自动循环采集方块, farm=自动收割补种, stash=自动把旧工具与多余杂物存入最近已知箱子, hunt=自动狩猎附近牛/猪/羊/鸡获取肉类, follow=持续跟随玩家, explore=持续探索周边, steps=后台无缝顺序执行多步工具队列"},
 					"target":      map[string]any{"type": "string", "description": "gather 目标方块(如 oak_log/log/coal_ore/iron_ore/stone)、farm 作物(wheat/carrots/potatoes/beetroots)、或 follow 目标玩家名(如 moo)"},
 					"count":       map[string]any{"type": "integer", "description": "gather 采集数量(1~32, 默认8) 或 explore 推进段数(1~8, 默认4)"},
 					"radius":      map[string]any{"type": "integer", "description": "搜索半径（gather 默认28，farm 默认16）"},

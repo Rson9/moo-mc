@@ -51,6 +51,7 @@ type Config struct {
 	MaxContextTokens int
 	Goal             string
 	MemoryPath       string
+	StrategyPath     string
 	OnLog            func(level, msg string)
 }
 
@@ -120,9 +121,11 @@ type Brain struct {
 	actionCounts      map[string]int
 	callHistory       []HistoryEntry
 	recentOutcomes    []toolOutcome
-	todoProvider      func() string
-	markProvider      func() string
-	milestoneProvider func() string
+	todoProvider        func() string
+	markProvider        func() string
+	milestoneProvider   func() string
+	worldMemoryProvider func() string
+	strategy            StrategicPlan
 }
 
 func (b *Brain) SetTodoProvider(fn func() string) {
@@ -143,6 +146,12 @@ func (b *Brain) SetMilestoneProvider(fn func() string) {
 	b.mu.Unlock()
 }
 
+func (b *Brain) SetWorldMemoryProvider(fn func() string) {
+	b.mu.Lock()
+	b.worldMemoryProvider = fn
+	b.mu.Unlock()
+}
+
 func New(cfg Config) *Brain {
 	if cfg.MaxContextTokens <= 0 {
 		cfg.MaxContextTokens = 400000
@@ -157,6 +166,7 @@ func New(cfg Config) *Brain {
 		actionCounts: make(map[string]int),
 	}
 	b.loadMemory()
+	b.loadStrategy()
 	return b
 }
 
@@ -177,10 +187,12 @@ func (b *Brain) UpdateRuntimeConfig(model, reasoningEffort string, maxContextTok
 }
 
 func (b *Brain) buildSystemPromptLocked() string {
-	if b.cfg.Goal == "" {
-		return SystemPrompt
+	out := SystemPrompt
+	if b.cfg.Goal != "" {
+		out += "\n\n## 当前主线目标\n" + b.cfg.Goal
 	}
-	return SystemPrompt + "\n\n## 当前主线目标\n" + b.cfg.Goal
+	out += b.renderStrategyLocked()
+	return out
 }
 
 func (b *Brain) loadMemory() {
@@ -308,19 +320,25 @@ type chatResult struct {
 }
 
 func (b *Brain) chat(ctx context.Context, messages []Message, toolDefs []tools.ToolDef, toolChoice string, maxTokens int, timeout time.Duration) (*chatResult, error) {
-	t0 := time.Now()
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
 	b.mu.Lock()
 	model := b.cfg.Model
 	effort := b.cfg.ReasoningEffort
 	b.mu.Unlock()
+	return b.chatWithModel(ctx, model, effort, messages, toolDefs, toolChoice, maxTokens, timeout)
+}
+
+func (b *Brain) chatWithModel(ctx context.Context, model, effort string, messages []Message, toolDefs []tools.ToolDef, toolChoice string, maxTokens int, timeout time.Duration) (*chatResult, error) {
+	t0 := time.Now()
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	bodyMap := map[string]any{
-		"model":            model,
-		"temperature":      0.4,
-		"reasoning_effort": effort,
-		"messages":         messages,
+		"model":       model,
+		"temperature": 0.4,
+		"messages":    messages,
+	}
+	if effort != "" && effort != "none" && !strings.Contains(strings.ToLower(model), "reasoner") {
+		bodyMap["reasoning_effort"] = effort
 	}
 	if maxTokens > 0 {
 		bodyMap["max_tokens"] = maxTokens
@@ -492,7 +510,7 @@ func buildCompactedMessage(realUserMsgs []string, activeTodos string, savedMarks
 		sb.WriteByte('\n')
 	}
 	if strings.TrimSpace(savedMarks) != "" {
-		sb.WriteString("\n【已保存地点书签】\n")
+		sb.WriteString("\n【已保存地点书签与世界记忆】\n")
 		sb.WriteString(strings.TrimSpace(savedMarks))
 		sb.WriteByte('\n')
 	}
@@ -619,6 +637,7 @@ func (b *Brain) compactIfNeeded(ctx context.Context, _ int) {
 	todoFn := b.todoProvider
 	markFn := b.markProvider
 	milestoneFn := b.milestoneProvider
+	worldMemFn := b.worldMemoryProvider
 	b.mu.Unlock()
 	activeTodos, savedMarks, milestones := "", "", ""
 	if todoFn != nil {
@@ -626,6 +645,15 @@ func (b *Brain) compactIfNeeded(ctx context.Context, _ int) {
 	}
 	if markFn != nil {
 		savedMarks = markFn()
+	}
+	if worldMemFn != nil {
+		if wm := strings.TrimSpace(worldMemFn()); wm != "" {
+			if savedMarks != "" {
+				savedMarks += "\n" + wm
+			} else {
+				savedMarks = wm
+			}
+		}
 	}
 	if milestoneFn != nil {
 		milestones = milestoneFn()

@@ -40,6 +40,7 @@ type Toolbox struct {
 	Spatial   *spatial.Engine
 	RCON      *rcon.Client
 	Marks     *MarkStore
+	WorldMem  *WorldMemoryStore
 	Todos     *TodoStore
 	Timers    *TimerStore
 	Contacts  *ContactStore

@@ -70,9 +70,28 @@ func (tb *Toolbox) useChestProto(ctx context.Context, op string, bx, by, bz int,
 		return tot, m
 	}
 
+	recordChestMem := func() {
+		if tb.WorldMem == nil {
+			return
+		}
+		tb.World.Mu.RLock()
+		curLen := chestSize
+		if curLen > len(tb.World.OpenSlots) {
+			curLen = len(tb.World.OpenSlots)
+		}
+		curSnap := make([]world.Slot, curLen)
+		copy(curSnap, tb.World.OpenSlots[:curLen])
+		tb.World.Mu.RUnlock()
+		_, curItems := summarize(curSnap)
+		tb.WorldMem.RecordChestContents(tb.World.DimName(), [3]int{bx, by, bz}, tb.World.GetBlockName(bx, by, bz), curItems)
+	}
+
 	switch op {
 	case "inspect":
 		tot, items := summarize(snap)
+		if tb.WorldMem != nil {
+			tb.WorldMem.RecordChestContents(tb.World.DimName(), [3]int{bx, by, bz}, tb.World.GetBlockName(bx, by, bz), items)
+		}
 		res := map[string]any{
 			"ok":          true,
 			"op":          "inspect",
@@ -124,6 +143,7 @@ func (tb *Toolbox) useChestProto(ctx context.Context, op string, bx, by, bz int,
 		}
 		out := map[string]any{"ok": len(transferred) > 0, "op": "take", "pos": [3]int{bx, by, bz}}
 		if len(transferred) > 0 {
+			recordChestMem()
 			out["transferred"] = transferred
 		}
 		if len(failed) > 0 {
@@ -175,6 +195,7 @@ func (tb *Toolbox) useChestProto(ctx context.Context, op string, bx, by, bz int,
 		}
 		out := map[string]any{"ok": len(transferred) > 0, "op": "put", "pos": [3]int{bx, by, bz}}
 		if len(transferred) > 0 {
+			recordChestMem()
 			out["transferred"] = transferred
 		}
 		if len(failed) > 0 {

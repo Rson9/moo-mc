@@ -16,16 +16,18 @@ import (
 // RuntimeConfig lives in /agent-data/config.json and hot-reloads automatically on file edit
 // without restarting the moo-agent container or dropping the Minecraft connection.
 type RuntimeConfig struct {
-	Model            string `json:"model"`
-	ReasoningEffort  string `json:"reasoning_effort"`
-	MaxContextTokens int    `json:"max_context_tokens"`
-	ThinkIntervalSec int    `json:"think_interval_sec"`
-	IdleThrottle     *bool  `json:"idle_throttle"`
-	IdleMinSec       int    `json:"idle_min_sec"`
-	IdleMaxSec       int    `json:"idle_max_sec"`
-	InvincibleBuffs  bool   `json:"invincible_buffs"`
-	RespawnInPlace   bool   `json:"respawn_in_place"`
-	Goal             string `json:"goal,omitempty"`
+	Model              string `json:"model"`
+	ReasoningEffort    string `json:"reasoning_effort"`
+	PlannerModel       string `json:"planner_model,omitempty"`
+	PlannerIntervalMin int    `json:"planner_interval_min,omitempty"`
+	MaxContextTokens   int    `json:"max_context_tokens"`
+	ThinkIntervalSec   int    `json:"think_interval_sec"`
+	IdleThrottle       *bool  `json:"idle_throttle"`
+	IdleMinSec         int    `json:"idle_min_sec"`
+	IdleMaxSec         int    `json:"idle_max_sec"`
+	InvincibleBuffs    bool   `json:"invincible_buffs"`
+	RespawnInPlace     bool   `json:"respawn_in_place"`
+	Goal               string `json:"goal,omitempty"`
 }
 
 func (a *MooAgent) configFilePath() string {
@@ -96,6 +98,10 @@ func (a *MooAgent) reloadRuntimeConfigIfChanged() {
 	}
 	if rc.ReasoningEffort != "" {
 		a.cfg.ReasoningEffort = rc.ReasoningEffort
+	}
+	a.cfg.PlannerModel = strings.TrimSpace(rc.PlannerModel)
+	if rc.PlannerIntervalMin > 0 {
+		a.cfg.PlannerIntervalMin = rc.PlannerIntervalMin
 	}
 	if rc.MaxContextTokens > 0 {
 		a.cfg.MaxContextTokens = rc.MaxContextTokens

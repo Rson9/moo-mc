@@ -1,0 +1,179 @@
+package brain
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// StrategicPlan is produced asynchronously by the slow-brain strategic planner
+// to guide the fast-brain execution model without stalling real-time gameplay.
+type StrategicPlan struct {
+	Stage     string   `json:"stage"`
+	Strategy  string   `json:"strategy"`
+	NextSteps []string `json:"next_steps"`
+	UpdatedAt string   `json:"updated_at"`
+	Model     string   `json:"model,omitempty"`
+}
+
+const strategicPlannerPrompt = `你是 Minecraft 原版生存大师级战略规划器（慢脑）。
+你不需要亲自执行微观操作，只需要根据当前玩家的状态快照（装备、背包、已知设施与箱子记忆、里程碑与当前待办），制定一份务实、高效率、有成长纵深的阶段战略计划，指导快脑（执行引擎）连贯推进。
+
+诊断与规划原则：
+1. 优先解决卡脖子问题：如背包快满（>=30/36）先存箱清理旧木工具与多余杂物；缺食物先狩猎/种田烤肉；缺铁套/铁镐先集中烧铁合成。
+2. 明确生存进阶主线：石器/铁器 → 全套铁装+盾牌+食物基地 → 下矿挖钻石/黑曜石+附魔 → 下界找堡垒打烈焰人+末影珍珠 → 末地要塞。
+3. 充分利用已知箱子与设施坐标（避免原地重复找或重复做已有物品），鼓励快脑用后台 task(stash/hunt/gather/farm/auto) 零停顿执行。
+4. 严格输出纯 JSON，不要 markdown 代码块或额外解释，格式：
+{"stage":"4~12字阶段名","strategy":"1~2句具体战略指导（<=80字）","next_steps":["具体可执行步骤1","步骤2","步骤3","步骤4"]}`
+
+func (b *Brain) loadStrategy() {
+	if b.cfg.StrategyPath == "" {
+		return
+	}
+	raw, err := os.ReadFile(b.cfg.StrategyPath)
+	if err != nil {
+		return
+	}
+	var p StrategicPlan
+	if json.Unmarshal(raw, &p) == nil && (p.Stage != "" || p.Strategy != "") {
+		b.strategy = p
+	}
+}
+
+func (b *Brain) saveStrategyLocked() {
+	if b.cfg.StrategyPath == "" {
+		return
+	}
+	raw, err := json.MarshalIndent(b.strategy, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(b.cfg.StrategyPath), 0755)
+	tmp := b.cfg.StrategyPath + ".tmp"
+	if os.WriteFile(tmp, raw, 0644) == nil {
+		_ = os.Rename(tmp, b.cfg.StrategyPath)
+	}
+}
+
+// SetStrategyPlan stores and persists the latest strategic plan.
+func (b *Brain) SetStrategyPlan(plan StrategicPlan) {
+	b.mu.Lock()
+	b.strategy = plan
+	b.saveStrategyLocked()
+	b.mu.Unlock()
+}
+
+// GetStrategyPlan returns a copy of the current strategic plan.
+func (b *Brain) GetStrategyPlan() StrategicPlan {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := b.strategy
+	if len(b.strategy.NextSteps) > 0 {
+		out.NextSteps = append([]string(nil), b.strategy.NextSteps...)
+	}
+	return out
+}
+
+func (b *Brain) renderStrategyLocked() string {
+	if strings.TrimSpace(b.strategy.Strategy) == "" && strings.TrimSpace(b.strategy.Stage) == "" {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("\n\n## 当前阶段战略规划（慢脑定期校准）\n")
+	if b.strategy.Stage != "" {
+		sb.WriteString("- 当前阶段：")
+		sb.WriteString(b.strategy.Stage)
+		sb.WriteByte('\n')
+	}
+	if b.strategy.Strategy != "" {
+		sb.WriteString("- 战略重点：")
+		sb.WriteString(b.strategy.Strategy)
+		sb.WriteByte('\n')
+	}
+	if len(b.strategy.NextSteps) > 0 {
+		sb.WriteString("- 推荐推进序列：")
+		sb.WriteString(strings.Join(b.strategy.NextSteps, " -> "))
+	}
+	return sb.String()
+}
+
+func extractJSONObject(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "```json")
+	s = strings.TrimPrefix(s, "```")
+	s = strings.TrimSuffix(s, "```")
+	s = strings.TrimSpace(s)
+	start := strings.IndexByte(s, '{')
+	end := strings.LastIndexByte(s, '}')
+	if start >= 0 && end > start {
+		return s[start : end+1]
+	}
+	return s
+}
+
+// RunStrategicPlan invokes a stronger/higher-effort reasoning pass asynchronously (without
+// blocking Brain.Step) to produce a fresh high-level StrategicPlan from the current world snapshot.
+func (b *Brain) RunStrategicPlan(ctx context.Context, snapshotText, plannerModel, plannerEffort string) (StrategicPlan, error) {
+	b.mu.Lock()
+	model := strings.TrimSpace(plannerModel)
+	if model == "" {
+		model = b.cfg.Model
+	}
+	effort := strings.TrimSpace(plannerEffort)
+	if effort == "" {
+		if strings.Contains(strings.ToLower(model), "reasoner") {
+			effort = "medium"
+		} else {
+			effort = "high"
+		}
+	}
+	b.mu.Unlock()
+
+	msgs := []Message{
+		{Role: "system", Content: strategicPlannerPrompt},
+		{Role: "user", Content: snapshotText},
+	}
+
+	res, err := b.chatWithModel(ctx, model, effort, msgs, nil, "", 512, 60*time.Second)
+	if err != nil {
+		return StrategicPlan{}, err
+	}
+	b.recordUsage(res.Usage, res.LatencyMs, "planner", model)
+
+	cleaned := extractJSONObject(res.Content)
+	var parsed struct {
+		Stage     string   `json:"stage"`
+		Strategy  string   `json:"strategy"`
+		NextSteps []string `json:"next_steps"`
+	}
+	if err := json.Unmarshal([]byte(cleaned), &parsed); err != nil {
+		return StrategicPlan{}, fmt.Errorf("planner json parse: %w (raw=%q)", err, truncateRunes(res.Content, 160))
+	}
+	parsed.Stage = strings.TrimSpace(parsed.Stage)
+	parsed.Strategy = strings.TrimSpace(parsed.Strategy)
+	var steps []string
+	for _, st := range parsed.NextSteps {
+		if t := strings.TrimSpace(st); t != "" {
+			steps = append(steps, truncateRunes(t, 60))
+			if len(steps) >= 5 {
+				break
+			}
+		}
+	}
+	if parsed.Stage == "" && parsed.Strategy == "" {
+		return StrategicPlan{}, fmt.Errorf("planner returned empty strategy")
+	}
+	plan := StrategicPlan{
+		Stage:     truncateRunes(parsed.Stage, 24),
+		Strategy:  truncateRunes(parsed.Strategy, 120),
+		NextSteps: steps,
+		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+		Model:     model,
+	}
+	b.SetStrategyPlan(plan)
+	return plan, nil
+}

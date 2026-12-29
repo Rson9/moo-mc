@@ -88,10 +88,16 @@ func (a *MooAgent) reflexLoop(ctx context.Context, tb *tools.Toolbox) {
 		}
 
 		a.runReflexTick(ctx, tb, &lastEatAt, &lastDefendAt, &lastRetreatAt, &lastHazardLogAt)
-		if time.Since(lastMaintenanceAt) >= 60*time.Second {
+		if time.Since(lastMaintenanceAt) >= 25*time.Second {
 			lastMaintenanceAt = time.Now()
+			if up := tb.AutoEquipBestGear(); len(up) > 0 {
+				a.Log("SYS", fmt.Sprintf("[REFLEX] 自动换上更优装备: %s", strings.Join(up, ", ")))
+			}
 			tb.EnsureHotbarInvariants()
 			tb.World.SaveVisitedChunks()
+			if tb.WorldMem != nil {
+				tb.WorldMem.ScanLoadedChunks(tb.World)
+			}
 		}
 		tb.ActionMu.Unlock()
 	}
