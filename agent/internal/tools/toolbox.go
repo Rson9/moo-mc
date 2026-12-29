@@ -1273,6 +1273,10 @@ func (tb *Toolbox) selectHotbar(slot int) {
 		return
 	}
 	tb.World.Mu.Lock()
+	if tb.World.HeldSlot == slot {
+		tb.World.Mu.Unlock()
+		return
+	}
 	tb.World.HeldSlot = slot
 	tb.World.Mu.Unlock()
 	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlaySetCarriedItem, pk.Short(slot)))
@@ -1516,8 +1520,31 @@ func (tb *Toolbox) movePlayerSlot(srcIdx, dstIdx int) bool {
 // ensureInHotbar finds a matching item in hotbar or main inventory; if in main inventory,
 // moves/swaps it into the hotbar automatically and returns the hotbar slot (0..8) or -1.
 func (tb *Toolbox) ensureInHotbar(pred func(string) bool) int {
-	// Always pick the HIGHEST-quality matching item across the whole inventory (hotbar + main),
-	// so an enchanted/fresh item in main inventory upgrades a plain/worn duplicate in the hotbar!
+	// Zero-latency fast path for stackable / non-damageable items (cobblestone, netherrack, dirt, torches):
+	// if already held or already on the hotbar, reuse immediately without scanning/swapping main inventory.
+	tb.World.Mu.RLock()
+	held := tb.World.HeldSlot
+	if held >= 0 && held <= 8 {
+		sl := tb.World.Inv[36+held]
+		if sl.Count > 0 && pred(sl.Name) {
+			if p, ok := proto.ItemProps(sl.Name); !ok || p.MaxDamage == 0 {
+				tb.World.Mu.RUnlock()
+				return held
+			}
+		}
+	}
+	for i := 36; i <= 44; i++ {
+		sl := tb.World.Inv[i]
+		if sl.Count > 0 && pred(sl.Name) {
+			if p, ok := proto.ItemProps(sl.Name); !ok || p.MaxDamage == 0 {
+				tb.World.Mu.RUnlock()
+				return i - 36
+			}
+		}
+	}
+	tb.World.Mu.RUnlock()
+
+	// For damageable tools/weapons (or items not yet on hotbar), pick the HIGHEST-quality match across 9..44.
 	invIdx := tb.findAnyPlayerSlot(pred)
 	if invIdx < 0 {
 		tb.syncInventoryNow()

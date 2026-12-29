@@ -114,6 +114,48 @@ func (g GoalLookAtBlock) IsEnd(node BlockPos) bool {
 	return (dx*dx + dy*dy + dz*dz) <= g.MaxReach*g.MaxReach
 }
 
+// GoalSurface guides an underground Overworld agent upward and outward until it reaches
+// an open-sky surface cell at or above MinY (instead of wandering aimlessly inside caves).
+type GoalSurface struct {
+	W       *world.World
+	TargetY int
+	MinY    int
+}
+
+func NewGoalSurface(w *world.World, curY int) GoalSurface {
+	targetY := 64
+	if curY+14 > targetY {
+		targetY = curY + 14
+	}
+	minY := curY + 2
+	if minY > 62 {
+		minY = 62
+	}
+	return GoalSurface{W: w, TargetY: targetY, MinY: minY}
+}
+
+func (g GoalSurface) Heuristic(node BlockPos) float64 {
+	if g.W != nil && !HasNaturalRoof(g.W, node.X, node.Y, node.Z, 24) && node.Y >= g.MinY {
+		return 0
+	}
+	dy := float64(g.TargetY - node.Y)
+	if dy < 0 {
+		dy = 0
+	}
+	return dy * 1.4
+}
+
+func (g GoalSurface) IsEnd(node BlockPos) bool {
+	if g.W == nil {
+		return node.Y >= g.TargetY
+	}
+	if node.Y < g.MinY {
+		return false
+	}
+	under, _ := IsUnderground(g.W, node)
+	return !under
+}
+
 // AvoidanceZone represents a Baritone-style spherical repulsion field around a hostile mob.
 type AvoidanceZone struct {
 	X, Y, Z  float64

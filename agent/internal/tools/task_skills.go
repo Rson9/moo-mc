@@ -68,7 +68,8 @@ func isValuableTunnelOre(name string) bool {
 }
 
 // runBridgeTask builds a continuous 1-wide horizontal bridge/road in a cardinal direction
-// completely locally in Go (0 LLM calls per block), clearing headroom obstacles and bridging gaps.
+// completely locally in Go (0 LLM calls per block) using 3-block lookahead burst placement:
+// places up to 3 blocks ahead per stride at ~70ms/block before running continuously across them.
 func (tb *Toolbox) runBridgeTask(ctx context.Context, tr *TaskRunner, id, dir string, length int) (string, string, map[string]int) {
 	if tb.World == nil {
 		return "failed", "world_not_ready", nil
@@ -86,7 +87,7 @@ func (tb *Toolbox) runBridgeTask(ctx context.Context, tr *TaskRunner, id, dir st
 	baseZ := int(math.Floor(pz))
 
 	built := 0
-	for step := 1; step <= length; step++ {
+	for step := 1; step <= length; {
 		if ctx.Err() != nil {
 			return "cancelled", fmt.Sprintf("向%s搭桥中止（已完成 %d/%d 格）", dirLabel, built, length), tb.diffInvSafe(beforeInv)
 		}
@@ -94,52 +95,103 @@ func (tb *Toolbox) runBridgeTask(ctx context.Context, tr *TaskRunner, id, dir st
 			return "cancelled", why, tb.diffInvSafe(beforeInv)
 		}
 
-		nx := baseX + dx*step
-		nz := baseZ + dz*step
-
-		// Safety guard: never bridge straight into lava at body/head height.
-		if tb.World.GetBlockName(nx, baseY, nz) == "lava" || tb.World.GetBlockName(nx, baseY+1, nz) == "lava" {
-			return "completed", fmt.Sprintf("前方 [%d,%d,%d] 遇到岩浆，安全停在已铺 %d/%d 格处", nx, baseY, nz, built, length), tb.diffInvSafe(beforeInv)
+		// Determine burst window: up to 3 consecutive blocks ahead within player reach (~3.8 blocks).
+		burstEnd := step
+		maxBurst := step + 2
+		if maxBurst > length {
+			maxBurst = length
 		}
 
-		// Clear solid headroom/feet obstacles ahead (e.g. basalt/netherrack walls).
 		var toClear [][3]int
-		if world.IsSolid(tb.World.GetBlockName(nx, baseY, nz)) {
-			toClear = append(toClear, [3]int{nx, baseY, nz})
+		lavaHit := false
+		var lavaPos [3]int
+		for s := step; s <= maxBurst; s++ {
+			nx := baseX + dx*s
+			nz := baseZ + dz*s
+			if tb.World.GetBlockName(nx, baseY, nz) == "lava" || tb.World.GetBlockName(nx, baseY+1, nz) == "lava" {
+				lavaHit = true
+				lavaPos = [3]int{nx, baseY, nz}
+				break
+			}
+			if world.IsSolid(tb.World.GetBlockName(nx, baseY, nz)) {
+				toClear = append(toClear, [3]int{nx, baseY, nz})
+			}
+			if world.IsSolid(tb.World.GetBlockName(nx, baseY+1, nz)) {
+				toClear = append(toClear, [3]int{nx, baseY + 1, nz})
+			}
+			burstEnd = s
 		}
-		if world.IsSolid(tb.World.GetBlockName(nx, baseY+1, nz)) {
-			toClear = append(toClear, [3]int{nx, baseY + 1, nz})
+
+		if lavaHit && burstEnd < step {
+			return "completed", fmt.Sprintf("前方 [%d,%d,%d] 遇到岩浆，安全停在已铺 %d/%d 格处", lavaPos[0], lavaPos[1], lavaPos[2], built, length), tb.diffInvSafe(beforeInv)
 		}
+
+		// Batch-clear headroom/feet obstacles in this burst window.
 		if len(toClear) > 0 {
-			tr.updateProgress(id, built, length, fmt.Sprintf("向%s清障并铺桥 (%d/%d)", dirLabel, step, length))
+			tr.updateProgress(id, built, length, fmt.Sprintf("向%s清障并连铺 (%d/%d)", dirLabel, step, length))
 			_ = tb.runPhysicalStep(ctx, "dig", map[string]any{"positions": positionsToAny(toClear)})
 		}
 
-		// Place floor block if missing or liquid.
-		floorBlk := tb.World.GetBlockName(nx, baseY-1, nz)
-		if !world.IsSolid(floorBlk) {
+		// Rapid burst-place floor blocks from near to far (each placed block supports the next!).
+		placedUpTo := step - 1
+		outOfMat := false
+		for s := step; s <= burstEnd; s++ {
+			nx := baseX + dx*s
+			nz := baseZ + dz*s
+			if world.IsSolid(tb.World.GetBlockName(nx, baseY-1, nz)) {
+				placedUpTo = s
+				continue
+			}
+			cpx, cpy, cpz := tb.World.Pos()
+			if dist3(float64(nx)+0.5, float64(baseY)-0.5, float64(nz)+0.5, cpx, cpy+1.62, cpz) > 4.2 {
+				break // walk forward first, then continue placing
+			}
 			mat := tb.pickBridgeBlock()
 			if mat == "" {
-				return "completed", fmt.Sprintf("桥材已用完，共向%s铺设 %d/%d 格", dirLabel, built, length), tb.diffInvSafe(beforeInv)
+				outOfMat = true
+				break
 			}
-			tr.updateProgress(id, built, length, fmt.Sprintf("向%s连续铺桥 (%d/%d)", dirLabel, step, length))
+			tr.updateProgress(id, built, length, fmt.Sprintf("向%s高速连铺 (%d/%d)", dirLabel, s, length))
 			res := tb.runPhysicalStep(ctx, "place", map[string]any{
-				"item": mat, "x": float64(nx), "y": float64(baseY - 1), "z": float64(nz),
+				"item":     mat,
+				"x":        float64(nx),
+				"y":        float64(baseY - 1),
+				"z":        float64(nz),
+				"_fast":    true,
+				"_no_move": true,
 			})
-			if okv, _ := res["ok"].(bool); !okv && !world.IsSolid(tb.World.GetBlockName(nx, baseY-1, nz)) {
-				return "failed", fmt.Sprintf("在 [%d,%d,%d] 无法放置桥面（已铺 %d/%d 格）", nx, baseY-1, nz, built, length), tb.diffInvSafe(beforeInv)
+			if okv, _ := res["ok"].(bool); okv || world.IsSolid(tb.World.GetBlockName(nx, baseY-1, nz)) {
+				placedUpTo = s
+			} else {
+				break
 			}
 		}
 
-		// Step forward smoothly onto the new bridge tile.
+		if placedUpTo < step {
+			if outOfMat {
+				return "completed", fmt.Sprintf("桥材已用完，共向%s铺设 %d/%d 格", dirLabel, built, length), tb.diffInvSafe(beforeInv)
+			}
+			return "failed", fmt.Sprintf("在 [%d,%d,%d] 无法放置桥面（已铺 %d/%d 格）", baseX+dx*step, baseY-1, baseZ+dz*step, built, length), tb.diffInvSafe(beforeInv)
+		}
+
+		// Stride smoothly in ONE continuous move across all placed blocks in this burst!
+		targetX := baseX + dx*placedUpTo
+		targetZ := baseZ + dz*placedUpTo
 		res := tb.runPhysicalStep(ctx, "go", map[string]any{
-			"x": float64(nx), "y": float64(baseY), "z": float64(nz), "radius": 0.9,
+			"x": float64(targetX), "y": float64(baseY), "z": float64(targetZ), "radius": 0.9,
 		})
 		if okv, _ := res["ok"].(bool); !okv {
 			return "completed", fmt.Sprintf("向%s推进至第 %d/%d 格受阻停步", dirLabel, built, length), tb.diffInvSafe(beforeInv)
 		}
-		built++
-		tr.updateProgress(id, built, length, fmt.Sprintf("向%s连续铺桥 (%d/%d)", dirLabel, built, length))
+		built = placedUpTo
+		step = placedUpTo + 1
+		tr.updateProgress(id, built, length, fmt.Sprintf("向%s高速连铺 (%d/%d)", dirLabel, built, length))
+		if outOfMat {
+			return "completed", fmt.Sprintf("桥材已用完，共向%s铺设 %d/%d 格", dirLabel, built, length), tb.diffInvSafe(beforeInv)
+		}
+		if lavaHit && placedUpTo == burstEnd {
+			return "completed", fmt.Sprintf("前方 [%d,%d,%d] 遇到岩浆，安全停在已铺 %d/%d 格处", lavaPos[0], lavaPos[1], lavaPos[2], built, length), tb.diffInvSafe(beforeInv)
+		}
 	}
 	return "completed", fmt.Sprintf("向%s连续铺桥完成（共 %d 格，终点 [%d,%d,%d]）", dirLabel, built, baseX+dx*built, baseY, baseZ+dz*built), tb.diffInvSafe(beforeInv)
 }

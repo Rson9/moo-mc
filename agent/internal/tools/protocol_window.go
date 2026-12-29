@@ -90,7 +90,7 @@ func (tb *Toolbox) clickContainerSlot(winID int32, slot int16, button int8, mode
 
 	_ = tb.Client.WritePacket(buildContainerClickPacket(winID, stateID, slot, button, mode))
 
-	deadline := time.Now().Add(180 * time.Millisecond)
+	deadline := time.Now().Add(150 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		tb.World.Mu.RLock()
 		curState := tb.World.WindowStateID
@@ -98,6 +98,6 @@ func (tb *Toolbox) clickContainerSlot(winID int32, slot int16, button int8, mode
 		if curState != stateID {
 			return
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
 }

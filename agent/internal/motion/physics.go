@@ -475,6 +475,51 @@ func (ctl *Controller) LookAngles(targetYaw, targetPitch float32) (float32, floa
 	return targetYaw, targetPitch
 }
 
+// LookAtFast snaps head orientation rapidly toward (tx, ty, tz) for responsive block placement & bridging.
+func (ctl *Controller) LookAtFast(tx, ty, tz float64) (float32, float32) {
+	x, y, z := ctl.world.Pos()
+	dx := tx - x
+	dy := ty - (y + 1.62)
+	dz := tz - z
+	horiz := math.Hypot(dx, dz)
+	targetYaw := float32(-math.Atan2(dx, dz) * 180.0 / math.Pi)
+	targetPitch := float32(-math.Atan2(dy, horiz) * 180.0 / math.Pi)
+	return ctl.LookAnglesFast(targetYaw, targetPitch)
+}
+
+// LookAnglesFast turns head quickly (~75 deg / 15ms, max ~30ms) while still avoiding instant 180° snaps.
+func (ctl *Controller) LookAnglesFast(targetYaw, targetPitch float32) (float32, float32) {
+	if targetPitch > 90 {
+		targetPitch = 90
+	} else if targetPitch < -90 {
+		targetPitch = -90
+	}
+
+	const maxDegPerStep float32 = 75.0
+	for i := 0; i < 3; i++ {
+		ctl.world.Mu.Lock()
+		curYaw, curPitch := ctl.world.Yaw, ctl.world.Pitch
+		nextYaw := stepAngleDeg(curYaw, targetYaw, maxDegPerStep)
+		nextPitch := stepAngleDeg(curPitch, targetPitch, maxDegPerStep)
+		ctl.world.Yaw = nextYaw
+		ctl.world.Pitch = nextPitch
+		ctl.world.Mu.Unlock()
+
+		yawDiff := math.Abs(math.Mod(float64(targetYaw-nextYaw)+540.0, 360.0) - 180.0)
+		pitchDiff := math.Abs(float64(targetPitch - nextPitch))
+		if yawDiff < 2.0 && pitchDiff < 2.0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	ctl.world.Mu.Lock()
+	ctl.world.Yaw = targetYaw
+	ctl.world.Pitch = targetPitch
+	ctl.world.Mu.Unlock()
+	return targetYaw, targetPitch
+}
+
 // Run starts the 20 TPS physics and movement sync loop.
 func (ctl *Controller) Run(ctx context.Context) {
 	ticker := time.NewTicker(50 * time.Millisecond)

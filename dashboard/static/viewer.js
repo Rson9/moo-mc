@@ -510,7 +510,7 @@ export class MooWebGLViewer {
 
     const workerReady = new Promise((resolve, reject) => {
       for (let i = 0; i < workerCount; i++) {
-        const w = new Worker("/mesher.worker.js?v=20261230b");
+        const w = new Worker("/mesher.worker.js?v=20261230c");
         w.onmessage = (ev) => {
           const msg = ev.data;
           if (!msg) return;
@@ -536,7 +536,7 @@ export class MooWebGLViewer {
         workerId: i,
         workerCount,
         modelsUrl: "/mc/vanilla_models.json?v=20261228a",
-        wasmUrl: "/mesher_core.wasm?v=20261230a",
+        wasmUrl: "/mesher_core.wasm?v=20261230c",
       });
     }
     for (let i = 1; i < workerCount; i++) {

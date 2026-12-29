@@ -140,6 +140,137 @@ type Movements struct {
 	ScaffoldCount                  int
 	BreakCostFn                    func(x, y, z int) float64
 	Avoidance                      []AvoidanceZone
+	PreferSurface                  bool
+	VisitedPenalty                 map[BlockPos]int
+}
+
+func isNaturalRoofBlock(name string) bool {
+	if !world.IsSolid(name) {
+		return false
+	}
+	// Exclude foliage/canopy blocks so walking under trees does not count as being underground.
+	if strings.HasSuffix(name, "_leaves") || strings.HasSuffix(name, "_log") ||
+		strings.HasSuffix(name, "_wood") || strings.HasSuffix(name, "_planks") ||
+		strings.HasSuffix(name, "_slab") || strings.HasSuffix(name, "_stairs") {
+		return false
+	}
+	return true
+}
+
+// HasNaturalRoof reports whether there is a natural terrain ceiling (stone/dirt/deepslate/etc.)
+// within maxScan blocks above (x, y+1, z).
+func HasNaturalRoof(w *world.World, x, y, z, maxScan int) bool {
+	if w == nil || !w.HasChunkAt(x, z) {
+		return false
+	}
+	for dy := 2; dy <= maxScan; dy++ {
+		by := y + dy
+		if by > 319 {
+			break
+		}
+		if isNaturalRoofBlock(w.GetBlockName(x, by, z)) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsUnderground reports whether pos is inside an Overworld cave/tunnel/pit covered by natural
+// terrain overhead (requiring both the current column and >= 2 adjacent columns to have a roof
+// so single overhangs or trees never false-trigger).
+func IsUnderground(w *world.World, pos BlockPos) (bool, int) {
+	if w == nil {
+		return false, 0
+	}
+	if dim := w.DimName(); dim != "" && dim != "overworld" {
+		return false, 0
+	}
+	if !w.HasChunkAt(pos.X, pos.Z) {
+		return false, 0
+	}
+	roofY := -999
+	for dy := 2; dy <= 40; dy++ {
+		by := pos.Y + dy
+		if by > 319 {
+			break
+		}
+		if isNaturalRoofBlock(w.GetBlockName(pos.X, by, pos.Z)) {
+			roofY = by
+			break
+		}
+	}
+	if roofY == -999 {
+		return false, 0
+	}
+	adjRoof := 0
+	for _, d := range cardinalDirections {
+		if HasNaturalRoof(w, pos.X+d[0], pos.Y, pos.Z+d[1], 40) {
+			adjRoof++
+		}
+	}
+	if adjRoof < 2 {
+		return false, 0
+	}
+	return true, roofY
+}
+
+// envPenalty adds environment-aware terrain shaping costs to A* edges:
+// lava/fire proximity, sheer cliff edges, slow soul-sand/honey footing, underground roof
+// penalties when preferring open surface, and anti-oscillation revisit penalties.
+func (m *Movements) envPenalty(pos BlockPos) float64 {
+	if m.w == nil {
+		return 0
+	}
+	pen := 0.0
+	if len(m.VisitedPenalty) > 0 {
+		if cnt := m.VisitedPenalty[pos]; cnt > 0 {
+			if cnt > 5 {
+				cnt = 5
+			}
+			pen += float64(cnt) * 3.5
+		}
+	}
+
+	below := m.w.GetBlockName(pos.X, pos.Y-1, pos.Z)
+	if below == "soul_sand" || below == "honey_block" || below == "magma_block" {
+		pen += 1.6
+	}
+
+	// Inspect the 4 cardinal neighbors for lava/fire hazards and sheer cliffs (>= 4-block drop).
+	lavaNear := false
+	cliffEdges := 0
+	for _, d := range cardinalDirections {
+		nx, nz := pos.X+d[0], pos.Z+d[1]
+		if !m.w.HasChunkAt(nx, nz) {
+			continue
+		}
+		b0 := m.w.GetBlockName(nx, pos.Y, nz)
+		b1 := m.w.GetBlockName(nx, pos.Y-1, nz)
+		b2 := m.w.GetBlockName(nx, pos.Y-2, nz)
+		if b0 == "lava" || b1 == "lava" || b2 == "lava" || b0 == "fire" || b1 == "fire" {
+			lavaNear = true
+		}
+		if world.IsPassable(b0) && world.IsPassable(b1) && world.IsPassable(b2) {
+			b3 := m.w.GetBlockName(nx, pos.Y-3, nz)
+			b4 := m.w.GetBlockName(nx, pos.Y-4, nz)
+			if world.IsPassable(b3) && world.IsPassable(b4) {
+				cliffEdges++
+			}
+		}
+	}
+	if lavaNear {
+		pen += 3.5
+	}
+	if cliffEdges > 0 && cliffEdges < 4 {
+		// Mildly prefer wide safe terrain over scraping cliff/ledge edges without blocking narrow bridges.
+		pen += 0.9 * float64(cliffEdges)
+	}
+
+	// When navigating on the Overworld surface (explore/wander/GoalXZ), penalize diving under cave roofs.
+	if m.PreferSurface && HasNaturalRoof(m.w, pos.X, pos.Y, pos.Z, 14) {
+		pen += 1.8
+	}
+	return pen
 }
 
 func newDefaultMovements(w *world.World) *Movements {
@@ -684,6 +815,10 @@ func (m *Movements) getMoveDropDown(node BlockPos, dir [2]int, neighbors *[]Move
 	if blockC.liquid {
 		return // dont go underwater
 	}
+	if drop := node.Y - blockLand.pos.Y; drop >= 2 {
+		// Discourage blindly dropping into deep pits/caves when a flat route exists.
+		cost += float64(drop) * 1.15
+	}
 
 	*neighbors = append(*neighbors, Move{
 		pos:     blockLand.pos,
@@ -854,12 +989,15 @@ func (m *Movements) GetNeighbors(node BlockPos) []Move {
 		neighbors = kept
 	}
 
-	// Apply Baritone-style hostile mob avoidance cost field to each neighbor.
-	if len(m.Avoidance) > 0 {
-		for i := range neighbors {
+	// Apply Baritone-style hostile mob avoidance + environment terrain costs (lava/cliffs/underground/revisit).
+	for i := range neighbors {
+		if len(m.Avoidance) > 0 {
 			if pen := avoidanceCost(neighbors[i].pos, m.Avoidance); pen > 0 {
 				neighbors[i].cost += pen
 			}
+		}
+		if epen := m.envPenalty(neighbors[i].pos); epen > 0 {
+			neighbors[i].cost += epen
 		}
 	}
 
@@ -1486,11 +1624,31 @@ func (ctl *Controller) isPathInvalidated(expected map[BlockPos]int32) bool {
 	return false
 }
 
-func (ctl *Controller) planTwoStage(startBlock BlockPos, goal Goal, goalHint *BlockPos) (astarResult, bool) {
+func shouldPreferSurface(w *world.World, start BlockPos, goal Goal, goalHint *BlockPos) bool {
+	if w == nil {
+		return false
+	}
+	if dim := w.DimName(); dim != "" && dim != "overworld" {
+		return false
+	}
+	switch goal.(type) {
+	case GoalXZ, GoalCompositeAny, GoalSurface:
+		return true
+	}
+	if goalHint != nil && goalHint.Y >= 58 && !HasNaturalRoof(w, goalHint.X, goalHint.Y, goalHint.Z, 16) {
+		return true
+	}
+	return start.Y >= 58 && !HasNaturalRoof(w, start.X, start.Y, start.Z, 16)
+}
+
+func (ctl *Controller) planTwoStage(startBlock BlockPos, goal Goal, goalHint *BlockPos, visited map[BlockPos]int) (astarResult, bool) {
 	startH := goal.Heuristic(startBlock)
 	avoid := buildHostileAvoidance(ctl.world, goalHint)
+	preferSurf := shouldPreferSurface(ctl.world, startBlock, goal, goalHint)
 	movements := newDefaultMovements(ctl.world)
 	movements.Avoidance = avoid
+	movements.PreferSurface = preferSurf
+	movements.VisitedPenalty = visited
 
 	res := newAStar(Move{pos: startBlock}, movements, goal, defaultThinkTimeout, 6000).compute()
 	usable := res.status == "success" || (len(res.path) > 0 && goal.Heuristic(res.path[len(res.path)-1].pos) < startH-1.5)
@@ -1505,6 +1663,8 @@ func (ctl *Controller) planTwoStage(startBlock BlockPos, goal Goal, goalHint *Bl
 			hasScaf := ops.PlaceBlock != nil && scafCount > 0
 			tm := newDefaultMovements(ctl.world)
 			tm.Avoidance = avoid
+			tm.PreferSurface = preferSurf
+			tm.VisitedPenalty = visited
 			tm.CanDig = ops.BreakBlock != nil
 			tm.CanPlace = hasScaf
 			tm.Allow1By1Towers = hasScaf
@@ -1572,6 +1732,8 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 	stuckReplans := 0
 	openedDoors := make(map[[2]int]time.Time)
 	openedDoorPos := make(map[[2]int]BlockPos)
+	visitedCounts := make(map[BlockPos]int, 64)
+	lastVisitedCell := BlockPos{X: math.MinInt32}
 
 	type spliceResult struct {
 		anchor BlockPos
@@ -1598,6 +1760,10 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 		cx, cy, cz := ctl.world.Pos()
 		curPos := Vec3{X: cx, Y: cy, Z: cz}
 		floored := BlockPos{X: int(math.Floor(cx)), Y: int(math.Floor(cy)), Z: int(math.Floor(cz))}
+		if floored != lastVisitedCell {
+			visitedCounts[floored]++
+			lastVisitedCell = floored
+		}
 
 		distToGoal := goal.Heuristic(floored)
 		if goalPos != nil {
@@ -1683,7 +1849,7 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 
 		if len(path) == 0 {
 			startBlock := ctl.startBlockForPos(cx, cy, cz)
-			res, usable := ctl.planTwoStage(startBlock, goal, goalHint)
+			res, usable := ctl.planTwoStage(startBlock, goal, goalHint, visitedCounts)
 			if !usable || len(res.path) == 0 {
 				if moved >= 1.0 && distToGoal <= 1.5 {
 					return GotoResult{OK: true, Arrived: true, Moved: movedRounded, Pos: posInt}
@@ -1713,14 +1879,18 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 				spliceRequestedAnchor = tail
 				ch := make(chan spliceResult, 1)
 				spliceCh = ch
-				go func(anchor BlockPos) {
-					res, ok := ctl.planTwoStage(anchor, goal, goalHint)
+				visitedSnap := make(map[BlockPos]int, len(visitedCounts))
+				for k, v := range visitedCounts {
+					visitedSnap[k] = v
+				}
+				go func(anchor BlockPos, vs map[BlockPos]int) {
+					res, ok := ctl.planTwoStage(anchor, goal, goalHint, vs)
 					if ok && len(res.path) > 0 {
 						ch <- spliceResult{anchor: anchor, wps: postProcessPath(ctl.world, res.path)}
 					} else {
 						ch <- spliceResult{anchor: anchor}
 					}
-				}(tail)
+				}(tail, visitedSnap)
 			}
 		}
 

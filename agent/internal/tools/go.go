@@ -123,10 +123,12 @@ func (tb *Toolbox) BlockOps() *motion.BlockOps {
 				return false
 			}
 			res := tb.Place(ctx, map[string]any{
-				"item": item,
-				"x":    float64(x),
-				"y":    float64(y),
-				"z":    float64(z),
+				"item":     item,
+				"x":        float64(x),
+				"y":        float64(y),
+				"z":        float64(z),
+				"_fast":    true,
+				"_no_move": true,
 			})
 			ok, _ := res["ok"].(bool)
 			return ok
@@ -143,6 +145,10 @@ func (tb *Toolbox) moveResult(mode string, res motion.GotoResult, target ...[3]i
 			"moved":   res.Moved,
 			"pos":     res.Pos,
 			"near":    tb.nearSummary(),
+		}
+		if under, roofY := motion.IsUnderground(tb.World, motion.BlockPos{X: res.Pos[0], Y: res.Pos[1], Z: res.Pos[2]}); under {
+			out["underground"] = true
+			out["roof_y"] = roofY
 		}
 		if !res.Arrived && res.Moved >= 6 {
 			out["hint"] = fmt.Sprintf("已顺利前进 %.0f 格但路途较远尚未抵达，可继续朝目标前进。", res.Moved)
@@ -209,6 +215,10 @@ func (tb *Toolbox) moveResult(mode string, res motion.GotoResult, target ...[3]i
 			"around": tb.localAround(res.Pos),
 		},
 		"hint": hint,
+	}
+	if under, roofY := motion.IsUnderground(tb.World, motion.BlockPos{X: res.Pos[0], Y: res.Pos[1], Z: res.Pos[2]}); under {
+		out["underground"] = true
+		out["roof_y"] = roofY
 	}
 	if blockedReason != "" {
 		out["blocked_reason"] = blockedReason
@@ -502,8 +512,22 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 		return tb.moveResult("target", res)
 
 	case "explore":
+		// Environment-aware exploration: if trapped underground in the Overworld, climb out to open sky first
+		// instead of wandering aimlessly in dark caves trying to satisfy a horizontal XZ target.
+		curBP := motion.BlockPos{X: int(math.Floor(px)), Y: int(math.Floor(py)), Z: int(math.Floor(pz))}
+		if under, roofY := motion.IsUnderground(tb.World, curBP); under && curBP.Y < 62 {
+			escRes := tb.Ctrl.GotoGoal(ctx, motion.NewGoalSurface(tb.World, curBP.Y), nil, 0, 14*time.Second)
+			if escRes.OK || escRes.Moved >= 4 {
+				out := tb.moveResult("explore", escRes)
+				out["escaped_underground"] = true
+				out["prev_roof_y"] = roofY
+				out["visitedChunks"] = tb.World.VisitedChunkCount()
+				return out
+			}
+		}
+
 		// Baritone ExploreProcess: spiral outward over chunk grid to find closest unvisited chunks
-		// and walk toward them using GoalCompositeAny + GoalXZ.
+		// and walk toward them using GoalCompositeAny + GoalXZ (with PreferSurface enabled automatically).
 		curCX := int32(int(math.Floor(px)) >> 4)
 		curCZ := int32(int(math.Floor(pz)) >> 4)
 		var frontierGoals []motion.Goal

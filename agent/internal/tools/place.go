@@ -263,10 +263,11 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 				break
 			}
 			sub := map[string]any{
-				"item": itemKw,
-				"x":    float64(pos[0]),
-				"y":    float64(pos[1]),
-				"z":    float64(pos[2]),
+				"item":  itemKw,
+				"x":     float64(pos[0]),
+				"y":     float64(pos[1]),
+				"z":     float64(pos[2]),
+				"_fast": true,
 			}
 			if f := strArg(args, "facing"); f != "" {
 				sub["facing"] = f
@@ -436,16 +437,22 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 	hx := float64(sup.refX) + float64(sup.cx)
 	hy := float64(sup.refY) + float64(sup.cy)
 	hz := float64(sup.refZ) + float64(sup.cz)
-	var finalYaw float32
+	fastPlace, _ := args["_fast"].(bool)
+	tb.World.Mu.RLock()
+	prevYaw, prevPitch := tb.World.Yaw, tb.World.Pitch
+	tb.World.Mu.RUnlock()
+	var finalYaw, finalPitch float32
 	if hasExplicitFacing {
 		// Preserve exact cardinal yaw for directional/multi-block placement while pitching naturally toward support.
 		curX, curY, curZ := tb.World.Pos()
 		horiz := math.Hypot(hx-curX, hz-curZ)
 		targetPitch := float32(-math.Atan2(hy-(curY+1.62), horiz) * 180.0 / math.Pi)
-		finalYaw, _ = tb.Ctrl.LookAngles(explicitYaw, targetPitch)
+		finalYaw, finalPitch = tb.Ctrl.LookAnglesFast(explicitYaw, targetPitch)
 	} else {
-		finalYaw, _ = tb.Ctrl.LookAt(hx, hy, hz)
+		finalYaw, finalPitch = tb.Ctrl.LookAtFast(hx, hy, hz)
 	}
+	yawDelta := math.Abs(math.Mod(float64(finalYaw-prevYaw)+540.0, 360.0) - 180.0)
+	pitchDelta := math.Abs(float64(finalPitch - prevPitch))
 
 	inSelfAABB := !isNonSolidItem &&
 		float64(tx) < px+0.3 && float64(tx+1) > px-0.3 &&
@@ -469,8 +476,12 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 			return map[string]any{"ok": false, "reason": "self_overlap", "pos": [3]int{tx, ty, tz}, "hint": "目标坐标与你自己的身体重叠，请退后一格再放置（或头顶留空后在正脚下垫脚跳）。"}
 		}
 	} else {
-		// Wait >1 physics tick (50ms) so MovePlayerPosRot reaches the server before UseItemOn.
-		time.Sleep(80 * time.Millisecond)
+		// Brief settle so MovePlayerPosRot reaches the server before UseItemOn; shorter when head barely moved or fast-bridging.
+		if fastPlace || (yawDelta < 20 && pitchDelta < 20) {
+			time.Sleep(25 * time.Millisecond)
+		} else {
+			time.Sleep(45 * time.Millisecond)
+		}
 	}
 
 	isBoatItem := proto.ItemHasTag(heldName, proto.ItemTagBoat)
@@ -506,8 +517,8 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 	tb.World.RecordSwing()
 
 	usedFacing, fdx, fdz := yawToCardinal(finalYaw)
-	for i := 0; i < 6; i++ {
-		time.Sleep(50 * time.Millisecond)
+	for i := 0; i < 20; i++ {
+		time.Sleep(15 * time.Millisecond)
 		if cur := tb.World.GetBlockName(tx, ty, tz); cur != prevBlk {
 			if signText := strArg(args, "text"); signText != "" && strings.Contains(cur, "sign") {
 				tb.writeSignLines(tx, ty, tz, signText)
