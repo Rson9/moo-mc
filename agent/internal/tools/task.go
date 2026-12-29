@@ -1402,6 +1402,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 				actions++
 				continue
 			}
+			logTrace("drop_clutter", -1.0)
 
 		case "pickup_drop":
 			tr.updateProgress(id, actions, 0, "顺手拾取附近掉落物")

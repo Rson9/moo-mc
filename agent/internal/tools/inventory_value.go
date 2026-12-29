@@ -3,6 +3,7 @@ package tools
 import (
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
@@ -377,8 +378,38 @@ func (tb *Toolbox) AutoDropLowestClutter(maxWeight float64) (droppedItem string,
 		return "", 0, false
 	}
 	victim := scored[0]
+	// Close any lingering chest/workstation screen first; MC ignores window-0 clicks while another container is open.
+	tb.closeActiveWindow()
+	tb.aimForDrop()
 	// MC 26.4.1 ServerboundContainerClickPacket: mode=THROW(4), button=1 throws the entire stack from player window 0.
 	tb.clickContainerSlot(0, int16(victim.SlotIdx), 1, clickModeThrow)
+
+	// Closed-loop verification: confirm the server actually emptied or reduced this slot!
+	confirmed := false
+	dl := time.Now().Add(260 * time.Millisecond)
+	for time.Now().Before(dl) {
+		tb.World.Mu.RLock()
+		cur := tb.World.Inv[victim.SlotIdx]
+		tb.World.Mu.RUnlock()
+		if cur.Count <= 0 || cur.Name != victim.Name || int(cur.Count) < victim.Count {
+			confirmed = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !confirmed {
+		// Fallback: move into hotbar & drop via C2SPlayPlayerAction(actionDropAllItems).
+		res := tb.useDropSingle(map[string]any{"item": victim.Name, "count": float64(victim.Count)})
+		if okv, _ := res["ok"].(bool); okv {
+			tb.World.Mu.RLock()
+			cur := tb.World.Inv[victim.SlotIdx]
+			tb.World.Mu.RUnlock()
+			confirmed = cur.Count <= 0 || cur.Name != victim.Name || int(cur.Count) < victim.Count
+		}
+	}
+	if !confirmed {
+		return "", 0, false
+	}
 	tb.markDropped(victim.Name)
 	return victim.Name, victim.Count, true
 }
