@@ -907,7 +907,8 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 
 	playerRetries := 0
 	continuingTools := false
-	idleBurstSteps := 0
+	burstSteps := 0
+	const maxCommittedBurst = 6
 	for {
 		if ctx.Err() != nil {
 			return
@@ -938,12 +939,22 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 			select {
 			case <-ctx.Done():
 				return
+			case <-a.triggerCh:
 			case <-time.After(30 * time.Second):
 			}
 			continue
 		}
 
-		// Single flat step loop: drain any new messages every step, no artificial turn modes or preemption.
+		// Single-Owner Handoff: if an autonomous background `auto` task is running while we are
+		// about to wake the LLM, stop `auto` FIRST so the LLM always observes a stable, stationary body
+		// and NEVER has to fight `auto` with manual task(cancel) calls!
+		if tb.Tasks != nil {
+			if snap := tb.Tasks.Status(); snap != nil && snap.Status == "running" && snap.Kind == "auto" {
+				tb.Tasks.CancelAndWait(1500 * time.Millisecond)
+			}
+		}
+
+		// Single flat step loop: drain any new messages every step.
 		a.mu.Lock()
 		queued := a.pendingInputs
 		if len(queued) > 5 {
@@ -953,6 +964,10 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 			a.pendingInputs = nil
 		}
 		a.mu.Unlock()
+
+		if len(queued) > 0 {
+			burstSteps = 0 // Fresh user/player/timer intent grants a fresh fast-burst budget!
+		}
 
 		// Only call tb.Heartbeat() when pulse will actually be sent to the LLM,
 		// so reflexEvents are NEVER silently drained and discarded during continuingTools!
@@ -1047,68 +1062,65 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 		hasPending := len(a.pendingInputs) > 0
 		a.mu.RUnlock()
 		if hasPending {
-			idleBurstSteps = 0
+			burstSteps = 0
 			continue
 		}
-		// Optional continuous autopilot for livestreams (AUTO_SURVIVE_IDLE=true):
-		// whenever no background task is running and the brain just paused/replied without issuing
-		// a physical tool, immediately kick off continuous local survival autopilot so yoo never stalls.
-		if !tb.HasActiveTask() && !calledTools && strings.EqualFold(os.Getenv("AUTO_SURVIVE_IDLE"), "true") && a.hasActivePresence(tb.World) {
-			_ = tb.Task(map[string]any{
-				"action":      "start",
-				"kind":        "auto",
-				"target":      "survival",
-				"max_sec":     120,
-				"description": "自主持续生存巡航",
-			})
-		}
 
-		// While an async background task is running smoothly and no new chat/danmaku arrived,
-		// pause LLM polling until the task finishes/pre-wakes (70%), a message/reflex wakes triggerCh, or 25s supervisor check-in.
+		// === SINGLE-OWNER DUAL-MODE SCHEDULER ===
+		// Case A: LLM explicitly delegated to an async worker task (bridge / mine / gather / steps / follow / auto).
+		// Yield full body ownership to the background task until completion, pre-wake, chat, or crisis!
 		if tb.HasActiveTask() {
-			idleBurstSteps = 0
+			burstSteps = 0
 			continuingTools = false
 			select {
 			case <-ctx.Done():
 				return
 			case <-a.triggerCh:
-			case <-time.After(25 * time.Second):
+			case <-time.After(30 * time.Second):
 			}
 			continue
 		}
-		if a.idleThrottleEnabled() && !a.hasActivePresence(tb.World) {
-			idleBurstSteps++
-			if calledTools && idleBurstSteps < 4 {
-				// Burst-then-Rest: allow 3 consecutive tool turns with brief 3-5s pacing so mini-tasks finish cleanly.
-				waitSec := 3 + rand.Intn(3)
-				a.sleepOrWake(ctx, tb.World, time.Duration(waitSec)*time.Second)
-			} else {
-				// Rest between bursts (or after concluding reply) using config.json idle_min_sec..idle_max_sec
-				// (clamped <= 180s to keep 5-min prompt cache warm).
-				idleBurstSteps = 0
-				a.mu.RLock()
-				minS, maxS := a.cfg.IdleMinSec, a.cfg.IdleMaxSec
-				a.mu.RUnlock()
-				if minS < 10 {
-					minS = 10
-				}
-				if maxS < minS {
-					maxS = minS + 15
-				}
-				if maxS > 180 {
-					maxS = 180
-				}
-				if minS > maxS {
-					minS = maxS
-				}
-				waitSec := minS + rand.Intn(maxS-minS+1)
-				a.sleepWithAutopilot(ctx, tb, time.Duration(waitSec)*time.Second, true)
+
+		// Case B: COMMITTED INTENT BURST MODE (LLM owns the body).
+		// While the LLM is actively executing a multi-step intent (calledTools == true) within its
+		// burst budget, NEVER let `auto` hijack the body! Pace tightly (1.5s) so multi-step workflows
+		// like observe -> go -> pour obsidian -> chat complete seamlessly in seconds instead of minutes.
+		if calledTools && burstSteps < maxCommittedBurst {
+			burstSteps++
+			a.sleepOrWake(ctx, tb.World, 1500*time.Millisecond)
+			continue
+		}
+
+		// Case C: AUTONOMOUS LOCAL BRAIN MODE (Local Go GOAP + Colab Neural Policy owns the body, 0 Token!).
+		// Entered cleanly ONLY when the LLM finished its intent (!calledTools) or completed its burst budget.
+		burstSteps = 0
+		continuingTools = false
+		a.mu.RLock()
+		minS, maxS := a.cfg.IdleMinSec, a.cfg.IdleMaxSec
+		a.mu.RUnlock()
+		if a.hasActivePresence(tb.World) {
+			// When a viewer is actively watching, check in with the LLM every ~max(interval, 60s)
+			// while local neural brain smoothly handles continuous survival in between.
+			winSec := interval
+			if winSec < 60 {
+				winSec = 60
 			}
+			if winSec > 150 {
+				winSec = 150
+			}
+			a.runAutonomousWindow(ctx, tb, time.Duration(winSec)*time.Second)
 		} else {
-			idleBurstSteps = 0
-			if interval > 0 {
-				a.sleepWithAutopilot(ctx, tb, time.Duration(interval)*time.Second, false)
+			if minS < 60 {
+				minS = 60
 			}
+			if maxS < minS {
+				maxS = minS + 30
+			}
+			if maxS > 180 {
+				maxS = 180
+			}
+			waitSec := minS + rand.Intn(maxS-minS+1)
+			a.runAutonomousWindow(ctx, tb, time.Duration(waitSec)*time.Second)
 		}
 	}
 }
@@ -1205,16 +1217,17 @@ func (a *MooAgent) idleThrottleEnabled() bool {
 	return a.cfg.IdleThrottle
 }
 
-// sleepWithAutopilot keeps yoo smoothly acting via local zero-token Go autopilot while the LLM
-// respects its configured think_interval_sec / idle cooldown without burning extra API calls.
-func (a *MooAgent) sleepWithAutopilot(ctx context.Context, tb *tools.Toolbox, dur time.Duration, wakeOnPresence bool) {
+// runAutonomousWindow hands exclusive body ownership to the local zero-token Go GOAP + Neural
+// survival engine for `dur`, waking early ONLY on real inbound player/IM/timer messages or
+// emergency survival crisis. Guarantees clean single-owner handoff back to the LLM on exit.
+func (a *MooAgent) runAutonomousWindow(ctx context.Context, tb *tools.Toolbox, dur time.Duration) {
 	if dur <= 0 {
 		return
 	}
 	if tb != nil && !tb.HasActiveTask() && dur >= 20*time.Second && strings.EqualFold(os.Getenv("AUTO_SURVIVE_IDLE"), "true") {
 		autoSec := int(dur.Seconds()) - 2
-		if autoSec > 120 {
-			autoSec = 120
+		if autoSec > 160 {
+			autoSec = 160
 		}
 		if autoSec >= 15 {
 			_ = tb.Task(map[string]any{
@@ -1222,7 +1235,7 @@ func (a *MooAgent) sleepWithAutopilot(ctx context.Context, tb *tools.Toolbox, du
 				"kind":        "auto",
 				"target":      "survival",
 				"max_sec":     autoSec,
-				"description": "思考间隙自主续航巡航",
+				"description": "自主模式：本地神经+GOAP小脑持续生存",
 			})
 		}
 	}
@@ -1235,6 +1248,25 @@ func (a *MooAgent) sleepWithAutopilot(ctx context.Context, tb *tools.Toolbox, du
 		a.mu.Lock()
 		a.idleSleepingUntil = time.Time{}
 		a.mu.Unlock()
+		// Clean single-owner handoff: ensure local `auto` stops before LLM regains body control!
+		if tb != nil && tb.Tasks != nil {
+			if snap := tb.Tasks.Status(); snap != nil && snap.Status == "running" && snap.Kind == "auto" {
+				tb.Tasks.CancelAndWait(1500 * time.Millisecond)
+				// Drain any stale completion wake emitted by cancelling `auto` when no real input is waiting.
+				a.mu.RLock()
+				hasPending := len(a.pendingInputs) > 0
+				a.mu.RUnlock()
+				if !hasPending {
+					for {
+						select {
+						case <-a.triggerCh:
+						default:
+							return
+						}
+					}
+				}
+			}
+		}
 	}()
 
 	ticker := time.NewTicker(2 * time.Second)
@@ -1248,8 +1280,7 @@ func (a *MooAgent) sleepWithAutopilot(ctx context.Context, tb *tools.Toolbox, du
 		case <-ctx.Done():
 			return
 		case <-a.triggerCh:
-			// Only break cooldown early for real inbound player/IM/timer messages or emergency crisis,
-			// NOT routine autopilot task completion (preserves strict API cost pacing!).
+			// Wake LLM immediately on real inbound chat/IM/timer or emergency crisis (never on routine auto steps).
 			a.mu.RLock()
 			hasInput := len(a.pendingInputs) > 0
 			a.mu.RUnlock()
@@ -1264,11 +1295,12 @@ func (a *MooAgent) sleepWithAutopilot(ctx context.Context, tb *tools.Toolbox, du
 					return
 				}
 			}
-			if wakeOnPresence && tb != nil && (!a.idleThrottleEnabled() || a.hasActivePresence(tb.World)) {
-				return
-			}
 		case <-ticker.C:
-			if wakeOnPresence && tb != nil && (!a.idleThrottleEnabled() || a.hasActivePresence(tb.World)) {
+			a.mu.RLock()
+			paused := a.paused
+			hasInput := len(a.pendingInputs) > 0
+			a.mu.RUnlock()
+			if paused || hasInput {
 				return
 			}
 		}

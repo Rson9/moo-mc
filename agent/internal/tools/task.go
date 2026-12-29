@@ -1193,9 +1193,40 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 		if len(scoredInv) > 0 {
 			lowestWeight = scoredInv[0].Weight
 		}
+		// Precondition guard: if currently swimming in water, climb onto nearest dry shore FIRST
+		// instead of attempting underwater digging/exploring (prevents repeated drowning reflexes!).
+		feetBlk := tb.World.GetBlockName(bp.X, bp.Y, bp.Z)
+		headBlk := tb.World.GetBlockName(bp.X, bp.Y+1, bp.Z)
+		if feetBlk == "water" || headBlk == "water" {
+			foundShore := false
+			for r := 2; r <= 12 && !foundShore; r += 2 {
+				for dx := -r; dx <= r && !foundShore; dx += 2 {
+					for dz := -r; dz <= r && !foundShore; dz += 2 {
+						sx, sz := bp.X+dx, bp.Z+dz
+						for sy := bp.Y; sy <= bp.Y+3; sy++ {
+							if tb.isSafeStand(sx, sy, sz) {
+								tr.updateProgress(id, actions, 0, "检测到在水中，先游回岸边")
+								_ = tb.runPhysicalStep(ctx, "go", map[string]any{
+									"x": float64(sx), "y": float64(sy), "z": float64(sz), "radius": 1.2,
+								})
+								foundShore = true
+								break
+							}
+						}
+					}
+				}
+			}
+			if foundShore {
+				actions++
+				continue
+			}
+		}
+
 		hasNearbyChest := false
 		if tb.WorldMem != nil {
-			_, hasNearbyChest = tb.WorldMem.FindNearest(dim, px, py, pz, "chest", "", 40)
+			if poi, ok := tb.WorldMem.FindNearest(dim, px, py, pz, "chest", "", 40); ok && !tb.IsChestFullRecently(poi.Pos) {
+				hasNearbyChest = true
+			}
 		}
 		dropPos, hasNearbyDrop := tb.findNearbySafeDrop(7.0)
 		hasFoodAnimal := false
@@ -1311,11 +1342,27 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 
 		case "stash":
 			tr.updateProgress(id, actions, 0, "按背包物品权重归类存箱")
+			beforeUsed := tb.InventoryUsedSlots()
 			st, _, _ := tb.runStashTask(ctx, tr, id)
-			if st == "completed" {
+			afterUsed := tb.InventoryUsedSlots()
+			if st == "completed" && afterUsed < beforeUsed {
 				logTrace("stash", 2.2)
 				actions++
 				continue
+			}
+			// Closed-loop fallback: if chest was full or nothing freed, drop 1 lowest-weight surplus stack
+			// (e.g. 3rd/4th cobblestone stack) instead of hammering the same full chest!
+			logTrace("stash", -1.0)
+			if beforeUsed >= 30 && lowestWeight <= 12 {
+				tb.ActionMu.Lock()
+				dropped, _, ok := tb.AutoDropLowestClutter(12.0)
+				tb.ActionMu.Unlock()
+				if ok {
+					tr.updateProgress(id, actions, 0, fmt.Sprintf("箱子已满，改丢低权冗余物品 %s", dropped))
+					logTrace("drop_clutter", 2.0)
+					actions++
+					continue
+				}
 			}
 
 		case "drop_clutter":
@@ -1440,7 +1487,7 @@ func (tb *Toolbox) runStashTask(ctx context.Context, tr *TaskRunner, id string) 
 		return "cancelled", why, nil
 	}
 
-	// Find nearest chest (in loaded chunks or remembered in WorldMem).
+	// Find nearest NON-FULL chest (skipping chests confirmed full within last 5 minutes).
 	chestArgs := map[string]any{"action": "chest", "op": "put"}
 	itemsAny := make([]any, 0, len(reqs))
 	for _, r := range reqs {
@@ -1451,6 +1498,9 @@ func (tb *Toolbox) runStashTask(ctx context.Context, tr *TaskRunner, id string) 
 	if tb.WorldMem != nil {
 		px, py, pz := tb.World.Pos()
 		if poi, ok := tb.WorldMem.FindNearest(tb.World.DimName(), px, py, pz, "chest", "", 48); ok {
+			if tb.IsChestFullRecently(poi.Pos) {
+				return "failed", "附近箱子近期已满，跳过空刷存箱", nil
+			}
 			chestArgs["x"] = float64(poi.Pos[0])
 			chestArgs["y"] = float64(poi.Pos[1])
 			chestArgs["z"] = float64(poi.Pos[2])

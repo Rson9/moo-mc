@@ -59,9 +59,39 @@ type Toolbox struct {
 	recentDropped  map[string]time.Time
 	failedBlkMu    sync.Mutex
 	failedBlocks   map[[3]int]failedBlockEntry
+	fullChestMu    sync.Mutex
+	fullChests     map[[3]int]time.Time
 	openWinID      int32
 	openWinPos     [3]int
 	tempTablePos   *[3]int
+}
+
+// MarkChestFull records a chest coordinate as full for 5 minutes so auto-stash never loops on a full chest.
+func (tb *Toolbox) MarkChestFull(pos [3]int) {
+	tb.fullChestMu.Lock()
+	if tb.fullChests == nil {
+		tb.fullChests = make(map[[3]int]time.Time)
+	}
+	tb.fullChests[pos] = time.Now().Add(5 * time.Minute)
+	tb.fullChestMu.Unlock()
+}
+
+// IsChestFullRecently reports whether pos was recently confirmed full (within 5 minutes).
+func (tb *Toolbox) IsChestFullRecently(pos [3]int) bool {
+	tb.fullChestMu.Lock()
+	defer tb.fullChestMu.Unlock()
+	if tb.fullChests == nil {
+		return false
+	}
+	exp, ok := tb.fullChests[pos]
+	if !ok {
+		return false
+	}
+	if time.Now().After(exp) {
+		delete(tb.fullChests, pos)
+		return false
+	}
+	return true
 }
 
 type failedBlockEntry struct {

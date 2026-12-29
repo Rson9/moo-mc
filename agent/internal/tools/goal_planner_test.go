@@ -256,3 +256,20 @@ func TestLoadTrainedMOOWWeightsAndInference(t *testing.T) {
 		t.Fatalf("expected softmax sum ~1.0, got %.4f", sum)
 	}
 }
+
+func TestFullChestCooldown(t *testing.T) {
+	tb := &Toolbox{}
+	pos := [3]int{157, 74, 241}
+	other := [3]int{158, 74, 241}
+
+	if tb.IsChestFullRecently(pos) {
+		t.Fatalf("expected unmarked chest not to be full")
+	}
+	tb.MarkChestFull(pos)
+	if !tb.IsChestFullRecently(pos) {
+		t.Fatalf("expected marked chest to be reported full within cooldown")
+	}
+	if tb.IsChestFullRecently(other) {
+		t.Fatalf("expected unrelated chest not to be marked full")
+	}
+}

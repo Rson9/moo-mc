@@ -132,18 +132,28 @@ func (tb *Toolbox) useChestProto(ctx context.Context, op string, bx, by, bz int,
 					continue
 				}
 				lastName = s.Name
+				beforeTotal := tb.World.InvSummary()[s.Name]
 				tb.clickContainerSlot(winID, int16(i), 0, clickModeQuickMove)
-				take := int(s.Count)
-				if take > rem {
-					take = rem
+				// Closed-loop verification: confirm item actually entered player inventory!
+				realDelta := 0
+				dl := time.Now().Add(240 * time.Millisecond)
+				for time.Now().Before(dl) {
+					if d := tb.World.InvSummary()[s.Name] - beforeTotal; d > 0 {
+						realDelta = d
+						break
+					}
+					time.Sleep(15 * time.Millisecond)
 				}
-				moved += take
-				rem -= take
+				if realDelta <= 0 {
+					continue
+				}
+				moved += realDelta
+				rem -= realDelta
 			}
 			if moved > 0 {
 				transferred = append(transferred, map[string]any{"item": lastName, "count": moved})
 			} else {
-				failed = append(failed, map[string]any{"item": req.Item, "reason": "item_not_in_chest"})
+				failed = append(failed, map[string]any{"item": req.Item, "reason": "item_not_in_chest_or_inv_full"})
 			}
 		}
 		out := map[string]any{"ok": len(transferred) > 0, "op": "take", "pos": [3]int{bx, by, bz}}
@@ -156,7 +166,7 @@ func (tb *Toolbox) useChestProto(ctx context.Context, op string, bx, by, bz int,
 		}
 		if len(transferred) == 0 {
 			out["reason"] = "item_not_in_chest"
-			out["hint"] = "箱子里没有匹配的物品（或背包已满）。"
+			out["hint"] = "箱子里没有匹配的物品（或背包已满，未能实际取出）。"
 		}
 		return out
 
@@ -167,10 +177,12 @@ func (tb *Toolbox) useChestProto(ctx context.Context, op string, bx, by, bz int,
 		}
 		var transferred []map[string]any
 		var failed []map[string]any
+		chestAppearsFull := false
 		for _, req := range reqs {
 			rem := req.Count
 			moved := 0
 			lastName := ""
+			attempted := 0
 			tb.World.Mu.RLock()
 			var pInv [46]world.Slot
 			pInv = tb.World.Inv
@@ -183,17 +195,38 @@ func (tb *Toolbox) useChestProto(ctx context.Context, op string, bx, by, bz int,
 					continue
 				}
 				lastName = s.Name
+				attempted++
+				beforeSlotCnt := s.Count
 				winSlot := int16(chestSize + (invIdx - 9))
 				tb.clickContainerSlot(winID, winSlot, 0, clickModeQuickMove)
-				putCnt := int(s.Count)
-				if putCnt > rem {
-					putCnt = rem
+				// Closed-loop postcondition check: measure ACTUAL items removed from player's slot!
+				realPut := 0
+				dl := time.Now().Add(240 * time.Millisecond)
+				for time.Now().Before(dl) {
+					tb.World.Mu.RLock()
+					curSl := tb.World.Inv[invIdx]
+					tb.World.Mu.RUnlock()
+					if curSl.Name != s.Name {
+						realPut = int(beforeSlotCnt)
+						break
+					}
+					if curSl.Count < beforeSlotCnt {
+						realPut = int(beforeSlotCnt - curSl.Count)
+						break
+					}
+					time.Sleep(15 * time.Millisecond)
 				}
-				moved += putCnt
-				rem -= putCnt
+				if realPut <= 0 {
+					chestAppearsFull = true
+					break // Chest refused this stack -> stop spamming clicks on a full chest!
+				}
+				moved += realPut
+				rem -= realPut
 			}
 			if moved > 0 {
 				transferred = append(transferred, map[string]any{"item": lastName, "count": moved})
+			} else if attempted > 0 && chestAppearsFull {
+				failed = append(failed, map[string]any{"item": req.Item, "reason": "chest_full"})
 			} else {
 				failed = append(failed, map[string]any{"item": req.Item, "reason": "no_item"})
 			}
@@ -207,8 +240,14 @@ func (tb *Toolbox) useChestProto(ctx context.Context, op string, bx, by, bz int,
 			out["failed"] = failed
 		}
 		if len(transferred) == 0 {
-			out["reason"] = "no_item"
-			out["hint"] = "背包里没有匹配的可存入物品（或箱子已满）。"
+			if chestAppearsFull {
+				tb.MarkChestFull([3]int{bx, by, bz})
+				out["reason"] = "chest_full"
+				out["hint"] = "箱子已满，实际存入 0 件物品；请换其他箱子、新造箱子或丢弃低权重多余石材。"
+			} else {
+				out["reason"] = "no_item"
+				out["hint"] = "背包里没有匹配的可存入物品。"
+			}
 		}
 		return out
 
