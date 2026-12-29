@@ -246,6 +246,42 @@ func (tb *Toolbox) hasAdjacentWater(x, y, z int) bool {
 	return false
 }
 
+// isStandingSupport reports whether block (bx,by,bz) lies directly underneath the player's
+// 0.6x0.6 horizontal bounding box at floor level (Minecraft Rule #1: never dig straight down!).
+func isStandingSupport(px, py, pz float64, bx, by, bz int) bool {
+	feetY := int(math.Floor(py + 0.05))
+	if by != feetY-1 {
+		return false
+	}
+	minX, maxX := int(math.Floor(px-0.31)), int(math.Floor(px+0.31))
+	minZ, maxZ := int(math.Floor(pz-0.31)), int(math.Floor(pz+0.31))
+	return bx >= minX && bx <= maxX && bz >= minZ && bz <= maxZ
+}
+
+// isUnsafeUnderfootDig returns true when breaking (bx,by,bz) would drop the player into a
+// dangerous fall (>= 3 blocks / air void / unloaded cave) or lava/fire/magma below.
+func (tb *Toolbox) isUnsafeUnderfootDig(px, py, pz float64, bx, by, bz int) bool {
+	if tb.World == nil || !isStandingSupport(px, py, pz, bx, by, bz) {
+		return false
+	}
+	// If the player is standing purely on this block (or on a thin bridge/ledge), inspect 5 blocks below.
+	// Allow digging underfoot ONLY when there is a safe solid block immediately below (by-1) or by-2
+	// with zero lava/fire/magma hazard.
+	for dy := 1; dy <= 5; dy++ {
+		below := tb.World.GetBlockName(bx, by-dy, bz)
+		if below == "lava" || below == "fire" || below == "soul_fire" || below == "magma_block" || below == "cactus" {
+			return true
+		}
+		if world.IsSolid(below) && !world.IsLiquid(below) {
+			// Solid floor at dy==1 or dy==2 is at most a 2-block safe step down (0 fall damage);
+			// >= 3 blocks drop or thin single-block ledge over abyss is unsafe!
+			return dy >= 3
+		}
+	}
+	// Nothing solid within 5 blocks below -> sheer drop / Nether lava ocean / deep cave!
+	return true
+}
+
 func (tb *Toolbox) bestAvailableToolName(blockName string) string {
 	spec, ok := world.BlockDigSpecs[blockName]
 	if !ok || spec.Tool == world.ToolNone || tb.World == nil {
@@ -414,6 +450,9 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 		return "", "air"
 	}
 	px, py, pz := tb.World.Pos()
+	if tb.isUnsafeUnderfootDig(px, py, pz, bx, by, bz) {
+		return "", "unsafe_underfoot_dig"
+	}
 	if dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py+1.62, pz) > 4.6 {
 		return "", "out_of_reach"
 	}
@@ -659,6 +698,8 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 				} else {
 					hint = "视线被实心方块挡住，无法隔墙挖掘；请先挖开表层或挡路方块。"
 				}
+			} else if reason == "unsafe_underfoot_dig" {
+				hint = "禁止直挖脚下支撑方块（下方是悬崖/深洞/岩浆），请先移步到旁边实体地面再挖侧边方块！"
 			} else if reason == "not_broken" {
 				hint = "服务端未确认方块被破坏（可能被挡住、距离过远或工具不对），请不要假设已挖通。"
 			}
@@ -737,13 +778,17 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 	}
 
 	cands := tb.findBlocksByKeyword(kw, 32, 24)
-	// Filter out 3-minute failedBlocks blacklist and lava-adjacent blocks (Mindcraft danger check).
+	// Filter out 3-minute failedBlocks blacklist, lava-adjacent blocks, and underfoot support blocks (MC Rule #1).
+	px0, py0, pz0 := tb.World.Pos()
 	filtered := make([][3]int, 0, len(cands))
 	for _, p := range cands {
 		if tb.IsBlockFailed(p[0], p[1], p[2]) {
 			continue
 		}
 		if tb.hasAdjacentLava(p[0], p[1], p[2]) {
+			continue
+		}
+		if isStandingSupport(px0, py0, pz0, p[0], p[1], p[2]) {
 			continue
 		}
 		filtered = append(filtered, p)

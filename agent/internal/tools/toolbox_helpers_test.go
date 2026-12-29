@@ -494,5 +494,29 @@ func TestEntityLookupsSurfaceClockAndTruncate(t *testing.T) {
 			t.Fatalf("chunk %d contains illegal MC chat char: %q", i, c)
 		}
 	}
+
+	// Regression (MC Rule #1): never dig the bridge/ledge directly supporting our feet over air or lava!
+	wDig := newTestChunkWorld([2]int{0, 0})
+	chDig := wDig.Chunks[world.ChunkKey{X: 0, Z: 0}]
+	netherrackID := blockStateID("netherrack")
+	lavaID := blockStateID("lava")
+	chDig.SetBlockState(4, 100, 4, netherrackID) // 1-block-thick bridge at y=100 over air
+	chDig.SetBlockState(6, 80, 6, netherrackID)  // thin ledge directly over lava
+	chDig.SetBlockState(6, 79, 6, lavaID)
+	chDig.SetBlockState(8, 64, 8, netherrackID)  // safe solid floor with solid block right below
+	chDig.SetBlockState(8, 63, 8, netherrackID)
+	tbDig := &Toolbox{World: wDig}
+	if !tbDig.isUnsafeUnderfootDig(4.5, 101.0, 4.5, 4, 100, 4) {
+		t.Fatal("expected digging 1-block bridge directly underfoot over air abyss to be blocked")
+	}
+	if !tbDig.isUnsafeUnderfootDig(6.5, 81.0, 6.5, 6, 80, 6) {
+		t.Fatal("expected digging thin ledge directly over lava to be blocked")
+	}
+	if tbDig.isUnsafeUnderfootDig(8.5, 65.0, 8.5, 8, 64, 8) {
+		t.Fatal("expected digging underfoot with immediate solid block below to be allowed")
+	}
+	if tbDig.isUnsafeUnderfootDig(4.5, 101.0, 4.5, 5, 100, 4) {
+		t.Fatal("expected digging adjacent non-supporting block not to be flagged as underfoot")
+	}
 	_ = proto.BlockNameByState(stoneID)
 }
