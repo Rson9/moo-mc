@@ -151,6 +151,9 @@ func (tr *TaskRunner) ActiveSummary() map[string]any {
 	}
 	if tr.queued != nil {
 		out["queued_next"] = fmt.Sprintf("%s: %s", tr.queued.kind, tr.queued.label)
+	} else if tr.active.preWoke {
+		out["finishing_soon"] = true
+		out["hint"] = "当前任务即将完成，可立刻调用 task(action=\"queue\", ...) 预排队下一项任务实现 0ms 无缝接棒。"
 	}
 	return out
 }
@@ -208,10 +211,10 @@ func (tr *TaskRunner) updateProgress(id string, doneSteps, totalSteps int, progr
 		if progress != "" {
 			tr.active.progress = progress
 		}
-		// Lookahead pre-thinking: when >=70% complete and no next task is queued yet,
-		// wake the LLM early so it can queue the next task while this one finishes seamlessly.
+		// Lookahead pre-thinking: when entering the final step or >=70% complete with no queued next task,
+		// wake the LLM early so it can queue the next task while this one finishes with 0ms gap.
 		if !tr.active.preWoke && tr.queued == nil && tr.active.totalSteps >= 2 &&
-			tr.active.doneSteps*10 >= tr.active.totalSteps*7 {
+			(tr.active.doneSteps >= tr.active.totalSteps-1 || tr.active.doneSteps*10 >= tr.active.totalSteps*7) {
 			tr.active.preWoke = true
 			shouldPreWake = true
 			onWake = tr.onWake

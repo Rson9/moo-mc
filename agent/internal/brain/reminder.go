@@ -30,6 +30,10 @@ var DefaultReminderRules = []ReminderRule{
 		Match: matchRedundantStatusPolling,
 	},
 	{
+		Name:  "post_action_observe_stutter",
+		Match: matchPostActionObserveStutter,
+	},
+	{
 		Name:  "macro_stall",
 		Match: matchMacroStall,
 	},
@@ -232,6 +236,30 @@ func matchRedundantStatusPolling(history []Message) string {
 	}
 	if matched >= window && sawNonObserve {
 		return "你已连续 3 轮只在轮询查看状态（observe/timer/inspect/task status）而未采取行动。定时器到点会自动唤醒你，无需反复查表；等待期间请直接调用 task(action=\"start\", kind=\"stash\"|\"hunt\"|\"gather\"|\"farm\"|\"auto\") 去清理背包、打猎、采集或推进主线。"
+	}
+	return ""
+}
+
+// matchPostActionObserveStutter catches stop-and-go stutter where the model repeatedly alternates
+// [single physical action] -> [observe] -> [single physical action] -> [observe].
+func matchPostActionObserveStutter(history []Message) string {
+	turns := recentAssistantToolTurns(history, 4)
+	if len(turns) < 4 {
+		return ""
+	}
+	isSingleObserve := func(t []string) bool { return len(t) == 1 && t[0] == "observe" }
+	isSinglePhysical := func(t []string) bool {
+		if len(t) != 1 {
+			return false
+		}
+		switch t[0] {
+		case "go", "use", "dig", "place", "build":
+			return true
+		}
+		return false
+	}
+	if isSinglePhysical(turns[0]) && isSingleObserve(turns[1]) && isSinglePhysical(turns[2]) && isSingleObserve(turns[3]) {
+		return "检测到「做一步→停下来 observe→再做一步→再 observe」的卡顿节奏。每次物理工具返回值已包含真实结果与背包变化，无需反复 observe 复查；请把连续 2~6 步直接打包进 task(action=\"start\"|\"queue\", kind=\"steps\"|\"stash\"|\"hunt\"|\"gather\"|\"explore\") 或同轮批量连发，保持动作连贯不停顿。"
 	}
 	return ""
 }

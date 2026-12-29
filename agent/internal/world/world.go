@@ -766,7 +766,6 @@ func (w *World) HandlePacket(p pk.Packet) {
 			winID   pk.VarInt
 			stateID pk.VarInt
 			slotIdx pk.Short
-			count   pk.VarInt
 		)
 		r := bytes.NewReader(p.Data)
 		if _, err := winID.ReadFrom(r); err != nil {
@@ -778,19 +777,9 @@ func (w *World) HandlePacket(p pk.Packet) {
 		if _, err := slotIdx.ReadFrom(r); err != nil {
 			return
 		}
-		if _, err := count.ReadFrom(r); err != nil {
+		slot, _, ok := readPlainNetworkSlot(r)
+		if !ok {
 			return
-		}
-		var slot Slot
-		if count > 0 {
-			var itemID pk.VarInt
-			if _, err := itemID.ReadFrom(r); err == nil {
-				slot = Slot{
-					ItemID: int32(itemID),
-					Name:   proto.ItemNameByID(int32(itemID)),
-					Count:  int32(count),
-				}
-			}
 		}
 		w.Mu.Lock()
 		if (w.OpenWindowID > 0 && int32(winID) == w.OpenWindowID) || (w.OpenWindowID == 0 && winID == 0) {
@@ -804,6 +793,13 @@ func (w *World) HandlePacket(p pk.Packet) {
 			}
 		} else if int32(winID) == w.OpenWindowID && slotIdx >= 0 && int(slotIdx) < len(w.OpenSlots) {
 			w.OpenSlots[slotIdx] = slot
+			// Mirror trailing 36 player-inventory slots back into w.Inv[9..44] so w.Inv never goes stale while a container is open.
+			if w.OpenSlotCount >= 36 {
+				invBase := w.OpenSlotCount - 36
+				if int(slotIdx) >= invBase && int(slotIdx) < invBase+36 {
+					w.Inv[9+int(slotIdx)-invBase] = slot
+				}
+			}
 		}
 		w.Mu.Unlock()
 
@@ -811,23 +807,13 @@ func (w *World) HandlePacket(p pk.Packet) {
 		// MC 1.21.2+ / 26.4.1 ClientboundSetPlayerInventoryPacket (0x6F):
 		// slot (VarInt, player Inventory index 0..40) + itemStack (count VarInt + [itemID VarInt + components])
 		r := bytes.NewReader(p.Data)
-		var slotIdx, count pk.VarInt
+		var slotIdx pk.VarInt
 		if _, err := slotIdx.ReadFrom(r); err != nil {
 			return
 		}
-		if _, err := count.ReadFrom(r); err != nil {
+		slot, _, ok := readPlainNetworkSlot(r)
+		if !ok {
 			return
-		}
-		var slot Slot
-		if count > 0 {
-			var itemID pk.VarInt
-			if _, err := itemID.ReadFrom(r); err == nil {
-				slot = Slot{
-					ItemID: int32(itemID),
-					Name:   proto.ItemNameByID(int32(itemID)),
-					Count:  int32(count),
-				}
-			}
 		}
 		if idx := playerInvToWindowSlot(int(slotIdx)); idx >= 0 {
 			w.Mu.Lock()
@@ -1933,6 +1919,13 @@ func (w *World) handleContainerSetContent(data []byte) {
 		}
 		for i := 0; i < len(decoded) && i < len(w.OpenSlots); i++ {
 			w.OpenSlots[i] = decoded[i]
+		}
+		// Mirror trailing 36 player-inventory slots from open container window into w.Inv[9..44].
+		if hasCount && int(slotCount) >= 36 {
+			invBase := int(slotCount) - 36
+			for i := invBase; i < len(decoded) && i < invBase+36; i++ {
+				w.Inv[9+(i-invBase)] = decoded[i]
+			}
 		}
 	}
 	w.Mu.Unlock()

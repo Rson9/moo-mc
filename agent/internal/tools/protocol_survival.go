@@ -326,28 +326,69 @@ func (tb *Toolbox) useSmeltProto(ctx context.Context, op string, bx, by, bz int,
 			if kw == "" {
 				return "", 0
 			}
+			// Read live player slots directly from open furnace window (slots 3..38) so indices always match server.
 			tb.World.Mu.RLock()
-			pInv := tb.World.Inv
+			var pSlots [36]world.Slot
+			if len(tb.World.OpenSlots) >= 39 {
+				copy(pSlots[:], tb.World.OpenSlots[3:39])
+			} else {
+				copy(pSlots[:], tb.World.Inv[9:45])
+			}
+			beforeTarget := world.Slot{}
+			if int(targetSlot) < len(tb.World.OpenSlots) {
+				beforeTarget = tb.World.OpenSlots[targetSlot]
+			}
 			tb.World.Mu.RUnlock()
-			for invIdx := 9; invIdx <= 44; invIdx++ {
-				s := pInv[invIdx]
+
+			for i := 0; i < 36; i++ {
+				s := pSlots[i]
 				if s.Count <= 0 || !matchesItemKeyword(s.Name, kw) {
 					continue
 				}
-				winSlot := int16(3 + (invIdx - 9))
-				// Pick up stack from player inv, place into furnace slot, return any swapped remainder.
-				tb.clickContainerSlot(winID, winSlot, 0, clickModePickup)
-				moved := int(s.Count)
-				if wantCount > 0 && wantCount < moved {
+				winSlot := int16(3 + i)
+				// Prefer atomic Shift-click (clickModeQuickMove) for full stack transfers so cursor stays empty.
+				if wantCount <= 0 || wantCount >= int(s.Count) {
+					tb.clickContainerSlot(winID, winSlot, 0, clickModeQuickMove)
+				} else {
+					tb.clickContainerSlot(winID, winSlot, 0, clickModePickup)
 					for k := 0; k < wantCount; k++ {
 						tb.clickContainerSlot(winID, targetSlot, 1, clickModePickup)
 					}
 					tb.clickContainerSlot(winID, winSlot, 0, clickModePickup)
-					moved = wantCount
-				} else {
-					tb.clickContainerSlot(winID, targetSlot, 0, clickModePickup)
 				}
-				return s.Name, moved
+				time.Sleep(100 * time.Millisecond)
+				tb.World.Mu.RLock()
+				afterTarget := world.Slot{}
+				if int(targetSlot) < len(tb.World.OpenSlots) {
+					afterTarget = tb.World.OpenSlots[targetSlot]
+				}
+				afterSrc := world.Slot{}
+				if int(winSlot) < len(tb.World.OpenSlots) {
+					afterSrc = tb.World.OpenSlots[winSlot]
+				}
+				tb.World.Mu.RUnlock()
+
+				delta := int(afterTarget.Count) - int(beforeTarget.Count)
+				if delta <= 0 && afterSrc.Count < s.Count {
+					delta = int(s.Count) - int(afterSrc.Count)
+				}
+				if delta > 0 {
+					return s.Name, delta
+				}
+				// If quick-move didn't place into targetSlot (e.g. non-smeltable or slot occupied), try explicit pickup->place once.
+				if wantCount <= 0 || wantCount >= int(s.Count) {
+					tb.clickContainerSlot(winID, winSlot, 0, clickModePickup)
+					tb.clickContainerSlot(winID, targetSlot, 0, clickModePickup)
+					time.Sleep(100 * time.Millisecond)
+					tb.World.Mu.RLock()
+					if int(targetSlot) < len(tb.World.OpenSlots) {
+						afterTarget = tb.World.OpenSlots[targetSlot]
+					}
+					tb.World.Mu.RUnlock()
+					if int(afterTarget.Count) > int(beforeTarget.Count) {
+						return s.Name, int(afterTarget.Count) - int(beforeTarget.Count)
+					}
+				}
 			}
 			return "", 0
 		}
@@ -530,11 +571,43 @@ func (tb *Toolbox) useCraftProto(ctx context.Context, rec craftRecipe, consume m
 	if rec.NeedsTable {
 		winID = openWinID
 		invBase = 10 // Crafting table window: crafting grid 1..9, output 0, player inv 10..45
+		// Wait for S2CPlayContainerSetContent to deliver fresh crafting table stateID & OpenSlots!
+		deadline := time.Now().Add(400 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			tb.World.Mu.RLock()
+			sc := tb.World.OpenSlotCount
+			tb.World.Mu.RUnlock()
+			if sc >= 46 {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
 	}
 
-	beforeCount := tb.World.InvSummary()[rec.Output]
+	readCraftInv := func() [36]world.Slot {
+		tb.World.Mu.RLock()
+		defer tb.World.Mu.RUnlock()
+		var out [36]world.Slot
+		if winID > 0 && len(tb.World.OpenSlots) >= invBase+36 {
+			copy(out[:], tb.World.OpenSlots[invBase:invBase+36])
+		} else {
+			copy(out[:], tb.World.Inv[9:45])
+		}
+		return out
+	}
+	countItemInSlots := func(slots [36]world.Slot, name string) int {
+		tot := 0
+		for _, s := range slots {
+			if s.Count > 0 && s.Name == name {
+				tot += int(s.Count)
+			}
+		}
+		return tot
+	}
 
-	// Place `times` items into each required grid slot (1..4 or 1..9) from player inv.
+	beforeCount := countItemInSlots(readCraftInv(), rec.Output)
+
+	// Place `times` items into each required grid slot (1..4 or 1..9) from live window slots.
 	for cellIdx, key := range rec.Grid {
 		if key == "" {
 			continue
@@ -546,22 +619,21 @@ func (tb *Toolbox) useCraftProto(ctx context.Context, rec craftRecipe, consume m
 		need := times
 
 		for need > 0 {
-			tb.World.Mu.RLock()
-			srcInv := -1
+			liveSlots := readCraftInv()
+			srcIdx := -1
 			srcCount := 0
-			for invIdx := 9; invIdx <= 44; invIdx++ {
-				s := tb.World.Inv[invIdx]
+			for i := 0; i < 36; i++ {
+				s := liveSlots[i]
 				if s.Count > 0 && matchesRecipeKey(s.Name, key) {
-					srcInv = invIdx
+					srcIdx = i
 					srcCount = int(s.Count)
 					break
 				}
 			}
-			tb.World.Mu.RUnlock()
-			if srcInv < 0 {
+			if srcIdx < 0 {
 				return map[string]any{"ok": false, "reason": "missing_ingredients", "item": rec.Output, "hint": fmt.Sprintf("背包中缺少配方材料 %s。", key)}
 			}
-			winSlot := int16(invBase + (srcInv - 9))
+			winSlot := int16(invBase + srcIdx)
 			tb.clickContainerSlot(winID, winSlot, 0, clickModePickup)
 			drop := need
 			if drop > srcCount {
@@ -579,9 +651,19 @@ func (tb *Toolbox) useCraftProto(ctx context.Context, rec craftRecipe, consume m
 	}
 
 	// Shift-click output slot 0 to craft all `times` items into player inventory.
-	time.Sleep(80 * time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
 	tb.clickContainerSlot(winID, 0, 0, clickModeQuickMove)
-	time.Sleep(120 * time.Millisecond)
+
+	// Wait briefly for server to sync crafted output into inventory.
+	afterCount := beforeCount
+	waitEnd := time.Now().Add(320 * time.Millisecond)
+	for time.Now().Before(waitEnd) {
+		afterCount = countItemInSlots(readCraftInv(), rec.Output)
+		if afterCount > beforeCount {
+			break
+		}
+		time.Sleep(35 * time.Millisecond)
+	}
 
 	// Return any leftover items in 2x2 grid (window 0 has no close-auto-return on server!).
 	if winID == 0 {
@@ -593,10 +675,14 @@ func (tb *Toolbox) useCraftProto(ctx context.Context, rec craftRecipe, consume m
 		}
 	}
 
-	afterCount := tb.World.InvSummary()[rec.Output]
 	gained := afterCount - beforeCount
 	if gained <= 0 {
-		gained = rec.Yield * times
+		return map[string]any{
+			"ok":      false,
+			"reason":  "craft_not_confirmed",
+			"crafted": rec.Output,
+			"hint":    fmt.Sprintf("服务端未确认生成 %s（可能是背包已满或工作台窗口状态未就绪，请先留出空位或重试）。", rec.Output),
+		}
 	}
 	return map[string]any{
 		"ok":       true,
