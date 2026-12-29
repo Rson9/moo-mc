@@ -718,6 +718,114 @@ func (tb *Toolbox) diffInvSafe(before map[string]int) map[string]int {
 	return delta
 }
 
+func matchesGatherTarget(blockName, target string) bool {
+	if blockName == "" || target == "" {
+		return false
+	}
+	b := strings.ToLower(strings.TrimPrefix(blockName, "minecraft:"))
+	t := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(target), "minecraft:"))
+	if b == t {
+		return true
+	}
+	switch t {
+	case "log", "logs", "wood":
+		return strings.HasSuffix(b, "_log") || strings.HasSuffix(b, "_stem")
+	case "ore", "ores":
+		return strings.HasSuffix(b, "_ore")
+	case "iron", "iron_ore":
+		return b == "iron_ore" || b == "deepslate_iron_ore"
+	case "coal", "coal_ore":
+		return b == "coal_ore" || b == "deepslate_coal_ore"
+	case "copper", "copper_ore":
+		return b == "copper_ore" || b == "deepslate_copper_ore"
+	case "gold", "gold_ore":
+		return b == "gold_ore" || b == "deepslate_gold_ore"
+	case "diamond", "diamond_ore":
+		return b == "diamond_ore" || b == "deepslate_diamond_ore"
+	case "stone", "cobblestone":
+		return b == "stone" || b == "cobblestone" || b == "deepslate" || b == "cobbled_deepslate"
+	}
+	return strings.Contains(b, t)
+}
+
+func (tb *Toolbox) findGatherPositions(target string, radius, limit int) [][3]int {
+	if tb.World == nil || limit <= 0 {
+		return nil
+	}
+	tb.World.Mu.RLock()
+	px, py, pz := int(math.Floor(tb.World.X)), int(math.Floor(tb.World.Y)), int(math.Floor(tb.World.Z))
+	yRange := 12
+	if radius < yRange {
+		yRange = radius
+	}
+	type cand struct {
+		pos [3]int
+		d2  int
+	}
+	var cands []cand
+	for dx := -radius; dx <= radius; dx++ {
+		for dz := -radius; dz <= radius; dz++ {
+			if dx*dx+dz*dz > radius*radius {
+				continue
+			}
+			for dy := -yRange; dy <= yRange; dy++ {
+				bx, by, bz := px+dx, py+dy, pz+dz
+				bn := tb.World.GetBlockNameLocked(bx, by, bz)
+				if !matchesGatherTarget(bn, target) {
+					continue
+				}
+				// Skip submerged blocks (mining underwater is 25x slower and risks drowning).
+				if tb.World.GetBlockNameLocked(bx, by+1, bz) == "water" {
+					continue
+				}
+				d2 := dx*dx + dy*dy*2 + dz*dz
+				cands = append(cands, cand{pos: [3]int{bx, by, bz}, d2: d2})
+			}
+		}
+	}
+	tb.World.Mu.RUnlock()
+
+	sort.Slice(cands, func(i, j int) bool { return cands[i].d2 < cands[j].d2 })
+	out := make([][3]int, 0, limit)
+	for _, c := range cands {
+		if tb.IsBlockFailed(c.pos[0], c.pos[1], c.pos[2]) {
+			continue
+		}
+		out = append(out, c.pos)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+func countDugResult(res map[string]any) int {
+	if res == nil {
+		return 0
+	}
+	if arr, ok := res["dug"].([]map[string]any); ok {
+		return len(arr)
+	}
+	if arr, ok := res["dug"].([]any); ok {
+		return len(arr)
+	}
+	if s, ok := res["dug"].(string); ok && s != "" {
+		return 1
+	}
+	if v, ok := res["dug_count"].(int); ok {
+		return v
+	}
+	return 0
+}
+
+func positionsToAny(positions [][3]int) []any {
+	out := make([]any, 0, len(positions))
+	for _, p := range positions {
+		out = append(out, []any{float64(p[0]), float64(p[1]), float64(p[2])})
+	}
+	return out
+}
+
 func (tb *Toolbox) runGatherTask(ctx context.Context, tr *TaskRunner, id, target string, want, radius int) (string, string, map[string]int) {
 	var startDeath uint64
 	var beforeInv map[string]int
@@ -741,38 +849,38 @@ func (tb *Toolbox) runGatherTask(ctx context.Context, tr *TaskRunner, id, target
 		if batch > 4 {
 			batch = 4
 		}
+		positions := tb.findGatherPositions(target, radius, batch)
+		if len(positions) == 0 {
+			if dugTotal > 0 {
+				return "completed", fmt.Sprintf("附近可采 %s 已耗尽，共采集 %d 个", target, dugTotal), tb.diffInvSafe(beforeInv)
+			}
+			return "failed", fmt.Sprintf("附近 %d 格未找到可采集的 %s", radius, target), tb.diffInvSafe(beforeInv)
+		}
 		tr.updateProgress(id, dugTotal, want, fmt.Sprintf("采集 %s (%d/%d)", target, dugTotal, want))
 		res := tb.runPhysicalStep(ctx, "dig", map[string]any{
-			"target": target,
-			"count":  batch,
-			"radius": radius,
+			"positions": positionsToAny(positions),
 		})
-		dugCount := 0
-		if v, ok := res["dug_count"].(int); ok {
-			dugCount = v
-		} else if v, ok := res["count"].(int); ok {
-			dugCount = v
-		} else if arr, ok := res["dug"].([]any); ok {
-			dugCount = len(arr)
-		} else if s, ok := res["dug"].(string); ok && s != "" {
-			dugCount = 1
-		}
+		dugCount := countDugResult(res)
 		if dugCount > 0 {
 			dugTotal += dugCount
 			emptyTries = 0
 			tr.updateProgress(id, dugTotal, want, fmt.Sprintf("已采集 %s (%d/%d)", target, dugTotal, want))
 			continue
 		}
+		// Mark unreachable batch targets failed so next iteration picks other reachable blocks
+		for _, p := range positions {
+			tb.MarkBlockFailed(p[0], p[1], p[2])
+		}
 		reason, _ := res["reason"].(string)
-		if reason == "inv_full" || reason == "no_tool" || reason == "wrong_tool" || reason == "respawned" {
+		if reason == "inv_full" || reason == "no_tool" || reason == "wrong_tool" || reason == "respawned" || reason == "adventure_mode" {
 			return "failed", fmt.Sprintf("采集中止(%s)，已采 %d/%d", reason, dugTotal, want), tb.diffInvSafe(beforeInv)
 		}
 		emptyTries++
-		if emptyTries >= 2 {
+		if emptyTries >= 3 {
 			if dugTotal > 0 {
-				return "completed", fmt.Sprintf("附近可采 %s 已耗尽，共采集 %d 个", target, dugTotal), tb.diffInvSafe(beforeInv)
+				return "completed", fmt.Sprintf("附近可达 %s 已采完，共采集 %d 个", target, dugTotal), tb.diffInvSafe(beforeInv)
 			}
-			return "failed", fmt.Sprintf("附近 %d 格未找到可采集的 %s (%s)", radius, target, reason), tb.diffInvSafe(beforeInv)
+			return "failed", fmt.Sprintf("附近 %d 格的 %s 均不可达或无法挖掘", radius, target), tb.diffInvSafe(beforeInv)
 		}
 	}
 	return "completed", fmt.Sprintf("采集完成：%s x%d", target, dugTotal), tb.diffInvSafe(beforeInv)
@@ -989,26 +1097,22 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			if ctx.Err() != nil {
 				break
 			}
+			positions := tb.findGatherPositions(tgt, radius, 3)
+			if len(positions) == 0 {
+				continue
+			}
 			tr.updateProgress(id, actions, 0, fmt.Sprintf("巡航采集 %s", tgt))
 			res := tb.runPhysicalStep(ctx, "dig", map[string]any{
-				"target": tgt,
-				"count":  3,
-				"radius": radius,
+				"positions": positionsToAny(positions),
 			})
-			dugCount := 0
-			if v, ok := res["dug_count"].(int); ok {
-				dugCount = v
-			} else if v, ok := res["count"].(int); ok {
-				dugCount = v
-			} else if arr, ok := res["dug"].([]any); ok {
-				dugCount = len(arr)
-			} else if s, ok := res["dug"].(string); ok && s != "" {
-				dugCount = 1
-			}
+			dugCount := countDugResult(res)
 			if dugCount > 0 {
 				actions += dugCount
 				gathered = true
 				break
+			}
+			for _, p := range positions {
+				tb.MarkBlockFailed(p[0], p[1], p[2])
 			}
 		}
 		if gathered {
@@ -1069,7 +1173,7 @@ func taskToolDef(desc map[string]any) ToolDef {
 		Type: "function",
 		Function: ToolFunction{
 			Name:        "task",
-			Description: "异步后台任务调度器（非阻塞 0ms 返回！）：把多步采集/种田/跟随/探索或任意动作序列交给本地 Go 引擎后台连续无缝执行，彻底消除每步停顿；执行期间你可自由 observe/chat/im/todo，完成后自动唤醒通知你。",
+			Description: "异步后台任务调度器（非阻塞 0ms 返回！）：把多步采集/种田/跟随/探索或任意动作序列交给本地 Go 引擎后台连续无缝执行，彻底消除每步停顿；执行期间你可自由 observe/chat/im/todo，完成后自动唤醒通知你。注意：不要在同一轮把 task(start) 和 go/dig/place/use 一起调用（前台物理动作会立刻抢占取消刚启动的后台任务）。",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

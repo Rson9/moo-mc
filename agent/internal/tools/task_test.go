@@ -142,3 +142,25 @@ func TestTaskRunnerLookaheadQueueAndPreWake(t *testing.T) {
 		t.Fatalf("expected queued second task to auto-launch seamlessly")
 	}
 }
+
+func TestGatherTargetMatchingAndCountDug(t *testing.T) {
+	if !matchesGatherTarget("oak_log", "log") || !matchesGatherTarget("birch_log", "log") {
+		t.Fatalf("expected log alias to match oak_log and birch_log")
+	}
+	if !matchesGatherTarget("deepslate_iron_ore", "iron_ore") {
+		t.Fatalf("expected iron_ore alias to match deepslate_iron_ore")
+	}
+	if matchesGatherTarget("oak_planks", "log") {
+		t.Fatalf("oak_planks should not match log")
+	}
+	n := countDugResult(map[string]any{
+		"ok": true,
+		"dug": []map[string]any{
+			{"dug": "oak_log"},
+			{"dug": "oak_log"},
+		},
+	})
+	if n != 2 {
+		t.Fatalf("expected countDugResult=2, got %d", n)
+	}
+}
