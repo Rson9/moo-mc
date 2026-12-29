@@ -1106,7 +1106,7 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 			}
 		} else {
 			idleBurstSteps = 0
-			if !calledTools && interval > 0 {
+			if interval > 0 {
 				a.sleepOrWake(ctx, tb.World, time.Duration(interval)*time.Second)
 			}
 		}
@@ -1154,8 +1154,11 @@ func (a *MooAgent) hasActivePresence(w *world.World) bool {
 	}
 	w.Mu.RLock()
 	defer w.Mu.RUnlock()
-	// Stay active if another player is online (excluding configured bot names).
-	ignoreRaw := os.Getenv("IDLE_IGNORE_PLAYERS")
+	// Stay active if another player is online (excluding configured bot names; "*" ignores all in-game players).
+	ignoreRaw := strings.TrimSpace(os.Getenv("IDLE_IGNORE_PLAYERS"))
+	if ignoreRaw == "*" {
+		return false
+	}
 	for _, name := range w.Players {
 		if name == "" || strings.EqualFold(name, a.cfg.Username) {
 			continue
