@@ -1,6 +1,9 @@
 package motion
 
-import "testing"
+import (
+	"context"
+	"testing"
+)
 
 func TestIsUndergroundAndCanopyExclusion(t *testing.T) {
 	w, ch := makeFlatChunk(t, "stone")
@@ -82,5 +85,46 @@ func TestGoalSurfaceEscapesCave(t *testing.T) {
 	end := res.path[len(res.path)-1].pos
 	if under, _ := IsUnderground(w, end); under {
 		t.Fatalf("expected GoalSurface endpoint %+v to be under open sky", end)
+	}
+}
+
+func TestAStarStronglyAvoidsMagmaBlocks(t *testing.T) {
+	w, ch := makeFlatChunk(t, "blackstone")
+	w.Dimension = "the_nether"
+	magma := blockStateID(t, "magma_block")
+	// Put a direct magma line at z=8 from x=5..10; safe blackstone exists on z=7 and z=9.
+	for x := 5; x <= 10; x++ {
+		ch.SetBlockState(x, 63, 8, magma)
+	}
+	m := newDefaultMovements(w)
+	res := newAStar(Move{pos: BlockPos{3, 64, 8}}, m, newGoalNear(12, 64, 8, 1.0), testThinkTimeout, 2000).compute()
+	if res.status != "success" || len(res.path) == 0 {
+		t.Fatalf("expected magma-avoiding path, got status=%s", res.status)
+	}
+	for _, step := range res.path {
+		if w.GetBlockName(step.pos.X, step.pos.Y-1, step.pos.Z) == "magma_block" {
+			t.Fatalf("path stepped onto magma_block at %+v despite safe blackstone detour", step.pos)
+		}
+	}
+}
+
+func TestPlanTwoStageActivatesDiggingPastPartialDeadEndWall(t *testing.T) {
+	w, ch := makeFlatChunk(t, "blackstone")
+	w.Dimension = "the_nether"
+	basalt := blockStateID(t, "basalt")
+	// Build a solid wall across x=7 from z=0..15, y=64..67 (so walk-only from x=3 can walk 3 blocks to x=6
+	// reducing heuristic by 3.0 > 1.5, yet NEVER reaches x=11 without digging through x=7!).
+	for z := 0; z <= 15; z++ {
+		for y := 64; y <= 67; y++ {
+			ch.SetBlockState(7, y, z, basalt)
+		}
+	}
+	ctl := NewController(nil, w)
+	ctl.SetBlockOps(&BlockOps{
+		BreakBlock: func(_ context.Context, _, _, _ int) bool { return true },
+	})
+	res, usable := ctl.planTwoStage(BlockPos{3, 64, 8}, newGoalNear(11, 64, 8, 1.0), nil, nil, false)
+	if !usable || res.status != "success" {
+		t.Fatalf("expected Stage 2 digging to solve past dead-end wall, got status=%s usable=%v len=%d", res.status, usable, len(res.path))
 	}
 }

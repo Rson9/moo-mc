@@ -232,8 +232,12 @@ func (m *Movements) envPenalty(pos BlockPos) float64 {
 	}
 
 	below := m.w.GetBlockName(pos.X, pos.Y-1, pos.Z)
-	if below == "soul_sand" || below == "honey_block" || below == "magma_block" {
+	if below == "soul_sand" || below == "honey_block" {
 		pen += 1.6
+	}
+	if below == "magma_block" {
+		// Magma blocks deal 1 HP/0.5s burn damage and interrupt navigation; strongly avoid stepping on them!
+		pen += 35.0
 	}
 	if below == "farmland" {
 		// Avoid trampling players' farmland crops when a nearby path exists.
@@ -1710,39 +1714,59 @@ func shouldPreferSurface(w *world.World, start BlockPos, goal Goal, goalHint *Bl
 	return start.Y >= 58 && !HasNaturalRoof(w, start.X, start.Y, start.Z, 16)
 }
 
-func (ctl *Controller) planTwoStage(startBlock BlockPos, goal Goal, goalHint *BlockPos, visited map[BlockPos]int) (astarResult, bool) {
+func (ctl *Controller) planTwoStage(startBlock BlockPos, goal Goal, goalHint *BlockPos, visited map[BlockPos]int, forceTerrain bool) (astarResult, bool) {
 	startH := goal.Heuristic(startBlock)
 	avoid := buildHostileAvoidance(ctl.world, goalHint)
 	preferSurf := shouldPreferSurface(ctl.world, startBlock, goal, goalHint)
-	movements := newDefaultMovements(ctl.world)
-	movements.Avoidance = avoid
-	movements.PreferSurface = preferSurf
-	movements.VisitedPenalty = visited
 
-	res := newAStar(Move{pos: startBlock}, movements, goal, defaultThinkTimeout, 6000).compute()
-	usable := res.status == "success" || (len(res.path) > 0 && goal.Heuristic(res.path[len(res.path)-1].pos) < startH-1.5)
-	if !usable || len(res.path) == 0 {
-		if ops := ctl.getBlockOps(); ops != nil {
-			scafCount := 0
-			if ops.ScaffoldCount != nil {
-				scafCount = ops.ScaffoldCount()
-			} else if ops.HasScaffold != nil && ops.HasScaffold() {
-				scafCount = 64
-			}
-			hasScaf := ops.PlaceBlock != nil && scafCount > 0
-			tm := newDefaultMovements(ctl.world)
-			tm.Avoidance = avoid
-			tm.PreferSurface = preferSurf
-			tm.VisitedPenalty = visited
-			tm.CanDig = ops.BreakBlock != nil
-			tm.CanPlace = hasScaf
-			tm.Allow1By1Towers = hasScaf
-			tm.ScaffoldCount = scafCount
-			tm.BreakCostFn = ops.BreakCostTicks
-			if tm.CanDig || tm.CanPlace {
-				res2 := newAStar(Move{pos: startBlock}, tm, goal, defaultThinkTimeout, 6000).compute()
-				usable2 := res2.status == "success" || (len(res2.path) > 0 && goal.Heuristic(res2.path[len(res2.path)-1].pos) < startH-1.5)
-				if usable2 && len(res2.path) > 0 {
+	var res astarResult
+	usable := false
+	endH1 := startH
+	if !forceTerrain {
+		movements := newDefaultMovements(ctl.world)
+		movements.Avoidance = avoid
+		movements.PreferSurface = preferSurf
+		movements.VisitedPenalty = visited
+		res = newAStar(Move{pos: startBlock}, movements, goal, defaultThinkTimeout, 6000).compute()
+		if len(res.path) > 0 {
+			endH1 = goal.Heuristic(res.path[len(res.path)-1].pos)
+		}
+		if res.status == "success" && len(res.path) > 0 {
+			return res, true
+		}
+		usable = len(res.path) > 0 && endH1 < startH-1.5
+	}
+
+	// Stage 2 (Baritone-style dig/place/tower): whenever walk-only did NOT reach the goal
+	// (including when it only found a short partial walk into a dead-end basalt crater!)
+	// or when replanning after a stuck event, also evaluate terrain-modifying pathing and
+	// pick it if it reaches the goal or advances strictly closer than walk-only!
+	if ops := ctl.getBlockOps(); ops != nil {
+		scafCount := 0
+		if ops.ScaffoldCount != nil {
+			scafCount = ops.ScaffoldCount()
+		} else if ops.HasScaffold != nil && ops.HasScaffold() {
+			scafCount = 64
+		}
+		hasScaf := ops.PlaceBlock != nil && scafCount > 0
+		tm := newDefaultMovements(ctl.world)
+		tm.Avoidance = avoid
+		tm.PreferSurface = preferSurf
+		tm.VisitedPenalty = visited
+		tm.CanDig = ops.BreakBlock != nil
+		tm.CanPlace = hasScaf
+		tm.Allow1By1Towers = hasScaf
+		tm.ScaffoldCount = scafCount
+		tm.BreakCostFn = ops.BreakCostTicks
+		if tm.CanDig || tm.CanPlace {
+			res2 := newAStar(Move{pos: startBlock}, tm, goal, defaultThinkTimeout, 6000).compute()
+			if len(res2.path) > 0 {
+				endH2 := goal.Heuristic(res2.path[len(res2.path)-1].pos)
+				usable2 := res2.status == "success" || endH2 < startH-1.5
+				if res2.status == "success" {
+					return res2, true
+				}
+				if usable2 && (!usable || endH2 < endH1-2.0) {
 					return res2, true
 				}
 			}
@@ -1786,8 +1810,12 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 	if hasDeadline {
 		deadline = time.Now().Add(timeout)
 	}
+	sneakingForMagma := false
 	defer func() {
 		ctl.SetInGotoWalk(false)
+		if sneakingForMagma {
+			ctl.SetSneak(false)
+		}
 		ctl.fullStop()
 	}()
 
@@ -1851,12 +1879,30 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 		if ctx.Err() != nil {
 			return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "cancelled"}
 		}
+		// Auto-sneak when currently standing on magma_block (vanilla MC takes 0 magma damage while sneaking!).
+		belowCur := ctl.world.GetBlockName(floored.X, floored.Y-1, floored.Z)
+		onMagma := belowCur == "magma_block"
+		if onMagma && !sneakingForMagma {
+			ctl.SetSneak(true)
+			sneakingForMagma = true
+		} else if !onMagma && sneakingForMagma {
+			ctl.SetSneak(false)
+			sneakingForMagma = false
+		}
+
 		ctl.world.Mu.RLock()
-		hurtOrDied := ctl.world.DamageSeq > startDmgSeq || ctl.world.DeathSeq > startDeathSeq
+		curDmgSeq := ctl.world.DamageSeq
+		died := ctl.world.DeathSeq > startDeathSeq
+		hurt := curDmgSeq > startDmgSeq
+		hasEntityAttacker := ctl.world.LastDamageAttackerID != 0 && time.Since(ctl.world.LastDamageAt) <= 2*time.Second
 		newChat := ctl.world.ChatSeq > startChatSeq
 		ctl.world.Mu.RUnlock()
-		if hurtOrDied {
+		if died || (hurt && (!onMagma || hasEntityAttacker)) {
 			return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "interrupted_by_damage"}
+		}
+		if hurt && onMagma && !hasEntityAttacker {
+			// Do NOT deadlock on top of a magma_block: consume the magma burn tick and keep stepping off!
+			startDmgSeq = curDmgSeq
 		}
 		if newChat {
 			return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "interrupted_by_message"}
@@ -1918,7 +1964,7 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 
 		if len(path) == 0 {
 			startBlock := ctl.startBlockForPos(cx, cy, cz)
-			res, usable := ctl.planTwoStage(startBlock, goal, goalHint, visitedCounts)
+			res, usable := ctl.planTwoStage(startBlock, goal, goalHint, visitedCounts, stuckReplans > 0)
 			if !usable || len(res.path) == 0 {
 				if moved >= 1.0 && distToGoal <= 1.5 {
 					return GotoResult{OK: true, Arrived: true, Moved: movedRounded, Pos: posInt}
@@ -1953,7 +1999,7 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 					visitedSnap[k] = v
 				}
 				go func(anchor BlockPos, vs map[BlockPos]int) {
-					res, ok := ctl.planTwoStage(anchor, goal, goalHint, vs)
+					res, ok := ctl.planTwoStage(anchor, goal, goalHint, vs, false)
 					if ok && len(res.path) > 0 {
 						ch <- spliceResult{anchor: anchor, wps: postProcessPath(ctl.world, res.path)}
 					} else {
