@@ -59,6 +59,9 @@ type Toolbox struct {
 	recentDropped  map[string]time.Time
 	failedBlkMu    sync.Mutex
 	failedBlocks   map[[3]int]failedBlockEntry
+	openWinID      int32
+	openWinPos     [3]int
+	tempTablePos   *[3]int
 }
 
 type failedBlockEntry struct {

@@ -132,38 +132,58 @@ func (tb *Toolbox) runBridgeTask(ctx context.Context, tr *TaskRunner, id, dir st
 			_ = tb.runPhysicalStep(ctx, "dig", map[string]any{"positions": positionsToAny(toClear)})
 		}
 
-		// Rapid burst-place floor blocks from near to far (each placed block supports the next!).
+		// Pipelined burst-place up to 3 floor blocks ahead in ONE 50ms burst (virtual chained support)!
 		placedUpTo := step - 1
 		outOfMat := false
+		var burstTargets [][3]int
+		cpx, cpy, cpz := tb.World.Pos()
 		for s := step; s <= burstEnd; s++ {
 			nx := baseX + dx*s
 			nz := baseZ + dz*s
 			if world.IsSolid(tb.World.GetBlockName(nx, baseY-1, nz)) {
-				placedUpTo = s
+				if len(burstTargets) == 0 {
+					placedUpTo = s
+				}
 				continue
 			}
-			cpx, cpy, cpz := tb.World.Pos()
-			if dist3(float64(nx)+0.5, float64(baseY)-0.5, float64(nz)+0.5, cpx, cpy+1.62, cpz) > 4.2 {
-				break // walk forward first, then continue placing
+			if dist3(float64(nx)+0.5, float64(baseY)-0.5, float64(nz)+0.5, cpx, cpy+1.62, cpz) > 4.3 {
+				break
 			}
+			burstTargets = append(burstTargets, [3]int{nx, baseY - 1, nz})
+		}
+
+		if len(burstTargets) > 0 {
 			mat := tb.pickBridgeBlock()
 			if mat == "" {
 				outOfMat = true
-				break
-			}
-			tr.updateProgress(id, built, length, fmt.Sprintf("向%s高速连铺 (%d/%d)", dirLabel, s, length))
-			res := tb.runPhysicalStep(ctx, "place", map[string]any{
-				"item":     mat,
-				"x":        float64(nx),
-				"y":        float64(baseY - 1),
-				"z":        float64(nz),
-				"_fast":    true,
-				"_no_move": true,
-			})
-			if okv, _ := res["ok"].(bool); okv || world.IsSolid(tb.World.GetBlockName(nx, baseY-1, nz)) {
-				placedUpTo = s
 			} else {
-				break
+				tr.updateProgress(id, built, length, fmt.Sprintf("向%s流水线连铺 x%d (%d/%d)", dirLabel, len(burstTargets), step, length))
+				tb.ActionMu.Lock()
+				_, missed := tb.PlaceBurst(ctx, mat, burstTargets)
+				tb.ActionMu.Unlock()
+				// Single diff-retry for any missed block (e.g. if a stack ran out mid-burst and needs next bridge material)
+				for _, mp := range missed {
+					if world.IsSolid(tb.World.GetBlockName(mp[0], mp[1], mp[2])) {
+						continue
+					}
+					nextMat := tb.pickBridgeBlock()
+					if nextMat == "" {
+						outOfMat = true
+						break
+					}
+					_ = tb.runPhysicalStep(ctx, "place", map[string]any{
+						"item": nextMat, "x": float64(mp[0]), "y": float64(mp[1]), "z": float64(mp[2]),
+						"_fast": true, "_no_move": true,
+					})
+				}
+			}
+			// Advance placedUpTo across contiguous solid floor tiles
+			for s := placedUpTo + 1; s <= burstEnd; s++ {
+				if world.IsSolid(tb.World.GetBlockName(baseX+dx*s, baseY-1, baseZ+dz*s)) {
+					placedUpTo = s
+				} else {
+					break
+				}
 			}
 		}
 

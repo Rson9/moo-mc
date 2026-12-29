@@ -27,11 +27,16 @@ func (tb *Toolbox) useChestProto(ctx context.Context, op string, bx, by, bz int,
 	if tb.Client == nil {
 		return map[string]any{"ok": false, "reason": "rcon_unavailable", "hint": "RCON 未配置且协议客户端不可用，无法读写箱子。"}
 	}
-	winID, opened := tb.openBlockWindow(ctx, bx, by, bz)
+	// Reuse already-open chest window at (bx,by,bz) instead of closing & reopening on every call!
+	winID, opened := tb.ensureBlockWindow(ctx, bx, by, bz)
 	if !opened {
 		return map[string]any{"ok": false, "op": op, "pos": [3]int{bx, by, bz}, "reason": "cannot_open_chest", "hint": "无法打开箱子（可能上方被实心方块挡住或距离过远）。"}
 	}
-	defer tb.closeWindow(winID)
+	// Only close immediately if caller explicitly requested close; otherwise keep warm for follow-up take/put ops
+	// (automatically closed when moving away, digging, placing, or opening another container).
+	if closeAfter, _ := args["close"].(bool); closeAfter {
+		defer tb.closeWindow(winID)
+	}
 
 	// Wait briefly for S2CPlayContainerSetContent to populate OpenSlots.
 	deadline := time.Now().Add(400 * time.Millisecond)
@@ -254,7 +259,7 @@ func (tb *Toolbox) useSmeltProto(ctx context.Context, op string, bx, by, bz int,
 	if tb.Client == nil {
 		return map[string]any{"ok": false, "reason": "rcon_unavailable", "hint": "RCON 未配置且协议客户端不可用，无法操作熔炉。"}
 	}
-	winID, opened := tb.openBlockWindow(ctx, bx, by, bz)
+	winID, opened := tb.ensureBlockWindow(ctx, bx, by, bz)
 	if !opened {
 		return map[string]any{"ok": false, "op": op, "pos": [3]int{bx, by, bz}, "reason": "cannot_open_furnace", "hint": "无法打开熔炉（可能被遮挡或距离过远）。"}
 	}

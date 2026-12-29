@@ -231,19 +231,24 @@ func (tb *Toolbox) useCraft(ctx context.Context, args map[string]any) map[string
 
 	var tempTablePos *[3]int
 	var openWinID int32
+	keepTable, _ := args["_keep_table"].(bool)
 	if chosen.NeedsTable {
 		tables := tb.findBlocksByKeyword("crafting_table", 12, 1)
 		if len(tables) == 0 && inv["crafting_table"] > 0 {
-			// Auto-place a carried crafting_table nearby and reclaim it after crafting!
+			// Auto-place a carried crafting_table nearby and reclaim it after crafting (unless chained with _keep_table)!
 			px, py, pz := tb.World.Pos()
 			bx, by, bz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
 			for _, off := range [][3]int{{1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}, {1, 0, 1}, {-1, 0, -1}} {
 				tx, ty, tz := bx+off[0], by+off[1], bz+off[2]
 				if world.IsPassable(tb.World.GetBlockName(tx, ty, tz)) && !world.IsPassable(tb.World.GetBlockName(tx, ty-1, tz)) {
-					res := tb.Place(ctx, map[string]any{"item": "crafting_table", "x": float64(tx), "y": float64(ty), "z": float64(tz)})
+					res := tb.Place(ctx, map[string]any{"item": "crafting_table", "x": float64(tx), "y": float64(ty), "z": float64(tz), "_fast": true, "_no_move": true})
 					if ok, _ := res["ok"].(bool); ok {
 						p := [3]int{tx, ty, tz}
-						tempTablePos = &p
+						if !keepTable {
+							tempTablePos = &p
+						} else {
+							tb.tempTablePos = &p
+						}
 						tables = [][3]int{p}
 						break
 					}
@@ -255,6 +260,7 @@ func (tb *Toolbox) useCraft(ctx context.Context, args map[string]any) map[string
 		}
 		if tempTablePos != nil {
 			defer func() {
+				tb.closeActiveWindow()
 				_, _ = tb.digBlockAt(ctx, tempTablePos[0], tempTablePos[1], tempTablePos[2])
 				select {
 				case <-ctx.Done():
@@ -264,17 +270,22 @@ func (tb *Toolbox) useCraft(ctx context.Context, args map[string]any) map[string
 				tb.syncInventoryNow()
 			}()
 		}
-		if mv := tb.Ctrl.Goto(ctx, float64(tables[0][0])+0.5, float64(tables[0][1]), float64(tables[0][2])+0.5, 2.5, 0); mv.Reason == "interrupted_by_damage" {
-			return map[string]any{"ok": false, "reason": "interrupted_by_damage", "item": chosen.Output, "hint": "走近工作台途中受到攻击，已中止。"}
-		}
 		px, py, pz := tb.World.Pos()
+		if dist3(float64(tables[0][0])+0.5, float64(tables[0][1])+0.5, float64(tables[0][2])+0.5, px, py+1.62, pz) > 4.4 {
+			if mv := tb.Ctrl.Goto(ctx, float64(tables[0][0])+0.5, float64(tables[0][1]), float64(tables[0][2])+0.5, 2.5, 0); mv.Reason == "interrupted_by_damage" {
+				return map[string]any{"ok": false, "reason": "interrupted_by_damage", "item": chosen.Output, "hint": "走近工作台途中受到攻击，已中止。"}
+			}
+		}
+		px, py, pz = tb.World.Pos()
 		if dist3(float64(tables[0][0])+0.5, float64(tables[0][1])+0.5, float64(tables[0][2])+0.5, px, py+1.62, pz) > 4.6 {
 			return map[string]any{"ok": false, "reason": "too_far_from_table", "hint": "走不到工作台旁。"}
 		}
-		// Open the real crafting table screen via MC 26.4.1 protocol so the server verifies reachability & line-of-sight.
-		if winID, opened := tb.openBlockWindow(ctx, tables[0][0], tables[0][1], tables[0][2]); opened {
+		// Reuse already-open crafting table screen when chaining consecutive crafts!
+		if winID, opened := tb.ensureBlockWindow(ctx, tables[0][0], tables[0][1], tables[0][2]); opened {
 			openWinID = winID
-			defer tb.closeWindow(winID)
+			if !keepTable {
+				defer tb.closeWindow(winID)
+			}
 		} else {
 			return map[string]any{"ok": false, "reason": "cannot_open_table", "hint": "无法打开工作台（可能被方块挡住或距离不够）。"}
 		}

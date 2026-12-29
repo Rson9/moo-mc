@@ -620,6 +620,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 	}
 
 	if hasXYZ(args) {
+		tb.closeActiveWindow()
 		bx, by, bz := int(math.Floor(numArg(args, "x", 0))), int(math.Floor(numArg(args, "y", 0))), int(math.Floor(numArg(args, "z", 0)))
 		// GOAP prerequisite check: if target block requires a tool (or stronger tier) and we carry raw materials,
 		// automatically craft the optimal tool (placing & reclaiming a crafting table if needed) before digging!

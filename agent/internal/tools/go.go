@@ -441,6 +441,7 @@ func (tb *Toolbox) tpCoordsCmd(x, y, z float64) string {
 }
 
 func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
+	tb.closeActiveWindow()
 	mode := strArg(args, "mode")
 	if mode == "" {
 		mode = "point"

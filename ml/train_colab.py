@@ -72,7 +72,7 @@ class EnvState(ctypes.Structure):
 
 
 def load_zig_sim():
-    script_dir = os.path.dirname(os.path.abspath(__file__))
+    script_dir = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
     candidates = []
     if platform.system() == "Darwin":
         candidates.append(os.path.join(script_dir, "libmc_sim_local.dylib"))
@@ -149,7 +149,7 @@ class InvValueNet(nn.Module):
         return self.net(x).squeeze(-1)
 
 
-def train_goal_policy_ppo(lib, device, num_envs=256, rollout_len=32, updates=260):
+def train_goal_policy_ppo(lib, device, num_envs=512, rollout_len=32, updates=320):
     print(f"\n[PPO] Training GoalNet on {device} ({num_envs} parallel Zig envs x {rollout_len} steps x {updates} updates = {num_envs*rollout_len*updates:,} steps)")
     model = ActorCriticGoalNet().to(device)
     opt = torch.optim.Adam(model.parameters(), lr=3e-3)
@@ -249,7 +249,7 @@ def train_goal_policy_ppo(lib, device, num_envs=256, rollout_len=32, updates=260
     return model.policy.cpu().eval()
 
 
-def train_inv_value_net(lib, device, n_samples=200_000, epochs=25):
+def train_inv_value_net(lib, device, n_samples=500_000, epochs=30):
     print(f"\n[InvNet] Training Contextual Inventory Value Net on {device} ({n_samples:,} Zig samples)")
     feats = np.zeros((n_samples, INV_FEAT_DIM), dtype=np.float32)
     targets = np.zeros(n_samples, dtype=np.float32)
@@ -360,9 +360,10 @@ def verify_key_scenarios(lib, goal_seq, inv_seq):
 
 
 def main():
-    out_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "policy_weights.bin"
-    )
+    base_dir = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
+    out_path = os.path.join(base_dir, "policy_weights.bin")
+    if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
+        out_path = sys.argv[1]
     device = torch.device(
         "cuda" if torch.cuda.is_available()
         else ("mps" if hasattr(torch.backends, "mps") and torch.backends.mps.is_available() else "cpu")

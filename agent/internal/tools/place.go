@@ -240,7 +240,163 @@ func (tb *Toolbox) diagnoseNotPlaced(tx, ty, tz int, usedFacing string, fdx, fdz
 	return out
 }
 
+// findPlaceSupportWithVirtual extends findPlaceSupport by treating virtualSolid positions
+// (blocks already fired earlier in the same pipelined burst) as valid adjacent support faces!
+func (tb *Toolbox) findPlaceSupportWithVirtual(tx, ty, tz int, eyeX, eyeY, eyeZ float64, onlyBelow bool, half string, virtualSolid map[[3]int]bool) (placeSupport, bool) {
+	if len(virtualSolid) == 0 {
+		return tb.findPlaceSupport(tx, ty, tz, eyeX, eyeY, eyeZ, onlyBelow, half)
+	}
+	sideY := float32(0.5)
+	if half == "top" {
+		sideY = 0.75
+	} else if half == "bottom" {
+		sideY = 0.25
+	}
+	candidates := []placeSupport{
+		{tx, ty - 1, tz, 1, 0.5, 1.0, 0.5},
+	}
+	if !onlyBelow {
+		candidates = append(candidates,
+			placeSupport{tx, ty, tz + 1, 2, 0.5, sideY, 0.0},
+			placeSupport{tx, ty, tz - 1, 3, 0.5, sideY, 1.0},
+			placeSupport{tx + 1, ty, tz, 4, 0.0, sideY, 0.5},
+			placeSupport{tx - 1, ty, tz, 5, 1.0, sideY, 0.5},
+			placeSupport{tx, ty + 1, tz, 0, 0.5, 0.0, 0.5},
+		)
+	}
+	bestIdx := -1
+	bestScore := math.MaxFloat64
+	for i, c := range candidates {
+		isSolid := virtualSolid[[3]int{c.refX, c.refY, c.refZ}] || world.IsSolid(tb.World.GetBlockName(c.refX, c.refY, c.refZ))
+		if !isSolid {
+			continue
+		}
+		hx := float64(c.refX) + float64(c.cx)
+		hy := float64(c.refY) + float64(c.cy)
+		hz := float64(c.refZ) + float64(c.cz)
+		score := dist3(hx, hy, hz, eyeX, eyeY, eyeZ)
+		if c.face == 1 {
+			score -= 0.4
+		}
+		if score < bestScore {
+			bestScore = score
+			bestIdx = i
+		}
+	}
+	if bestIdx >= 0 {
+		return candidates[bestIdx], true
+	}
+	return placeSupport{}, false
+}
+
+// PlaceBurst pipelines up to 4 in-reach block placements in a single burst (12ms packet spacing,
+// zero per-block server round-trip stall, virtual chained support for multi-block bridges),
+// followed by a single unified confirmation wait + 1 diff-retry for any missed block!
+func (tb *Toolbox) PlaceBurst(ctx context.Context, itemKw string, positions [][3]int) (placed [][3]int, missed [][3]int) {
+	if len(positions) == 0 || tb.isAdventure() {
+		return nil, positions
+	}
+	tb.closeActiveWindow()
+	slot := tb.ensureInHotbarByKeyword(itemKw)
+	if slot < 0 {
+		return nil, positions
+	}
+	tb.selectHotbar(slot)
+
+	px, py, pz := tb.World.Pos()
+	virtualSolid := make(map[[3]int]bool, len(positions))
+	type firedEntry struct {
+		pos     [3]int
+		prevBlk string
+	}
+	var fired []firedEntry
+
+	for _, p := range positions {
+		if ctx.Err() != nil {
+			missed = append(missed, p)
+			continue
+		}
+		tx, ty, tz := p[0], p[1], p[2]
+		if dist3(float64(tx)+0.5, float64(ty)+0.5, float64(tz)+0.5, px, py+1.62, pz) > 4.5 {
+			missed = append(missed, p)
+			continue
+		}
+		prevBlk := tb.World.GetBlockName(tx, ty, tz)
+		if !world.IsReplaceable(prevBlk) {
+			if world.IsSolid(prevBlk) {
+				placed = append(placed, p)
+				virtualSolid[p] = true
+			} else {
+				missed = append(missed, p)
+			}
+			continue
+		}
+		if float64(tx) < px+0.3 && float64(tx+1) > px-0.3 &&
+			float64(ty) < py+1.8 && float64(ty+1) > py &&
+			float64(tz) < pz+0.3 && float64(tz+1) > pz-0.3 {
+			missed = append(missed, p)
+			continue
+		}
+		sup, ok := tb.findPlaceSupportWithVirtual(tx, ty, tz, px, py+1.62, pz, false, "", virtualSolid)
+		if !ok {
+			missed = append(missed, p)
+			continue
+		}
+
+		// Fast head aim only toward support point; MC server processes TCP packets strictly FIFO.
+		hx := float64(sup.refX) + float64(sup.cx)
+		hy := float64(sup.refY) + float64(sup.cy)
+		hz := float64(sup.refZ) + float64(sup.cz)
+		tb.Ctrl.LookAtFast(hx, hy, hz)
+
+		_ = tb.Client.WritePacket(pk.Marshal(
+			proto.C2SPlayUseItemOn,
+			pk.VarInt(0),
+			pk.Long(world.EncodeBlockPos(sup.refX, sup.refY, sup.refZ)),
+			pk.VarInt(sup.face),
+			pk.Float(sup.cx), pk.Float(sup.cy), pk.Float(sup.cz),
+			pk.Boolean(false), pk.Boolean(false),
+			pk.VarInt(tb.Ctrl.NextSeq()),
+		))
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+		tb.World.RecordSwing()
+		virtualSolid[p] = true
+		fired = append(fired, firedEntry{pos: p, prevBlk: prevBlk})
+		time.Sleep(12 * time.Millisecond)
+	}
+
+	if len(fired) == 0 {
+		return placed, missed
+	}
+
+	// Single unified confirmation wait (up to 120ms, exits immediately once all fired blocks land!).
+	deadline := time.Now().Add(120 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		allLanded := true
+		for _, fe := range fired {
+			if tb.World.GetBlockName(fe.pos[0], fe.pos[1], fe.pos[2]) == fe.prevBlk {
+				allLanded = false
+				break
+			}
+		}
+		if allLanded {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	for _, fe := range fired {
+		if cur := tb.World.GetBlockName(fe.pos[0], fe.pos[1], fe.pos[2]); cur != fe.prevBlk {
+			placed = append(placed, fe.pos)
+		} else {
+			missed = append(missed, fe.pos)
+		}
+	}
+	return placed, missed
+}
+
 func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]any {
+	tb.closeActiveWindow()
 	if tb.isAdventure() {
 		return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式，无法放置方块。"}
 	}
@@ -254,6 +410,31 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 		interruptedByChat := false
 		var placed []map[string]any
 		var failed []map[string]any
+		hasFacingOrHalf := strArg(args, "facing") != "" || strArg(args, "half") != ""
+
+		// Fast pipelined burst path for plain solid blocks in chunks of 4 when no facing/half override is needed!
+		if !hasFacingOrHalf && !strings.Contains(itemKw, "seed") && itemKw != "torch" {
+			var remaining [][3]int
+			for i := 0; i < len(positions); i += 4 {
+				if ctx.Err() != nil || tb.chatSeq() != startChat {
+					if tb.chatSeq() != startChat {
+						interruptedByChat = true
+					}
+					break
+				}
+				end := i + 4
+				if end > len(positions) {
+					end = len(positions)
+				}
+				okPos, missPos := tb.PlaceBurst(ctx, itemKw, positions[i:end])
+				for _, p := range okPos {
+					placed = append(placed, map[string]any{"pos": p, "placed": tb.World.GetBlockName(p[0], p[1], p[2])})
+				}
+				remaining = append(remaining, missPos...)
+			}
+			positions = remaining
+		}
+
 		for _, pos := range positions {
 			if ctx.Err() != nil {
 				break

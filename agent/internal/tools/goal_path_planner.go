@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"time"
 
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
@@ -266,17 +267,32 @@ func (tb *Toolbox) ProbeWorldSupply() WorldSupply {
 	}
 }
 
-// ExecuteOptimalToolPath executes a multi-step GOAP OptimalGoalPlan (gather -> craft -> smelt -> equip).
+// ExecuteOptimalToolPath executes a multi-step GOAP OptimalGoalPlan (gather -> craft -> smelt -> equip),
+// keeping any portable crafting_table placed & open across consecutive craft steps before reclaiming it ONCE!
 func (tb *Toolbox) ExecuteOptimalToolPath(ctx context.Context, plan OptimalGoalPlan, blockName string) (string, bool) {
 	if !plan.Reachable || len(plan.Steps) == 0 {
 		return "", false
 	}
+	defer func() {
+		tb.closeActiveWindow()
+		if tb.tempTablePos != nil {
+			p := *tb.tempTablePos
+			tb.tempTablePos = nil
+			_, _ = tb.digBlockAt(ctx, p[0], p[1], p[2])
+			select {
+			case <-ctx.Done():
+			case <-time.After(120 * time.Millisecond):
+			}
+			tb.collectNearbyDrops(ctx, float64(p[0])+0.5, float64(p[1]), float64(p[2])+0.5, 4.0, 2, nil)
+		}
+	}()
 	for _, st := range plan.Steps {
 		if ctx.Err() != nil {
 			return "", false
 		}
 		switch st.Kind {
 		case "gather":
+			tb.closeActiveWindow()
 			positions := tb.findGatherPositions(st.Item, 20, st.Count)
 			if len(positions) == 0 {
 				return "", false
@@ -286,7 +302,7 @@ func (tb *Toolbox) ExecuteOptimalToolPath(ctx context.Context, plan OptimalGoalP
 				return "", false
 			}
 		case "craft":
-			res := tb.useCraft(ctx, map[string]any{"item": st.Item, "count": float64(st.Count)})
+			res := tb.useCraft(ctx, map[string]any{"item": st.Item, "count": float64(st.Count), "_keep_table": true})
 			if okv, _ := res["ok"].(bool); !okv {
 				return "", false
 			}

@@ -34,14 +34,47 @@ func buildContainerClickPacket(winID, stateID int32, slot int16, button int8, mo
 	)
 }
 
+// ensureBlockWindow reuses an already-open container/workstation screen at (bx, by, bz)
+// in 0ms/0 packets if the player is still within reach, avoiding pointless close+reopen cycles
+// when performing consecutive chest/furnace/crafting_table operations!
+func (tb *Toolbox) ensureBlockWindow(ctx context.Context, bx, by, bz int) (int32, bool) {
+	if tb.World != nil {
+		tb.World.Mu.RLock()
+		curID := tb.World.OpenWindowID
+		px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+		tb.World.Mu.RUnlock()
+		if curID != 0 && tb.openWinID == curID && tb.openWinPos == [3]int{bx, by, bz} &&
+			dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py+1.62, pz) <= 4.8 {
+			return curID, true
+		}
+		if curID != 0 {
+			tb.closeWindow(curID)
+		}
+	}
+	return tb.openBlockWindow(ctx, bx, by, bz)
+}
+
+// closeActiveWindow closes whichever block container screen is currently open (if any).
+func (tb *Toolbox) closeActiveWindow() {
+	if tb == nil || tb.World == nil {
+		return
+	}
+	tb.World.Mu.RLock()
+	wid := tb.World.OpenWindowID
+	tb.World.Mu.RUnlock()
+	if wid != 0 {
+		tb.closeWindow(wid)
+	}
+}
+
 // openBlockWindow right-clicks a container/workstation block and waits for S2CPlayOpenScreen.
 func (tb *Toolbox) openBlockWindow(ctx context.Context, bx, by, bz int) (int32, bool) {
 	tb.World.Mu.Lock()
 	tb.World.OpenWindowID = 0
 	tb.World.Mu.Unlock()
 
-	tb.Ctrl.LookAt(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5)
-	time.Sleep(40 * time.Millisecond)
+	tb.Ctrl.LookAtFast(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5)
+	time.Sleep(25 * time.Millisecond)
 	_ = tb.Client.WritePacket(pk.Marshal(
 		proto.C2SPlayUseItemOn, pk.VarInt(0),
 		pk.Long(world.EncodeBlockPos(bx, by, bz)),
@@ -60,11 +93,13 @@ func (tb *Toolbox) openBlockWindow(ctx context.Context, bx, by, bz int) (int32, 
 		wid := tb.World.OpenWindowID
 		tb.World.Mu.RUnlock()
 		if wid != 0 {
+			tb.openWinID = wid
+			tb.openWinPos = [3]int{bx, by, bz}
 			// Brief settle for initial S2CPlayContainerSetContent stateID.
-			time.Sleep(60 * time.Millisecond)
+			time.Sleep(35 * time.Millisecond)
 			return wid, true
 		}
-		time.Sleep(30 * time.Millisecond)
+		time.Sleep(15 * time.Millisecond)
 	}
 	return 0, false
 }
@@ -80,6 +115,10 @@ func (tb *Toolbox) closeWindow(winID int32) {
 		tb.World.OpenSlots = nil
 	}
 	tb.World.Mu.Unlock()
+	if tb.openWinID == winID {
+		tb.openWinID = 0
+		tb.openWinPos = [3]int{}
+	}
 }
 
 // clickContainerSlot sends a real MC 26.4.1 ServerboundContainerClickPacket and waits briefly for state sync.
