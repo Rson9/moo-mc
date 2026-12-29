@@ -440,14 +440,7 @@ func (tb *Toolbox) runPhysicalStep(ctx context.Context, name string, args map[st
 	case "build":
 		return tb.Build(stepCtx, args)
 	case "chat":
-		msg := truncateRunes(strArg(args, "message"), 100)
-		if msg == "" || tb.Client == nil {
-			return map[string]any{"ok": false, "reason": "empty"}
-		}
-		if err := tb.Client.SendChat(msg); err != nil {
-			return map[string]any{"ok": false, "error": err.Error()}
-		}
-		return map[string]any{"ok": true, "said": msg}
+		return tb.sendChat(strArg(args, "message"))
 	default:
 		return map[string]any{"ok": false, "reason": "unsupported_step_tool:" + name}
 	}
@@ -1193,7 +1186,23 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 		if len(scoredInv) > 0 {
 			lowestWeight = scoredInv[0].Weight
 		}
-		// Precondition guard: if currently swimming in water, climb onto nearest dry shore FIRST
+		// Precondition guard 0: if a hostile mob is right in our face (<= 6.5m) while armed & healthy,
+		// counter-attack immediately instead of locking ActionMu inside long pathfinding while shield-stalling!
+		if hp >= 8 {
+			if nearHostile := tb.findNearestHostile(6.5, ""); nearHostile != nil {
+				tr.updateProgress(id, actions, 0, fmt.Sprintf("迎战近身 %s", nearHostile.TypeName))
+				res := tb.runPhysicalStep(ctx, "use", map[string]any{
+					"action": "attack",
+					"target": fmt.Sprintf("entity:%d", nearHostile.ID),
+				})
+				if okv, _ := res["ok"].(bool); okv {
+					actions++
+					continue
+				}
+			}
+		}
+
+		// Precondition guard 1: if currently swimming in water, climb onto nearest dry shore FIRST
 		// instead of attempting underwater digging/exploring (prevents repeated drowning reflexes!).
 		feetBlk := tb.World.GetBlockName(bp.X, bp.Y, bp.Z)
 		headBlk := tb.World.GetBlockName(bp.X, bp.Y+1, bp.Z)
@@ -1305,14 +1314,32 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 
 		case "escape_surface":
 			tr.updateProgress(id, actions, 0, "检测到处于地底，优先寻路返回地面")
+			beforeY := bp.Y
 			tb.ActionMu.Lock()
-			escRes := tb.Ctrl.GotoGoal(ctx, motion.NewGoalSurface(tb.World, bp.Y), nil, 0, 12*time.Second)
+			escRes := tb.Ctrl.GotoGoal(ctx, motion.NewGoalSurface(tb.World, bp.Y), nil, 0, 14*time.Second)
 			tb.ActionMu.Unlock()
-			if escRes.OK || escRes.Moved >= 4 {
+			_, curY, _ := tb.World.Pos()
+			afterY := int(math.Floor(curY))
+			afterUnder, _ := motion.IsUnderground(tb.World, motion.BlockPos{X: bp.X, Y: afterY, Z: bp.Z})
+			if !afterUnder || afterY >= beforeY+2 {
 				logTrace("escape_surface", 2.2)
 				actions++
 				continue
 			}
+			// Fallback: try climbing straight upward (+8Y via dig/pillar) and NEVER fall through
+			// into deep-cave ore gathering or blind cave exploration!
+			logTrace("escape_surface", -1.0)
+			if escRes.Reason != "interrupted_by_damage" {
+				cx, cy, cz := tb.World.Pos()
+				climbRes := tb.runPhysicalStep(ctx, "go", map[string]any{
+					"x": math.Floor(cx), "y": math.Floor(cy) + 8, "z": math.Floor(cz), "radius": 2.0,
+				})
+				if okv, _ := climbRes["ok"].(bool); okv {
+					actions++
+					continue
+				}
+			}
+			return "completed", fmt.Sprintf("地底返地表受阻(Y=%d)，交回大脑决策", afterY), tb.diffInvSafe(beforeInv)
 
 		case "craft_tool":
 			tr.updateProgress(id, actions, 0, "缺少趁手工具，按最优路径自动制作")

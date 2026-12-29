@@ -908,7 +908,7 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 	playerRetries := 0
 	continuingTools := false
 	burstSteps := 0
-	const maxCommittedBurst = 6
+	const maxCommittedBurst = 16
 	for {
 		if ctx.Err() != nil {
 			return

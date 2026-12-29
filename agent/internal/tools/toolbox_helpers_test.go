@@ -476,5 +476,23 @@ func TestEntityLookupsSurfaceClockAndTruncate(t *testing.T) {
 	if got := truncateRunes("你好世界abc", 4); got != "你好世界" {
 		t.Fatalf("truncateRunes = %q, want 你好世界", got)
 	}
+
+	// Regression: chat replies >100 runes must NOT be truncated mid-sentence!
+	longReply := "等等，问题不在那一块！我量了下：左右柱是 x=-740 和 x=-734（y70~73），顶边 y73 从 -739 到 -735，底边 y70 也是 -739~-735（-739缺）。这样里面只有 5×2，高度不够，至少得 2×3 才合法。"
+	chunks := splitChatChunks(longReply, 240, 3)
+	if len(chunks) != 1 || chunks[0] != longReply {
+		t.Fatalf("expected 120-rune message intact in 1 packet, got %d chunks: %q", len(chunks), chunks)
+	}
+	// Very long message (>240) splits cleanly at sentence punctuation and strips illegal § / newlines.
+	veryLong := "第一句解释门框结构问题。\n" + strings.Repeat("测试坐标说明，", 40) + "最后一句收尾！"
+	multi := splitChatChunks(veryLong+"§c", 240, 3)
+	if len(multi) < 2 {
+		t.Fatalf("expected split into >=2 chunks, got %d", len(multi))
+	}
+	for i, c := range multi {
+		if strings.ContainsAny(c, "\n\r§") {
+			t.Fatalf("chunk %d contains illegal MC chat char: %q", i, c)
+		}
+	}
 	_ = proto.BlockNameByState(stoneID)
 }

@@ -787,14 +787,7 @@ func (tb *Toolbox) ExecuteWithOptions(ctx context.Context, name string, rawArgs 
 	case "cmd":
 		res = tb.RunAdminCmd(args)
 	case "chat":
-		msg := truncateRunes(strArg(args, "message"), 100)
-		if msg == "" {
-			res = map[string]any{"ok": false, "reason": "empty"}
-		} else if err := tb.Client.SendChat(msg); err != nil {
-			res = map[string]any{"ok": false, "error": err.Error()}
-		} else {
-			res = map[string]any{"ok": true, "said": msg}
-		}
+		res = tb.sendChat(strArg(args, "message"))
 	case "im":
 		res = tb.IM(args)
 	case "wiki":
@@ -1854,4 +1847,120 @@ func truncateRunes(s string, maxRunes int) string {
 		return s
 	}
 	return string(r[:maxRunes])
+}
+
+// sanitizeMCChat strips control characters and section sign (§) that vanilla MC servers
+// reject in C2SPlayChat packets ("Illegal characters in chat"), collapsing line breaks cleanly.
+func sanitizeMCChat(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	prevSpace := false
+	for _, r := range raw {
+		if r == '\n' || r == '\r' || r == '\t' {
+			if !prevSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		if r < 0x20 || r == 0x7F || r == '§' {
+			continue
+		}
+		b.WriteRune(r)
+		prevSpace = (r == ' ')
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func runeUTF16Units(r rune) int {
+	if r > 0xFFFF {
+		return 2
+	}
+	return 1
+}
+
+// splitChatChunks splits a sanitized MC chat message into chunks fitting safely under
+// Minecraft's 256 UTF-16 code-unit C2SPlayChat limit, breaking on sentence/clause punctuation
+// so replies are never chopped mid-sentence.
+func splitChatChunks(raw string, maxUnits, maxParts int) []string {
+	clean := sanitizeMCChat(raw)
+	if clean == "" {
+		return nil
+	}
+	if maxUnits <= 0 {
+		maxUnits = 240
+	}
+	if maxParts <= 0 {
+		maxParts = 3
+	}
+	if strings.HasPrefix(clean, "/") {
+		// Never split slash commands into multiple packets.
+		maxParts = 1
+	}
+	runes := []rune(clean)
+	var out []string
+	start := 0
+	for start < len(runes) && len(out) < maxParts {
+		units := 0
+		end := start
+		lastSentence := -1
+		lastClause := -1
+		for end < len(runes) {
+			u := runeUTF16Units(runes[end])
+			if units+u > maxUnits {
+				break
+			}
+			units += u
+			switch runes[end] {
+			case '。', '！', '？', '；', '.', '!', '?', ';':
+				lastSentence = end + 1
+			case '，', '、', ',', ' ':
+				lastClause = end + 1
+			}
+			end++
+		}
+		if end < len(runes) {
+			minCut := start + (end-start)/2
+			if lastSentence >= minCut {
+				end = lastSentence
+			} else if lastClause >= minCut {
+				end = lastClause
+			}
+		}
+		if end <= start {
+			end = start + 1
+		}
+		chunk := strings.TrimSpace(string(runes[start:end]))
+		if chunk != "" {
+			out = append(out, chunk)
+		}
+		start = end
+		for start < len(runes) && runes[start] == ' ' {
+			start++
+		}
+	}
+	return out
+}
+
+func (tb *Toolbox) sendChat(raw string) map[string]any {
+	if tb.Client == nil {
+		return map[string]any{"ok": false, "reason": "disconnected"}
+	}
+	chunks := splitChatChunks(raw, 240, 3)
+	if len(chunks) == 0 {
+		return map[string]any{"ok": false, "reason": "empty"}
+	}
+	for i, chunk := range chunks {
+		if i > 0 {
+			time.Sleep(220 * time.Millisecond)
+		}
+		if err := tb.Client.SendChat(chunk); err != nil {
+			return map[string]any{"ok": false, "error": err.Error(), "sent_parts": i}
+		}
+	}
+	res := map[string]any{"ok": true, "said": strings.Join(chunks, " ")}
+	if len(chunks) > 1 {
+		res["parts"] = len(chunks)
+	}
+	return res
 }
