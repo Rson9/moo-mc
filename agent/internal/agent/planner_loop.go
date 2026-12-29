@@ -19,14 +19,34 @@ func (a *MooAgent) renderWorldMemory() string {
 	}
 	a.mu.RLock()
 	w := a.world
+	tb := a.toolbox
 	a.mu.RUnlock()
 	dim := "overworld"
 	var px, py, pz float64
+	isNight := false
 	if w != nil {
 		dim = w.DimName()
 		px, py, pz = w.Pos()
+		w.Mu.RLock()
+		tMod := w.DayTime % 24000
+		if tMod < 0 {
+			tMod += 24000
+		}
+		isNight = tMod >= 12500 && tMod <= 23500
+		w.Mu.RUnlock()
 	}
-	return a.worldMem.RenderForPrompt(dim, px, py, pz, 10)
+	invUsed := 0
+	if tb != nil {
+		invUsed = tb.InventoryUsedSlots()
+	}
+	var ctxParts []string
+	if td := strings.TrimSpace(a.todos.RenderForPrompt()); td != "" {
+		ctxParts = append(ctxParts, td)
+	}
+	if st := a.brain.GetStrategyPlan(); st.Strategy != "" {
+		ctxParts = append(ctxParts, st.Stage+" "+st.Strategy)
+	}
+	return a.worldMem.RecallContextual(dim, px, py, pz, strings.Join(ctxParts, " "), invUsed, isNight, 8)
 }
 
 func (a *MooAgent) buildStrategicSnapshot(tb *tools.Toolbox) string {

@@ -15,18 +15,19 @@ import (
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
-const maxWorldMemoryPOIs = 96
-
-// POI represents an automatically remembered point of interest in the Minecraft world
-// (workstations, chests with last-seen inventory, beds, portals, villages, farms, and ore veins).
+// POI represents an automatically remembered point of interest in long-term spatial memory
+// (workstations, chests with last-seen inventory, beds, portals, villages, farms, and exposed ore veins).
+// No artificial hard cap is imposed: memories stay archived and surface on-demand via associative recall.
 type POI struct {
-	Key       string         `json:"key"`
-	Dim       string         `json:"dim"`
-	Kind      string         `json:"kind"` // chest | workstation | bed | portal | village | farm | ore
-	Block     string         `json:"block"`
-	Pos       [3]int         `json:"pos"`
-	Items     map[string]int `json:"items,omitempty"`
-	UpdatedAt int64          `json:"updated_at"`
+	Key         string         `json:"key"`
+	Dim         string         `json:"dim"`
+	Kind        string         `json:"kind"` // chest | workstation | bed | portal | village | farm | ore
+	Block       string         `json:"block"`
+	Pos         [3]int         `json:"pos"`
+	Items       map[string]int `json:"items,omitempty"`
+	UpdatedAt   int64          `json:"updated_at"`
+	LastUsedAt  int64          `json:"last_used_at,omitempty"`
+	AccessCount int            `json:"access_count,omitempty"`
 }
 
 type worldMemoryFile struct {
@@ -163,26 +164,8 @@ func (wm *WorldMemoryStore) persistLocked() {
 }
 
 func (wm *WorldMemoryStore) pruneLocked() {
-	if len(wm.pois) <= maxWorldMemoryPOIs {
-		return
-	}
-	list := make([]POI, 0, len(wm.pois))
-	for _, p := range wm.pois {
-		list = append(list, p)
-	}
-	sort.Slice(list, func(i, j int) bool {
-		pi, pj := poiPriority(list[i].Kind), poiPriority(list[j].Kind)
-		if pi != pj {
-			return pi > pj
-		}
-		return list[i].UpdatedAt > list[j].UpdatedAt
-	})
-	keep := make(map[string]POI, maxWorldMemoryPOIs)
-	for i := 0; i < maxWorldMemoryPOIs && i < len(list); i++ {
-		keep[list[i].Key] = list[i]
-	}
-	wm.pois = keep
-	wm.dirty = true
+	// Long-term memory has no hard cap: spatial clustering + stale loaded-chunk pruning
+	// naturally keep the archive clean while preserving everything the agent has discovered.
 }
 
 // RecordChestContents updates the remembered contents of a chest/barrel/shulker and persists to disk.
@@ -203,17 +186,19 @@ func (wm *WorldMemoryStore) RecordChestContents(dim string, pos [3]int, block st
 	k := poiKey(d, pos)
 	now := time.Now().Unix()
 	wm.mu.Lock()
+	prev := wm.pois[k]
 	wm.pois[k] = POI{
-		Key:       k,
-		Dim:       d,
-		Kind:      "chest",
-		Block:     block,
-		Pos:       pos,
-		Items:     copied,
-		UpdatedAt: now,
+		Key:         k,
+		Dim:         d,
+		Kind:        "chest",
+		Block:       block,
+		Pos:         pos,
+		Items:       copied,
+		UpdatedAt:   now,
+		LastUsedAt:  now,
+		AccessCount: prev.AccessCount + 1,
 	}
 	wm.dirty = true
-	wm.pruneLocked()
 	wm.persistLocked()
 	wm.mu.Unlock()
 }
@@ -495,6 +480,257 @@ func (wm *WorldMemoryStore) List(dim string) []POI {
 	return out
 }
 
+// expandMemoryQuery maps common Chinese/English survival cues into canonical search tokens
+// so associative recall matches both block types and stored chest items naturally.
+func expandMemoryQuery(query string) []string {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return nil
+	}
+	raw := strings.FieldsFunc(q, func(r rune) bool {
+		return r == ' ' || r == ',' || r == '，' || r == '、' || r == '/' || r == ';' || r == '；'
+	})
+	alias := map[string][]string{
+		"箱":   {"chest", "barrel"},
+		"箱子":  {"chest", "barrel"},
+		"存":   {"chest", "barrel"},
+		"炉":   {"furnace", "blast_furnace", "smoker"},
+		"熔炉":  {"furnace", "blast_furnace", "smoker"},
+		"烧":   {"furnace", "blast_furnace", "smoker"},
+		"工作台": {"crafting_table"},
+		"合成":  {"crafting_table"},
+		"床":   {"bed"},
+		"睡":   {"bed"},
+		"传送门": {"portal", "nether_portal", "end_portal"},
+		"地狱门": {"nether_portal", "portal"},
+		"下界":  {"nether_portal", "portal"},
+		"农田":  {"farmland", "farm"},
+		"种田":  {"farmland", "farm"},
+		"麦":   {"farmland", "wheat"},
+		"铁":   {"iron"},
+		"钻":   {"diamond"},
+		"钻石":  {"diamond"},
+		"金":   {"gold"},
+		"煤":   {"coal"},
+		"木":   {"log", "planks"},
+		"肉":   {"beef", "porkchop", "mutton", "chicken", "cooked"},
+		"食":   {"cooked", "bread", "beef", "porkchop", "apple", "wheat"},
+		"村":   {"bell", "village"},
+		"附魔":  {"enchanting_table"},
+		"铁砧":  {"anvil"},
+		"矿":   {"ore", "ancient_debris"},
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(tok string) {
+		tok = strings.TrimSpace(tok)
+		if tok != "" && !seen[tok] {
+			seen[tok] = true
+			out = append(out, tok)
+		}
+	}
+	for _, tok := range raw {
+		add(tok)
+		for k, vals := range alias {
+			if strings.Contains(tok, k) {
+				for _, v := range vals {
+					add(v)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func poiMatchScore(p POI, tokens []string, dist float64) float64 {
+	if len(tokens) == 0 {
+		return 0
+	}
+	rel := 0.0
+	blk := strings.ToLower(p.Block)
+	kind := strings.ToLower(p.Kind)
+	for _, tok := range tokens {
+		if blk == tok || kind == tok {
+			rel += 45
+		} else if strings.Contains(blk, tok) || strings.Contains(kind, tok) {
+			rel += 28
+		}
+		for item, cnt := range p.Items {
+			if cnt <= 0 {
+				continue
+			}
+			li := strings.ToLower(item)
+			if li == tok {
+				rel += 55 + math.Min(float64(cnt)*0.2, 15)
+			} else if strings.Contains(li, tok) {
+				rel += 34 + math.Min(float64(cnt)*0.15, 10)
+			}
+		}
+	}
+	if rel <= 0 {
+		return 0
+	}
+	// Reinforce frequently used places and gently prefer closer places.
+	familiarity := math.Log1p(float64(p.AccessCount)) * 8.0
+	return rel + familiarity - dist*0.18
+}
+
+// Recall performs human-like on-demand associative lookup across long-term spatial memory
+// and strengthens the recalled nodes' familiarity (AccessCount / LastUsedAt).
+func (wm *WorldMemoryStore) Recall(dim string, px, py, pz float64, query string, limit int) []POI {
+	if wm == nil {
+		return nil
+	}
+	if limit <= 0 {
+		limit = 8
+	}
+	tokens := expandMemoryQuery(query)
+	if len(tokens) == 0 {
+		return nil
+	}
+	d := normalizeDimName(dim)
+	type scored struct {
+		poi   POI
+		score float64
+	}
+	wm.mu.RLock()
+	var localHits []scored
+	var otherHits []scored
+	for _, p := range wm.pois {
+		dist := dist3(px, py, pz, float64(p.Pos[0])+0.5, float64(p.Pos[1])+0.5, float64(p.Pos[2])+0.5)
+		sc := poiMatchScore(p, tokens, dist)
+		if sc <= 0 {
+			continue
+		}
+		if p.Dim == d {
+			localHits = append(localHits, scored{poi: p, score: sc})
+		} else {
+			otherHits = append(otherHits, scored{poi: p, score: sc - 10})
+		}
+	}
+	wm.mu.RUnlock()
+
+	hits := localHits
+	if len(hits) == 0 {
+		hits = otherHits
+	}
+	sort.Slice(hits, func(i, j int) bool { return hits[i].score > hits[j].score })
+	if len(hits) > limit {
+		hits = hits[:limit]
+	}
+
+	now := time.Now().Unix()
+	out := make([]POI, 0, len(hits))
+	if len(hits) > 0 {
+		wm.mu.Lock()
+		for _, h := range hits {
+			if cur, ok := wm.pois[h.poi.Key]; ok {
+				cur.AccessCount++
+				cur.LastUsedAt = now
+				wm.pois[h.poi.Key] = cur
+				wm.dirty = true
+				out = append(out, cur)
+			} else {
+				out = append(out, h.poi)
+			}
+		}
+		wm.persistLocked()
+		wm.mu.Unlock()
+	}
+	return out
+}
+
+func formatPOILine(p POI, px, py, pz float64) string {
+	dist := dist3(px, py, pz, float64(p.Pos[0])+0.5, float64(p.Pos[1])+0.5, float64(p.Pos[2])+0.5)
+	line := fmt.Sprintf("- %s@[%d,%d,%d](%.0fm)", p.Block, p.Pos[0], p.Pos[1], p.Pos[2], dist)
+	if len(p.Items) > 0 {
+		type kv struct {
+			k string
+			v int
+		}
+		var kvs []kv
+		for k, v := range p.Items {
+			if v > 0 {
+				kvs = append(kvs, kv{k, v})
+			}
+		}
+		sort.Slice(kvs, func(i, j int) bool {
+			if kvs[i].v != kvs[j].v {
+				return kvs[i].v > kvs[j].v
+			}
+			return kvs[i].k < kvs[j].k
+		})
+		parts := make([]string, 0, 5)
+		for i := 0; i < len(kvs) && i < 5; i++ {
+			parts = append(parts, fmt.Sprintf("%s×%d", kvs[i].k, kvs[i].v))
+		}
+		if len(kvs) > 5 {
+			parts = append(parts, fmt.Sprintf("等%d种", len(kvs)))
+		}
+		line += " 内含: " + strings.Join(parts, ", ")
+	}
+	return line
+}
+
+// RecallContextual surfaces only the working-memory POIs relevant to the agent's current
+// situation (active todos/strategy cues, nearly-full inventory, nighttime, nearby base anchor)
+// instead of dumping a fixed static list.
+func (wm *WorldMemoryStore) RecallContextual(dim string, px, py, pz float64, contextText string, invUsed int, isNight bool, maxLines int) string {
+	if wm == nil {
+		return ""
+	}
+	if maxLines <= 0 {
+		maxLines = 8
+	}
+	var cueParts []string
+	if strings.TrimSpace(contextText) != "" {
+		cueParts = append(cueParts, contextText)
+	}
+	if invUsed >= 28 {
+		cueParts = append(cueParts, "chest")
+	}
+	if isNight {
+		cueParts = append(cueParts, "bed")
+	}
+	cueParts = append(cueParts, "portal")
+
+	tokens := expandMemoryQuery(strings.Join(cueParts, " "))
+	d := normalizeDimName(dim)
+
+	type scored struct {
+		poi   POI
+		score float64
+	}
+	wm.mu.RLock()
+	var list []scored
+	for _, p := range wm.pois {
+		if p.Dim != d {
+			continue
+		}
+		dist := dist3(px, py, pz, float64(p.Pos[0])+0.5, float64(p.Pos[1])+0.5, float64(p.Pos[2])+0.5)
+		sc := poiMatchScore(p, tokens, dist)
+		// Nearby core anchors (within 24m) stay gently salient in working memory.
+		if dist <= 24 && (p.Kind == "chest" || p.Kind == "workstation" || p.Kind == "portal" || p.Kind == "bed") {
+			sc += 20 - dist*0.5
+		}
+		if sc > 0 {
+			list = append(list, scored{poi: p, score: sc})
+		}
+	}
+	wm.mu.RUnlock()
+
+	if len(list) == 0 {
+		return wm.RenderForPrompt(dim, px, py, pz, maxLines)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].score > list[j].score })
+	var sb strings.Builder
+	for i := 0; i < len(list) && i < maxLines; i++ {
+		sb.WriteString(formatPOILine(list[i].poi, px, py, pz))
+		sb.WriteByte('\n')
+	}
+	return sb.String()
+}
+
 // RenderForPrompt returns a compact, distance-sorted summary of remembered POIs and chest contents
 // for compaction checkpoints, strategic planning, and situational awareness.
 func (wm *WorldMemoryStore) RenderForPrompt(dim string, px, py, pz float64, maxLines int) string {
@@ -502,7 +738,7 @@ func (wm *WorldMemoryStore) RenderForPrompt(dim string, px, py, pz float64, maxL
 		return ""
 	}
 	if maxLines <= 0 {
-		maxLines = 14
+		maxLines = 10
 	}
 	d := normalizeDimName(dim)
 	type scored struct {
@@ -524,9 +760,8 @@ func (wm *WorldMemoryStore) RenderForPrompt(dim string, px, py, pz float64, maxL
 		return ""
 	}
 	sort.Slice(list, func(i, j int) bool {
-		// Prioritize facilities/chests with known items and nearby POIs.
-		si := float64(list[i].prio) - list[i].dist*0.4
-		sj := float64(list[j].prio) - list[j].dist*0.4
+		si := float64(list[i].prio) + math.Log1p(float64(list[i].poi.AccessCount))*8.0 - list[i].dist*0.4
+		sj := float64(list[j].prio) + math.Log1p(float64(list[j].poi.AccessCount))*8.0 - list[j].dist*0.4
 		if len(list[i].poi.Items) > 0 {
 			si += 18
 		}
@@ -536,45 +771,10 @@ func (wm *WorldMemoryStore) RenderForPrompt(dim string, px, py, pz float64, maxL
 		return si > sj
 	})
 
-	// Deduplicate identical workstation/bed/chest types right next to each other (within 2 blocks)
-	// except keep chests with known items distinct.
 	var sb strings.Builder
-	emitted := 0
-	for _, s := range list {
-		if emitted >= maxLines {
-			break
-		}
-		p := s.poi
-		line := fmt.Sprintf("- %s@[%d,%d,%d](%.0fm)", p.Block, p.Pos[0], p.Pos[1], p.Pos[2], s.dist)
-		if len(p.Items) > 0 {
-			type kv struct {
-				k string
-				v int
-			}
-			var kvs []kv
-			for k, v := range p.Items {
-				if v > 0 {
-					kvs = append(kvs, kv{k, v})
-				}
-			}
-			sort.Slice(kvs, func(i, j int) bool {
-				if kvs[i].v != kvs[j].v {
-					return kvs[i].v > kvs[j].v
-				}
-				return kvs[i].k < kvs[j].k
-			})
-			parts := make([]string, 0, 5)
-			for i := 0; i < len(kvs) && i < 5; i++ {
-				parts = append(parts, fmt.Sprintf("%s×%d", kvs[i].k, kvs[i].v))
-			}
-			if len(kvs) > 5 {
-				parts = append(parts, fmt.Sprintf("等%d种", len(kvs)))
-			}
-			line += " 内含: " + strings.Join(parts, ", ")
-		}
-		sb.WriteString(line)
+	for i := 0; i < len(list) && i < maxLines; i++ {
+		sb.WriteString(formatPOILine(list[i].poi, px, py, pz))
 		sb.WriteByte('\n')
-		emitted++
 	}
 	return sb.String()
 }

@@ -381,14 +381,15 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "mark",
-				Description: fmt.Sprintf("保存、查看或删除自己命名的地点书签（最多%d个）。", MarkLimit),
+				Description: "长期记忆与按需回忆：保存/查看/删除地点书签，或用 action=\"recall\" 按关键词/物品/设施名按需回忆你去过的箱子（含箱内物品）、熔炉、工作台、床、传送门、矿脉与书签。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"description": desc,
-						"action":      map[string]any{"type": "string", "enum": []string{"save", "list", "delete"}},
+						"action":      map[string]any{"type": "string", "enum": []string{"save", "list", "delete", "recall"}},
 						"name":        map[string]any{"type": "string"},
 						"note":        map[string]any{"type": "string"},
+						"query":       map[string]any{"type": "string", "description": "recall 时的回忆关键词，如 铁锭/iron/熔炉/箱子/传送门/钻石/床"},
 					},
 					"required": []string{"description", "action"},
 				},
@@ -1213,6 +1214,50 @@ func (tb *Toolbox) Mark(args map[string]any) map[string]any {
 	case "delete":
 		name := truncateRunes(strArg(args, "name"), 16)
 		return tb.Marks.Remove(name)
+	case "recall":
+		q := strings.TrimSpace(strArg(args, "query"))
+		if q == "" {
+			q = strings.TrimSpace(strArg(args, "name"))
+		}
+		if q == "" {
+			return map[string]any{"ok": false, "reason": "missing_query", "hint": "请传 query 指定要回忆的物品、设施或地点关键词（如 铁锭/熔炉/箱子/传送门）。"}
+		}
+		dim := "overworld"
+		var px, py, pz float64
+		if tb.World != nil {
+			dim = tb.World.DimName()
+			px, py, pz = tb.World.Pos()
+		}
+		var markHits []Mark
+		ql := strings.ToLower(q)
+		for _, m := range tb.Marks.List() {
+			if strings.Contains(strings.ToLower(m.Name), ql) || strings.Contains(strings.ToLower(m.Note), ql) {
+				markHits = append(markHits, m)
+			}
+		}
+		var poiHits []map[string]any
+		if tb.WorldMem != nil {
+			for _, p := range tb.WorldMem.Recall(dim, px, py, pz, q, 8) {
+				d := math.Round(dist3(px, py, pz, float64(p.Pos[0])+0.5, float64(p.Pos[1])+0.5, float64(p.Pos[2])+0.5))
+				entry := map[string]any{
+					"dim":   p.Dim,
+					"kind":  p.Kind,
+					"block": p.Block,
+					"pos":   p.Pos,
+					"dist":  d,
+				}
+				if len(p.Items) > 0 {
+					entry["items"] = p.Items
+				}
+				poiHits = append(poiHits, entry)
+			}
+		}
+		return map[string]any{
+			"ok":     true,
+			"query":  q,
+			"marks":  markHits,
+			"memory": poiHits,
+		}
 	}
 	return map[string]any{"ok": false, "reason": "unknown_action"}
 }

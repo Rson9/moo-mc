@@ -72,4 +72,19 @@ func TestWorldMemoryScanPersistAndChestContents(t *testing.T) {
 	if _, stillThere := wm2.FindNearest("overworld", 0, 64, 0, "ore", "iron_ore", 32); stillThere {
 		t.Fatalf("mined iron_ore should have been pruned from WorldMemoryStore")
 	}
+
+	// Verify human-like on-demand associative recall (Chinese + English) and reinforcement
+	hits := wm2.Recall("overworld", 0, 64, 0, "铁锭", 5)
+	if len(hits) == 0 || hits[0].Pos != [3]int{4, 64, 2} || hits[0].AccessCount < 2 {
+		t.Fatalf("expected chest [4,64,2] recalled for '铁锭' with reinforced AccessCount, got %+v", hits)
+	}
+	portalHits := wm2.Recall("overworld", 0, 64, 0, "地狱门", 5)
+	if len(portalHits) != 1 || portalHits[0].Block != "nether_portal" {
+		t.Fatalf("expected single clustered nether_portal for '地狱门', got %+v", portalHits)
+	}
+	// Verify contextual priming only surfaces relevant working memory
+	ctxMem := wm2.RecallContextual("overworld", 0, 64, 0, "去熔炉烧铁", 10, false, 3)
+	if !strings.Contains(ctxMem, "furnace@[3,64,2]") {
+		t.Fatalf("contextual priming missing furnace:\n%s", ctxMem)
+	}
 }
