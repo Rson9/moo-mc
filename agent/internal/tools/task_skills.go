@@ -204,7 +204,13 @@ func (tb *Toolbox) runMineTask(ctx context.Context, tr *TaskRunner, id, dir stri
 		return "failed", "world_not_ready", nil
 	}
 	if !tb.hasInventoryMatch("pickaxe") {
-		return "failed", "背包里没有镐子，无法执行自动下矿", nil
+		tb.ActionMu.Lock()
+		crafted, ok := tb.EnsureOptimalToolForTarget(ctx, "stone", length)
+		tb.ActionMu.Unlock()
+		if !ok || crafted == "" {
+			return "failed", "背包里没有镐子且缺少现场制作镐子的原材料，无法执行自动下矿", nil
+		}
+		tr.updateProgress(id, 0, length, fmt.Sprintf("现场制作 %s 后开始下矿", crafted))
 	}
 	tb.World.Mu.RLock()
 	startDeath := tb.World.DeathSeq
@@ -228,7 +234,14 @@ func (tb *Toolbox) runMineTask(ctx context.Context, tr *TaskRunner, id, dir stri
 			return "cancelled", why, tb.diffInvSafe(beforeInv)
 		}
 		if tb.InventoryUsedSlots() >= 34 {
-			return "completed", fmt.Sprintf("背包将满（%d/36），已向%s掘进 %d/%d 格（采矿 %d 块），建议存箱", tb.InventoryUsedSlots(), dirLabel, dugSteps, length, oresMined), tb.diffInvSafe(beforeInv)
+			tb.ActionMu.Lock()
+			dropped, _, didDrop := tb.AutoDropLowestClutter(12.0)
+			tb.ActionMu.Unlock()
+			if didDrop {
+				tr.updateProgress(id, dugSteps, length, fmt.Sprintf("丢弃多余低权杂物 %s，继续掘进", dropped))
+			} else {
+				return "completed", fmt.Sprintf("背包将满（%d/36），已向%s掘进 %d/%d 格（采矿 %d 块），建议存箱", tb.InventoryUsedSlots(), dirLabel, dugSteps, length, oresMined), tb.diffInvSafe(beforeInv)
+			}
 		}
 
 		nx := baseX + dx*step

@@ -621,6 +621,13 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 
 	if hasXYZ(args) {
 		bx, by, bz := int(math.Floor(numArg(args, "x", 0))), int(math.Floor(numArg(args, "y", 0))), int(math.Floor(numArg(args, "z", 0)))
+		// GOAP prerequisite check: if target block requires a tool (or stronger tier) and we carry raw materials,
+		// automatically craft the optimal tool (placing & reclaiming a crafting table if needed) before digging!
+		if isBatch, _ := args["_batch"].(bool); !isBatch {
+			if targetBlk := tb.World.GetBlockName(bx, by, bz); targetBlk != "" && !world.IsAir(targetBlk) {
+				_, _ = tb.EnsureOptimalToolForTarget(ctx, targetBlk, 1)
+			}
+		}
 		px, py, pz := tb.World.Pos()
 		if dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py+1.62, pz) > 4.4 {
 			if mv := tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 3.0, 0); mv.Reason == "interrupted_by_damage" {
@@ -675,7 +682,9 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 			}
 			return out
 		}
-		// Give nearby drop 200ms to spawn, sweep reachable drops automatically, then report real delta & remaining drops.
+		// Give nearby drop 200ms to spawn; if inventory is critically full, ditch 1 lowest-weight surplus stack
+		// (e.g. 3rd+ stack of stone/netherrack) so valuable mined drops aren't left behind.
+		_, _, _ = tb.AutoDropLowestClutter(12.0)
 		select {
 		case <-ctx.Done():
 		case <-time.After(200 * time.Millisecond):

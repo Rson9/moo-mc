@@ -922,6 +922,15 @@ func (tb *Toolbox) runGatherTask(ctx context.Context, tr *TaskRunner, id, target
 			}
 			return "failed", fmt.Sprintf("附近 %d 格未找到可采集的 %s", radius, target), tb.diffInvSafe(beforeInv)
 		}
+		// GOAP check: before digging a batch of blocks, craft an optimal tool on the spot if required or strictly faster!
+		if firstBlk := tb.World.GetBlockName(positions[0][0], positions[0][1], positions[0][2]); firstBlk != "" {
+			tb.ActionMu.Lock()
+			crafted, ok := tb.EnsureOptimalToolForTarget(ctx, firstBlk, want-dugTotal)
+			tb.ActionMu.Unlock()
+			if ok && crafted != "" {
+				tr.updateProgress(id, dugTotal, want, fmt.Sprintf("已现场制作 %s，继续采集 %s", crafted, target))
+			}
+		}
 		tr.updateProgress(id, dugTotal, want, fmt.Sprintf("采集 %s (%d/%d)", target, dugTotal, want))
 		res := tb.runPhysicalStep(ctx, "dig", map[string]any{
 			"positions": positionsToAny(positions),
@@ -1166,125 +1175,146 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 		}
 
 		dim := tb.World.DimName()
-		isNether := dim == "the_nether"
 		isOverworld := dim == "" || dim == "overworld"
-
-		// 1. Eat if hungry
 		tb.World.Mu.RLock()
 		food := tb.World.Food
 		px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+		invCopy := tb.World.Inv
 		tb.World.Mu.RUnlock()
-		if food <= 14 {
+
+		bp := motion.BlockPos{X: int(math.Floor(px)), Y: int(math.Floor(py)), Z: int(math.Floor(pz))}
+		underground, _ := motion.IsUnderground(tb.World, bp)
+		usedSlots := tb.InventoryUsedSlots()
+		scoredInv := ScoreInventorySlots(invCopy)
+		lowestWeight := 100.0
+		if len(scoredInv) > 0 {
+			lowestWeight = scoredInv[0].Weight
+		}
+		hasNearbyChest := false
+		if tb.WorldMem != nil {
+			_, hasNearbyChest = tb.WorldMem.FindNearest(dim, px, py, pz, "chest", "", 40)
+		}
+		dropPos, hasNearbyDrop := tb.findNearbySafeDrop(7.0)
+		hasFoodAnimal := false
+		if isOverworld && tb.EdibleFoodCount() < 6 {
+			_, _, hasFoodAnimal = tb.findNearestFoodAnimal(32)
+		}
+		hasNearbyTable := len(tb.findBlocksByKeyword("crafting_table", 12, 1)) > 0
+		invMap := tb.World.InvSummary()
+
+		// Evaluate all candidate local goals with unified Goal-Weight scoring!
+		goal := SelectBestCruiseGoal(
+			dim, focus, food, bp, underground,
+			usedSlots, lowestWeight,
+			hasNearbyChest, hasNearbyDrop, hasFoodAnimal,
+			false, // mature crops checked directly when farm/survival selected
+			tb.EdibleFoodCount(), invMap, hasNearbyTable,
+		)
+
+		switch goal.Kind {
+		case "eat":
 			tr.updateProgress(id, actions, 0, "自动补充食物")
 			tb.runPhysicalStep(ctx, "use", map[string]any{"action": "eat"})
-		}
+			actions++
+			continue
 
-		// 1b. Opportunistic pickup of safe nearby dropped items (within 7 blocks, when inventory has room)
-		if tb.InventoryUsedSlots() < 34 {
-			if dropPos, ok := tb.findNearbySafeDrop(7.0); ok {
-				tr.updateProgress(id, actions, 0, "顺手拾取附近掉落物")
-				res := tb.runPhysicalStep(ctx, "go", map[string]any{
-					"x": math.Floor(dropPos[0]), "y": math.Floor(dropPos[1]), "z": math.Floor(dropPos[2]),
-					"radius": 0.8,
-				})
-				if okv, _ := res["ok"].(bool); okv {
-					actions++
-				}
+		case "escape_surface":
+			tr.updateProgress(id, actions, 0, "检测到处于地底，优先寻路返回地面")
+			tb.ActionMu.Lock()
+			escRes := tb.Ctrl.GotoGoal(ctx, motion.NewGoalSurface(tb.World, bp.Y), nil, 0, 12*time.Second)
+			tb.ActionMu.Unlock()
+			if escRes.OK || escRes.Moved >= 4 {
+				actions++
+				continue
+			}
+
+		case "craft_tool":
+			tr.updateProgress(id, actions, 0, "缺少趁手工具，自动制作工具")
+			tb.ActionMu.Lock()
+			crafted, ok := tb.EnsureOptimalToolForTarget(ctx, goal.Target, 8)
+			tb.ActionMu.Unlock()
+			if ok && crafted != "" {
+				tr.updateProgress(id, actions, 0, fmt.Sprintf("已现场制作 %s", crafted))
+				actions++
+				continue
+			}
+
+		case "stash":
+			tr.updateProgress(id, actions, 0, "按背包物品权重归类存箱")
+			st, _, _ := tb.runStashTask(ctx, tr, id)
+			if st == "completed" {
+				actions++
+				continue
+			}
+
+		case "drop_clutter":
+			tb.ActionMu.Lock()
+			dropped, _, ok := tb.AutoDropLowestClutter(12.0)
+			tb.ActionMu.Unlock()
+			if ok {
+				tr.updateProgress(id, actions, 0, fmt.Sprintf("背包已满，丢弃低权重冗余物品 %s", dropped))
+				actions++
+				continue
+			}
+
+		case "pickup_drop":
+			tr.updateProgress(id, actions, 0, "顺手拾取附近掉落物")
+			res := tb.runPhysicalStep(ctx, "go", map[string]any{
+				"x": math.Floor(dropPos[0]), "y": math.Floor(dropPos[1]), "z": math.Floor(dropPos[2]),
+				"radius": 0.8,
+			})
+			if okv, _ := res["ok"].(bool); okv {
+				actions++
+				continue
+			}
+
+		case "hunt":
+			st, _, _ := tb.runHuntTask(ctx, tr, id, 2, 32)
+			if st == "completed" {
+				actions++
+				continue
 			}
 		}
 
-		// 2. If inventory is nearly full (>= 30/36) and a chest is known within 40 blocks, auto-stash clutter
-		if tb.InventoryUsedSlots() >= 30 && tb.WorldMem != nil {
-			if _, ok := tb.WorldMem.FindNearest(dim, px, py, pz, "chest", "", 40); ok {
-				tr.updateProgress(id, actions, 0, "背包将满，自动归类存箱")
-				st, _, _ := tb.runStashTask(ctx, tr, id)
-				if st == "completed" {
-					actions++
-					continue
-				}
+		// Overworld mature crop check when on surface
+		if isOverworld && !underground && (focus == "farm" || focus == "survival") {
+			_, summary, _ := tb.runFarmTask(ctx, tr, id, "wheat", 14)
+			if strings.Contains(summary, "收割") && !strings.Contains(summary, "暂无成熟") {
+				actions++
+				continue
 			}
 		}
 
-		// 2b. Underground awareness: if trapped in a deep Overworld cave during general cruising, climb out to daylight!
-		if isOverworld && focus != "mine" && focus != "iron" && focus != "coal" {
-			bp := motion.BlockPos{X: int(math.Floor(px)), Y: int(math.Floor(py)), Z: int(math.Floor(pz))}
-			if under, _ := motion.IsUnderground(tb.World, bp); under && bp.Y < 58 {
-				tr.updateProgress(id, actions, 0, "检测到处于地底，优先寻路返回地面")
-				tb.ActionMu.Lock()
-				escRes := tb.Ctrl.GotoGoal(ctx, motion.NewGoalSurface(tb.World, bp.Y), nil, 0, 12*time.Second)
-				tb.ActionMu.Unlock()
-				if escRes.OK || escRes.Moved >= 4 {
-					actions++
-					continue
-				}
-			}
+		// Weighted gather attempt (near cluster <= 12 first, then full radius, auto-crafting tools as needed)
+		var gatherList []string
+		if goal.Kind == "gather" && goal.Target != "" {
+			gatherList = append(gatherList, goal.Target)
 		}
-
-		// 3. Overworld-only: if low on edible food (< 6) and passive food animals are visible nearby, hunt 2 animals
-		if isOverworld && (focus == "survival" || focus == "hunt") && tb.EdibleFoodCount() < 6 {
-			if _, _, ok := tb.findNearestFoodAnimal(32); ok {
-				st, _, _ := tb.runHuntTask(ctx, tr, id, 2, 32)
-				if st == "completed" {
-					actions++
-					continue
-				}
-			}
-		}
-
-		// 4. Overworld-only: check mature wheat/crops nearby when farming or general survival (skip if underground)
-		if isOverworld && (focus == "farm" || focus == "survival") {
-			bp := motion.BlockPos{X: int(math.Floor(px)), Y: int(math.Floor(py)), Z: int(math.Floor(pz))}
-			if under, _ := motion.IsUnderground(tb.World, bp); !under {
-				_, summary, _ := tb.runFarmTask(ctx, tr, id, "wheat", 14)
-				if strings.Contains(summary, "收割") && !strings.Contains(summary, "暂无成熟") {
-					actions++
-					continue
-				}
-			}
-		}
-
-		// 5. Pick dimension-aware, inventory-driven gather targets (search near cluster <=12 first!)
-		var targets []string
-		hasPick := tb.hasInventoryMatch("pickaxe")
-		if isNether {
-			if hasPick {
-				targets = []string{"nether_quartz_ore", "nether_gold_ore", "crimson_stem", "warped_stem"}
-			} else {
-				targets = []string{"crimson_stem", "warped_stem"}
-			}
+		if dim == "the_nether" {
+			gatherList = append(gatherList, "nether_quartz_ore", "nether_gold_ore", "crimson_stem", "warped_stem")
 		} else {
-			switch focus {
-			case "mine", "iron", "coal":
-				if hasPick {
-					targets = []string{"iron_ore", "coal_ore", "copper_ore"}
-				}
-			case "wood", "log":
-				targets = []string{"oak_log", "birch_log", "spruce_log", "log"}
-			default:
-				inv := tb.World.InvSummary()
-				woodNeed := (inv["oak_log"] + inv["birch_log"] + inv["spruce_log"] + inv["oak_planks"] + inv["spruce_planks"]) < 16
-				if woodNeed {
-					targets = []string{"log", "coal_ore", "iron_ore"}
-				} else if hasPick {
-					targets = []string{"iron_ore", "coal_ore", "log"}
-				} else {
-					targets = []string{"log"}
-				}
-			}
+			gatherList = append(gatherList, "iron_ore", "coal_ore", "log")
 		}
 
 		gathered := false
+		seenTgt := make(map[string]bool)
 		for _, searchRad := range []int{12, radius} {
 			if searchRad > radius {
 				searchRad = radius
 			}
-			for _, tgt := range targets {
-				if ctx.Err() != nil {
-					break
+			for _, tgt := range gatherList {
+				if ctx.Err() != nil || seenTgt[tgt] {
+					continue
 				}
 				positions := tb.findGatherPositions(tgt, searchRad, 4)
 				if len(positions) == 0 {
 					continue
+				}
+				seenTgt[tgt] = true
+				if firstBlk := tb.World.GetBlockName(positions[0][0], positions[0][1], positions[0][2]); firstBlk != "" {
+					tb.ActionMu.Lock()
+					_, _ = tb.EnsureOptimalToolForTarget(ctx, firstBlk, len(positions))
+					tb.ActionMu.Unlock()
 				}
 				tr.updateProgress(id, actions, 0, fmt.Sprintf("巡航采集 %s", tgt))
 				res := tb.runPhysicalStep(ctx, "dig", map[string]any{
@@ -1308,7 +1338,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			continue
 		}
 
-		// 6. Otherwise smoothly roam/explore terrain so character never stands idle
+		// Baseline exploration so character never stands idle
 		tr.updateProgress(id, actions, 0, "巡航探索周边地形")
 		res := tb.runPhysicalStep(ctx, "go", map[string]any{"mode": "explore"})
 		if okv, _ := res["ok"].(bool); okv {

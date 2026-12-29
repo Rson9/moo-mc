@@ -501,8 +501,27 @@ export class MooWebGLViewer {
     this.camera.updateProjectionMatrix();
   }
 
+  _pickAutoWorkerCount() {
+    // Allow explicit URL override (?workers=auto or ?workers=1..8); default is smart adaptive auto!
+    try {
+      const param = new URLSearchParams(window.location.search).get("workers");
+      if (param && param !== "auto") {
+        const n = parseInt(param, 10);
+        if (Number.isFinite(n) && n >= 1 && n <= 8) return n;
+      }
+    } catch {}
+
+    const cores = navigator.hardwareConcurrency || 4;
+    const memGB = navigator.deviceMemory || 8;
+    const isMobile = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent || "");
+    if (isMobile || memGB <= 2 || cores <= 2) return 1;
+    if (memGB <= 4 || cores <= 4) return 2;
+    // Scale gracefully with available cores while leaving headroom for main thread + GPU compositor
+    return Math.min(8, Math.max(2, Math.floor(cores / 2)));
+  }
+
   async _initAtlasAndWorker() {
-    const workerCount = Math.min(4, Math.max(2, (navigator.hardwareConcurrency || 4) - 2));
+    const workerCount = this._pickAutoWorkerCount();
     const workers = [];
     let atlasCols = 32;
     let atlasRows = 36;

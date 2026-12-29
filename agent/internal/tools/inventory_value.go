@@ -1,0 +1,339 @@
+package tools
+
+import (
+	"sort"
+	"strings"
+
+	"github.com/minorcell/moo-mc/agent/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/world"
+)
+
+// SlotUtility represents the context-aware marginal utility weight (0..100) of a single inventory slot.
+type SlotUtility struct {
+	SlotIdx int
+	Name    string
+	Count   int
+	Weight  float64
+	Reason  string
+}
+
+func isBulkTerrainBlock(name string) bool {
+	switch name {
+	case "cobblestone", "cobbled_deepslate", "netherrack", "blackstone", "basalt",
+		"dirt", "coarse_dirt", "rooted_dirt", "stone", "deepslate", "sand", "red_sand",
+		"gravel", "andesite", "diorite", "granite", "tuff", "calcite", "mud",
+		"soul_sand", "soul_soil", "end_stone", "sandstone", "terracotta":
+		return true
+	}
+	return false
+}
+
+func scaffoldBlockRank(name string) int {
+	switch name {
+	case "cobblestone":
+		return 100
+	case "cobbled_deepslate":
+		return 92
+	case "netherrack":
+		return 88
+	case "blackstone":
+		return 84
+	case "dirt":
+		return 80
+	case "basalt":
+		return 76
+	case "stone":
+		return 72
+	case "deepslate":
+		return 65
+	case "andesite", "diorite", "granite", "tuff":
+		return 55
+	default:
+		return 40
+	}
+}
+
+func isIrreplaceableRareItem(name string) bool {
+	switch name {
+	case "diamond", "netherite_ingot", "netherite_scrap", "ancient_debris",
+		"emerald", "totem_of_undying", "enchanted_golden_apple", "golden_apple",
+		"ender_pearl", "ender_eye", "blaze_rod", "blaze_powder", "nether_star",
+		"elytra", "trident", "mace", "heavy_core", "heart_of_the_sea", "ghast_tear":
+		return true
+	}
+	return strings.HasPrefix(name, "diamond_") || strings.HasPrefix(name, "netherite_") ||
+		strings.HasSuffix(name, "_shulker_box") || name == "shulker_box"
+}
+
+func isEssentialUtilityItem(name string) bool {
+	switch name {
+	case "crafting_table", "furnace", "water_bucket", "bucket", "flint_and_steel",
+		"shield", "bow", "crossbow", "compass", "clock", "spyglass", "shears", "saddle":
+		return true
+	}
+	return strings.HasSuffix(name, "_bed") || strings.HasSuffix(name, "_boat")
+}
+
+func isWoodMaterial(name string) bool {
+	return strings.HasSuffix(name, "_log") || strings.HasSuffix(name, "_stem") ||
+		strings.HasSuffix(name, "_planks") || strings.HasSuffix(name, "_wood")
+}
+
+func isValuableOreOrIngot(name string) bool {
+	switch name {
+	case "iron_ingot", "raw_iron", "gold_ingot", "raw_gold", "coal", "charcoal",
+		"lapis_lazuli", "redstone", "quartz", "gold_nugget", "iron_nugget", "amethyst_shard":
+		return true
+	}
+	return strings.HasSuffix(name, "_ore")
+}
+
+func isLowValueClutter(name string) bool {
+	switch name {
+	case "rotten_flesh", "poisonous_potato", "spider_eye", "bone_meal",
+		"feather", "egg", "snowball", "clay_ball", "flint", "ink_sac",
+		"poppy", "dandelion", "cornflower", "oxeye_daisy", "azure_bluet",
+		"red_tulip", "orange_tulip", "white_tulip", "pink_tulip", "allium", "lilac",
+		"short_grass", "fern", "dead_bush", "kelp", "seagrass", "bamboo", "sugar_cane":
+		return true
+	}
+	return strings.HasSuffix(name, "_seeds") || strings.HasSuffix(name, "_sapling") ||
+		strings.HasSuffix(name, "_leaves") || strings.HasSuffix(name, "_mushroom") ||
+		strings.HasSuffix(name, "_roots") || strings.HasSuffix(name, "_fungus")
+}
+
+// ScoreInventorySlots evaluates every occupied slot in main+hotbar (9..44) with a principled
+// marginal utility weight (0..100). Repeated bulk stacks (e.g. 2nd/3rd+ stack of cobblestone,
+// netherrack, dirt) experience steep diminishing returns so the agent knows when "stone" is
+// essential scaffold (1st stack = 72) vs stashable surplus (2nd stack = 24) vs clutter (3rd+ = 6).
+func ScoreInventorySlots(inv [46]world.Slot) []SlotUtility {
+	// 1. Identify best single tool/weapon per category so weaker duplicates get low weight.
+	toolCats := []uint32{
+		proto.ItemTagPickaxe,
+		proto.ItemTagAxe,
+		proto.ItemTagShovel,
+		proto.ItemTagHoe,
+		proto.ItemTagSword,
+		proto.ItemTagSpear,
+	}
+	bestSlotPerCat := make(map[uint32]int, len(toolCats))
+	for _, cat := range toolCats {
+		bestIdx := -1
+		bestSc := -1.0
+		for i := 9; i <= 44; i++ {
+			sl := inv[i]
+			if sl.Count <= 0 || !proto.ItemHasTag(sl.Name, cat) {
+				continue
+			}
+			if sc := toolQualityScore(sl); sc > bestSc {
+				bestSc = sc
+				bestIdx = i
+			}
+		}
+		if bestIdx >= 0 {
+			bestSlotPerCat[cat] = bestIdx
+		}
+	}
+	hasGoodSword := false
+	if sIdx, ok := bestSlotPerCat[proto.ItemTagSword]; ok && toolQualityScore(inv[sIdx]) >= 55 {
+		hasGoodSword = true
+	}
+	bestToolSlot := make(map[int]bool, len(bestSlotPerCat))
+	for cat, idx := range bestSlotPerCat {
+		if cat == proto.ItemTagSpear && hasGoodSword {
+			continue
+		}
+		bestToolSlot[idx] = true
+	}
+
+	// Pre-sort bulk terrain slots so the highest-quality scaffold stack (e.g. cobblestone x64)
+	// gets the 1st-stack slot before secondary/surplus stacks decay in marginal utility.
+	type bulkEntry struct {
+		idx   int
+		rank  int
+		count int
+	}
+	var bulkSlots []bulkEntry
+	for i := 9; i <= 44; i++ {
+		sl := inv[i]
+		if sl.Count > 0 && isBulkTerrainBlock(sl.Name) {
+			bulkSlots = append(bulkSlots, bulkEntry{idx: i, rank: scaffoldBlockRank(sl.Name), count: int(sl.Count)})
+		}
+	}
+	sort.Slice(bulkSlots, func(a, b int) bool {
+		if bulkSlots[a].rank != bulkSlots[b].rank {
+			return bulkSlots[a].rank > bulkSlots[b].rank
+		}
+		return bulkSlots[a].count > bulkSlots[b].count
+	})
+	bulkTierBySlot := make(map[int]int, len(bulkSlots))
+	cumScaffold := 0
+	for _, be := range bulkSlots {
+		if cumScaffold < 64 {
+			bulkTierBySlot[be.idx] = 1 // 1st scaffold stack: high value
+		} else if cumScaffold < 128 {
+			bulkTierBySlot[be.idx] = 2 // 2nd stack: mild backup, stashable
+		} else {
+			bulkTierBySlot[be.idx] = 3 // 3rd+ stack: clutter, stash or drop when full
+		}
+		cumScaffold += be.count
+	}
+
+	// Track cumulative stacks for diminishing-return consumables (food, wood, torches, sticks, arrows).
+	foodCum := 0
+	woodCum := 0
+	torchCum := 0
+	stickCum := 0
+	essentialSeen := make(map[string]int)
+
+	out := make([]SlotUtility, 0, 36)
+	for i := 9; i <= 44; i++ {
+		sl := inv[i]
+		if sl.Count <= 0 || sl.Name == "" {
+			continue
+		}
+		n := sl.Name
+		cnt := int(sl.Count)
+		u := SlotUtility{SlotIdx: i, Name: n, Count: cnt, Weight: 50, Reason: "general"}
+
+		switch {
+		case isIrreplaceableRareItem(n) || sl.Enchanted:
+			u.Weight = 96
+			u.Reason = "rare_or_enchanted"
+
+		case bestToolSlot[i]:
+			u.Weight = 92
+			u.Reason = "best_active_tool"
+
+		case proto.ItemHasTag(n, proto.ItemTagPickaxe|proto.ItemTagAxe|proto.ItemTagShovel|proto.ItemTagHoe|proto.ItemTagSword|proto.ItemTagSpear):
+			u.Weight = 16
+			u.Reason = "obsolete_duplicate_tool"
+
+		case proto.ItemHasTag(n, proto.ItemTagHeadArmor|proto.ItemTagChestArmor|proto.ItemTagLegArmor|proto.ItemTagFootArmor):
+			// Any armor left in main inventory didn't beat equipped armor (AutoEquipBestGear handles upgrades).
+			u.Weight = 18
+			u.Reason = "spare_armor"
+
+		case isEssentialUtilityItem(n):
+			essentialSeen[n]++
+			if essentialSeen[n] == 1 {
+				u.Weight = 88
+				u.Reason = "essential_utility"
+			} else {
+				u.Weight = 22
+				u.Reason = "duplicate_utility"
+			}
+
+		case foodPriority(n) >= 10:
+			if foodCum < 64 {
+				u.Weight = 86
+				u.Reason = "primary_food"
+			} else if foodCum < 128 {
+				u.Weight = 62
+				u.Reason = "backup_food"
+			} else {
+				u.Weight = 34
+				u.Reason = "excess_food"
+			}
+			foodCum += cnt
+
+		case isWoodMaterial(n):
+			if woodCum < 64 {
+				u.Weight = 80
+				u.Reason = "craft_wood_reserve"
+			} else if woodCum < 128 {
+				u.Weight = 42
+				u.Reason = "extra_wood"
+			} else {
+				u.Weight = 20
+				u.Reason = "excess_wood"
+			}
+			woodCum += cnt
+
+		case n == "torch" || n == "soul_torch":
+			if torchCum < 64 {
+				u.Weight = 76
+				u.Reason = "primary_torches"
+			} else {
+				u.Weight = 28
+				u.Reason = "excess_torches"
+			}
+			torchCum += cnt
+
+		case n == "stick":
+			if stickCum < 32 {
+				u.Weight = 68
+				u.Reason = "craft_sticks"
+			} else {
+				u.Weight = 18
+				u.Reason = "excess_sticks"
+			}
+			stickCum += cnt
+
+		case isValuableOreOrIngot(n):
+			u.Weight = 82
+			u.Reason = "valuable_resource"
+
+		case isBulkTerrainBlock(n):
+			tier := bulkTierBySlot[i]
+			switch tier {
+			case 1:
+				u.Weight = 72
+				u.Reason = "primary_scaffold_stack"
+			case 2:
+				u.Weight = 24
+				u.Reason = "surplus_bulk_stack"
+			default:
+				// Further discount non-cobblestone / partial filler stacks so junk drops before neat stacks.
+				u.Weight = 6
+				if n != "cobblestone" {
+					u.Weight = 5
+				}
+				u.Reason = "excess_bulk_clutter"
+			}
+
+		case n == "raw_copper" || n == "copper_ingot":
+			u.Weight = 26
+			u.Reason = "abundant_copper"
+
+		case isLowValueClutter(n):
+			u.Weight = 9
+			u.Reason = "low_value_clutter"
+		}
+
+		out = append(out, u)
+	}
+
+	sort.Slice(out, func(a, b int) bool {
+		if out[a].Weight != out[b].Weight {
+			return out[a].Weight < out[b].Weight
+		}
+		return out[a].SlotIdx < out[b].SlotIdx
+	})
+	return out
+}
+
+// AutoDropLowestClutter drops a single lowest-utility disposable stack (weight <= maxWeight,
+// e.g. 3rd+ stack of cobblestone/netherrack/diorite or rotten_flesh) when inventory is critically
+// full (>= 34/36 slots) and no chest is nearby, freeing room for ores/food/diamonds.
+func (tb *Toolbox) AutoDropLowestClutter(maxWeight float64) (droppedItem string, droppedCount int, ok bool) {
+	if tb == nil || tb.World == nil || tb.Client == nil {
+		return "", 0, false
+	}
+	if tb.InventoryUsedSlots() < 34 {
+		return "", 0, false
+	}
+	tb.World.Mu.RLock()
+	invCopy := tb.World.Inv
+	tb.World.Mu.RUnlock()
+
+	scored := ScoreInventorySlots(invCopy)
+	if len(scored) == 0 || scored[0].Weight > maxWeight {
+		return "", 0, false
+	}
+	victim := scored[0]
+	// MC 26.4.1 ServerboundContainerClickPacket: mode=THROW(4), button=1 throws the entire stack from player window 0.
+	tb.clickContainerSlot(0, int16(victim.SlotIdx), 1, clickModeThrow)
+	tb.markDropped(victim.Name)
+	return victim.Name, victim.Count, true
+}

@@ -2,7 +2,6 @@ package tools
 
 import (
 	"sort"
-	"strings"
 
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
@@ -164,99 +163,21 @@ func (tb *Toolbox) EdibleFoodCount() int {
 	return total
 }
 
-// ComputeStashPlan inspects player inventory (slots 9..44) and returns items that can safely
-// be deposited into a base chest: obsolete/duplicate tools & weapons, weaker spare armor,
-// excess bulk blocks (keeping 1 scaffold stack), and non-urgent overflow items.
+// ComputeStashPlan inspects player inventory (slots 9..44) via the marginal utility weight
+// engine (ScoreInventorySlots) and returns all low-weight slots (Weight < 35: surplus 2nd/3rd+
+// stacks of stone/cobblestone/netherrack/dirt, obsolete duplicate tools & spare armor, clutter)
+// sorted lowest-weight first while preserving the primary scaffold stack, best tools, food, and rares.
 func ComputeStashPlan(inv [46]world.Slot) []chestTransferReq {
-	// 1. Identify best single item per tool/weapon category so all weaker duplicates are stashed.
-	toolCats := []uint32{
-		proto.ItemTagPickaxe,
-		proto.ItemTagAxe,
-		proto.ItemTagShovel,
-		proto.ItemTagHoe,
-		proto.ItemTagSword,
-		proto.ItemTagSpear,
-	}
-	bestSlotPerCat := make(map[uint32]int, len(toolCats))
-	for _, cat := range toolCats {
-		bestIdx := -1
-		bestSc := -1.0
-		for i := 9; i <= 44; i++ {
-			sl := inv[i]
-			if sl.Count <= 0 || !proto.ItemHasTag(sl.Name, cat) {
-				continue
-			}
-			sc := toolQualityScore(sl)
-			if sc > bestSc {
-				bestSc = sc
-				bestIdx = i
-			}
-		}
-		if bestIdx >= 0 {
-			bestSlotPerCat[cat] = bestIdx
-		}
-	}
-
-	// If we have a good sword, we don't need extra spears occupying inventory.
-	hasIronOrBetterSword := false
-	if sIdx, ok := bestSlotPerCat[proto.ItemTagSword]; ok && toolQualityScore(inv[sIdx]) >= 55 {
-		hasIronOrBetterSword = true
-	}
-
-	keepSlot := make(map[int]bool)
-	for cat, idx := range bestSlotPerCat {
-		if cat == proto.ItemTagSpear && hasIronOrBetterSword {
-			continue
-		}
-		keepSlot[idx] = true
-	}
-
-	// Count stacks of bulk/overflow items so we keep at most 1 stack of cobblestone/dirt/planks.
-	counts := make(map[string]int)
-	for i := 9; i <= 44; i++ {
-		if inv[i].Count > 0 {
-			counts[inv[i].Name] += int(inv[i].Count)
-		}
-	}
-
+	scored := ScoreInventorySlots(inv)
 	stashMap := make(map[string]int)
-	addStash := func(name string, cnt int) {
-		if cnt > 0 {
-			stashMap[name] += cnt
-		}
-	}
-
-	for i := 9; i <= 44; i++ {
-		sl := inv[i]
-		if sl.Count <= 0 || sl.Name == "" || keepSlot[i] {
+	minWeight := make(map[string]float64)
+	for _, u := range scored {
+		if u.Weight >= 35 {
 			continue
 		}
-		n := sl.Name
-		// Obsolete or duplicate tools/weapons
-		isTool := proto.ItemHasTag(n, proto.ItemTagPickaxe|proto.ItemTagAxe|proto.ItemTagShovel|proto.ItemTagHoe|proto.ItemTagSword|proto.ItemTagSpear)
-		if isTool {
-			addStash(n, int(sl.Count))
-			continue
-		}
-		// Spare armor that didn't beat equipped armor
-		isArmor := proto.ItemHasTag(n, proto.ItemTagHeadArmor|proto.ItemTagChestArmor|proto.ItemTagLegArmor|proto.ItemTagFootArmor)
-		if isArmor {
-			addStash(n, int(sl.Count))
-			continue
-		}
-		// Low-priority clutter (seeds, saplings, flowers, bone_meal, rotten_flesh, gravel, sand, granite/diorite/andesite)
-		if strings.HasSuffix(n, "_seeds") || strings.HasSuffix(n, "_sapling") ||
-			n == "bone_meal" || n == "rotten_flesh" || n == "spider_eye" ||
-			n == "sand" || n == "gravel" || n == "diorite" || n == "granite" || n == "andesite" ||
-			n == "tuff" || n == "cobbled_deepslate" || n == "netherrack" || n == "raw_copper" || n == "copper_ingot" {
-			addStash(n, int(sl.Count))
-		}
-	}
-
-	// Excess cobblestone / dirt beyond 64
-	for _, bulk := range []string{"cobblestone", "dirt", "stick"} {
-		if counts[bulk] > 64 {
-			addStash(bulk, counts[bulk]-64)
+		stashMap[u.Name] += u.Count
+		if prev, ok := minWeight[u.Name]; !ok || u.Weight < prev {
+			minWeight[u.Name] = u.Weight
 		}
 	}
 
@@ -265,6 +186,10 @@ func ComputeStashPlan(inv [46]world.Slot) []chestTransferReq {
 		reqs = append(reqs, chestTransferReq{Item: name, Count: cnt})
 	}
 	sort.Slice(reqs, func(i, j int) bool {
+		wi, wj := minWeight[reqs[i].Item], minWeight[reqs[j].Item]
+		if wi != wj {
+			return wi < wj
+		}
 		if reqs[i].Count != reqs[j].Count {
 			return reqs[i].Count > reqs[j].Count
 		}

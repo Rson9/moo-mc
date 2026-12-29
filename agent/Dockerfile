@@ -3,7 +3,7 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/moo-agent ./cmd/moo-agent
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOMAXPROCS=1 GOGC=40 go build -p 1 -trimpath -ldflags="-s -w" -o /out/moo-agent ./cmd/moo-agent
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates tzdata
