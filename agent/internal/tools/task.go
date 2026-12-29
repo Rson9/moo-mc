@@ -649,6 +649,38 @@ func (tb *Toolbox) Task(args map[string]any) map[string]any {
 				return tb.runHuntTask(ctx, tr, id, count, radius)
 			}, "后台狩猎任务已启动，将自动寻找并击杀附近食用动物收集肉类。")
 
+		case "bridge":
+			dir := strings.TrimSpace(strArg(args, "direction"))
+			length := intArg(args, "count", 24)
+			if length < 4 {
+				length = 4
+			}
+			if length > 96 {
+				length = 96
+			}
+			if label == "" {
+				label = fmt.Sprintf("后台连续铺桥 %d 格", length)
+			}
+			return dispatch("bridge", label, length, func(ctx context.Context, id string) (string, string, map[string]int) {
+				return tb.runBridgeTask(ctx, tr, id, dir, length)
+			}, "后台连续铺桥任务已启动，本地引擎将自动清障、铺设桥面并前进，全程无需逐格干预。")
+
+		case "mine":
+			dir := strings.TrimSpace(strArg(args, "direction"))
+			length := intArg(args, "count", 16)
+			if length < 4 {
+				length = 4
+			}
+			if length > 32 {
+				length = 32
+			}
+			if label == "" {
+				label = fmt.Sprintf("后台自动掘进矿道 %d 格", length)
+			}
+			return dispatch("mine", label, length, func(ctx context.Context, id string) (string, string, map[string]int) {
+				return tb.runMineTask(ctx, tr, id, dir, length)
+			}, "后台自动掘进矿道已启动，本地引擎将自动防岩浆、开采沿途矿脉并插火把。")
+
 		case "steps":
 			rawSteps, ok := args["steps"].([]any)
 			if !ok || len(rawSteps) == 0 {
@@ -1369,7 +1401,7 @@ func taskToolDef(desc map[string]any) ToolDef {
 				"properties": map[string]any{
 					"description": desc,
 					"action":      map[string]any{"type": "string", "enum": []string{"start", "queue", "status", "cancel"}, "description": "start=立即启动后台任务(替换旧任务), queue=预排队下一任务(当前任务结束后0ms无缝接棒), status=查看进度, cancel=立即中止"},
-					"kind":        map[string]any{"type": "string", "enum": []string{"auto", "gather", "farm", "follow", "explore", "stash", "hunt", "steps"}, "description": "start/queue 时必填：auto=自主持续生存巡航(自动换装/存箱/狩猎/收种/采集/探索), gather=自动循环采集方块, farm=自动收割补种, stash=自动把旧工具与多余杂物存入最近已知箱子, hunt=自动狩猎附近牛/猪/羊/鸡获取肉类, follow=持续跟随玩家, explore=持续探索周边, steps=后台无缝顺序执行多步工具队列"},
+					"kind":        map[string]any{"type": "string", "enum": []string{"auto", "gather", "farm", "follow", "explore", "stash", "hunt", "bridge", "mine", "steps"}, "description": "start/queue 时必填：auto=自主持续生存巡航, gather=循环采集方块, farm=收割补种, stash=整理存箱, hunt=狩猎食用动物, bridge=沿方向自动清障连续铺桥(最多96格), mine=沿方向自动安全掘进矿道+挖沿途矿脉+插火把(最多32格), follow=持续跟随玩家, explore=探索周边, steps=后台无缝顺序执行多步队列"},
 					"target":      map[string]any{"type": "string", "description": "gather 目标方块(如 oak_log/log/coal_ore/iron_ore/stone)、farm 作物(wheat/carrots/potatoes/beetroots)、或 follow 目标玩家名(如 moo)"},
 					"count":       map[string]any{"type": "integer", "description": "gather 采集数量(1~32, 默认8) 或 explore 推进段数(1~8, 默认4)"},
 					"radius":      map[string]any{"type": "integer", "description": "搜索半径（gather 默认28，farm 默认16）"},

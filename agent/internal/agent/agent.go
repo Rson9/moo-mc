@@ -1102,12 +1102,12 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 					minS = maxS
 				}
 				waitSec := minS + rand.Intn(maxS-minS+1)
-				a.sleepOrWake(ctx, tb.World, time.Duration(waitSec)*time.Second)
+				a.sleepWithAutopilot(ctx, tb, time.Duration(waitSec)*time.Second, true)
 			}
 		} else {
 			idleBurstSteps = 0
 			if interval > 0 {
-				a.sleepOrWake(ctx, tb.World, time.Duration(interval)*time.Second)
+				a.sleepWithAutopilot(ctx, tb, time.Duration(interval)*time.Second, false)
 			}
 		}
 	}
@@ -1203,6 +1203,76 @@ func (a *MooAgent) idleThrottleEnabled() bool {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.cfg.IdleThrottle
+}
+
+// sleepWithAutopilot keeps yoo smoothly acting via local zero-token Go autopilot while the LLM
+// respects its configured think_interval_sec / idle cooldown without burning extra API calls.
+func (a *MooAgent) sleepWithAutopilot(ctx context.Context, tb *tools.Toolbox, dur time.Duration, wakeOnPresence bool) {
+	if dur <= 0 {
+		return
+	}
+	if tb != nil && !tb.HasActiveTask() && dur >= 20*time.Second && strings.EqualFold(os.Getenv("AUTO_SURVIVE_IDLE"), "true") {
+		autoSec := int(dur.Seconds()) - 2
+		if autoSec > 120 {
+			autoSec = 120
+		}
+		if autoSec >= 15 {
+			_ = tb.Task(map[string]any{
+				"action":      "start",
+				"kind":        "auto",
+				"target":      "survival",
+				"max_sec":     autoSec,
+				"description": "思考间隙自主续航巡航",
+			})
+		}
+	}
+
+	deadline := time.Now().Add(dur)
+	a.mu.Lock()
+	a.idleSleepingUntil = deadline
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.idleSleepingUntil = time.Time{}
+		a.mu.Unlock()
+	}()
+
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-a.triggerCh:
+			// Only break cooldown early for real inbound player/IM/timer messages or emergency crisis,
+			// NOT routine autopilot task completion (preserves strict API cost pacing!).
+			a.mu.RLock()
+			hasInput := len(a.pendingInputs) > 0
+			a.mu.RUnlock()
+			if hasInput {
+				return
+			}
+			if tb != nil && tb.World != nil {
+				tb.World.Mu.RLock()
+				crisis := tb.World.Retreating || (tb.World.Health > 0 && tb.World.Health <= 8)
+				tb.World.Mu.RUnlock()
+				if crisis {
+					return
+				}
+			}
+			if wakeOnPresence && tb != nil && (!a.idleThrottleEnabled() || a.hasActivePresence(tb.World)) {
+				return
+			}
+		case <-ticker.C:
+			if wakeOnPresence && tb != nil && (!a.idleThrottleEnabled() || a.hasActivePresence(tb.World)) {
+				return
+			}
+		}
+	}
 }
 
 // sleepOrWake waits up to dur, waking immediately on triggerCh (chat/IM/config toggle) or within 5s if a player joins MC.

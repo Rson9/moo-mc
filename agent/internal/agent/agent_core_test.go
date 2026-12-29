@@ -2,11 +2,9 @@ package agent
 
 import (
 	"bytes"
-	"compress/gzip"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/minorcell/moo-mc/agent/internal/tools"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
@@ -640,20 +639,19 @@ func TestWorldStreamDTOAndChunkHandlers(t *testing.T) {
 		t.Fatalf("unexpected worldStateDTO: %+v (chunkHash=%d invHash=%d seq=%d)", dto, chunkHash, invHash, latestSeq)
 	}
 
-	// Single-section ?s=0,4,0 with gzip.
+	// Single-section ?s=0,4,0 with pure zstd compression.
 	reqSec := httptest.NewRequest(http.MethodGet, "/api/world/chunks?s=0,4,0", nil)
-	reqSec.Header.Set("Accept-Encoding", "gzip")
 	rrSec := httptest.NewRecorder()
 	b.handleWorldChunks(rrSec, reqSec)
-	if rrSec.Code != http.StatusOK || rrSec.Header().Get("Content-Encoding") != "gzip" {
-		t.Fatalf("expected 200 gzipped section response, code=%d enc=%q", rrSec.Code, rrSec.Header().Get("Content-Encoding"))
+	if rrSec.Code != http.StatusOK || rrSec.Header().Get("Content-Encoding") != "zstd" {
+		t.Fatalf("expected 200 zstd section response, code=%d enc=%q", rrSec.Code, rrSec.Header().Get("Content-Encoding"))
 	}
-	gzr, err := gzip.NewReader(rrSec.Body)
+	zdec, err := zstd.NewReader(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawSec, err := io.ReadAll(gzr)
-	_ = gzr.Close()
+	defer zdec.Close()
+	rawSec, err := zdec.DecodeAll(rrSec.Body.Bytes(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -664,18 +662,22 @@ func TestWorldStreamDTOAndChunkHandlers(t *testing.T) {
 		t.Fatalf("unexpected section payload: err=%v body=%s", err, string(rawSec))
 	}
 
-	// Full chunk ?c=0,0 plus single-state section RLE encoding.
+	// Full chunk ?c=0,0 plus single-state section RLE encoding (zstd compressed + cached).
 	w.Chunks[world.ChunkKey{X: 0, Z: 0}].Sections[10] = &world.Section{SingleState: uint16(stone)}
 	rrChunk := httptest.NewRecorder()
 	b.handleWorldChunks(rrChunk, httptest.NewRequest(http.MethodGet, "/api/world/chunks?c=0,0", nil))
-	if rrChunk.Code != http.StatusOK {
-		t.Fatalf("expected 200 for ?c=0,0, got %d", rrChunk.Code)
+	if rrChunk.Code != http.StatusOK || rrChunk.Header().Get("Content-Encoding") != "zstd" {
+		t.Fatalf("expected 200 zstd for ?c=0,0, got code=%d enc=%q", rrChunk.Code, rrChunk.Header().Get("Content-Encoding"))
+	}
+	rawChunk, err := zdec.DecodeAll(rrChunk.Body.Bytes(), nil)
+	if err != nil {
+		t.Fatal(err)
 	}
 	var chunkResp struct {
 		Chunks []chunkPayloadDTO `json:"chunks"`
 	}
-	if err := json.Unmarshal(rrChunk.Body.Bytes(), &chunkResp); err != nil || len(chunkResp.Chunks) != 1 {
-		t.Fatalf("unexpected chunk response: err=%v body=%s", err, rrChunk.Body.String())
+	if err := json.Unmarshal(rawChunk, &chunkResp); err != nil || len(chunkResp.Chunks) != 1 {
+		t.Fatalf("unexpected chunk response: err=%v body=%s", err, string(rawChunk))
 	}
 	if len(chunkResp.Chunks[0].Sections) < 2 {
 		t.Fatalf("expected at least 2 non-empty sections, got %+v", chunkResp.Chunks[0].Sections)

@@ -29,18 +29,30 @@ const P_STRIDE_Z = 18;
 const P_STRIDE_Y = 324; // 18*18
 const PAD_OFF = [P_STRIDE_Y, -P_STRIDE_Y, P_STRIDE_Z, -P_STRIDE_Z, 1, -1];
 
-// Pre-allocated scratch buffers reused across every section build (ZERO GC!)
-const padState = new Uint16Array(5832);
-const padOcc = new Uint8Array(5832); // 0=open, 1=full opaque occluder, 2=translucent fluid
-const padLight = new Uint8Array(5832); // 0..14 BFS local block light from torches/lava/furnaces/lanterns
-const lightQueue = new Uint16Array(5832);
-const greedyKey = new Float64Array(256); // 16x16 slice merge key (0 = empty/not mergeable)
+// Pre-allocated scratch buffers mapped directly to Zig WASM linear memory (ZERO GC, ZERO COPY!)
+let wasm = null;
+let padState = new Uint16Array(5832);
+let padOcc = new Uint8Array(5832); // 0=open, 1=full opaque occluder, 2=translucent fluid, 3=lava
+let padLight = new Uint8Array(5832); // 0..14 BFS local block light from torches/lava/furnaces/lanterns
+let stateOccTable = null;
+let stateEmitTable = null;
+let emitterOut = null;
+let greedyKey = new BigUint64Array(256); // 16x16 slice merge key (0n = empty/not mergeable)
+let greedyRects = null;
 const greedyTile = new Int32Array(256);
 const greedyTint = new Int32Array(256);
 const greedyAO = new Uint8Array(256);
 const greedyLight = new Uint8Array(256);
-const visVisited = new Uint8Array(4096);
-const visQueue = new Uint16Array(4096);
+
+let workerId = 0;
+let workerCount = 1;
+const peerPorts = [];
+
+function ownsSection(cx, sy, cz) {
+  if (workerCount <= 1) return true;
+  const h = (Math.imul(cx, 73856093) ^ Math.imul(cz, 19349663) ^ Math.imul(sy, 83492791)) >>> 0;
+  return (h % workerCount) === workerId;
+}
 
 // Pre-allocated dynamic-grow TypedArray bucket writer (zero JS Array push reallocs)
 class MeshBucket {
@@ -126,185 +138,6 @@ function faceDirShade(nx, ny, nz) {
   return 0.84;
 }
 
-// 15-bit triangular index for unordered face pair (a < b) in 0..5
-const PAIR_BIT = new Int8Array(36).fill(-1);
-{
-  let bit = 0;
-  for (let a = 0; a < 6; a++) {
-    for (let b = a + 1; b < 6; b++) {
-      PAIR_BIT[a * 6 + b] = bit;
-      PAIR_BIT[b * 6 + a] = bit;
-      bit++;
-    }
-  }
-}
-
-// Compute local 0..14 BFS blockLight from all emissive blocks (torches, lanterns, lava, lit furnaces, campfires)
-// inside the 18x18x18 padded neighborhood. Returns Float32Array of up to 8 interior emitter positions for ambient particles.
-function computeBlockLight(baseX, baseY, baseZ) {
-  padLight.fill(0);
-  let qHead = 0;
-  let qTail = 0;
-  const emitterCoords = [];
-
-  for (let py = 0; py < 18; py++) {
-    const pyOff = py * P_STRIDE_Y;
-    for (let pz = 0; pz < 18; pz++) {
-      const pzOff = pyOff + pz * P_STRIDE_Z;
-      for (let px = 0; px < 18; px++) {
-        const idx = pzOff + px;
-        const st = padState[idx];
-        if (st === 0) continue;
-        const mIdx = stateModel[st] || 0;
-        if (mIdx === 0) continue;
-        const m = models[mIdx];
-        if (m && (m.e || 0) > 0) {
-          padLight[idx] = Math.min(15, m.e);
-          lightQueue[qTail++] = idx;
-          if (emitterCoords.length < 24 && m.e >= 7 && px >= 1 && px <= 16 && py >= 1 && py <= 16 && pz >= 1 && pz <= 16) {
-            emitterCoords.push(baseX + px - 1 + 0.5, baseY + py - 1 + 0.72, baseZ + pz - 1 + 0.5);
-          }
-        }
-      }
-    }
-  }
-
-  while (qHead < qTail) {
-    const idx = lightQueue[qHead++];
-    const nextL = padLight[idx] - 1;
-    if (nextL <= 0) continue;
-
-    const py = (idx / P_STRIDE_Y) | 0;
-    const rem = idx - py * P_STRIDE_Y;
-    const pz = (rem / P_STRIDE_Z) | 0;
-    const px = rem - pz * P_STRIDE_Z;
-
-    if (px < 17) {
-      const ni = idx + 1;
-      if (padOcc[ni] !== 1 && padLight[ni] < nextL) { padLight[ni] = nextL; lightQueue[qTail++] = ni; }
-    }
-    if (px > 0) {
-      const ni = idx - 1;
-      if (padOcc[ni] !== 1 && padLight[ni] < nextL) { padLight[ni] = nextL; lightQueue[qTail++] = ni; }
-    }
-    if (pz < 17) {
-      const ni = idx + P_STRIDE_Z;
-      if (padOcc[ni] !== 1 && padLight[ni] < nextL) { padLight[ni] = nextL; lightQueue[qTail++] = ni; }
-    }
-    if (pz > 0) {
-      const ni = idx - P_STRIDE_Z;
-      if (padOcc[ni] !== 1 && padLight[ni] < nextL) { padLight[ni] = nextL; lightQueue[qTail++] = ni; }
-    }
-    if (py < 17) {
-      const ni = idx + P_STRIDE_Y;
-      if (padOcc[ni] !== 1 && padLight[ni] < nextL) { padLight[ni] = nextL; lightQueue[qTail++] = ni; }
-    }
-    if (py > 0) {
-      const ni = idx - P_STRIDE_Y;
-      if (padOcc[ni] !== 1 && padLight[ni] < nextL) { padLight[ni] = nextL; lightQueue[qTail++] = ni; }
-    }
-  }
-
-  return emitterCoords.length > 0 ? new Float32Array(emitterCoords) : null;
-}
-
-// Compute 15-bit 6-face visibility connectivity mask for underground cave culling
-function computeVisibilityMask() {
-  visVisited.fill(0);
-  let visMask = 0;
-
-  // Only seed flood-fill from open (non-opaque) cells on the 6 outer faces of the 16^3 section
-  for (let ly = 0; ly < 16; ly++) {
-    const yEdge = ly === 0 || ly === 15;
-    for (let lz = 0; lz < 16; lz++) {
-      const zEdge = lz === 0 || lz === 15;
-      for (let lx = 0; lx < 16; lx++) {
-        if (!yEdge && !zEdge && lx !== 0 && lx !== 15) continue;
-        const cIdx = (ly << 8) | (lz << 4) | lx;
-        if (visVisited[cIdx]) continue;
-        const pIdx = (ly + 1) * P_STRIDE_Y + (lz + 1) * P_STRIDE_Z + (lx + 1);
-        if (padOcc[pIdx] === 1) continue;
-
-        let qHead = 0;
-        let qTail = 0;
-        visVisited[cIdx] = 1;
-        visQueue[qTail++] = cIdx;
-        let touched = 0;
-
-        while (qHead < qTail) {
-          const cur = visQueue[qHead++];
-          const x = cur & 15;
-          const z = (cur >> 4) & 15;
-          const y = cur >> 8;
-
-          if (y === 15) touched |= 1 << 0; // +Y
-          if (y === 0) touched |= 1 << 1;  // -Y
-          if (z === 15) touched |= 1 << 2; // +Z
-          if (z === 0) touched |= 1 << 3;  // -Z
-          if (x === 15) touched |= 1 << 4; // +X
-          if (x === 0) touched |= 1 << 5;  // -X
-
-          // 6 internal neighbors
-          if (x < 15) {
-            const ni = cur + 1;
-            if (!visVisited[ni] && padOcc[(y + 1) * P_STRIDE_Y + (z + 1) * P_STRIDE_Z + (x + 2)] !== 1) {
-              visVisited[ni] = 1;
-              visQueue[qTail++] = ni;
-            }
-          }
-          if (x > 0) {
-            const ni = cur - 1;
-            if (!visVisited[ni] && padOcc[(y + 1) * P_STRIDE_Y + (z + 1) * P_STRIDE_Z + x] !== 1) {
-              visVisited[ni] = 1;
-              visQueue[qTail++] = ni;
-            }
-          }
-          if (z < 15) {
-            const ni = cur + 16;
-            if (!visVisited[ni] && padOcc[(y + 1) * P_STRIDE_Y + (z + 2) * P_STRIDE_Z + (x + 1)] !== 1) {
-              visVisited[ni] = 1;
-              visQueue[qTail++] = ni;
-            }
-          }
-          if (z > 0) {
-            const ni = cur - 16;
-            if (!visVisited[ni] && padOcc[(y + 1) * P_STRIDE_Y + z * P_STRIDE_Z + (x + 1)] !== 1) {
-              visVisited[ni] = 1;
-              visQueue[qTail++] = ni;
-            }
-          }
-          if (y < 15) {
-            const ni = cur + 256;
-            if (!visVisited[ni] && padOcc[(y + 2) * P_STRIDE_Y + (z + 1) * P_STRIDE_Z + (x + 1)] !== 1) {
-              visVisited[ni] = 1;
-              visQueue[qTail++] = ni;
-            }
-          }
-          if (y > 0) {
-            const ni = cur - 256;
-            if (!visVisited[ni] && padOcc[y * P_STRIDE_Y + (z + 1) * P_STRIDE_Z + (x + 1)] !== 1) {
-              visVisited[ni] = 1;
-              visQueue[qTail++] = ni;
-            }
-          }
-        }
-
-        // Record all pairs of faces connected through this open component
-        for (let a = 0; a < 6; a++) {
-          if ((touched & (1 << a)) === 0) continue;
-          for (let b = a + 1; b < 6; b++) {
-            if ((touched & (1 << b)) !== 0) {
-              visMask |= 1 << PAIR_BIT[a * 6 + b];
-            }
-          }
-        }
-        if (visMask === 0x7fff) return 0x7fff; // fully open section, early exit!
-      }
-    }
-  }
-  return visMask;
-}
-
 let bundle = null;
 let atlasCols = 32;
 let atlasRows = 36;
@@ -346,11 +179,28 @@ function isStandardUnrotatedUV(fd) {
   );
 }
 
-async function init(modelsUrl) {
+async function init(modelsUrl, wasmUrl) {
   try {
-    const res = await fetch(modelsUrl, { credentials: "same-origin" });
+    const [res, wasmRes] = await Promise.all([
+      fetch(modelsUrl, { credentials: "same-origin" }),
+      fetch(wasmUrl || "/mesher_core.wasm?v=20261230a", { credentials: "same-origin" }),
+    ]);
     if (!res.ok) throw new Error(`models HTTP ${res.status}`);
-    bundle = await res.json();
+    if (!wasmRes.ok) throw new Error(`wasm HTTP ${wasmRes.status}`);
+    const [parsedBundle, wasmBytes] = await Promise.all([res.json(), wasmRes.arrayBuffer()]);
+    const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+    wasm = instance.exports;
+    const mem = wasm.memory.buffer;
+    stateOccTable = new Uint8Array(mem, wasm.getStateOccTablePtr(), 65536);
+    stateEmitTable = new Uint8Array(mem, wasm.getStateEmitTablePtr(), 65536);
+    padState = new Uint16Array(mem, wasm.getPadStatePtr(), 5832);
+    padOcc = new Uint8Array(mem, wasm.getPadOccPtr(), 5832);
+    padLight = new Uint8Array(mem, wasm.getPadLightPtr(), 5832);
+    emitterOut = new Uint8Array(mem, wasm.getEmitterOutPtr(), 24);
+    greedyKey = new BigUint64Array(mem, wasm.getGreedyKeyPtr(), 256);
+    greedyRects = new Uint8Array(mem, wasm.getGreedyRectsPtr(), 1024);
+
+    bundle = parsedBundle;
     atlasCols = bundle.atlasCols;
     atlasRows = bundle.atlasRows;
     invCols = 1 / atlasCols;
@@ -361,6 +211,16 @@ async function init(modelsUrl) {
     faceTable = bundle.faces;
     models = bundle.models;
     whiteTile = bundle.whiteTile;
+
+    // Populate WASM state lookup tables once (eliminates JS model lookups inside hot 18^3 loops!)
+    for (let st = 1; st < stateModel.length && st < 65536; st++) {
+      const mIdx = stateModel[st] || 0;
+      if (mIdx === 0) continue;
+      const m = models[mIdx];
+      if (!m) continue;
+      stateOccTable[st] = m.k === 1 ? 1 : m.fl === 1 ? 2 : m.fl === 2 ? 3 : 0;
+      if ((m.e || 0) > 0) stateEmitTable[st] = Math.min(15, m.e);
+    }
 
     // Precompute greedy eligibility table once at startup
     modelGreedyFace = new Int32Array(models.length * 6).fill(-1);
@@ -377,7 +237,7 @@ async function init(modelsUrl) {
       }
     }
 
-    self.postMessage({ type: "ready", atlasCols, atlasRows });
+    self.postMessage({ type: "ready", workerId, atlasCols, atlasRows });
     schedulePump();
   } catch (err) {
     self.postMessage({ type: "error", message: String(err) });
@@ -391,22 +251,9 @@ function getSectionBlocks(cx, sy, cz) {
   return s ? s.blocks : null;
 }
 
-function stateOcc(st) {
-  if (st === 0) return 0;
-  const mIdx = stateModel[st] || 0;
-  if (mIdx === 0) return 0;
-  const m = models[mIdx];
-  if (!m) return 0;
-  if (m.k === 1) return 1;
-  if (m.fl === 1) return 2; // water / bubble_column fluid
-  if (m.fl === 2) return 3; // lava fluid
-  return 0;
-}
-
-// Fill 18x18x18 padded neighborhood ONCE per section (at most 26 section lookups total!)
+// Fill 18x18x18 padState directly inside Zig WASM linear memory (padOcc & BFS light computed natively in WASM!)
 function fillPaddedNeighborhood(cx, sy, cz, centerSec) {
   padState.fill(0);
-  padOcc.fill(0);
 
   // 1. Center 16x16x16
   for (let ly = 0; ly < 16; ly++) {
@@ -419,7 +266,6 @@ function fillPaddedNeighborhood(cx, sy, cz, centerSec) {
         const st = centerSec[szOff | lx];
         if (st !== 0) {
           padState[pzOff + lx] = st;
-          padOcc[pzOff + lx] = stateOcc(st);
         }
       }
     }
@@ -451,9 +297,7 @@ function fillPaddedNeighborhood(cx, sy, cz, centerSec) {
             for (let nx = xSrc0; nx < xSrc1; nx++) {
               const st = nSec[szOff | nx];
               if (st !== 0) {
-                const pIdx = pzOff + (dx === 0 ? nx + 1 : xDstBase);
-                padState[pIdx] = st;
-                padOcc[pIdx] = stateOcc(st);
+                padState[pzOff + (dx === 0 ? nx + 1 : xDstBase)] = st;
               }
             }
           }
@@ -709,8 +553,10 @@ function buildSection(cx, sy, cz) {
   const centerSec = secRec.blocks;
   fillPaddedNeighborhood(cx, sy, cz, centerSec);
 
-  // 1) Compute 15-bit 6-face connectivity mask for underground cave culling
-  const visMask = computeVisibilityMask();
+  // 1) Native Zig WASM pass: populates padOcc, runs 18^3 BFS block light, extracts emitters, and computes 15-bit cave visMask!
+  const packed = wasm.prepareNeighborhoodAndLight() >>> 0;
+  const visMask = packed >>> 8;
+  const emitCount = packed & 0xff;
 
   // 2) Build compact 512-byte solid bitmask for main-thread F5 camera collision
   const solidMask = new Uint8Array(512);
@@ -738,13 +584,22 @@ function buildSection(cx, sy, cz) {
   const baseX = cx * 16;
   const baseY = sy * 16;
   const baseZ = cz * 16;
-  const emitters = computeBlockLight(baseX, baseY, baseZ);
+  let emitters = null;
+  if (emitCount > 0) {
+    emitters = new Float32Array(emitCount * 3);
+    for (let i = 0; i < emitCount; i++) {
+      const o = i * 3;
+      emitters[o] = baseX + emitterOut[o] + 0.5;
+      emitters[o + 1] = baseY + emitterOut[o + 1] + 0.72;
+      emitters[o + 2] = baseZ + emitterOut[o + 2] + 0.5;
+    }
+  }
 
   // 3) Greedy Meshing pass over all 6 directions for full opaque cubes (with uniform 4-corner AO)
   for (let dir = 0; dir < 6; dir++) {
     const nOff = PAD_OFF[dir];
     for (let slice = 0; slice < 16; slice++) {
-      greedyKey.fill(0);
+      greedyKey.fill(0n);
       let anyCell = false;
 
       for (let v = 0; v < 16; v++) {
@@ -798,8 +653,8 @@ function buildSection(cx, sy, cz) {
           const bl = padLight[pIdx + nOff];
           const blBucket = bl >> 1; // 0..7 smooth light bands
           const gi = rowBase + u;
-          // Unique non-zero key combining (tile, tint, ao0, blBucket)
-          greedyKey[gi] = (((tile + 1) * 32 + ao0 * 8 + blBucket) * 16777217) + (tint + 1);
+          // Unique non-zero 64-bit key combining (tile, tint, ao0, blBucket)
+          greedyKey[gi] = (BigInt((tile + 1) * 32 + ao0 * 8 + blBucket) << 25n) | BigInt((tint + 1) & 0x1ffffff);
           greedyTile[gi] = tile;
           greedyTint[gi] = tint;
           greedyAO[gi] = ao0;
@@ -810,38 +665,16 @@ function buildSection(cx, sy, cz) {
 
       if (!anyCell) continue;
 
-      // 2D greedy rectangle sweep on the 16x16 slice
-      for (let v = 0; v < 16; v++) {
-        for (let u = 0; u < 16; ) {
-          const gi = (v << 4) + u;
-          const k = greedyKey[gi];
-          if (k === 0) {
-            u++;
-            continue;
-          }
-          // Expand width W along u
-          let W = 1;
-          while (u + W < 16 && greedyKey[gi + W] === k) W++;
-
-          // Expand height H along v
-          let H = 1;
-          outer: while (v + H < 16) {
-            const nextRow = ((v + H) << 4) + u;
-            for (let du = 0; du < W; du++) {
-              if (greedyKey[nextRow + du] !== k) break outer;
-            }
-            H++;
-          }
-
-          emitGreedyQuad(dir, baseX, baseY, baseZ, slice, u, v, W, H, greedyTile[gi], greedyTint[gi], greedyAO[gi], greedyLight[gi]);
-
-          // Clear consumed cells
-          for (let dv = 0; dv < H; dv++) {
-            const row = ((v + dv) << 4) + u;
-            for (let du = 0; du < W; du++) greedyKey[row + du] = 0;
-          }
-          u += W;
-        }
+      // Native Zig WASM 2D greedy rectangle sweep on the 16x16 slice
+      const rectCount = wasm.greedyMerge256() >>> 0;
+      for (let ri = 0; ri < rectCount; ri++) {
+        const ro = ri << 2;
+        const u = greedyRects[ro];
+        const v = greedyRects[ro + 1];
+        const W = greedyRects[ro + 2];
+        const H = greedyRects[ro + 3];
+        const gi = (v << 4) + u;
+        emitGreedyQuad(dir, baseX, baseY, baseZ, slice, u, v, W, H, greedyTile[gi], greedyTint[gi], greedyAO[gi], greedyLight[gi]);
       }
     }
   }
@@ -979,20 +812,32 @@ function ingestChunk(raw, singleSectionMode = false) {
     sections: targetSecs,
   });
 
+  const markDirtyIfOwned = (cx, sy, cz) => {
+    if (ownsSection(cx, sy, cz)) {
+      dirtySections.add(`${cx},${sy},${cz}`);
+    }
+  };
   for (const sy of changedSYs) {
-    dirtySections.add(`${raw.cx},${sy},${raw.cz}`);
-    if (targetSecs.has(sy + 1)) dirtySections.add(`${raw.cx},${sy + 1},${raw.cz}`);
-    if (targetSecs.has(sy - 1)) dirtySections.add(`${raw.cx},${sy - 1},${raw.cz}`);
+    markDirtyIfOwned(raw.cx, sy, raw.cz);
+    if (targetSecs.has(sy + 1)) markDirtyIfOwned(raw.cx, sy + 1, raw.cz);
+    if (targetSecs.has(sy - 1)) markDirtyIfOwned(raw.cx, sy - 1, raw.cz);
     for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
       const nch = chunks.get(chunkIntKey(raw.cx + dx, raw.cz + dz));
       if (nch && nch.sections.has(sy)) {
-        dirtySections.add(`${raw.cx + dx},${sy},${raw.cz + dz}`);
+        markDirtyIfOwned(raw.cx + dx, sy, raw.cz + dz);
       }
     }
   }
 }
 
 let fetchBackoffUntil = 0;
+let lastMissingSweepAt = 0;
+
+function broadcastToPeers(payload) {
+  for (let i = 0; i < peerPorts.length; i++) {
+    peerPorts[i].postMessage(payload);
+  }
+}
 
 function fetchJsonWithTimeout(url, timeoutMs = 12000) {
   const ac = new AbortController();
@@ -1013,61 +858,90 @@ async function pumpLoop() {
 
     const now = Date.now();
 
-    // 1a. Fine-grained single-section updates first (?s=cx,sy,cz) — ~200B per block edit!
-    if (now >= fetchBackoffUntil && pendingFetchSections.size > 0 && inFlight.size < 20) {
-      const batch = Array.from(pendingFetchSections).slice(0, 16);
-      for (const k of batch) {
-        pendingFetchSections.delete(k);
-        inFlight.add("s:" + k);
+    // Only Worker 0 performs HTTP fetching and distributes compact RLE chunks to sibling workers over MessageChannel!
+    if (workerId === 0) {
+      // Periodic missing-chunk self-heal: re-queue any desired chunk not yet received (eliminates permanent holes!)
+      if (now - lastMissingSweepAt >= 1800) {
+        lastMissingSweepAt = now;
+        for (const key of desiredRevs.keys()) {
+          const [cx, cz] = key.split(",").map(Number);
+          if (!chunks.has(chunkIntKey(cx, cz)) && !inFlight.has("c:" + key)) {
+            pendingFetchChunks.add(key);
+          }
+        }
       }
-      fetchJsonWithTimeout(`/api/world/chunks?s=${encodeURIComponent(batch.join(";"))}`)
-        .then((data) => {
-          if (data && Array.isArray(data.chunks)) {
-            for (const ch of data.chunks) ingestChunk(ch, true);
-          }
-        })
-        .catch(() => {
-          fetchBackoffUntil = Date.now() + 1200;
-          for (const k of batch) {
-            const [cx, , cz] = k.split(",");
-            if (desiredRevs.has(`${cx},${cz}`)) pendingFetchSections.add(k);
-          }
-        })
-        .finally(() => {
-          for (const k of batch) inFlight.delete("s:" + k);
+
+      // 1a. Fine-grained single-section updates first (?s=cx,sy,cz) — ~200B per block edit!
+      if (now >= fetchBackoffUntil && pendingFetchSections.size > 0 && inFlight.size < 48) {
+        const batch = Array.from(pendingFetchSections).slice(0, 16);
+        for (const k of batch) {
+          pendingFetchSections.delete(k);
+          inFlight.add("s:" + k);
+        }
+        fetchJsonWithTimeout(`/api/world/chunks?s=${encodeURIComponent(batch.join(";"))}`)
+          .then((data) => {
+            if (data && Array.isArray(data.chunks) && data.chunks.length > 0) {
+              broadcastToPeers({ type: "ingest", single: true, chunks: data.chunks });
+              for (const ch of data.chunks) ingestChunk(ch, true);
+            }
+          })
+          .catch(() => {
+            fetchBackoffUntil = Date.now() + 1200;
+            for (const k of batch) {
+              const [cx, , cz] = k.split(",");
+              if (desiredRevs.has(`${cx},${cz}`)) pendingFetchSections.add(k);
+            }
+          })
+          .finally(() => {
+            for (const k of batch) inFlight.delete("s:" + k);
+          });
+      }
+
+      // 1b. Full chunk fetches for newly entered chunks (?c=cx,cz) — up to 3 parallel batches of 16 chunks!
+      while (now >= fetchBackoffUntil && pendingFetchChunks.size > 0 && inFlight.size < 48) {
+        const list = Array.from(pendingFetchChunks).sort((a, b) => {
+          const [ax, az] = a.split(",").map(Number);
+          const [bx, bz] = b.split(",").map(Number);
+          return (ax - playerCX) ** 2 + (az - playerCZ) ** 2 - ((bx - playerCX) ** 2 + (bz - playerCZ) ** 2);
         });
+        const batch = list.slice(0, 16);
+        for (const k of batch) {
+          pendingFetchChunks.delete(k);
+          inFlight.add("c:" + k);
+        }
+        fetchJsonWithTimeout(`/api/world/chunks?c=${encodeURIComponent(batch.join(";"))}`)
+          .then((data) => {
+            const returned = new Set();
+            if (data && Array.isArray(data.chunks) && data.chunks.length > 0) {
+              broadcastToPeers({ type: "ingest", single: false, chunks: data.chunks });
+              for (const ch of data.chunks) {
+                returned.add(`${ch.cx},${ch.cz}`);
+                ingestChunk(ch, false);
+              }
+            }
+            // Retry any chunk omitted by server (e.g. still loading from MC) after brief delay
+            const missing = batch.filter((k) => !returned.has(k) && desiredRevs.has(k));
+            if (missing.length > 0) {
+              setTimeout(() => {
+                for (const k of missing) {
+                  if (desiredRevs.has(k) && !inFlight.has("c:" + k)) pendingFetchChunks.add(k);
+                }
+              }, 1500);
+            }
+          })
+          .catch(() => {
+            fetchBackoffUntil = Date.now() + 1200;
+            for (const k of batch) {
+              if (desiredRevs.has(k)) pendingFetchChunks.add(k);
+            }
+          })
+          .finally(() => {
+            for (const k of batch) inFlight.delete("c:" + k);
+          });
+      }
     }
 
-    // 1b. Full chunk fetches for newly entered chunks (?c=cx,cz)
-    if (now >= fetchBackoffUntil && pendingFetchChunks.size > 0 && inFlight.size < 20) {
-      const list = Array.from(pendingFetchChunks).sort((a, b) => {
-        const [ax, az] = a.split(",").map(Number);
-        const [bx, bz] = b.split(",").map(Number);
-        return (ax - playerCX) ** 2 + (az - playerCZ) ** 2 - ((bx - playerCX) ** 2 + (bz - playerCZ) ** 2);
-      });
-      const batch = list.slice(0, 12);
-      for (const k of batch) {
-        pendingFetchChunks.delete(k);
-        inFlight.add("c:" + k);
-      }
-      fetchJsonWithTimeout(`/api/world/chunks?c=${encodeURIComponent(batch.join(";"))}`)
-        .then((data) => {
-          if (data && Array.isArray(data.chunks)) {
-            for (const ch of data.chunks) ingestChunk(ch, false);
-          }
-        })
-        .catch(() => {
-          fetchBackoffUntil = Date.now() + 1200;
-          for (const k of batch) {
-            if (desiredRevs.has(k)) pendingFetchChunks.add(k);
-          }
-        })
-        .finally(() => {
-          for (const k of batch) inFlight.delete("c:" + k);
-        });
-    }
-
-    // 2. Mesh dirty 16x16x16 sections (closest to player first)
+    // 2. Mesh dirty 16x16x16 sections owned by this worker (closest to player first)
     if (dirtySections.size > 0) {
       const list = Array.from(dirtySections);
       list.sort((a, b) => {
@@ -1075,7 +949,7 @@ async function pumpLoop() {
         const [bx, , bz] = b.split(",").map(Number);
         return (ax - playerCX) ** 2 + (az - playerCZ) ** 2 - ((bx - playerCX) ** 2 + (bz - playerCZ) ** 2);
       });
-      const count = Math.min(10, list.length);
+      const count = Math.min(12, list.length);
       for (let i = 0; i < count; i++) {
         const sk = list[i];
         dirtySections.delete(sk);
@@ -1090,7 +964,7 @@ async function pumpLoop() {
   } catch (err) {
     console.error("[mesher] pumpLoop error:", err);
   } finally {
-    setTimeout(pumpLoop, !bundle || paused ? 80 : dirtySections.size > 0 ? 10 : 40);
+    setTimeout(pumpLoop, !bundle || paused ? 80 : dirtySections.size > 0 ? 4 : 30);
   }
 }
 
@@ -1102,11 +976,43 @@ function schedulePump() {
   }
 }
 
+function handlePeerMessage(msg) {
+  if (!msg) return;
+  if (msg.type === "ingest") {
+    for (const ch of msg.chunks) ingestChunk(ch, !!msg.single);
+  } else if (msg.type === "prune") {
+    playerCX = msg.pcx;
+    playerCZ = msg.pcz;
+    const keep = new Set(msg.keepKeys);
+    for (const [ikey, ch] of Array.from(chunks.entries())) {
+      if (!keep.has(`${ch.cx},${ch.cz}`)) {
+        for (const sy of ch.sections.keys()) {
+          if (ownsSection(ch.cx, sy, ch.cz)) {
+            self.postMessage({ type: "sectionRemove", cx: ch.cx, sy, cz: ch.cz });
+          }
+        }
+        chunks.delete(ikey);
+      }
+    }
+  }
+}
+
 self.onmessage = (ev) => {
   const msg = ev.data;
   if (!msg) return;
   if (msg.type === "init") {
-    init(msg.modelsUrl);
+    workerId = msg.workerId || 0;
+    workerCount = msg.workerCount || 1;
+    init(msg.modelsUrl, msg.wasmUrl);
+  } else if (msg.type === "peerPort") {
+    const port = ev.ports && ev.ports[0];
+    if (port) {
+      if (workerId === 0) {
+        peerPorts.push(port);
+      } else {
+        port.onmessage = (pe) => handlePeerMessage(pe.data);
+      }
+    }
   } else if (msg.type === "paused") {
     paused = !!msg.value;
   } else if (msg.type === "clear") {
@@ -1116,23 +1022,28 @@ self.onmessage = (ev) => {
     pendingFetchSections.clear();
     inFlight.clear();
     dirtySections.clear();
-  } else if (msg.type === "sync") {
+  } else if (msg.type === "sync" && workerId === 0) {
     playerCX = msg.pcx;
     playerCZ = msg.pcz;
     if (msg.chunks) {
       desiredRevs.clear();
+      const keepKeys = [];
       for (const [key, rev] of Object.entries(msg.chunks)) {
         desiredRevs.set(key, rev);
+        keepKeys.push(key);
         const [cx, cz] = key.split(",").map(Number);
         if (!chunks.has(chunkIntKey(cx, cz)) && !inFlight.has("c:" + key)) {
           pendingFetchChunks.add(key);
         }
       }
+      broadcastToPeers({ type: "prune", pcx: msg.pcx, pcz: msg.pcz, keepKeys });
       for (const [ikey, ch] of Array.from(chunks.entries())) {
         const sk = `${ch.cx},${ch.cz}`;
         if (!desiredRevs.has(sk)) {
           for (const sy of ch.sections.keys()) {
-            self.postMessage({ type: "sectionRemove", cx: ch.cx, sy, cz: ch.cz });
+            if (ownsSection(ch.cx, sy, ch.cz)) {
+              self.postMessage({ type: "sectionRemove", cx: ch.cx, sy, cz: ch.cz });
+            }
           }
           chunks.delete(ikey);
         }

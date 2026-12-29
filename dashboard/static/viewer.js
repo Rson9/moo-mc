@@ -502,25 +502,59 @@ export class MooWebGLViewer {
   }
 
   async _initAtlasAndWorker() {
-    this.worker = new Worker("/mesher.worker.js?v=20261228a");
+    const workerCount = Math.min(4, Math.max(2, (navigator.hardwareConcurrency || 4) - 2));
+    const workers = [];
     let atlasCols = 32;
     let atlasRows = 36;
+    let readyCount = 0;
+
     const workerReady = new Promise((resolve, reject) => {
-      this.worker.onmessage = (ev) => {
-        const msg = ev.data;
-        if (!msg) return;
-        if (msg.type === "ready") {
-          atlasCols = msg.atlasCols;
-          atlasRows = msg.atlasRows;
-          resolve();
-        } else if (msg.type === "error") {
-          reject(new Error(msg.message));
-        } else if (msg.type === "sectionMesh" || msg.type === "sectionRemove") {
-          this.uploadQueue.push(msg);
-        }
-      };
+      for (let i = 0; i < workerCount; i++) {
+        const w = new Worker("/mesher.worker.js?v=20261230a");
+        w.onmessage = (ev) => {
+          const msg = ev.data;
+          if (!msg) return;
+          if (msg.type === "ready") {
+            atlasCols = msg.atlasCols;
+            atlasRows = msg.atlasRows;
+            readyCount++;
+            if (readyCount === workerCount) resolve();
+          } else if (msg.type === "error") {
+            reject(new Error(msg.message));
+          } else if (msg.type === "sectionMesh" || msg.type === "sectionRemove") {
+            this.uploadQueue.push(msg);
+          }
+        };
+        workers.push(w);
+      }
     });
-    this.worker.postMessage({ type: "init", modelsUrl: "/mc/vanilla_models.json?v=20261228a" });
+
+    // Connect Worker 0 directly to sibling Workers 1..N-1 via zero-main-thread MessageChannels
+    for (let i = 1; i < workerCount; i++) {
+      const ch = new MessageChannel();
+      workers[0].postMessage({ type: "peerPort" }, [ch.port1]);
+      workers[i].postMessage({ type: "peerPort" }, [ch.port2]);
+    }
+    for (let i = 0; i < workerCount; i++) {
+      workers[i].postMessage({
+        type: "init",
+        workerId: i,
+        workerCount,
+        modelsUrl: "/mc/vanilla_models.json?v=20261228a",
+        wasmUrl: "/mesher_core.wasm?v=20261230a",
+      });
+    }
+
+    this.workers = workers;
+    this.worker = {
+      postMessage: (m) => {
+        if (m && m.type === "sync") {
+          workers[0].postMessage(m);
+        } else {
+          for (let i = 0; i < workers.length; i++) workers[i].postMessage(m);
+        }
+      },
+    };
 
     const atlasBlob = await fetch("/mc/vanilla_atlas.png?v=20261228a", { credentials: "same-origin" }).then((r) => {
       if (!r.ok) throw new Error(`atlas HTTP ${r.status}`);
@@ -1211,9 +1245,9 @@ export class MooWebGLViewer {
     }
   }
 
-  // Drain at most 4 pre-built 16x16x16 sections per animation frame -> zero main-thread hitch!
+  // Dynamic upload budget: drain up to 14 sections/frame during initial burst load, 6/frame steady-state!
   _drainUploadQueue() {
-    let budget = 4;
+    let budget = this.uploadQueue.length > 32 ? 14 : 6;
     while (budget > 0 && this.uploadQueue.length > 0) {
       const msg = this.uploadQueue.shift();
       const key = `${msg.cx},${msg.sy},${msg.cz}`;
@@ -2009,8 +2043,8 @@ export class MooWebGLViewer {
       this._updateCaveOcclusion();
       this._updateAtmosphere(dt);
 
-      // On-demand shadow map update (throttled to <= 10Hz when moving, 0Hz when static!)
-      if (this.shadowDirty && now - this.lastShadowRender >= 100) {
+      // On-demand shadow map update (throttled to <= 4Hz when moving, 0Hz when static -> huge GPU savings!)
+      if (this.shadowDirty && now - this.lastShadowRender >= 250) {
         this.renderer.shadowMap.needsUpdate = true;
         this.shadowDirty = false;
         this.lastShadowRender = now;

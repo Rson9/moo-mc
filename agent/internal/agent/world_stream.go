@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,11 +8,56 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
+
+var (
+	zstdEncoderOnce sync.Once
+	zstdEncoder     *zstd.Encoder
+
+	chunkPayloadCacheMu sync.RWMutex
+	chunkPayloadCache   = make(map[chunkCacheKey]chunkPayloadDTO, 256)
+)
+
+type chunkCacheKey struct {
+	dim string
+	cx  int32
+	cz  int32
+	rev uint32
+}
+
+func getZstdEncoder() *zstd.Encoder {
+	zstdEncoderOnce.Do(func() {
+		enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest))
+		if err == nil {
+			zstdEncoder = enc
+		}
+	})
+	return zstdEncoder
+}
+
+func writeCompressedJSON(rw http.ResponseWriter, _ *http.Request, v any) {
+	rw.Header().Set("Content-Type", "application/json")
+	rw.Header().Set("Cache-Control", "no-store")
+
+	raw, err := json.Marshal(v)
+	if err != nil {
+		http.Error(rw, "encode error", http.StatusInternalServerError)
+		return
+	}
+	if enc := getZstdEncoder(); enc != nil {
+		compressed := enc.EncodeAll(raw, make([]byte, 0, len(raw)/3))
+		rw.Header().Set("Content-Encoding", "zstd")
+		_, _ = rw.Write(compressed)
+		return
+	}
+	_, _ = rw.Write(raw)
+}
 
 const (
 	worldStreamChunkRadius = 5  // 11x11 chunks (176x176 blocks) around Moo
@@ -584,19 +628,10 @@ func (a *MooAgent) handleWorldChunks(rw http.ResponseWriter, r *http.Request) {
 		for _, snap := range snaps {
 			out = append(out, encodeChunkPayload(snap))
 		}
-		rw.Header().Set("Content-Type", "application/json")
-		rw.Header().Set("Cache-Control", "no-store")
 		resp := struct {
 			Chunks []chunkPayloadDTO `json:"chunks"`
 		}{Chunks: out}
-		if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
-			rw.Header().Set("Content-Encoding", "gzip")
-			gz := gzip.NewWriter(rw)
-			_ = json.NewEncoder(gz).Encode(resp)
-			_ = gz.Close()
-			return
-		}
-		_ = json.NewEncoder(rw).Encode(resp)
+		writeCompressedJSON(rw, r, resp)
 		return
 	}
 
@@ -605,8 +640,10 @@ func (a *MooAgent) handleWorldChunks(rw http.ResponseWriter, r *http.Request) {
 		parts = parts[:worldMaxChunksPerReq]
 	}
 
-	snaps := make([]rawChunkSnap, 0, len(parts))
-	w.Mu.RLock()
+	type reqCoord struct {
+		cx, cz int32
+	}
+	coords := make([]reqCoord, 0, len(parts))
 	for _, p := range parts {
 		xy := strings.Split(strings.TrimSpace(p), ",")
 		if len(xy) != 2 {
@@ -617,13 +654,38 @@ func (a *MooAgent) handleWorldChunks(rw http.ResponseWriter, r *http.Request) {
 		if err1 != nil || err2 != nil {
 			continue
 		}
-		ch, ok := w.Chunks[world.ChunkKey{X: int32(cx), Z: int32(cz)}]
+		coords = append(coords, reqCoord{cx: int32(cx), cz: int32(cz)})
+	}
+
+	// First check chunk revision under w.Mu.RLock and serve cached RLE payloads without copying blocks.
+	type needSnap struct {
+		key  chunkCacheKey
+		snap rawChunkSnap
+	}
+	out := make([]chunkPayloadDTO, 0, len(coords))
+	var misses []needSnap
+
+	w.Mu.RLock()
+	dim := strings.TrimPrefix(w.Dimension, "minecraft:")
+	if dim == "" {
+		dim = "overworld"
+	}
+	for _, cc := range coords {
+		ch, ok := w.Chunks[world.ChunkKey{X: cc.cx, Z: cc.cz}]
 		if !ok || ch == nil {
 			continue
 		}
 		rev := ch.Rev
 		if rev == 0 {
 			rev = 1
+		}
+		ck := chunkCacheKey{dim: dim, cx: ch.X, cz: ch.Z, rev: rev}
+		chunkPayloadCacheMu.RLock()
+		cachedDTO, hit := chunkPayloadCache[ck]
+		chunkPayloadCacheMu.RUnlock()
+		if hit {
+			out = append(out, cachedDTO)
+			continue
 		}
 		snap := rawChunkSnap{
 			cx:   ch.X,
@@ -653,30 +715,38 @@ func (a *MooAgent) handleWorldChunks(rw http.ResponseWriter, r *http.Request) {
 				})
 			}
 		}
-		snaps = append(snaps, snap)
+		misses = append(misses, needSnap{key: ck, snap: snap})
 	}
 	w.Mu.RUnlock()
 
-	out := make([]chunkPayloadDTO, 0, len(snaps))
-	for _, snap := range snaps {
-		out = append(out, encodeChunkPayload(snap))
+	if len(misses) > 0 {
+		encoded := make([]struct {
+			key chunkCacheKey
+			dto chunkPayloadDTO
+		}, 0, len(misses))
+		for _, m := range misses {
+			dto := encodeChunkPayload(m.snap)
+			out = append(out, dto)
+			encoded = append(encoded, struct {
+				key chunkCacheKey
+				dto chunkPayloadDTO
+			}{key: m.key, dto: dto})
+		}
+		chunkPayloadCacheMu.Lock()
+		if len(chunkPayloadCache)+len(encoded) > 320 {
+			// Simple bounded reset when cache fills up (avoids unbounded RAM on e2-small).
+			chunkPayloadCache = make(map[chunkCacheKey]chunkPayloadDTO, 256)
+		}
+		for _, e := range encoded {
+			chunkPayloadCache[e.key] = e.dto
+		}
+		chunkPayloadCacheMu.Unlock()
 	}
-
-	rw.Header().Set("Content-Type", "application/json")
-	rw.Header().Set("Cache-Control", "no-store")
 
 	resp := struct {
 		Chunks []chunkPayloadDTO `json:"chunks"`
 	}{Chunks: out}
-
-	if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
-		rw.Header().Set("Content-Encoding", "gzip")
-		gz := gzip.NewWriter(rw)
-		_ = json.NewEncoder(gz).Encode(resp)
-		_ = gz.Close()
-		return
-	}
-	_ = json.NewEncoder(rw).Encode(resp)
+	writeCompressedJSON(rw, r, resp)
 }
 
 func encodeChunkPayload(snap rawChunkSnap) chunkPayloadDTO {
