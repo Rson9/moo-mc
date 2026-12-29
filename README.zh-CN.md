@@ -52,11 +52,11 @@
   <img src="./public/architecture.svg" alt="moo-mc 系统架构图" width="100%" />
 </p>
 
-| 服务 | 容器名 | 内存上限 | 职责 |
-| :--- | :--- | :---: | :--- |
-| **`mc`** | `moo-mc` | 5120 MB | Fabric `26.4.1` 原版生存主服（Carpet + Fabric API + EasyAuth） |
-| **`agent`** | `moo-agent` | 192 MB | 原生 Go 自主智能体（协议、物理、A\* 寻路、反射层、正交工具集、记忆与告警） |
-| **`dashboard`** | `moo-dashboard` | 64 MB | 零构建 Three.js 3D 观测站、实时日志流与密码保护的 Admin 热配置面板 |
+| 服务 | 容器名 | 职责 |
+| :--- | :--- | :--- |
+| **`mc`** | `moo-mc` | Fabric `26.4.1` 原版生存主服（Carpet + Fabric API + EasyAuth） |
+| **`agent`** | `moo-agent` | 原生 Go 自主智能体（协议、物理、A\* 寻路、反射层、正交工具集、记忆与告警） |
+| **`dashboard`** | `moo-dashboard` | 零构建 Three.js 3D 观测站、实时日志流与密码保护的 Admin 热配置面板 |
 
 ---
 

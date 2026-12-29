@@ -73,8 +73,6 @@
     <rect x="32" y="180" width="218" height="126" rx="12" class="card" />
     <rect x="32" y="180" width="218" height="4" rx="2" fill="url(#accent-mc)" />
     <text x="50" y="209" class="font-sans title">moo-mc</text>
-    <rect x="176" y="195" width="58" height="19" rx="9.5" fill="#064E3B" stroke="#10B981" stroke-width="0.8" />
-    <text x="205" y="208" text-anchor="middle" class="font-mono" fill="#6EE7B7" font-size="9.5" font-weight="600">5120 MB</text>
     <text x="50" y="228" class="font-mono subtitle">Fabric 26.4.1 Server</text>
     <line x1="50" y1="241" x2="232" y2="241" stroke="#243042" stroke-width="1" />
     <text x="50" y="261" class="font-sans tag">• Vanilla Survival World</text>
@@ -87,8 +85,6 @@
     <rect x="330" y="172" width="260" height="148" rx="12" class="card-core" />
     <rect x="330" y="172" width="260" height="4" rx="2" fill="url(#accent-agent)" />
     <text x="348" y="201" class="font-sans title">moo-agent</text>
-    <rect x="518" y="187" width="56" height="19" rx="9.5" fill="#0C4A6E" stroke="#38BDF8" stroke-width="0.8" />
-    <text x="546" y="200" text-anchor="middle" class="font-mono" fill="#7DD3FC" font-size="9.5" font-weight="600">192 MB</text>
     <text x="348" y="220" class="font-mono subtitle">Native Go 1.25 Autonomous Core</text>
     <line x1="348" y1="233" x2="572" y2="233" stroke="#1E3A5F" stroke-width="1" />
     <text x="348" y="253" class="font-sans tag">• Native Proto 779 &amp; Codegen Truth</text>
@@ -102,8 +98,6 @@
     <rect x="670" y="180" width="218" height="126" rx="12" class="card" />
     <rect x="670" y="180" width="218" height="4" rx="2" fill="url(#accent-dash)" />
     <text x="688" y="209" class="font-sans title">moo-dashboard</text>
-    <rect x="822" y="195" width="50" height="19" rx="9.5" fill="#451A03" stroke="#F59E0B" stroke-width="0.8" />
-    <text x="847" y="208" text-anchor="middle" class="font-mono" fill="#FCD34D" font-size="9.5" font-weight="600">64 MB</text>
     <text x="688" y="228" class="font-mono subtitle">Nginx · Zero-Build Web UI</text>
     <line x1="688" y1="241" x2="870" y2="241" stroke="#243042" stroke-width="1" />
     <text x="688" y="261" class="font-sans tag">• Three.js Live 3D WebGL</text>

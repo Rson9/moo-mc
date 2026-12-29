@@ -52,11 +52,11 @@
   <img src="./public/architecture.svg" alt="moo-mc System Architecture" width="100%" />
 </p>
 
-| Service | Container | Memory Limit | Responsibility |
-| :--- | :--- | :---: | :--- |
-| **`mc`** | `moo-mc` | 5120 MB | Fabric `26.4.1` vanilla survival server (Carpet + Fabric API + EasyAuth) |
-| **`agent`** | `moo-agent` | 192 MB | Native Go autonomous agent (protocol, physics, A\* pathfinding, reflex layer, orthogonal tools, memory &amp; alerts) |
-| **`dashboard`** | `moo-dashboard` | 64 MB | Zero-build Three.js 3D observatory, live log stream, and password-protected Admin hot-config panel |
+| Service | Container | Responsibility |
+| :--- | :--- | :--- |
+| **`mc`** | `moo-mc` | Fabric `26.4.1` vanilla survival server (Carpet + Fabric API + EasyAuth) |
+| **`agent`** | `moo-agent` | Native Go autonomous agent (protocol, physics, A\* pathfinding, reflex layer, orthogonal tools, memory &amp; alerts) |
+| **`dashboard`** | `moo-dashboard` | Zero-build Three.js 3D observatory, live log stream, and password-protected Admin hot-config panel |
 
 ---
 
