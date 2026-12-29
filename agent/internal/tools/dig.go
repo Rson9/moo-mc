@@ -282,6 +282,35 @@ func (tb *Toolbox) isUnsafeUnderfootDig(px, py, pz float64, bx, by, bz int) bool
 	return true
 }
 
+// pickHardestToolBlock scans a batch of coordinates and returns the block with the highest
+// required tool tier / dig hardness so EnsureOptimalToolForTarget crafts the right tool ONCE.
+func (tb *Toolbox) pickHardestToolBlock(positions [][3]int) string {
+	if tb.World == nil {
+		return ""
+	}
+	bestBlk := ""
+	bestScore := -1.0
+	for _, p := range positions {
+		blk := tb.World.GetBlockName(p[0], p[1], p[2])
+		if blk == "" || world.IsAir(blk) || world.IsLiquid(blk) {
+			continue
+		}
+		spec, ok := world.BlockDigSpecs[blk]
+		if !ok || spec.Tool == world.ToolNone {
+			continue
+		}
+		sc := float64(spec.MinTier)*100.0 + float64(world.DigTimeMs(blk, "", 0, 0, 0, true, false))/100.0
+		if (spec.Flags & world.DigFlagRequiresTool) != 0 {
+			sc += 50.0
+		}
+		if sc > bestScore {
+			bestScore = sc
+			bestBlk = blk
+		}
+	}
+	return bestBlk
+}
+
 func (tb *Toolbox) bestAvailableToolName(blockName string) string {
 	spec, ok := world.BlockDigSpecs[blockName]
 	if !ok || spec.Tool == world.ToolNone || tb.World == nil {
@@ -589,6 +618,12 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 	if positions := parseBatchPositions(args); len(positions) > 0 {
 		px, py, pz := tb.World.Pos()
 		sortBatchDigPositions(positions, px, py, pz)
+		// Universal GOAP tool check BEFORE batch digging: find the hardest/tool-requiring block
+		// in the batch and craft/equip the optimal tool ONCE (e.g., craft stone_pickaxe from
+		// carried cobblestone+sticks instead of fist-mining 5 basalt blocks for 32 seconds!).
+		if bestTargetBlk := tb.pickHardestToolBlock(positions); bestTargetBlk != "" {
+			_, _ = tb.EnsureOptimalToolForTarget(ctx, bestTargetBlk, len(positions))
+		}
 		startChat := tb.chatSeq()
 		interruptedByChat := false
 		interruptedByDamage := false
@@ -796,6 +831,10 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 	cands = filtered
 	if len(cands) == 0 {
 		return map[string]any{"ok": false, "reason": "none_dug", "hint": fmt.Sprintf("附近没找到安全可采集的 %s（已自动过滤岩浆邻接与近期不可达目标）。", kw)}
+	}
+	// Universal GOAP tool check BEFORE keyword digging (dig(block=...))!
+	if bestTargetBlk := tb.pickHardestToolBlock(cands[:min(len(cands), maxCount)]); bestTargetBlk != "" {
+		_, _ = tb.EnsureOptimalToolForTarget(ctx, bestTargetBlk, min(maxCount, len(cands)))
 	}
 
 	// Use GoalCompositeAny to move to the cheapest-to-reach candidate first (Baritone MineProcess).

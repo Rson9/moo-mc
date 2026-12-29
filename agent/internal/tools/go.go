@@ -114,6 +114,11 @@ func (tb *Toolbox) BlockOps() *motion.BlockOps {
 			return float64(ms) / 50.0
 		},
 		BreakBlock: func(ctx context.Context, x, y, z int) bool {
+			if blk := tb.World.GetBlockName(x, y, z); blk != "" && !world.IsPassable(blk) {
+				if spec, ok := world.BlockDigSpecs[blk]; ok && spec.Tool != world.ToolNone && tb.bestAvailableToolName(blk) == "" {
+					_, _ = tb.EnsureOptimalToolForTarget(ctx, blk, 4)
+				}
+			}
 			_, reason := tb.digBlockAt(ctx, x, y, z)
 			return reason == ""
 		},

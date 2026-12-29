@@ -87,6 +87,23 @@ func (ts *TimerStore) Cancel(label string) bool {
 	return false
 }
 
+// HasShortPending reports whether any explicit timer is scheduled to fire within `within`.
+func (ts *TimerStore) HasShortPending(within time.Duration) bool {
+	if ts == nil {
+		return false
+	}
+	now := time.Now()
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	for _, t := range ts.timers {
+		rem := t.FireAt.Sub(now)
+		if rem > 0 && rem <= within {
+			return true
+		}
+	}
+	return false
+}
+
 // StopAll cancels every active timer (called on session disconnect to prevent leaks across reconnects).
 func (ts *TimerStore) StopAll() {
 	ts.mu.Lock()

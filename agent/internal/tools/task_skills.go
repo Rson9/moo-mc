@@ -86,6 +86,17 @@ func (tb *Toolbox) runBridgeTask(ctx context.Context, tr *TaskRunner, id, dir st
 	baseY := int(math.Floor(py))
 	baseZ := int(math.Floor(pz))
 
+	// Proactively ensure we carry a pickaxe before bridging through Nether basalt/blackstone or stone!
+	probeBlk := "stone"
+	if tb.World.DimName() == "the_nether" {
+		probeBlk = "basalt"
+	}
+	tb.ActionMu.Lock()
+	if crafted, ok := tb.EnsureOptimalToolForTarget(ctx, probeBlk, 8); ok && crafted != "" {
+		tr.updateProgress(id, 0, length, fmt.Sprintf("铺桥清障前已自动制作 %s", crafted))
+	}
+	tb.ActionMu.Unlock()
+
 	built := 0
 	for step := 1; step <= length; {
 		if ctx.Err() != nil {

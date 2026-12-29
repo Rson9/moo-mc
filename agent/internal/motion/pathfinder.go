@@ -1894,14 +1894,17 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 		curDmgSeq := ctl.world.DamageSeq
 		died := ctl.world.DeathSeq > startDeathSeq
 		hurt := curDmgSeq > startDmgSeq
+		onFireNow := ctl.world.OnFire
 		hasEntityAttacker := ctl.world.LastDamageAttackerID != 0 && time.Since(ctl.world.LastDamageAt) <= 2*time.Second
 		newChat := ctl.world.ChatSeq > startChatSeq
 		ctl.world.Mu.RUnlock()
-		if died || (hurt && (!onMagma || hasEntityAttacker)) {
+		passiveBurn := (onMagma || onFireNow) && !hasEntityAttacker
+		if died || (hurt && !passiveBurn) {
 			return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "interrupted_by_damage"}
 		}
-		if hurt && onMagma && !hasEntityAttacker {
-			// Do NOT deadlock on top of a magma_block: consume the magma burn tick and keep stepping off!
+		if hurt && passiveBurn {
+			// Do NOT deadlock in place on magma_block or during 1s passive on-fire ticks:
+			// consume the burn tick and keep walking to safety/water!
 			startDmgSeq = curDmgSeq
 		}
 		if newChat {

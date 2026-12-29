@@ -273,3 +273,78 @@ func TestFullChestCooldown(t *testing.T) {
 		t.Fatalf("expected unrelated chest not to be marked full")
 	}
 }
+
+func TestDualAxisItemValuationAndIAUSGoalWeighting(t *testing.T) {
+	// 1. Dual-axis: raw diamonds in Nether have HIGH AssetValue (>=90) but LOW CarryUtility (<35) -> Store (never discard!)
+	var inv [46]world.Slot
+	inv[9] = world.Slot{Name: "diamond", Count: 12}
+	inv[10] = world.Slot{Name: "water_bucket", Count: 1}
+	inv[11] = world.Slot{Name: "iron_ingot", Count: 27}
+	inv[12] = world.Slot{Name: "cobblestone", Count: 64}
+	inv[13] = world.Slot{Name: "cobblestone", Count: 64}
+	inv[14] = world.Slot{Name: "cobblestone", Count: 64}
+	inv[15] = world.Slot{Name: "rotten_flesh", Count: 8}
+
+	scored := ScoreInventorySlotsWithContext(inv, "the_nether", "")
+	bySlot := map[int]SlotUtility{}
+	for _, u := range scored {
+		bySlot[u.SlotIdx] = u
+	}
+	if bySlot[9].AssetValue < 90 || bySlot[9].Action != SlotActionStore {
+		t.Fatalf("expected Nether diamonds to be high-asset Store, got %+v", bySlot[9])
+	}
+	if bySlot[10].Action != SlotActionStore {
+		t.Fatalf("expected Nether water_bucket to be Store, got %+v", bySlot[10])
+	}
+	if bySlot[11].Action != SlotActionCompress {
+		t.Fatalf("expected 27 iron_ingot to be Compress, got %+v", bySlot[11])
+	}
+	if bySlot[14].Action != SlotActionDiscard || bySlot[15].Action != SlotActionDiscard {
+		t.Fatalf("expected 3rd cobble and rotten_flesh to be Discard, got cobble3=%+v flesh=%+v", bySlot[14], bySlot[15])
+	}
+
+	// 2. Regression: Nether inventory with 102 cobble + 52 stick + crafting_table + NO pickaxe MUST pick craft_tool (94.0)!
+	netherInv := map[string]int{
+		"cobblestone": 102, "stick": 52, "crafting_table": 1, "cherry_log": 6, "basalt": 71,
+	}
+	gPick := SelectBestCruiseGoalIAUS(IAUSGoalContext{
+		Dim: "the_nether", Focus: "survival", HP: 20, Food: 17,
+		UsedSlots: 26, LowestSlotWeight: 6, Inv: netherInv,
+	})
+	if gPick.Kind != "craft_tool" || gPick.Target != "basalt" || gPick.Weight < 90 {
+		t.Fatalf("expected P0.5 craft_tool for basalt when missing pickaxe, got %+v", gPick)
+	}
+
+	// 3. Full bag + no free chest + wood available + valuable surplus -> expand_storage (craft new chest instead of dropping!)
+	gExpand := SelectBestCruiseGoalIAUS(IAUSGoalContext{
+		Dim: "overworld", Focus: "survival", HP: 20, Food: 20,
+		UsedSlots: 34, LowestSlotWeight: 18, HasNearbyChest: false,
+		CanExpandStorage: true, ValuableStoreSlots: 4, TrashSlots: 1,
+		Inv: map[string]int{"iron_pickaxe": 1, "oak_log": 16},
+	})
+	if gExpand.Kind != "expand_storage" {
+		t.Fatalf("expected expand_storage when full chest & wood & valuable surplus, got %+v", gExpand)
+	}
+
+	// 4. Compress_inv beats drop_clutter when holding compressible bulk!
+	gComp := SelectBestCruiseGoalIAUS(IAUSGoalContext{
+		Dim: "overworld", Focus: "survival", HP: 20, Food: 20,
+		UsedSlots: 33, LowestSlotWeight: 10, HasCompressible: true, TrashSlots: 2,
+		Inv: map[string]int{"iron_pickaxe": 1, "iron_ingot": 36},
+	})
+	if gComp.Kind != "compress_inv" {
+		t.Fatalf("expected compress_inv before discarding clutter, got %+v", gComp)
+	}
+
+	// 5. Failure exponential decay prevents looping on a repeatedly failing goal!
+	gDecay := SelectBestCruiseGoalIAUS(IAUSGoalContext{
+		Dim: "overworld", Focus: "survival", HP: 20, Food: 20,
+		UsedSlots: 34, LowestSlotWeight: 18, HasNearbyChest: false,
+		CanExpandStorage: true, ValuableStoreSlots: 4,
+		Inv:          map[string]int{"iron_pickaxe": 1, "oak_log": 16},
+		FailedCounts: map[string]int{"expand_storage": 3},
+	})
+	if gDecay.Kind == "expand_storage" {
+		t.Fatalf("expected failure decay to suppress repeatedly failing expand_storage, got %+v", gDecay)
+	}
+}

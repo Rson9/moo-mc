@@ -238,21 +238,21 @@ func (tb *Toolbox) EdibleFoodCount() int {
 	return total
 }
 
-// ComputeStashPlan inspects player inventory (slots 9..44) via the marginal utility weight
-// engine (ScoreInventorySlots) and returns all low-weight slots (Weight < 35: surplus 2nd/3rd+
-// stacks of stone/cobblestone/netherrack/dirt, obsolete duplicate tools & spare armor, clutter)
-// sorted lowest-weight first while preserving the primary scaffold stack, best tools, food, and rares.
+// ComputeStashPlan inspects player inventory (slots 9..44) via the dual-axis marginal utility
+// evaluator (ScoreInventorySlots) and returns all storable low-carry slots (Action == Store/Discard,
+// i.e. high-asset safe-to-store items, surplus 2nd/3rd+ bulk stacks, obsolete duplicate tools & spare armor)
+// sorted lowest carry-utility first while preserving primary tools, food, and essential gear.
 func ComputeStashPlan(inv [46]world.Slot) []chestTransferReq {
 	scored := ScoreInventorySlots(inv)
 	stashMap := make(map[string]int)
 	minWeight := make(map[string]float64)
 	for _, u := range scored {
-		if u.Weight >= 35 {
+		if u.Action == SlotActionKeep || u.CarryUtility >= 40 {
 			continue
 		}
 		stashMap[u.Name] += u.Count
-		if prev, ok := minWeight[u.Name]; !ok || u.Weight < prev {
-			minWeight[u.Name] = u.Weight
+		if prev, ok := minWeight[u.Name]; !ok || u.CarryUtility < prev {
+			minWeight[u.Name] = u.CarryUtility
 		}
 	}
 

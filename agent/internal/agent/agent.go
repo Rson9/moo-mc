@@ -1211,13 +1211,11 @@ func (a *MooAgent) applyInvincibleBuffs() {
 }
 
 func (a *MooAgent) touchWebViewer() {
+	// Update presence timestamp ONLY; NEVER inject false wakeups into triggerCh
+	// (dashboard HTTP polling must never interrupt running async tasks or sleep windows!).
 	a.mu.Lock()
 	a.lastWebViewAt = time.Now()
 	a.mu.Unlock()
-	select {
-	case a.triggerCh <- struct{}{}:
-	default:
-	}
 }
 
 func (a *MooAgent) hasActivePresence(w *world.World) bool {
@@ -1287,6 +1285,31 @@ func (a *MooAgent) idleThrottleEnabled() bool {
 	return a.cfg.IdleThrottle
 }
 
+// hasAutoCommitmentLock reports whether the agent is currently in a stationary commitment
+// state (active fishing bobber in water, or waiting on a short explicit timer <= 45s) where
+// launching background `auto` would walk away and break the active intent!
+func hasAutoCommitmentLock(tb *tools.Toolbox) bool {
+	if tb == nil || tb.World == nil {
+		return false
+	}
+	tb.World.Mu.RLock()
+	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+	for _, e := range tb.World.Entities {
+		if e != nil && e.TypeName == "fishing_bobber" {
+			dx, dy, dz := e.X-px, e.Y-py, e.Z-pz
+			if dx*dx+dy*dy+dz*dz <= 32*32 {
+				tb.World.Mu.RUnlock()
+				return true
+			}
+		}
+	}
+	tb.World.Mu.RUnlock()
+	if tb.HasShortPendingTimer(45 * time.Second) {
+		return true
+	}
+	return false
+}
+
 // runAutonomousWindow hands exclusive body ownership to the local zero-token Go GOAP + Neural
 // survival engine for `dur`, waking early ONLY on real inbound player/IM/timer messages or
 // emergency survival crisis. Guarantees clean single-owner handoff back to the LLM on exit.
@@ -1294,7 +1317,7 @@ func (a *MooAgent) runAutonomousWindow(ctx context.Context, tb *tools.Toolbox, d
 	if dur <= 0 {
 		return
 	}
-	if tb != nil && !tb.HasActiveTask() && dur >= 20*time.Second && strings.EqualFold(os.Getenv("AUTO_SURVIVE_IDLE"), "true") {
+	if tb != nil && !tb.HasActiveTask() && !hasAutoCommitmentLock(tb) && dur >= 20*time.Second && strings.EqualFold(os.Getenv("AUTO_SURVIVE_IDLE"), "true") {
 		autoSec := int(dur.Seconds()) - 2
 		if autoSec > 160 {
 			autoSec = 160

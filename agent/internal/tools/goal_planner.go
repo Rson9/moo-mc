@@ -375,9 +375,49 @@ type CruiseGoalCandidate struct {
 	Weight float64
 }
 
-// SelectBestCruiseGoal scores all candidate local survival goals using explicit utility weights
-// (food urgency, underground escape, craftable missing tool, inventory clutter pressure,
-// nearby loot, dimension-aware resource deficits) so autopilot acts rationally rather than randomly.
+// IAUSGoalContext supplies full environmental, dual-axis inventory, momentum, and failure-history
+// axes for Dave Mark's Infinite Axis Utility System (IAUS) goal scoring.
+type IAUSGoalContext struct {
+	Dim                 string
+	Focus               string
+	HP                  float32
+	Food                int32
+	Pos                 motion.BlockPos
+	Underground         bool
+	UsedSlots           int
+	LowestSlotWeight    float64
+	HasNearbyChest      bool
+	HasNearbyDrop       bool
+	HasNearbyFoodAnimal bool
+	HasMatureCrop       bool
+	EdibleFood          int
+	Inv                 map[string]int
+	HasNearbyTable      bool
+	HasCompressible     bool
+	CanExpandStorage    bool
+	ValuableStoreSlots  int
+	TrashSlots          int
+	PrevGoal            string
+	FailedCounts        map[string]int
+}
+
+// iausLogistic maps input x through a smooth S-curve in (0, 1).
+func iausLogistic(x, k, mid float64) float64 {
+	return 1.0 / (1.0 + math.Exp(-k*(x-mid)))
+}
+
+// iausCompensate applies Dave Mark's compensation factor so multi-axis goals aren't penalized
+// simply for multiplying more considerations together.
+func iausCompensate(prod float64, numAxes int) float64 {
+	if numAxes <= 1 || prod <= 0 {
+		return prod
+	}
+	mod := 1.0 - 1.0/float64(numAxes)
+	return prod + (1.0-prod)*prod*mod
+}
+
+// SelectBestCruiseGoal scores all candidate local survival goals using the IAUS engine
+// (backward-compatible wrapper around SelectBestCruiseGoalIAUS).
 func SelectBestCruiseGoal(
 	dim string,
 	focus string,
@@ -394,101 +434,168 @@ func SelectBestCruiseGoal(
 	inv map[string]int,
 	hasNearbyTable bool,
 ) CruiseGoalCandidate {
-	isOverworld := dim == "" || dim == "overworld"
-	isNether := dim == "the_nether"
+	_, _, compCrafts := FindBestCompressibleItem(inv)
+	trashSlots := 0
+	if lowestSlotWeight <= 12 {
+		trashSlots = 1
+	}
+	return SelectBestCruiseGoalIAUS(IAUSGoalContext{
+		Dim:                 dim,
+		Focus:               focus,
+		HP:                  20,
+		Food:                food,
+		Pos:                 pos,
+		Underground:         underground,
+		UsedSlots:           usedSlots,
+		LowestSlotWeight:    lowestSlotWeight,
+		HasNearbyChest:      hasNearbyChest,
+		HasNearbyDrop:       hasNearbyDrop,
+		HasNearbyFoodAnimal: hasNearbyFoodAnimal,
+		HasMatureCrop:       hasMatureCrop,
+		EdibleFood:          edibleFood,
+		Inv:                 inv,
+		HasNearbyTable:      hasNearbyTable,
+		HasCompressible:     compCrafts > 0,
+		CanExpandStorage:    CountPlankEquivalents(inv) >= 8 || inv["chest"] > 0,
+		ValuableStoreSlots:  0,
+		TrashSlots:          trashSlots,
+	})
+}
 
-	cands := make([]CruiseGoalCandidate, 0, 10)
-	add := func(kind, target string, weight float64) {
-		if weight > 0 {
-			cands = append(cands, CruiseGoalCandidate{Kind: kind, Target: target, Weight: weight})
+// SelectBestCruiseGoalIAUS evaluates all local survival goals via IAUS nonlinear response curves,
+// Dave Mark compensation, 5-way dual-axis storage ladder (Compress -> Stash -> ExpandStorage -> Discard),
+// proactive tool-deficit urgency, momentum hysteresis, and failure-count exponential decay.
+func SelectBestCruiseGoalIAUS(g IAUSGoalContext) CruiseGoalCandidate {
+	isOverworld := g.Dim == "" || g.Dim == "overworld"
+	isNether := g.Dim == "the_nether"
+
+	cands := make([]CruiseGoalCandidate, 0, 14)
+	add := func(kind, target string, baseWeight float64, allowMomentum bool) {
+		if baseWeight <= 0 {
+			return
 		}
+		w := baseWeight
+		if allowMomentum && g.PrevGoal != "" && g.PrevGoal == kind {
+			w *= 1.18 // Momentum/Hysteresis: prevent goal flickering across adjacent ticks
+		}
+		if fc := g.FailedCounts[kind]; fc > 0 {
+			w *= math.Pow(0.45, float64(fc)) // Exponential backoff on repeatedly failing goals
+		}
+		cands = append(cands, CruiseGoalCandidate{Kind: kind, Target: target, Weight: w})
 	}
 
-	// 1. Hunger urgency
-	if food <= 14 && edibleFood > 0 {
-		add("eat", "", 100.0)
+	// 1. P0 Hunger & Healing urgency (steep nonlinear curve: food<=14 climbs sharply to 100)
+	if g.Food <= 14 && g.EdibleFood > 0 {
+		hungerAxis := iausLogistic(float64(15-g.Food), 0.55, 2.5)
+		hpBoost := 1.0
+		if g.HP > 0 && g.HP < 16 {
+			hpBoost = 1.08
+		}
+		add("eat", "", math.Min(100.0, (84.0+16.0*hungerAxis)*hpBoost), false)
 	}
 
-	// 2. Underground escape when cruising Overworld (unless explicitly mining)
-	if isOverworld && underground && pos.Y < 58 && focus != "mine" && focus != "iron" && focus != "coal" {
-		add("escape_surface", "", 90.0)
-	}
-
-	// 3. Proactive tool crafting if missing a pickaxe/axe while raw materials are in inventory!
-	_, pickTier := bestCarriedToolForSpec(inv, world.ToolPickaxe)
+	// 2. P0.5 Proactive Pickaxe / Tool Deficit (beats almost everything so we NEVER fist-mine stone/basalt!)
+	_, pickTier := bestCarriedToolForSpec(g.Inv, world.ToolPickaxe)
 	if pickTier == 0 {
-		if dec := EvaluateToolForGoal(inv, "stone", 8, hasNearbyTable); dec.ShouldCraft {
-			add("craft_tool", "stone", 86.0)
+		probeBlk := "stone"
+		if isNether {
+			probeBlk = "basalt"
+		}
+		if dec := EvaluateToolForGoal(g.Inv, probeBlk, 6, g.HasNearbyTable); dec.ShouldCraft {
+			add("craft_tool", probeBlk, 94.0, false)
 		}
 	}
 	if isOverworld {
-		_, axeTier := bestCarriedToolForSpec(inv, world.ToolAxe)
+		_, axeTier := bestCarriedToolForSpec(g.Inv, world.ToolAxe)
 		if axeTier == 0 {
-			if dec := EvaluateToolForGoal(inv, "oak_log", 6, hasNearbyTable); dec.ShouldCraft {
-				add("craft_tool", "oak_log", 76.0)
+			if dec := EvaluateToolForGoal(g.Inv, "oak_log", 6, g.HasNearbyTable); dec.ShouldCraft {
+				add("craft_tool", "oak_log", 78.0, false)
 			}
 		}
 	}
 
-	// 4. Inventory weight management (stash near chest OR drop surplus stone/clutter when critically full)
-	if usedSlots >= 30 && lowestSlotWeight < 35 && hasNearbyChest {
-		add("stash", "", 84.0+float64(usedSlots-30)*2.0)
-	} else if usedSlots >= 34 && lowestSlotWeight <= 12 {
-		add("drop_clutter", "", 80.0)
+	// 3. P1 Underground escape when cruising Overworld (unless explicitly mining)
+	if isOverworld && g.Underground && g.Pos.Y < 58 && g.Focus != "mine" && g.Focus != "iron" && g.Focus != "coal" {
+		depthAxis := iausLogistic(float64(60-g.Pos.Y), 0.18, 8.0)
+		add("escape_surface", "", 88.0+4.0*depthAxis, true)
+	}
+
+	// 4. P1.5 Smart 4-step Dual-Axis Inventory Pressure Ladder (Compress -> Stash -> ExpandStorage -> Discard)
+	// Nonlinear pressure curve: calm below 28/36, steep surge from 30..36/36!
+	invPressure := iausLogistic(float64(g.UsedSlots), 0.55, 31.0)
+	if g.UsedSlots >= 28 {
+		// Step 4a: Lossless 9-to-1 block compression (iron/gold/coal/redstone/lapis/wheat -> storage blocks)
+		if g.HasCompressible {
+			add("compress_inv", "", 85.0+8.0*invPressure, false)
+		}
+		// Step 4b: Store into an existing non-full chest
+		if g.HasNearbyChest && (g.LowestSlotWeight < 40 || g.ValuableStoreSlots > 0) {
+			score := iausCompensate(invPressure*0.95, 2)
+			add("stash", "", 80.0+12.0*score, true)
+		} else if !g.HasNearbyChest && g.CanExpandStorage && g.UsedSlots >= 30 && g.ValuableStoreSlots >= 2 {
+			// Step 4c: No free chest nearby, we carry wood (>=8 planks), AND we have valuable surplus -> craft & place new chest!
+			score := iausCompensate(invPressure*0.92, 2)
+			add("expand_storage", "", 79.0+11.0*score, false)
+		} else if g.UsedSlots >= 34 && (g.TrashSlots > 0 || g.LowestSlotWeight <= 12) {
+			// Step 4d: Discard ONLY genuine low-asset trash (< 15) when critically full
+			add("drop_clutter", "", 78.0+6.0*invPressure, false)
+		}
 	}
 
 	// 5. Safe nearby dropped item pickup
-	if hasNearbyDrop && usedSlots < 34 {
-		add("pickup_drop", "", 75.0)
+	if g.HasNearbyDrop && g.UsedSlots < 34 {
+		roomAxis := iausLogistic(float64(36-g.UsedSlots), 0.5, 4.0)
+		add("pickup_drop", "", 70.0+7.0*roomAxis, true)
 	}
 
 	// 6. Overworld food replenishment
-	if isOverworld && edibleFood < 6 && hasNearbyFoodAnimal && (focus == "survival" || focus == "hunt") {
-		add("hunt", "", 72.0-float64(edibleFood)*2.0)
+	if isOverworld && g.EdibleFood < 6 && g.HasNearbyFoodAnimal && (g.Focus == "survival" || g.Focus == "hunt") {
+		deficitAxis := float64(6-g.EdibleFood) / 6.0
+		add("hunt", "", 66.0+10.0*deficitAxis, true)
 	}
 
 	// 7. Overworld mature crops
-	if isOverworld && !underground && hasMatureCrop && (focus == "farm" || focus == "survival") {
-		add("farm", "wheat", 68.0)
+	if isOverworld && !g.Underground && g.HasMatureCrop && (g.Focus == "farm" || g.Focus == "survival") {
+		add("farm", "wheat", 68.0, true)
 	}
 
 	// 8. Dimension- and deficit-weighted resource gathering
 	if isNether {
 		if pickTier >= 1 {
-			add("gather", "nether_quartz_ore", 60.0)
-			add("gather", "nether_gold_ore", 56.0)
+			add("gather", "nether_quartz_ore", 60.0, true)
+			add("gather", "nether_gold_ore", 56.0, true)
 		}
-		add("gather", "crimson_stem", 48.0)
+		add("gather", "crimson_stem", 48.0, true)
 	} else {
-		woodCount := inv["oak_log"] + inv["birch_log"] + inv["spruce_log"] + inv["oak_planks"] + inv["spruce_planks"]
-		ironCount := inv["iron_ingot"] + inv["raw_iron"]
-		coalCount := inv["coal"] + inv["charcoal"]
-		switch focus {
+		woodCount := CountPlankEquivalents(g.Inv) / 4
+		ironCount := g.Inv["iron_ingot"] + g.Inv["raw_iron"]
+		coalCount := g.Inv["coal"] + g.Inv["charcoal"]
+		switch g.Focus {
 		case "mine", "iron", "coal":
 			if pickTier >= 2 {
-				add("gather", "iron_ore", 66.0)
+				add("gather", "iron_ore", 66.0, true)
 			}
 			if pickTier >= 1 {
-				add("gather", "coal_ore", 58.0)
+				add("gather", "coal_ore", 58.0, true)
 			}
 		case "wood", "log":
-			add("gather", "log", 65.0)
+			add("gather", "log", 65.0, true)
 		default:
 			if woodCount < 16 {
-				add("gather", "log", 64.0)
+				add("gather", "log", 64.0, true)
 			}
 			if pickTier >= 2 && ironCount < 16 {
-				add("gather", "iron_ore", 62.0)
+				add("gather", "iron_ore", 62.0, true)
 			}
 			if pickTier >= 1 && coalCount < 20 {
-				add("gather", "coal_ore", 54.0)
+				add("gather", "coal_ore", 54.0, true)
 			}
-			add("gather", "log", 44.0)
+			add("gather", "log", 44.0, true)
 		}
 	}
 
 	// 9. Baseline exploration so the bot never stands idle
-	add("explore", "", 30.0)
+	add("explore", "", 30.0, true)
 
 	best := cands[0]
 	for _, c := range cands[1:] {

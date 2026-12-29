@@ -1,6 +1,8 @@
 package tools
 
 import (
+	"context"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -9,13 +11,89 @@ import (
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
-// SlotUtility represents the context-aware marginal utility weight (0..100) of a single inventory slot.
+// SlotAction represents the 5-way inventory slot economy decision.
+type SlotAction string
+
+const (
+	SlotActionKeep        SlotAction = "keep"
+	SlotActionCompress    SlotAction = "compress"
+	SlotActionStore       SlotAction = "store"
+	SlotActionExpandStore SlotAction = "expand_store"
+	SlotActionDiscard     SlotAction = "discard"
+)
+
+// SlotUtility represents the dual-axis context-aware evaluation of a single inventory slot:
+//   - AssetValue   (0..100): scarcity, DAG bottleneck centrality, enchants & replacement cost ("how painful to lose/discard")
+//   - CarryUtility (0..100): operational usefulness on-person right now (dimension, task, death-risk discount, diminishing stack returns)
+//   - Weight       (0..100): backward-compatible composite carry priority (= CarryUtility)
+//   - Action:      5-way slot economy decision (Keep / Compress / Store / ExpandStore / Discard)
 type SlotUtility struct {
-	SlotIdx int
-	Name    string
-	Count   int
-	Weight  float64
-	Reason  string
+	SlotIdx      int
+	Name         string
+	Count        int
+	AssetValue   float64
+	CarryUtility float64
+	Weight       float64
+	Action       SlotAction
+	Reason       string
+}
+
+// compressibleBlockRecipe maps a raw/ingot/crop item (requiring 9 units) to its 9-to-1 storage block.
+var compressibleBlockRecipes = map[string]string{
+	"iron_ingot":   "iron_block",
+	"raw_iron":     "raw_iron_block",
+	"gold_ingot":   "gold_block",
+	"raw_gold":     "raw_gold_block",
+	"copper_ingot": "copper_block",
+	"raw_copper":   "raw_copper_block",
+	"coal":         "coal_block",
+	"redstone":     "redstone_block",
+	"lapis_lazuli": "lapis_block",
+	"wheat":        "hay_block",
+	"diamond":      "diamond_block",
+	"emerald":      "emerald_block",
+}
+
+// CountPlankEquivalents counts total wooden plank equivalents available in inv (logs/stems*4 + planks).
+func CountPlankEquivalents(inv map[string]int) int {
+	planks := 0
+	for k, v := range inv {
+		if v <= 0 {
+			continue
+		}
+		if strings.HasSuffix(k, "_planks") {
+			planks += v
+		} else if strings.HasSuffix(k, "_log") || strings.HasSuffix(k, "_stem") || strings.HasSuffix(k, "_wood") {
+			planks += v * 4
+		}
+	}
+	return planks
+}
+
+// FindBestCompressibleItem returns an item with >= 18 units (saves at least 1 full slot or significant bulk)
+// that can be compressed 9-to-1 into a storage block to free backpack space without discarding anything!
+func FindBestCompressibleItem(inv map[string]int) (rawItem string, blockItem string, crafts int) {
+	bestCrafts := 0
+	for item, blk := range compressibleBlockRecipes {
+		cnt := inv[item]
+		// Only compress when holding enough to meaningfully reclaim space (>= 18 for common bulk, >= 9 when inv is tight & >=2 stacks or >=27)
+		if cnt < 18 {
+			continue
+		}
+		// Keep a small working reserve (9 units) of coal/iron_ingot/wheat so crafting/torches stay instant.
+		reserve := 0
+		if item == "coal" || item == "iron_ingot" || item == "wheat" {
+			reserve = 9
+		}
+		c := (cnt - reserve) / 9
+		if c > bestCrafts {
+			bestCrafts = c
+			rawItem = item
+			blockItem = blk
+			crafts = c
+		}
+	}
+	return rawItem, blockItem, crafts
 }
 
 func isBulkTerrainBlock(name string) bool {
@@ -339,12 +417,66 @@ func ScoreInventorySlotsWithContext(inv [46]world.Slot, dim string, activeGoal s
 			u.Reason = "low_value_clutter"
 		}
 
+		// Compute dual-axis AssetValue vs CarryUtility (5-way slot economy: Keep / Compress / Store / ExpandStore / Discard).
+		u.CarryUtility = u.Weight
+		switch u.Reason {
+		case "rare_or_enchanted":
+			u.AssetValue = 98
+			// High-asset items not immediately needed in high-risk Nether/End (e.g. raw diamonds/emeralds/enchanted books)
+			// should be stored at base rather than carried into lava, while active gear/totems/ender pearls stay high carry!
+			if (inNether || dim == "the_end") && (n == "diamond" || n == "emerald" || n == "netherite_scrap" || n == "ancient_debris" || n == "enchanted_book") {
+				u.CarryUtility = 24
+				u.Reason = "high_asset_store_safe"
+			}
+		case "best_active_tool":
+			u.AssetValue = 88
+		case "nether_piglin_disguise":
+			u.AssetValue = 70
+		case "essential_utility":
+			u.AssetValue = 75
+			if inNether && n == "water_bucket" {
+				// Water evaporates in the Nether -> keep safe in base chest, zero carry utility here!
+				u.CarryUtility = 18
+				u.Reason = "nether_unusable_store"
+			}
+		case "valuable_resource":
+			u.AssetValue = 78
+		case "primary_food", "backup_food":
+			u.AssetValue = 65
+		case "craft_wood_reserve", "extra_wood":
+			u.AssetValue = 55
+		case "excess_wood", "excess_food", "excess_torches", "spare_armor", "duplicate_utility", "abundant_copper", "surplus_bulk_stack":
+			u.AssetValue = 32
+		case "obsolete_duplicate_tool":
+			u.AssetValue = 22
+		case "excess_bulk_clutter", "low_value_clutter":
+			u.AssetValue = 8
+		default:
+			u.AssetValue = math.Max(20, u.Weight*0.7)
+		}
+
 		// When trained Colab InvNet weights are loaded, blend contextual neural score with hard safety anchors!
-		if hasNeuralInv && u.Reason != "rare_or_enchanted" && u.Reason != "nether_piglin_disguise" {
+		if hasNeuralInv && u.Reason != "rare_or_enchanted" && u.Reason != "nether_piglin_disguise" && u.Reason != "high_asset_store_safe" && u.Reason != "nether_unusable_store" {
 			feats := ExtractInvSlotFeatures(sl, bestToolSlot[i], stackRank, dim, activeGoal, usedSlots, wearingGold)
 			if nnW, ok := PredictNeuralInvWeight(feats); ok {
-				u.Weight = nnW*0.70 + u.Weight*0.30
+				u.CarryUtility = nnW*0.70 + u.CarryUtility*0.30
 			}
+		}
+		u.Weight = u.CarryUtility
+
+		// Map (AssetValue, CarryUtility) to the 5-way SlotAction decision matrix.
+		switch {
+		case u.CarryUtility >= 45:
+			u.Action = SlotActionKeep
+		case u.AssetValue >= 35 && u.CarryUtility < 45:
+			u.Action = SlotActionStore // High asset, low carry -> store or expand chest, NEVER discard!
+		case u.AssetValue >= 15 && u.CarryUtility < 45:
+			u.Action = SlotActionStore // Moderate surplus -> store if chest available (or expand if plenty of wood)
+		default:
+			u.Action = SlotActionDiscard // Low asset (<15) AND low carry (<15) -> safe to discard when space is tight
+		}
+		if _, canComp := compressibleBlockRecipes[n]; canComp && cnt >= 18 && u.CarryUtility < 85 {
+			u.Action = SlotActionCompress
 		}
 
 		out = append(out, u)
@@ -412,4 +544,84 @@ func (tb *Toolbox) AutoDropLowestClutter(maxWeight float64) (droppedItem string,
 	}
 	tb.markDropped(victim.Name)
 	return victim.Name, victim.Count, true
+}
+
+// AutoCompressInventory compresses 9-to-1 bulk ingots/raw ores/coal/redstone/wheat into storage blocks
+// (saving up to 9x inventory slots with zero item loss!).
+func (tb *Toolbox) AutoCompressInventory(ctx context.Context) (blockItem string, count int, ok bool) {
+	if tb == nil || tb.World == nil || tb.Client == nil {
+		return "", 0, false
+	}
+	inv := tb.World.InvSummary()
+	_, blk, crafts := FindBestCompressibleItem(inv)
+	if blk == "" || crafts <= 0 {
+		return "", 0, false
+	}
+	if crafts > 7 {
+		crafts = 7 // cap single craft batch at 1 stack (63 raw -> 7 blocks)
+	}
+	res := tb.useCraft(ctx, map[string]any{"item": blk, "count": float64(crafts)})
+	if okv, _ := res["ok"].(bool); okv {
+		return blk, crafts, true
+	}
+	return "", 0, false
+}
+
+// ExpandStorageAndPlace crafts a new chest from carried wood/planks and places it on a safe adjacent
+// solid floor (preferring right next to an existing chest to expand storage capacity) and indexes it in WorldMem.
+func (tb *Toolbox) ExpandStorageAndPlace(ctx context.Context) ([3]int, bool) {
+	if tb == nil || tb.World == nil || tb.Client == nil {
+		return [3]int{}, false
+	}
+	inv := tb.World.InvSummary()
+	if inv["chest"] == 0 {
+		if CountPlankEquivalents(inv) < 8 {
+			return [3]int{}, false
+		}
+		// Craft planks from carried logs if needed, then craft 1 chest via PlanCraftChain.
+		hasTable := len(tb.findBlocksByKeyword("crafting_table", 12, 1)) > 0
+		steps, ok := PlanCraftChain(inv, "chest", hasTable)
+		if !ok || len(steps) == 0 {
+			return [3]int{}, false
+		}
+		for _, st := range steps {
+			res := tb.useCraft(ctx, map[string]any{"item": st.Item, "count": float64(st.Count)})
+			if okv, _ := res["ok"].(bool); !okv {
+				return [3]int{}, false
+			}
+		}
+	}
+
+	px, py, pz := tb.World.Pos()
+	bx, by, bz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
+	offsets := [][3]int{
+		{1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1},
+		{1, 0, 1}, {-1, 0, -1}, {1, 0, -1}, {-1, 0, 1},
+		{2, 0, 0}, {-2, 0, 0}, {0, 0, 2}, {0, 0, -2},
+	}
+	for _, off := range offsets {
+		tx, ty, tz := bx+off[0], by+off[1], bz+off[2]
+		if !world.IsPassable(tb.World.GetBlockName(tx, ty, tz)) {
+			continue
+		}
+		if !world.IsPassable(tb.World.GetBlockName(tx, ty+1, tz)) {
+			continue // chests need passable headroom above to open!
+		}
+		below := tb.World.GetBlockName(tx, ty-1, tz)
+		if !world.IsSolid(below) || world.IsLiquid(below) || below == "lava" || below == "magma_block" {
+			continue
+		}
+		res := tb.Place(ctx, map[string]any{
+			"item": "chest", "x": float64(tx), "y": float64(ty), "z": float64(tz),
+			"_fast": true, "_no_move": true,
+		})
+		if okv, _ := res["ok"].(bool); okv {
+			pos := [3]int{tx, ty, tz}
+			if tb.WorldMem != nil {
+				tb.WorldMem.RecordChestContents(tb.World.DimName(), pos, "chest", map[string]int{})
+			}
+			return pos, true
+		}
+	}
+	return [3]int{}, false
 }

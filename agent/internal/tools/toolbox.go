@@ -1017,10 +1017,29 @@ func (tb *Toolbox) ambientEnv() map[string]any {
 	} else if usedSlots >= 30 {
 		env["invUsed"] = fmt.Sprintf("%d/36", usedSlots)
 	}
+	// Surface proactive pickaxe deficit to the LLM whenever carrying craftable materials (prevents fist-mining!).
+	invMap := tb.World.InvSummary()
+	if _, pickTier := bestCarriedToolForSpec(invMap, world.ToolPickaxe); pickTier == 0 {
+		probeBlk := "stone"
+		if dim == "the_nether" {
+			probeBlk = "basalt"
+		}
+		if dec := EvaluateToolForGoal(invMap, probeBlk, 6, false); dec.ShouldCraft && dec.TargetTool != "" {
+			env["toolHint"] = fmt.Sprintf("当前无镐子，背包已有材料可直接合成 %s（挖掘岩石前引擎也会自动制作）", dec.TargetTool)
+		}
+	}
 	if evs := tb.drainReflexEvents(); len(evs) > 0 {
 		env["reflex"] = evs
 	}
 	return env
+}
+
+// HasShortPendingTimer reports whether any user/LLM-set timer will fire within `within`.
+func (tb *Toolbox) HasShortPendingTimer(within time.Duration) bool {
+	if tb == nil || tb.Timers == nil {
+		return false
+	}
+	return tb.Timers.HasShortPending(within)
 }
 
 type batchItemSpec struct {

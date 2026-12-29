@@ -235,10 +235,18 @@ func (tb *Toolbox) useCraft(ctx context.Context, args map[string]any) map[string
 	if chosen.NeedsTable {
 		tables := tb.findBlocksByKeyword("crafting_table", 12, 1)
 		if len(tables) == 0 && inv["crafting_table"] > 0 {
-			// Auto-place a carried crafting_table nearby and reclaim it after crafting (unless chained with _keep_table)!
+			// Auto-place a carried crafting_table nearby (including adjacent wall tops dy=+1,
+			// step-downs dy=-1, and 2-block-away bridge cells) and reclaim it after crafting!
 			px, py, pz := tb.World.Pos()
 			bx, by, bz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
-			for _, off := range [][3]int{{1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}, {1, 0, 1}, {-1, 0, -1}} {
+			tableOffsets := [][3]int{
+				{1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1},
+				{1, 0, 1}, {-1, 0, -1}, {1, 0, -1}, {-1, 0, 1},
+				{2, 0, 0}, {-2, 0, 0}, {0, 0, 2}, {0, 0, -2},
+				{1, 1, 0}, {-1, 1, 0}, {0, 1, 1}, {0, 1, -1},
+				{1, -1, 0}, {-1, -1, 0}, {0, -1, 1}, {0, -1, -1},
+			}
+			for _, off := range tableOffsets {
 				tx, ty, tz := bx+off[0], by+off[1], bz+off[2]
 				if world.IsPassable(tb.World.GetBlockName(tx, ty, tz)) && !world.IsPassable(tb.World.GetBlockName(tx, ty-1, tz)) {
 					res := tb.Place(ctx, map[string]any{"item": "crafting_table", "x": float64(tx), "y": float64(ty), "z": float64(tz), "_fast": true, "_no_move": true})

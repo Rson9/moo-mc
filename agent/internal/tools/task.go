@@ -1198,6 +1198,8 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 	beforeInv := tb.World.InvSummary()
 
 	actions := 0
+	prevGoalKind := ""
+	failedGoals := map[string]int{}
 	for cycle := 0; cycle < 16; cycle++ {
 		if ctx.Err() != nil {
 			return "completed", fmt.Sprintf("自主巡航结束（连续完成 %d 项生存动作）", actions), tb.diffInvSafe(beforeInv)
@@ -1302,19 +1304,46 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			hasFoodAnimal, false, true, isOverworld && !underground, 32.0,
 		)
 
-		// Evaluate all candidate local goals with unified Goal-Weight scoring + Colab GoalNet boost!
+		// Evaluate all candidate local goals with IAUS Goal-Weight engine + Colab GoalNet boost!
 		stepStart := time.Now()
-		goal := SelectBestCruiseGoal(
-			dim, focus, food, bp, underground,
-			usedSlots, lowestWeight,
-			hasNearbyChest, hasNearbyDrop, hasFoodAnimal,
-			false,
-			tb.EdibleFoodCount(), invMap, hasNearbyTable,
-		)
+		_, _, compCrafts := FindBestCompressibleItem(invMap)
+		valuableStoreSlots := 0
+		trashSlots := 0
+		for _, su := range scoredInv {
+			if su.Action == SlotActionStore {
+				valuableStoreSlots++
+			} else if su.Action == SlotActionDiscard {
+				trashSlots++
+			}
+		}
+		canExpand := CountPlankEquivalents(invMap) >= 8 || invMap["chest"] > 0
+		goal := SelectBestCruiseGoalIAUS(IAUSGoalContext{
+			Dim:                 dim,
+			Focus:               focus,
+			HP:                  hp,
+			Food:                food,
+			Pos:                 bp,
+			Underground:         underground,
+			UsedSlots:           usedSlots,
+			LowestSlotWeight:    lowestWeight,
+			HasNearbyChest:      hasNearbyChest,
+			HasNearbyDrop:       hasNearbyDrop,
+			HasNearbyFoodAnimal: hasFoodAnimal,
+			HasMatureCrop:       false,
+			EdibleFood:          tb.EdibleFoodCount(),
+			Inv:                 invMap,
+			HasNearbyTable:      hasNearbyTable,
+			HasCompressible:     compCrafts > 0,
+			CanExpandStorage:    canExpand,
+			ValuableStoreSlots:  valuableStoreSlots,
+			TrashSlots:          trashSlots,
+			PrevGoal:            prevGoalKind,
+			FailedCounts:        failedGoals,
+		})
 		ruleGoalKind, ruleGoalWeight := goal.Kind, goal.Weight
 		nnTopKind, nnTopProb := "", 0.0
-		// Blend trained neural policy preference when no P0 survival crisis (food <= 14) is active.
-		if food > 14 {
+		// Blend trained neural policy preference when no P0 survival/tool crisis is active.
+		if food > 14 && goal.Kind != "craft_tool" && goal.Kind != "compress_inv" && goal.Kind != "expand_storage" {
 			if nnProbs := PredictNeuralGoalScores(obsVec); nnProbs != nil {
 				for k, p := range nnProbs {
 					if p > nnTopProb {
@@ -1323,7 +1352,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 					}
 				}
 				bestNNKind := ""
-				if nnTopProb > 0.42 { // require confident neural recommendation
+				if nnTopProb > 0.42 && failedGoals[nnTopKind] == 0 { // require confident, non-failing neural recommendation
 					bestNNKind = nnTopKind
 				}
 				switch bestNNKind {
@@ -1340,7 +1369,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 						goal = CruiseGoalCandidate{Kind: "stash", Weight: 84}
 					}
 				case "drop_clutter":
-					if !hasNearbyChest && usedSlots >= 34 && lowestWeight <= 12 {
+					if !hasNearbyChest && !canExpand && usedSlots >= 34 && trashSlots > 0 {
 						goal = CruiseGoalCandidate{Kind: "drop_clutter", Weight: 80}
 					}
 				case "pickup_drop":
@@ -1419,9 +1448,50 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			if ok && crafted != "" {
 				tr.updateProgress(id, actions, 0, fmt.Sprintf("已现场制作 %s", crafted))
 				logTrace("craft_tool", 3.0)
+				prevGoalKind = "craft_tool"
+				failedGoals["craft_tool"] = 0
 				actions++
 				continue
 			}
+			failedGoals["craft_tool"]++
+			logTrace("craft_tool", -1.0)
+
+		case "compress_inv":
+			tr.updateProgress(id, actions, 0, "将批量矿石/煤炭 9 合 1 压缩省格")
+			tb.ActionMu.Lock()
+			blk, cnt, ok := tb.AutoCompressInventory(ctx)
+			tb.ActionMu.Unlock()
+			if ok && cnt > 0 {
+				tr.updateProgress(id, actions, 0, fmt.Sprintf("已压缩为 %s×%d 腾出背包空间", blk, cnt))
+				logTrace("compress_inv", 2.4)
+				prevGoalKind = "compress_inv"
+				failedGoals["compress_inv"] = 0
+				actions++
+				continue
+			}
+			failedGoals["compress_inv"]++
+			logTrace("compress_inv", -1.0)
+
+		case "expand_storage":
+			tr.updateProgress(id, actions, 0, "附近箱满且有木材，就地造新箱扩容存物")
+			tb.ActionMu.Lock()
+			chestPos, ok := tb.ExpandStorageAndPlace(ctx)
+			tb.ActionMu.Unlock()
+			if ok {
+				tr.updateProgress(id, actions, 0, fmt.Sprintf("已在 [%d,%d,%d] 扩容新箱并存物", chestPos[0], chestPos[1], chestPos[2]))
+				beforeUsed := tb.InventoryUsedSlots()
+				st, _, _ := tb.runStashTask(ctx, tr, id)
+				afterUsed := tb.InventoryUsedSlots()
+				if st == "completed" && afterUsed < beforeUsed {
+					logTrace("expand_storage", 2.8)
+					prevGoalKind = "expand_storage"
+					failedGoals["expand_storage"] = 0
+					actions++
+					continue
+				}
+			}
+			failedGoals["expand_storage"]++
+			logTrace("expand_storage", -1.0)
 
 		case "smelt_iron":
 			if fuel, craftFurnace, ok := CanSmeltIronForTool(invMap, hasNearbyFurnace); ok {
@@ -1444,19 +1514,36 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			afterUsed := tb.InventoryUsedSlots()
 			if st == "completed" && afterUsed < beforeUsed {
 				logTrace("stash", 2.2)
+				prevGoalKind = "stash"
+				failedGoals["stash"] = 0
 				actions++
 				continue
 			}
-			// Closed-loop fallback: if chest was full or nothing freed, drop 1 lowest-weight surplus stack
-			// (e.g. 3rd/4th cobblestone stack) instead of hammering the same full chest!
+			// Closed-loop fallback: if chest was full, try expanding storage with carried wood FIRST
+			// before ever dropping low-asset trash!
+			failedGoals["stash"]++
 			logTrace("stash", -1.0)
-			if beforeUsed >= 30 && lowestWeight <= 12 {
+			if canExpand && valuableStoreSlots >= 1 && failedGoals["expand_storage"] == 0 {
+				tb.ActionMu.Lock()
+				_, expOK := tb.ExpandStorageAndPlace(ctx)
+				tb.ActionMu.Unlock()
+				if expOK {
+					_, _, _ = tb.runStashTask(ctx, tr, id)
+					logTrace("expand_storage", 2.8)
+					prevGoalKind = "expand_storage"
+					actions++
+					continue
+				}
+				failedGoals["expand_storage"]++
+			}
+			if beforeUsed >= 32 && trashSlots > 0 {
 				tb.ActionMu.Lock()
 				dropped, _, ok := tb.AutoDropLowestClutter(12.0)
 				tb.ActionMu.Unlock()
 				if ok {
-					tr.updateProgress(id, actions, 0, fmt.Sprintf("箱子已满，改丢低权冗余物品 %s", dropped))
+					tr.updateProgress(id, actions, 0, fmt.Sprintf("箱子已满，改丢低权垃圾 %s", dropped))
 					logTrace("drop_clutter", 2.0)
+					prevGoalKind = "drop_clutter"
 					actions++
 					continue
 				}
