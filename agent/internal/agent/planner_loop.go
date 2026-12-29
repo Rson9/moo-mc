@@ -26,7 +26,7 @@ func (a *MooAgent) renderWorldMemory() string {
 		dim = w.DimName()
 		px, py, pz = w.Pos()
 	}
-	return a.worldMem.RenderForPrompt(dim, px, py, pz, 16)
+	return a.worldMem.RenderForPrompt(dim, px, py, pz, 10)
 }
 
 func (a *MooAgent) buildStrategicSnapshot(tb *tools.Toolbox) string {

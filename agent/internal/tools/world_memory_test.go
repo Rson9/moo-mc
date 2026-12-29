@@ -25,10 +25,23 @@ func TestWorldMemoryScanPersistAndChestContents(t *testing.T) {
 	setTestWorldBlock(w, 4, 64, 2, "chest")
 	setTestWorldBlock(w, 6, 55, 6, "iron_ore")
 	setTestWorldBlock(w, 7, 55, 6, "iron_ore") // same chunk ore deduplicated
+	// 3x3 nether portal blocks should collapse into 1 clustered POI
+	setTestWorldBlock(w, 10, 64, 10, "nether_portal")
+	setTestWorldBlock(w, 10, 65, 10, "nether_portal")
+	setTestWorldBlock(w, 11, 64, 10, "nether_portal")
+	// Completely buried iron_ore surrounded by solid stone should NOT be remembered (no x-ray spam)
+	for dx := -1; dx <= 1; dx++ {
+		for dy := -1; dy <= 1; dy++ {
+			for dz := -1; dz <= 1; dz++ {
+				setTestWorldBlock(w, 12+dx, 20+dy, 12+dz, "stone")
+			}
+		}
+	}
+	setTestWorldBlock(w, 12, 20, 12, "diamond_ore")
 
 	added := wm.ScanLoadedChunks(w)
-	if added < 4 {
-		t.Fatalf("expected at least 4 discovered POIs, got %d", added)
+	if added != 5 {
+		t.Fatalf("expected 5 clean clustered POIs (crafting_table, furnace, chest, exposed iron_ore, 1 portal), got %d: %+v", added, wm.List("overworld"))
 	}
 
 	// Record chest contents and reload from disk

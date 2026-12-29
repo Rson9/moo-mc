@@ -15,7 +15,7 @@ import (
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
-const maxWorldMemoryPOIs = 320
+const maxWorldMemoryPOIs = 96
 
 // POI represents an automatically remembered point of interest in the Minecraft world
 // (workstations, chests with last-seen inventory, beds, portals, villages, farms, and ore veins).
@@ -49,15 +49,21 @@ func NewWorldMemoryStore(filePath string) *WorldMemoryStore {
 		filePath: filePath,
 		pois:     make(map[string]POI),
 	}
+	// Drop legacy noisy/untracked POIs from disk on load if their block is no longer tracked.
 	if raw, err := os.ReadFile(filePath); err == nil {
 		var f worldMemoryFile
 		if json.Unmarshal(raw, &f) == nil {
 			for _, p := range f.POIs {
+				if k, _ := classifyPOIBlock(p.Block); k == "" && len(p.Items) == 0 {
+					wm.dirty = true
+					continue
+				}
 				if p.Key == "" {
 					p.Key = poiKey(p.Dim, p.Pos)
 				}
 				wm.pois[p.Key] = p
 			}
+			wm.pruneLocked()
 		}
 	}
 	return wm
@@ -96,14 +102,11 @@ func classifyPOIBlock(name string) (kind string, perChunk bool) {
 		return "village", false
 	case "farmland":
 		return "farm", true
-	case "ancient_debris":
+	case "iron_ore", "deepslate_iron_ore", "diamond_ore", "deepslate_diamond_ore", "ancient_debris":
 		return "ore", true
 	}
 	if proto.BlockHasTag(name, proto.BlockTagBed) {
 		return "bed", false
-	}
-	if strings.HasSuffix(name, "_ore") {
-		return "ore", true
 	}
 	return "", false
 }
@@ -282,6 +285,21 @@ func (wm *WorldMemoryStore) ScanLoadedChunks(w *world.World) int {
 						if kind == "" {
 							continue
 						}
+						// Only remember exposed ores (touching air/cave_air) to avoid x-raying buried blocks or flooding memory.
+						if kind == "ore" {
+							wx, wz := baseX+lx, baseZ+lz
+							exposed := false
+							for _, d := range [][3]int{{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}} {
+								nb := w.GetBlockNameLocked(wx+d[0], wy+d[1], wz+d[2])
+								if nb == "" || nb == "air" || nb == "cave_air" || nb == "void_air" {
+									exposed = true
+									break
+								}
+							}
+							if !exposed {
+								continue
+							}
+						}
 						if perChunk {
 							ckey := kind + ":" + bname
 							if seenChunkKind[ckey] {
@@ -341,19 +359,30 @@ func (wm *WorldMemoryStore) ScanLoadedChunks(w *world.World) int {
 			}
 			continue
 		}
-		// For perChunk POIs (farm/ore), avoid duplicate entries in the same chunk+block.
-		if d.perChunk {
-			dup := false
-			for _, existing := range wm.pois {
-				if existing.Dim == dim && existing.Kind == d.kind && existing.Block == d.block &&
-					int32(existing.Pos[0]>>4) == d.chunkKey[0] && int32(existing.Pos[2]>>4) == d.chunkKey[1] {
-					dup = true
-					break
-				}
-			}
-			if dup {
+		// Spatial clustering: merge identical non-chest blocks within 6 blocks (e.g. a 12-block nether portal -> 1 POI).
+		clusterRadiusSq := 36
+		if d.kind == "chest" {
+			clusterRadiusSq = 2 // collapse double chest (1 block apart) into 1 entry unless distinct contents
+		}
+		clustered := false
+		for _, existing := range wm.pois {
+			if existing.Dim != dim || existing.Kind != d.kind || existing.Block != d.block {
 				continue
 			}
+			if d.perChunk && int32(existing.Pos[0]>>4) == d.chunkKey[0] && int32(existing.Pos[2]>>4) == d.chunkKey[1] {
+				clustered = true
+				break
+			}
+			dx := existing.Pos[0] - d.pos[0]
+			dy := existing.Pos[1] - d.pos[1]
+			dz := existing.Pos[2] - d.pos[2]
+			if dx*dx+dy*dy+dz*dz <= clusterRadiusSq {
+				clustered = true
+				break
+			}
+		}
+		if clustered {
+			continue
 		}
 		wm.pois[k] = POI{
 			Key:       k,
