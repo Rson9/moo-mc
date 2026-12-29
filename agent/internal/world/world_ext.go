@@ -18,6 +18,15 @@ import (
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 )
 
+// DisplayHP matches Vanilla Minecraft's HUD heart rounding (Mth.ceil):
+// returns 0 ONLY when dead (hp <= 0), and at least 1 for any living player (e.g. 0.2 HP -> 1).
+func DisplayHP(hp float32) int {
+	if hp <= 0 {
+		return 0
+	}
+	return int(math.Ceil(float64(hp)))
+}
+
 // Weather returns "thunder", "rain", or "clear".
 func (w *World) Weather() string {
 	w.Mu.RLock()

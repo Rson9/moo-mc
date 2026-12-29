@@ -528,7 +528,7 @@ func (tb *Toolbox) Heartbeat() map[string]any {
 	tb.World.Mu.RLock()
 	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
 	x, y, z := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
-	hp, food := int(math.Round(float64(tb.World.Health))), tb.World.Food
+	hp, food := world.DisplayHP(tb.World.Health), tb.World.Food
 	gm := tb.World.GameMode
 	dim := strings.TrimPrefix(tb.World.Dimension, "minecraft:")
 	if dim == "" {
@@ -859,7 +859,7 @@ func (tb *Toolbox) ambientEnv() map[string]any {
 	px, py, pz := int(math.Floor(wx)), int(math.Floor(wy)), int(math.Floor(wz))
 	eyeY := int(math.Floor(wy + 1.62))
 	dt := tb.World.DayTime
-	hp := int(math.Round(float64(tb.World.Health)))
+	hp := world.DisplayHP(tb.World.Health)
 	food := tb.World.Food
 	air := tb.World.Air
 	onFire := tb.World.OnFire

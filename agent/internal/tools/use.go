@@ -999,7 +999,7 @@ func (tb *Toolbox) useBowAttack(ctx context.Context, target *world.Entity, bowSl
 doneBow:
 	tb.World.Mu.RLock()
 	_, stillAlive := tb.World.Entities[target.ID]
-	hp := int(math.Round(float64(tb.World.Health)))
+	hp := world.DisplayHP(tb.World.Health)
 	tb.World.Mu.RUnlock()
 	res := map[string]any{
 		"ok":         shots > 0 || !stillAlive,
@@ -1305,7 +1305,7 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 
 	tb.World.Mu.RLock()
 	_, stillAlive := tb.World.Entities[target.ID]
-	hp := int(math.Round(float64(tb.World.Health)))
+	hp := world.DisplayHP(tb.World.Health)
 	tb.World.Mu.RUnlock()
 	res := map[string]any{
 		"ok":       hits > 0 || !stillAlive,
@@ -1766,6 +1766,14 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 			time.Sleep(100 * time.Millisecond)
 			return map[string]any{"ok": true, "action": "hold_use_item", "item": held}
 		}
+		if requiresInteractTarget(held) {
+			return map[string]any{
+				"ok":     false,
+				"reason": "missing_target",
+				"item":   held,
+				"hint":   fmt.Sprintf("%s 不能对着空气右键激活，请提供目标方块坐标 (x,y,z) 或目标实体 target（翻地请对 grass_block/dirt 传坐标使用锄头，再 place 种子）。", held),
+			}
+		}
 		tb.World.Mu.RLock()
 		yaw, pitch := tb.World.Yaw, tb.World.Pitch
 		tb.World.Mu.RUnlock()
@@ -1774,6 +1782,23 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 		return map[string]any{"ok": true, "action": "activate_item", "item": held}
 	}
 	return map[string]any{"ok": false, "reason": "missing_target", "hint": "请提供 target、block/坐标 或 item。"}
+}
+
+// requiresInteractTarget reports items that only perform an action when aimed at a specific
+// block or entity (not mid-air right-click via C2SPlayUseItem).
+func requiresInteractTarget(item string) bool {
+	if proto.ItemHasTag(item, proto.ItemTagHoe|proto.ItemTagShovel|proto.ItemTagAxe|proto.ItemTagPickaxe) {
+		return true
+	}
+	if strings.HasSuffix(item, "_seeds") || strings.HasSuffix(item, "_sapling") || strings.HasSuffix(item, "_bucket") {
+		return item != "milk_bucket"
+	}
+	switch item {
+	case "bucket", "flint_and_steel", "bone_meal", "shears", "name_tag", "lead", "saddle",
+		"wheat", "carrot", "potato", "beetroot", "nether_wart":
+		return true
+	}
+	return false
 }
 
 func isValidForArmorSlot(itemName, slot string) bool {

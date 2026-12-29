@@ -502,7 +502,7 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			w.Mu.RLock()
 			rx, ry, rz := int(math.Floor(w.X)), int(math.Floor(w.Y)), int(math.Floor(w.Z))
 			rdim := strings.TrimPrefix(w.Dimension, "minecraft:")
-			rhp := int(math.Round(float64(w.Health)))
+			rhp := world.DisplayHP(w.Health)
 			w.Mu.RUnlock()
 			a.enqueueInput(fmt.Sprintf("[紧急警报] 你刚才已死亡并重生于 %s (%d,%d,%d)，当前 HP=%d，附近敌对生物：%s。请先确认周围安全或反击/撤退。", rdim, rx, ry, rz, rhp, a.nearbyHostilesBrief(w, 12)))
 		}(client)
@@ -1254,7 +1254,7 @@ func (a *MooAgent) snapshot() map[string]any {
 		if w.Dimension != "" {
 			dim = w.Dimension
 		}
-		hp = int(math.Round(float64(w.Health)))
+		hp = world.DisplayHP(w.Health)
 		food = int(w.Food)
 		if w.DayTime >= 12500 && w.DayTime <= 23500 {
 			timeStr = "night"

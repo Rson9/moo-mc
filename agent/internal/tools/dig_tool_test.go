@@ -57,3 +57,21 @@ func TestParseBlockerSpec(t *testing.T) {
 		t.Fatal("expected invalid spec to return ok=false")
 	}
 }
+
+func TestDisplayHPAndRequiresInteractTarget(t *testing.T) {
+	if got := world.DisplayHP(0); got != 0 {
+		t.Fatalf("DisplayHP(0) = %d, want 0", got)
+	}
+	if got := world.DisplayHP(0.2); got != 1 {
+		t.Fatalf("DisplayHP(0.2) = %d, want 1 (living player must never display 0)", got)
+	}
+	if got := world.DisplayHP(19.1); got != 20 {
+		t.Fatalf("DisplayHP(19.1) = %d, want 20", got)
+	}
+	if !requiresInteractTarget("wooden_hoe") || !requiresInteractTarget("wheat_seeds") || !requiresInteractTarget("bucket") {
+		t.Fatal("expected hoe/seeds/bucket to require an explicit interact target")
+	}
+	if requiresInteractTarget("ender_pearl") || requiresInteractTarget("milk_bucket") || requiresInteractTarget("fishing_rod") {
+		t.Fatal("expected air-activatable items not to require a block/entity target")
+	}
+}
