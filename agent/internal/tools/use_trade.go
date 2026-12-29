@@ -248,7 +248,8 @@ func (tb *Toolbox) useTrade(ctx context.Context, args map[string]any) map[string
 	if op == "" {
 		op = "list"
 	}
-	if tb.RCON == nil || tb.RCON.Password == "" {
+	hasRCON := tb.RCON != nil && tb.RCON.Password != ""
+	if !hasRCON && tb.Client == nil {
 		return map[string]any{"ok": false, "reason": "rcon_unavailable", "hint": "RCON 未配置，无法查询或执行村民交易。"}
 	}
 
@@ -273,9 +274,16 @@ func (tb *Toolbox) useTrade(ctx context.Context, args map[string]any) map[string
 	}
 	tb.Ctrl.LookAt(v.X, v.Y+1.4, v.Z)
 
+	if !hasRCON {
+		return tb.useTradeProto(ctx, v, op, args)
+	}
+
 	sel := fmt.Sprintf("@e[type=minecraft:%s,x=%.1f,y=%.1f,z=%.1f,sort=nearest,limit=1,distance=..6]", v.TypeName, v.X, v.Y, v.Z)
 	raw, err := tb.RCON.ExecOne(tb.dimCmd("data get entity " + sel + " Offers.Recipes"))
 	if err != nil {
+		if tb.Client != nil {
+			return tb.useTradeProto(ctx, v, op, args)
+		}
 		return map[string]any{"ok": false, "op": op, "reason": "rcon_error", "error": err.Error()}
 	}
 	trades := parseVillagerTrades(raw)

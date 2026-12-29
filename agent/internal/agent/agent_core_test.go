@@ -360,11 +360,29 @@ func TestEnqueuePlayerChatFiltering(t *testing.T) {
 	if w.ChatSeq != 1 {
 		t.Fatalf("expected ChatSeq=1, got %d", w.ChatSeq)
 	}
+	// Second rapid routine message from the same sender must be enqueued WITHOUT re-bumping ChatSeq (anti ping-pong).
+	b.enqueuePlayerChat("Steve", "收到，好的")
+	if w.ChatSeq != 1 {
+		t.Fatalf("expected ChatSeq to stay 1 during cooldown, got %d", w.ChatSeq)
+	}
+	// Message from a different sender still interrupts immediately.
+	b.enqueuePlayerChat("Alex", "hi")
+	if w.ChatSeq != 2 {
+		t.Fatalf("expected ChatSeq=2 for different sender, got %d", w.ChatSeq)
+	}
 	select {
 	case <-b.triggerCh:
 	default:
 		t.Fatal("expected triggerCh wake on real player chat")
 	}
+	for {
+		select {
+		case <-b.triggerCh:
+		default:
+			goto drained
+		}
+	}
+drained:
 
 	// Paused agent still queues input without signaling triggerCh.
 	b.mu.Lock()

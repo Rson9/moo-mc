@@ -1362,25 +1362,35 @@ func (tb *Toolbox) ensureInHotbarByKeyword(raw string) int {
 	return tb.ensureInHotbar(func(n string) bool { return strings.Contains(n, kw) })
 }
 
-// movePlayerSlot moves or swaps srcIdx into dstIdx via atomic RCON `item replace` (preserving all NBT/enchantments).
+// movePlayerSlot moves or swaps srcIdx into dstIdx via pure MC 26.4.1 C2SPlayContainerClick
+// (window 0), preserving all NBT/enchantments with zero RCON dependency.
 func (tb *Toolbox) movePlayerSlot(srcIdx, dstIdx int) bool {
 	if srcIdx == dstIdx {
 		return true
 	}
-	// First-principles native swap: MC ServerboundContainerClickPacket (mode=SWAP, winID=0)
-	// swaps any inventory/armor/offhand slot with any hotbar slot (0..8) in 1 packet with ZERO
-	// temporary slot needed — works even when all 36 main+hotbar slots AND offhand are full!
-	if tb.Client != nil {
-		if dstIdx >= 36 && dstIdx <= 44 && srcIdx >= 5 && srcIdx <= 45 {
+	if tb.Client != nil && srcIdx >= 5 && srcIdx <= 45 && dstIdx >= 5 && dstIdx <= 45 {
+		// 1-packet atomic hotbar swap (mode=SWAP, winID=0) when either slot is in hotbar (36..44).
+		if dstIdx >= 36 && dstIdx <= 44 {
 			tb.clickContainerSlot(0, int16(srcIdx), int8(dstIdx-36), clickModeSwap)
 			tb.syncInventoryNow()
 			return true
 		}
-		if srcIdx >= 36 && srcIdx <= 44 && dstIdx >= 5 && dstIdx <= 45 {
+		if srcIdx >= 36 && srcIdx <= 44 {
 			tb.clickContainerSlot(0, int16(dstIdx), int8(srcIdx-36), clickModeSwap)
 			tb.syncInventoryNow()
 			return true
 		}
+		// General 2-or-3-click pickup swap for any two non-hotbar slots (main inv / armor / offhand).
+		tb.World.Mu.RLock()
+		dstOccupied := tb.World.Inv[dstIdx].Count > 0 && tb.World.Inv[dstIdx].Name != ""
+		tb.World.Mu.RUnlock()
+		tb.clickContainerSlot(0, int16(srcIdx), 0, clickModePickup)
+		tb.clickContainerSlot(0, int16(dstIdx), 0, clickModePickup)
+		if dstOccupied {
+			tb.clickContainerSlot(0, int16(srcIdx), 0, clickModePickup)
+		}
+		tb.syncInventoryNow()
+		return true
 	}
 
 	if tb.RCON == nil || tb.RCON.Password == "" {

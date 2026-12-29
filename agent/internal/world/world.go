@@ -71,6 +71,21 @@ type damageSample struct {
 	amount float32
 }
 
+// MerchantOffer represents a single villager trade from S2CPlayMerchantOffers (0x36).
+type MerchantOffer struct {
+	Index            int
+	BuyA             string
+	BuyACount        int
+	BuyB             string
+	BuyBCount        int
+	Sell             string
+	SellCount        int
+	Uses             int
+	MaxUses          int
+	SpecialPriceDiff int
+	OutOfStock       bool
+}
+
 type World struct {
 	Mu sync.RWMutex
 
@@ -127,8 +142,10 @@ type World struct {
 	OpenWindowID    int32
 	OpenWindowType  int32
 	WindowStateID   int32
+	OpenSlotCount   int
 	OpenSlots       []Slot
 	OpenWindowProps map[int16]int16
+	MerchantOffers  []MerchantOffer
 
 	// Active potion/mob effects on self (MC 26.4.1 registry ID -> level 1..N, i.e., amplifier+1)
 	Effects map[int32]int32
@@ -847,8 +864,10 @@ func (w *World) HandlePacket(p pk.Packet) {
 			w.Mu.Lock()
 			w.OpenWindowID = int32(winID)
 			w.OpenWindowType = int32(winType)
+			w.OpenSlotCount = 0
 			w.OpenSlots = make([]Slot, 90)
 			w.OpenWindowProps = make(map[int16]int16)
+			w.MerchantOffers = nil
 			w.Mu.Unlock()
 		}
 
@@ -856,9 +875,14 @@ func (w *World) HandlePacket(p pk.Packet) {
 		w.Mu.Lock()
 		w.OpenWindowID = 0
 		w.OpenWindowType = 0
+		w.OpenSlotCount = 0
 		w.OpenSlots = nil
 		w.OpenWindowProps = nil
+		w.MerchantOffers = nil
 		w.Mu.Unlock()
+
+	case proto.S2CPlayMerchantOffers:
+		w.handleMerchantOffers(p.Data)
 
 	case proto.S2CPlayCooldown:
 		var (
@@ -1674,19 +1698,195 @@ func playerInvToWindowSlot(invSlot int) int {
 	}
 }
 
-// handleContainerSetContent captures WindowStateID from S2CPlayContainerSetContent (winID VarInt + stateID VarInt + ...).
+// readPlainNetworkSlot decodes a single MC 26.4.1 network ItemStack.
+// When addCount > 0 (arbitrary DataComponent binary payloads), it returns the decoded
+// itemID/count along with exact=false so callers stop advancing past unknown component bytes.
+func readPlainNetworkSlot(r *bytes.Reader) (slot Slot, exact bool, ok bool) {
+	var count pk.VarInt
+	if _, err := count.ReadFrom(r); err != nil {
+		return Slot{}, false, false
+	}
+	if count <= 0 {
+		return Slot{}, true, true
+	}
+	var itemID, addCount, remCount pk.VarInt
+	if _, err := itemID.ReadFrom(r); err != nil {
+		return Slot{}, false, false
+	}
+	slot = Slot{
+		ItemID: int32(itemID),
+		Name:   proto.ItemNameByID(int32(itemID)),
+		Count:  int32(count),
+	}
+	if _, err := addCount.ReadFrom(r); err != nil {
+		return slot, false, true
+	}
+	if _, err := remCount.ReadFrom(r); err != nil {
+		return slot, false, true
+	}
+	if addCount > 0 {
+		return slot, false, true
+	}
+	for i := int32(0); i < int32(remCount); i++ {
+		var compID pk.VarInt
+		if _, err := compID.ReadFrom(r); err != nil {
+			return slot, false, true
+		}
+	}
+	return slot, true, true
+}
+
+// handleContainerSetContent captures WindowStateID and decodes container slots from
+// S2CPlayContainerSetContent (winID VarInt + stateID VarInt + slotCount VarInt + Slot[]).
 func (w *World) handleContainerSetContent(data []byte) {
 	r := bytes.NewReader(data)
-	var winID, stateID pk.VarInt
+	var winID, stateID, slotCount pk.VarInt
 	if _, err := winID.ReadFrom(r); err != nil {
 		return
 	}
 	if _, err := stateID.ReadFrom(r); err != nil {
 		return
 	}
+	hasCount := false
+	if _, err := slotCount.ReadFrom(r); err == nil && slotCount >= 0 && slotCount <= 256 {
+		hasCount = true
+	}
+
+	var decoded []Slot
+	if hasCount {
+		decoded = make([]Slot, 0, int(slotCount))
+		for i := 0; i < int(slotCount); i++ {
+			sl, exact, ok := readPlainNetworkSlot(r)
+			if !ok {
+				break
+			}
+			decoded = append(decoded, sl)
+			if !exact {
+				break
+			}
+		}
+	}
+
 	w.Mu.Lock()
 	if int32(winID) == 0 || int32(winID) == w.OpenWindowID {
 		w.WindowStateID = int32(stateID)
+	}
+	if int32(winID) == 0 && len(decoded) > 0 {
+		for i := 0; i < len(decoded) && i < len(w.Inv); i++ {
+			w.Inv[i] = decoded[i]
+		}
+		w.InvSynced = true
+	} else if int32(winID) != 0 && int32(winID) == w.OpenWindowID {
+		if hasCount {
+			w.OpenSlotCount = int(slotCount)
+			if len(w.OpenSlots) < int(slotCount) {
+				w.OpenSlots = make([]Slot, int(slotCount))
+			}
+		}
+		for i := 0; i < len(decoded) && i < len(w.OpenSlots); i++ {
+			w.OpenSlots[i] = decoded[i]
+		}
+	}
+	w.Mu.Unlock()
+}
+
+// readMerchantItemCost decodes MC 26.4.1 ItemCost (itemID VarInt + count VarInt + predicateCount VarInt).
+func readMerchantItemCost(r *bytes.Reader) (itemName string, count int, exact bool, ok bool) {
+	var itemID, cnt, predCount pk.VarInt
+	if _, err := itemID.ReadFrom(r); err != nil {
+		return "", 0, false, false
+	}
+	if _, err := cnt.ReadFrom(r); err != nil {
+		return "", 0, false, false
+	}
+	if _, err := predCount.ReadFrom(r); err != nil {
+		return "", 0, false, false
+	}
+	name := proto.ItemNameByID(int32(itemID))
+	if predCount > 0 {
+		return name, int(cnt), false, true
+	}
+	return name, int(cnt), true, true
+}
+
+// handleMerchantOffers decodes S2CPlayMerchantOffers (0x36) into w.MerchantOffers.
+func (w *World) handleMerchantOffers(data []byte) {
+	r := bytes.NewReader(data)
+	var winID, offerCount pk.VarInt
+	if _, err := winID.ReadFrom(r); err != nil {
+		return
+	}
+	if _, err := offerCount.ReadFrom(r); err != nil || offerCount < 0 || offerCount > 64 {
+		return
+	}
+	offers := make([]MerchantOffer, 0, int(offerCount))
+	for i := 0; i < int(offerCount); i++ {
+		buyA, buyACnt, exactA, okA := readMerchantItemCost(r)
+		if !okA || !exactA {
+			break
+		}
+		sellSlot, exactSell, okSell := readPlainNetworkSlot(r)
+		if !okSell {
+			break
+		}
+		offer := MerchantOffer{
+			Index:     i,
+			BuyA:      buyA,
+			BuyACount: buyACnt,
+			Sell:      sellSlot.Name,
+			SellCount: int(sellSlot.Count),
+		}
+		if !exactSell {
+			// Still record this offer even if result has enchantments/components; stop advancing.
+			offer.MaxUses = 12
+			offers = append(offers, offer)
+			break
+		}
+		var hasBuyB pk.Boolean
+		if _, err := hasBuyB.ReadFrom(r); err != nil {
+			break
+		}
+		if bool(hasBuyB) {
+			buyB, buyBCnt, exactB, okB := readMerchantItemCost(r)
+			if !okB || !exactB {
+				break
+			}
+			offer.BuyB = buyB
+			offer.BuyBCount = buyBCnt
+		}
+		var outOfStock pk.Boolean
+		var uses, maxUses, xp, specialDiff, demand pk.Int
+		var priceMul pk.Float
+		if _, err := outOfStock.ReadFrom(r); err != nil {
+			break
+		}
+		if _, err := uses.ReadFrom(r); err != nil {
+			break
+		}
+		if _, err := maxUses.ReadFrom(r); err != nil {
+			break
+		}
+		if _, err := xp.ReadFrom(r); err != nil {
+			break
+		}
+		if _, err := specialDiff.ReadFrom(r); err != nil {
+			break
+		}
+		if _, err := priceMul.ReadFrom(r); err != nil {
+			break
+		}
+		if _, err := demand.ReadFrom(r); err != nil {
+			break
+		}
+		offer.OutOfStock = bool(outOfStock)
+		offer.Uses = int(uses)
+		offer.MaxUses = int(maxUses)
+		offer.SpecialPriceDiff = int(specialDiff)
+		offers = append(offers, offer)
+	}
+	w.Mu.Lock()
+	if int32(winID) == w.OpenWindowID {
+		w.MerchantOffers = offers
 	}
 	w.Mu.Unlock()
 }

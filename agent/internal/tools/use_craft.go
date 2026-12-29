@@ -18,6 +18,7 @@ type craftRecipe struct {
 	Yield       int
 	NeedsTable  bool
 	Ingredients map[string]int // exact item id, "#tag" from recipeItemTags, or "a|b" alternatives
+	Grid        []string       // 4-slot (2x2) or 9-slot (3x3) layout for pure-protocol C2SPlayContainerClick crafting
 }
 
 var reClearedItems = regexp.MustCompile(`Removed\s+(\d+)\s+item`)
@@ -189,8 +190,9 @@ func (tb *Toolbox) useCraft(ctx context.Context, args map[string]any) map[string
 	} else if times > 16 {
 		times = 16
 	}
-	if tb.RCON == nil || tb.RCON.Password == "" {
-		return map[string]any{"ok": false, "reason": "rcon_unavailable", "hint": "RCON 未配置，无法执行合成。"}
+	hasRCON := tb.RCON != nil && tb.RCON.Password != ""
+	if !hasRCON && tb.Client == nil {
+		return map[string]any{"ok": false, "reason": "rcon_unavailable", "hint": "RCON 未配置且协议客户端不可用，无法执行合成。"}
 	}
 
 	cands := findMatchingRecipes(itemKw)
@@ -228,6 +230,7 @@ func (tb *Toolbox) useCraft(ctx context.Context, args map[string]any) map[string
 	}
 
 	var tempTablePos *[3]int
+	var openWinID int32
 	if chosen.NeedsTable {
 		tables := tb.findBlocksByKeyword("crafting_table", 12, 1)
 		if len(tables) == 0 && inv["crafting_table"] > 0 {
@@ -270,10 +273,15 @@ func (tb *Toolbox) useCraft(ctx context.Context, args map[string]any) map[string
 		}
 		// Open the real crafting table screen via MC 26.4.1 protocol so the server verifies reachability & line-of-sight.
 		if winID, opened := tb.openBlockWindow(ctx, tables[0][0], tables[0][1], tables[0][2]); opened {
+			openWinID = winID
 			defer tb.closeWindow(winID)
 		} else {
 			return map[string]any{"ok": false, "reason": "cannot_open_table", "hint": "无法打开工作台（可能被方块挡住或距离不够）。"}
 		}
+	}
+
+	if !hasRCON {
+		return tb.useCraftProto(ctx, *chosen, consume, times, openWinID)
 	}
 
 	// Execute clear commands first and verify every ingredient was actually removed before granting output.
@@ -288,6 +296,9 @@ func (tb *Toolbox) useCraft(ctx context.Context, args map[string]any) map[string
 	}
 	clearRes, err := tb.RCON.ExecBatch(clearCmds)
 	if err != nil {
+		if tb.Client != nil {
+			return tb.useCraftProto(ctx, *chosen, consume, times, openWinID)
+		}
 		return map[string]any{"ok": false, "reason": "rcon_error", "error": err.Error()}
 	}
 	for i, ing := range ingNames {

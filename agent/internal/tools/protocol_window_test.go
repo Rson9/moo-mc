@@ -64,3 +64,47 @@ func TestWeaponAttackCooldownVanilla(t *testing.T) {
 		t.Fatalf("bare hand cooldown = %v, want 250ms", got)
 	}
 }
+
+func TestSurvivalRecipesHaveValidGrids(t *testing.T) {
+	if len(survivalRecipes) < 500 {
+		t.Fatalf("expected full generated recipe table, got %d", len(survivalRecipes))
+	}
+	foundPickaxe := false
+	foundPlanks := false
+	for _, r := range survivalRecipes {
+		wantLen := 4
+		if r.NeedsTable {
+			wantLen = 9
+		}
+		if len(r.Grid) != wantLen {
+			t.Fatalf("recipe %s (NeedsTable=%v) Grid len = %d, want %d", r.Output, r.NeedsTable, len(r.Grid), wantLen)
+		}
+		if r.Output == "wooden_pickaxe" {
+			foundPickaxe = true
+			if r.Grid[0] == "" || r.Grid[1] == "" || r.Grid[2] == "" || r.Grid[4] != "stick" || r.Grid[7] != "stick" {
+				t.Fatalf("unexpected wooden_pickaxe grid: %v", r.Grid)
+			}
+		}
+		if r.Output == "oak_planks" {
+			foundPlanks = true
+			if r.NeedsTable || r.Grid[0] != "#oak_logs" {
+				t.Fatalf("unexpected oak_planks recipe: %+v", r)
+			}
+		}
+	}
+	if !foundPickaxe || !foundPlanks {
+		t.Fatalf("missing core recipes: pickaxe=%v planks=%v", foundPickaxe, foundPlanks)
+	}
+}
+
+func TestParseChestTransferReqs(t *testing.T) {
+	reqs := parseChestTransferReqs(map[string]any{
+		"items": []any{
+			"coal",
+			map[string]any{"item": "iron_ingot", "count": float64(12)},
+		},
+	}, 64)
+	if len(reqs) != 2 || reqs[0].Item != "coal" || reqs[0].Count != 64 || reqs[1].Item != "iron_ingot" || reqs[1].Count != 12 {
+		t.Fatalf("unexpected reqs: %+v", reqs)
+	}
+}

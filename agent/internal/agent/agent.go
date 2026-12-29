@@ -105,9 +105,10 @@ type MooAgent struct {
 	recentSummary []string
 	telemetry     rcon.Telemetry
 	triggerCh     chan struct{}
-	lastIMAt        time.Time
-	lastWebViewAt   time.Time
-	lastHurtEventAt time.Time
+	lastIMAt              time.Time
+	lastWebViewAt         time.Time
+	lastHurtEventAt       time.Time
+	lastGameChatInterrupt map[string]time.Time
 	viewMu          sync.Mutex
 	viewCache     map[string]cachedView
 	streams       *streamHub
@@ -187,8 +188,31 @@ func (a *MooAgent) enqueuePlayerChat(sender, body string) {
 		return
 	}
 	a.Log("CHAT", fmt.Sprintf("[游戏公屏] <%s> %s", s, body))
-	a.bumpChatSeq()
+	if a.shouldInterruptForGameChat(s, body) {
+		a.bumpChatSeq()
+	}
 	a.enqueueInput(fmt.Sprintf("[游戏公屏] %s：%s", s, body))
+}
+
+// shouldInterruptForGameChat rate-limits mid-action tool interruptions per sender so two
+// chatty agents/players in public chat cannot ping-pong interrupt each other's dig/go/build.
+func (a *MooAgent) shouldInterruptForGameChat(sender, body string) bool {
+	key := strings.ToLower(strings.TrimSpace(sender))
+	now := time.Now()
+	cooldown := 45 * time.Second
+	if strings.ContainsAny(body, "?？") {
+		cooldown = 15 * time.Second
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.lastGameChatInterrupt == nil {
+		a.lastGameChatInterrupt = make(map[string]time.Time)
+	}
+	if prev, ok := a.lastGameChatInterrupt[key]; ok && now.Sub(prev) < cooldown {
+		return false
+	}
+	a.lastGameChatInterrupt[key] = now
+	return true
 }
 
 func (a *MooAgent) recordGameChat(sender, text, kind string) {

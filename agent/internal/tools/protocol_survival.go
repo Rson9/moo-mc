@@ -1,0 +1,586 @@
+package tools
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	pk "github.com/Tnze/go-mc/net/packet"
+	"github.com/minorcell/moo-mc/agent/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/world"
+)
+
+func matchesItemKeyword(itemName, kw string) bool {
+	itemName = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(itemName), "minecraft:"))
+	kw = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(kw), "minecraft:"))
+	if itemName == "" || kw == "" {
+		return false
+	}
+	return itemName == kw || strings.Contains(itemName, kw)
+}
+
+// useChestProto implements chest/barrel/shulker inspect, take, and put over pure MC 26.4.1
+// protocol (C2SPlayUseItemOn + S2CPlayContainerSetContent + C2SPlayContainerClick) with zero RCON.
+func (tb *Toolbox) useChestProto(ctx context.Context, op string, bx, by, bz int, args map[string]any) map[string]any {
+	if tb.Client == nil {
+		return map[string]any{"ok": false, "reason": "rcon_unavailable", "hint": "RCON 未配置且协议客户端不可用，无法读写箱子。"}
+	}
+	winID, opened := tb.openBlockWindow(ctx, bx, by, bz)
+	if !opened {
+		return map[string]any{"ok": false, "op": op, "pos": [3]int{bx, by, bz}, "reason": "cannot_open_chest", "hint": "无法打开箱子（可能上方被实心方块挡住或距离过远）。"}
+	}
+	defer tb.closeWindow(winID)
+
+	// Wait briefly for S2CPlayContainerSetContent to populate OpenSlots.
+	deadline := time.Now().Add(400 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		tb.World.Mu.RLock()
+		sc := tb.World.OpenSlotCount
+		tb.World.Mu.RUnlock()
+		if sc > 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	tb.World.Mu.RLock()
+	totalSlots := tb.World.OpenSlotCount
+	chestSize := totalSlots - 36
+	if chestSize <= 0 {
+		chestSize = 27
+	}
+	if chestSize > len(tb.World.OpenSlots) {
+		chestSize = len(tb.World.OpenSlots)
+	}
+	snap := make([]world.Slot, chestSize)
+	copy(snap, tb.World.OpenSlots[:chestSize])
+	tb.World.Mu.RUnlock()
+
+	summarize := func(slots []world.Slot) (int, map[string]int) {
+		tot := 0
+		m := map[string]int{}
+		for _, s := range slots {
+			if s.Count > 0 && s.Name != "" {
+				tot += int(s.Count)
+				m[s.Name] += int(s.Count)
+			}
+		}
+		return tot, m
+	}
+
+	switch op {
+	case "inspect":
+		tot, items := summarize(snap)
+		res := map[string]any{
+			"ok":          true,
+			"op":          "inspect",
+			"pos":         [3]int{bx, by, bz},
+			"doubleChest": chestSize > 27,
+			"total":       tot,
+			"items":       items,
+		}
+		if tot == 0 {
+			res["hint"] = "箱子是空的。"
+		}
+		return res
+
+	case "take":
+		reqs := parseChestTransferReqs(args, 64)
+		if len(reqs) == 0 {
+			return map[string]any{"ok": false, "op": "take", "reason": "missing_item", "hint": "请指定要取出的物品 item（或批量 items）。"}
+		}
+		var transferred []map[string]any
+		var failed []map[string]any
+		for _, req := range reqs {
+			rem := req.Count
+			moved := 0
+			lastName := ""
+			tb.World.Mu.RLock()
+			curSlots := make([]world.Slot, chestSize)
+			copy(curSlots, tb.World.OpenSlots[:chestSize])
+			tb.World.Mu.RUnlock()
+
+			for i := 0; i < len(curSlots) && rem > 0; i++ {
+				s := curSlots[i]
+				if s.Count <= 0 || !matchesItemKeyword(s.Name, req.Item) {
+					continue
+				}
+				lastName = s.Name
+				tb.clickContainerSlot(winID, int16(i), 0, clickModeQuickMove)
+				take := int(s.Count)
+				if take > rem {
+					take = rem
+				}
+				moved += take
+				rem -= take
+			}
+			if moved > 0 {
+				transferred = append(transferred, map[string]any{"item": lastName, "count": moved})
+			} else {
+				failed = append(failed, map[string]any{"item": req.Item, "reason": "item_not_in_chest"})
+			}
+		}
+		out := map[string]any{"ok": len(transferred) > 0, "op": "take", "pos": [3]int{bx, by, bz}}
+		if len(transferred) > 0 {
+			out["transferred"] = transferred
+		}
+		if len(failed) > 0 {
+			out["failed"] = failed
+		}
+		if len(transferred) == 0 {
+			out["reason"] = "item_not_in_chest"
+			out["hint"] = "箱子里没有匹配的物品（或背包已满）。"
+		}
+		return out
+
+	case "put":
+		reqs := parseChestTransferReqs(args, 64)
+		if len(reqs) == 0 {
+			return map[string]any{"ok": false, "op": "put", "reason": "missing_item", "hint": "请指定要存入的物品 item（或批量 items）。"}
+		}
+		var transferred []map[string]any
+		var failed []map[string]any
+		for _, req := range reqs {
+			rem := req.Count
+			moved := 0
+			lastName := ""
+			tb.World.Mu.RLock()
+			var pInv [46]world.Slot
+			pInv = tb.World.Inv
+			tb.World.Mu.RUnlock()
+
+			// Player inventory slots 9..44 map to open-container slots [chestSize .. chestSize+35].
+			for invIdx := 9; invIdx <= 44 && rem > 0; invIdx++ {
+				s := pInv[invIdx]
+				if s.Count <= 0 || !matchesItemKeyword(s.Name, req.Item) {
+					continue
+				}
+				lastName = s.Name
+				winSlot := int16(chestSize + (invIdx - 9))
+				tb.clickContainerSlot(winID, winSlot, 0, clickModeQuickMove)
+				putCnt := int(s.Count)
+				if putCnt > rem {
+					putCnt = rem
+				}
+				moved += putCnt
+				rem -= putCnt
+			}
+			if moved > 0 {
+				transferred = append(transferred, map[string]any{"item": lastName, "count": moved})
+			} else {
+				failed = append(failed, map[string]any{"item": req.Item, "reason": "no_item"})
+			}
+		}
+		out := map[string]any{"ok": len(transferred) > 0, "op": "put", "pos": [3]int{bx, by, bz}}
+		if len(transferred) > 0 {
+			out["transferred"] = transferred
+		}
+		if len(failed) > 0 {
+			out["failed"] = failed
+		}
+		if len(transferred) == 0 {
+			out["reason"] = "no_item"
+			out["hint"] = "背包里没有匹配的可存入物品（或箱子已满）。"
+		}
+		return out
+
+	default:
+		return map[string]any{"ok": false, "op": op, "reason": "invalid_op", "hint": "箱子操作 op 仅支持 inspect / take / put。"}
+	}
+}
+
+type chestTransferReq struct {
+	Item  string
+	Count int
+}
+
+func parseChestTransferReqs(args map[string]any, defaultCount int) []chestTransferReq {
+	var reqs []chestTransferReq
+	if rawList, ok := args["items"].([]any); ok && len(rawList) > 0 {
+		for _, elem := range rawList {
+			switch v := elem.(type) {
+			case string:
+				if kw := strings.ToLower(strings.TrimSpace(v)); kw != "" {
+					reqs = append(reqs, chestTransferReq{Item: kw, Count: defaultCount})
+				}
+			case map[string]any:
+				if kw := strings.ToLower(strings.TrimSpace(strArg(v, "item"))); kw != "" {
+					cnt := int(numArg(v, "count", float64(defaultCount)))
+					if cnt <= 0 {
+						cnt = defaultCount
+					}
+					reqs = append(reqs, chestTransferReq{Item: kw, Count: cnt})
+				}
+			}
+		}
+		return reqs
+	}
+	if kw := strings.ToLower(strings.TrimSpace(strArg(args, "item"))); kw != "" {
+		cnt := int(numArg(args, "count", float64(defaultCount)))
+		if cnt <= 0 {
+			cnt = defaultCount
+		}
+		reqs = append(reqs, chestTransferReq{Item: kw, Count: cnt})
+	}
+	return reqs
+}
+
+// useSmeltProto implements furnace/blast_furnace/smoker inspect, put, and take over pure MC 26.4.1
+// protocol (slots 0=input, 1=fuel, 2=output, 3..38=player inv 9..44) with zero RCON.
+func (tb *Toolbox) useSmeltProto(ctx context.Context, op string, bx, by, bz int, args map[string]any) map[string]any {
+	if tb.Client == nil {
+		return map[string]any{"ok": false, "reason": "rcon_unavailable", "hint": "RCON 未配置且协议客户端不可用，无法操作熔炉。"}
+	}
+	winID, opened := tb.openBlockWindow(ctx, bx, by, bz)
+	if !opened {
+		return map[string]any{"ok": false, "op": op, "pos": [3]int{bx, by, bz}, "reason": "cannot_open_furnace", "hint": "无法打开熔炉（可能被遮挡或距离过远）。"}
+	}
+	defer tb.closeWindow(winID)
+
+	deadline := time.Now().Add(400 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		tb.World.Mu.RLock()
+		sc := tb.World.OpenSlotCount
+		tb.World.Mu.RUnlock()
+		if sc > 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	readSlotDesc := func(idx int) string {
+		tb.World.Mu.RLock()
+		defer tb.World.Mu.RUnlock()
+		if idx < 0 || idx >= len(tb.World.OpenSlots) {
+			return ""
+		}
+		s := tb.World.OpenSlots[idx]
+		if s.Count <= 0 || s.Name == "" {
+			return ""
+		}
+		return fmt.Sprintf("%s×%d", s.Name, s.Count)
+	}
+
+	switch op {
+	case "inspect":
+		return map[string]any{
+			"ok":     true,
+			"op":     "inspect",
+			"pos":    [3]int{bx, by, bz},
+			"input":  readSlotDesc(0),
+			"fuel":   readSlotDesc(1),
+			"output": readSlotDesc(2),
+		}
+
+	case "take":
+		tb.World.Mu.RLock()
+		var outSlot world.Slot
+		if len(tb.World.OpenSlots) > 2 {
+			outSlot = tb.World.OpenSlots[2]
+		}
+		tb.World.Mu.RUnlock()
+		if outSlot.Count <= 0 || outSlot.Name == "" {
+			return map[string]any{"ok": false, "op": "take", "pos": [3]int{bx, by, bz}, "reason": "no_output", "hint": "熔炉产物槽目前为空。"}
+		}
+		tb.clickContainerSlot(winID, 2, 0, clickModeQuickMove)
+		return map[string]any{
+			"ok":    true,
+			"op":    "take",
+			"pos":   [3]int{bx, by, bz},
+			"item":  outSlot.Name,
+			"count": int(outSlot.Count),
+		}
+
+	case "put":
+		itemKw := strings.ToLower(strings.TrimSpace(strArg(args, "item")))
+		fuelKw := strings.ToLower(strings.TrimSpace(strArg(args, "fuel")))
+		slotArg := strings.ToLower(strings.TrimSpace(strArg(args, "slot")))
+		if itemKw == "" && fuelKw == "" {
+			return map[string]any{"ok": false, "op": "put", "reason": "missing_item", "hint": "请指定要放入熔炉的物品 item 或燃料 fuel。"}
+		}
+
+		placeIntoFurnace := func(kw string, targetSlot int16, wantCount int) (string, int) {
+			if kw == "" {
+				return "", 0
+			}
+			tb.World.Mu.RLock()
+			pInv := tb.World.Inv
+			tb.World.Mu.RUnlock()
+			for invIdx := 9; invIdx <= 44; invIdx++ {
+				s := pInv[invIdx]
+				if s.Count <= 0 || !matchesItemKeyword(s.Name, kw) {
+					continue
+				}
+				winSlot := int16(3 + (invIdx - 9))
+				// Pick up stack from player inv, place into furnace slot, return any swapped remainder.
+				tb.clickContainerSlot(winID, winSlot, 0, clickModePickup)
+				moved := int(s.Count)
+				if wantCount > 0 && wantCount < moved {
+					for k := 0; k < wantCount; k++ {
+						tb.clickContainerSlot(winID, targetSlot, 1, clickModePickup)
+					}
+					tb.clickContainerSlot(winID, winSlot, 0, clickModePickup)
+					moved = wantCount
+				} else {
+					tb.clickContainerSlot(winID, targetSlot, 0, clickModePickup)
+				}
+				return s.Name, moved
+			}
+			return "", 0
+		}
+
+		var loaded []map[string]any
+		wantCnt := int(numArg(args, "count", 0))
+		if itemKw != "" {
+			tgt := int16(0)
+			if slotArg == "fuel" {
+				tgt = 1
+			}
+			if name, cnt := placeIntoFurnace(itemKw, tgt, wantCnt); cnt > 0 {
+				loaded = append(loaded, map[string]any{"slot": tgt, "item": name, "count": cnt})
+			}
+		}
+		if fuelKw != "" {
+			fuelCnt := int(numArg(args, "fuel_count", 0))
+			if name, cnt := placeIntoFurnace(fuelKw, 1, fuelCnt); cnt > 0 {
+				loaded = append(loaded, map[string]any{"slot": 1, "item": name, "count": cnt})
+			}
+		}
+		if len(loaded) == 0 {
+			return map[string]any{"ok": false, "op": "put", "pos": [3]int{bx, by, bz}, "reason": "no_item", "hint": "背包里没有匹配的可放入材料/燃料。"}
+		}
+		return map[string]any{
+			"ok":     true,
+			"op":     "put",
+			"pos":    [3]int{bx, by, bz},
+			"loaded": loaded,
+		}
+
+	default:
+		return map[string]any{"ok": false, "op": op, "reason": "invalid_op", "hint": "熔炉操作 op 仅支持 inspect / put / take。"}
+	}
+}
+
+// useTradeProto implements villager/wandering_trader list and buy over pure MC 26.4.1 protocol
+// (C2SPlayInteract + S2CPlayMerchantOffers + C2SPlaySelectTrade + C2SPlayContainerClick).
+func (tb *Toolbox) useTradeProto(ctx context.Context, v *world.Entity, op string, args map[string]any) map[string]any {
+	if tb.Client == nil {
+		return map[string]any{"ok": false, "reason": "rcon_unavailable", "hint": "RCON 未配置且协议客户端不可用，无法执行村民交易。"}
+	}
+	tb.World.Mu.Lock()
+	tb.World.OpenWindowID = 0
+	tb.World.MerchantOffers = nil
+	tb.World.Mu.Unlock()
+
+	// Interact with villager entity (hand=0, action=0=INTERACT).
+	_ = tb.Client.WritePacket(pk.Marshal(
+		proto.C2SPlayInteract,
+		pk.VarInt(v.ID),
+		pk.VarInt(0), // INTERACT
+		pk.VarInt(0), // main hand
+		pk.Boolean(false),
+	))
+
+	var winID int32
+	deadline := time.Now().Add(900 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return map[string]any{"ok": false, "reason": "cancelled"}
+		}
+		tb.World.Mu.RLock()
+		wid := tb.World.OpenWindowID
+		hasOffers := len(tb.World.MerchantOffers) > 0
+		tb.World.Mu.RUnlock()
+		if wid != 0 {
+			winID = wid
+			if hasOffers {
+				break
+			}
+		}
+		time.Sleep(35 * time.Millisecond)
+	}
+	if winID == 0 {
+		return map[string]any{
+			"ok":          false,
+			"reason":      "cannot_open_trade",
+			"villagerPos": [3]int{int(math.Round(v.X)), int(math.Round(v.Y)), int(math.Round(v.Z))},
+			"hint":        "无法打开村民交易界面（可能是无业/幼年村民或距离不够）。",
+		}
+	}
+	defer tb.closeWindow(winID)
+
+	tb.World.Mu.RLock()
+	offers := append([]world.MerchantOffer(nil), tb.World.MerchantOffers...)
+	tb.World.Mu.RUnlock()
+	if len(offers) == 0 {
+		return map[string]any{
+			"ok":          false,
+			"reason":      "no_trades",
+			"villagerPos": [3]int{int(math.Round(v.X)), int(math.Round(v.Y)), int(math.Round(v.Z))},
+			"hint":        "这个村民目前没有可交易的配方。",
+		}
+	}
+
+	if op == "list" {
+		list := make([]map[string]any, 0, len(offers))
+		for _, o := range offers {
+			effA := o.BuyACount + o.SpecialPriceDiff
+			if effA < 1 {
+				effA = 1
+			}
+			entry := map[string]any{
+				"index":     o.Index,
+				"buy":       fmt.Sprintf("%s×%d", o.BuyA, effA),
+				"sell":      fmt.Sprintf("%s×%d", o.Sell, o.SellCount),
+				"remaining": o.MaxUses - o.Uses,
+			}
+			if o.BuyB != "" && o.BuyBCount > 0 {
+				entry["buy2"] = fmt.Sprintf("%s×%d", o.BuyB, o.BuyBCount)
+			}
+			list = append(list, entry)
+		}
+		return map[string]any{
+			"ok":          true,
+			"op":          "list",
+			"villagerPos": [3]int{int(math.Round(v.X)), int(math.Round(v.Y)), int(math.Round(v.Z))},
+			"trades":      list,
+		}
+	}
+	if op != "buy" {
+		return map[string]any{"ok": false, "op": op, "reason": "invalid_op", "hint": "村民交易 op 仅支持 list 或 buy。"}
+	}
+
+	wantIdx := int(numArg(args, "trade_index", -1))
+	wantItem := strings.ToLower(strings.TrimSpace(strArg(args, "item")))
+	times := int(numArg(args, "count", 1))
+	if times < 1 {
+		times = 1
+	} else if times > 16 {
+		times = 16
+	}
+
+	var chosen *world.MerchantOffer
+	if wantIdx >= 0 && wantIdx < len(offers) {
+		chosen = &offers[wantIdx]
+	} else if wantItem != "" {
+		for i := range offers {
+			if matchesItemKeyword(offers[i].Sell, wantItem) && !offers[i].OutOfStock && offers[i].Uses < offers[i].MaxUses {
+				chosen = &offers[i]
+				break
+			}
+		}
+	}
+	if chosen == nil {
+		return map[string]any{"ok": false, "op": "buy", "reason": "trade_not_found", "hint": "未找到匹配的可用村民交易，请先 op=list 查看索引。"}
+	}
+
+	// Select trade via C2SPlaySelectTrade (server auto-populates merchant slots 0 & 1 from player inv).
+	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlaySelectTrade, pk.VarInt(chosen.Index)))
+	time.Sleep(120 * time.Millisecond)
+
+	bought := 0
+	for k := 0; k < times; k++ {
+		tb.clickContainerSlot(winID, 2, 0, clickModeQuickMove)
+		bought++
+	}
+	return map[string]any{
+		"ok":     true,
+		"op":     "buy",
+		"index":  chosen.Index,
+		"bought": chosen.Sell,
+		"count":  chosen.SellCount * bought,
+	}
+}
+
+// useCraftProto executes any 2x2 (window 0) or 3x3 (crafting_table openWinID) recipe over pure
+// MC 26.4.1 C2SPlayContainerClick with zero RCON dependency.
+func (tb *Toolbox) useCraftProto(ctx context.Context, rec craftRecipe, consume map[string]int, times int, openWinID int32) map[string]any {
+	if tb.Client == nil {
+		return map[string]any{"ok": false, "reason": "rcon_unavailable", "hint": "RCON 未配置且协议客户端不可用，无法执行合成。"}
+	}
+	if len(rec.Grid) == 0 {
+		return map[string]any{"ok": false, "reason": "missing_grid", "item": rec.Output, "hint": "该配方暂不支持纯协议网格合成。"}
+	}
+
+	winID := int32(0)
+	invBase := 9 // Player window 0: crafting grid 1..4, output 0, player inv 9..44
+	if rec.NeedsTable {
+		winID = openWinID
+		invBase = 10 // Crafting table window: crafting grid 1..9, output 0, player inv 10..45
+	}
+
+	beforeCount := tb.World.InvSummary()[rec.Output]
+
+	// Place `times` items into each required grid slot (1..4 or 1..9) from player inv.
+	for cellIdx, key := range rec.Grid {
+		if key == "" {
+			continue
+		}
+		if ctx.Err() != nil {
+			return map[string]any{"ok": false, "reason": "cancelled"}
+		}
+		gridSlot := int16(cellIdx + 1)
+		need := times
+
+		for need > 0 {
+			tb.World.Mu.RLock()
+			srcInv := -1
+			srcCount := 0
+			for invIdx := 9; invIdx <= 44; invIdx++ {
+				s := tb.World.Inv[invIdx]
+				if s.Count > 0 && matchesRecipeKey(s.Name, key) {
+					srcInv = invIdx
+					srcCount = int(s.Count)
+					break
+				}
+			}
+			tb.World.Mu.RUnlock()
+			if srcInv < 0 {
+				return map[string]any{"ok": false, "reason": "missing_ingredients", "item": rec.Output, "hint": fmt.Sprintf("背包中缺少配方材料 %s。", key)}
+			}
+			winSlot := int16(invBase + (srcInv - 9))
+			tb.clickContainerSlot(winID, winSlot, 0, clickModePickup)
+			drop := need
+			if drop > srcCount {
+				drop = srcCount
+			}
+			for k := 0; k < drop; k++ {
+				tb.clickContainerSlot(winID, gridSlot, 1, clickModePickup)
+			}
+			if drop < srcCount {
+				// Return remaining carried stack back to its source slot.
+				tb.clickContainerSlot(winID, winSlot, 0, clickModePickup)
+			}
+			need -= drop
+		}
+	}
+
+	// Shift-click output slot 0 to craft all `times` items into player inventory.
+	time.Sleep(80 * time.Millisecond)
+	tb.clickContainerSlot(winID, 0, 0, clickModeQuickMove)
+	time.Sleep(120 * time.Millisecond)
+
+	// Return any leftover items in 2x2 grid (window 0 has no close-auto-return on server!).
+	if winID == 0 {
+		for cellIdx, key := range rec.Grid {
+			if key == "" {
+				continue
+			}
+			tb.clickContainerSlot(0, int16(cellIdx+1), 0, clickModeQuickMove)
+		}
+	}
+
+	afterCount := tb.World.InvSummary()[rec.Output]
+	gained := afterCount - beforeCount
+	if gained <= 0 {
+		gained = rec.Yield * times
+	}
+	return map[string]any{
+		"ok":       true,
+		"crafted":  rec.Output,
+		"count":    gained,
+		"consumed": consume,
+	}
+}

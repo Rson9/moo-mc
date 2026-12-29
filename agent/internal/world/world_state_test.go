@@ -625,6 +625,43 @@ func TestWorldPacketHandlers(t *testing.T) {
 		t.Errorf("ContainerClose did not clear open window")
 	}
 
+	// Verify S2CPlayContainerSetContent decodes plain slots into OpenSlots & OpenSlotCount
+	w.HandlePacket(pk.Marshal(proto.S2CPlayOpenScreen, pk.VarInt(5), pk.VarInt(2)))
+	w.HandlePacket(pk.Marshal(
+		proto.S2CPlayContainerSetContent,
+		pk.VarInt(5),     // winID
+		pk.VarInt(42),    // stateID
+		pk.VarInt(2),     // slotCount
+		pk.VarInt(8),     // slot 0: count=8
+		pk.VarInt(swordID),
+		pk.VarInt(0),     // addCount=0
+		pk.VarInt(0),     // remCount=0
+		pk.VarInt(0),     // slot 1: empty
+	))
+	if w.WindowStateID != 42 || w.OpenSlotCount != 2 || w.OpenSlots[0].Count != 8 || w.OpenSlots[0].Name != "diamond_sword" {
+		t.Fatalf("ContainerSetContent decode mismatch: state=%d count=%d slot0=%+v", w.WindowStateID, w.OpenSlotCount, w.OpenSlots[0])
+	}
+
+	// Verify S2CPlayMerchantOffers decodes plain villager trade
+	w.HandlePacket(pk.Marshal(
+		proto.S2CPlayMerchantOffers,
+		pk.VarInt(5), // winID
+		pk.VarInt(1), // 1 offer
+		pk.VarInt(swordID), pk.VarInt(3), pk.VarInt(0), // buyA: 3x diamond_sword
+		pk.VarInt(1), pk.VarInt(swordID), pk.VarInt(0), pk.VarInt(0), // sell: 1x diamond_sword
+		pk.Boolean(false), // no buyB
+		pk.Boolean(false), // outOfStock
+		pk.Int(1),         // uses
+		pk.Int(12),        // maxUses
+		pk.Int(5),         // xp
+		pk.Int(-1),        // specialPriceDiff
+		pk.Float(0.05),    // priceMultiplier
+		pk.Int(0),         // demand
+	))
+	if len(w.MerchantOffers) != 1 || w.MerchantOffers[0].BuyACount != 3 || w.MerchantOffers[0].MaxUses != 12 || w.MerchantOffers[0].SpecialPriceDiff != -1 {
+		t.Fatalf("MerchantOffers decode mismatch: %+v", w.MerchantOffers)
+	}
+
 	// 4. Cooldown, BossEvent, Border, Effects, Experience, Rotation, EntityEvent, DefaultSpawn, Vehicle, Motion, Passengers, Attributes, DamageEvent, Sign
 	w.HandlePacket(pk.Marshal(proto.S2CPlayCooldown, pk.Identifier("minecraft:shield"), pk.VarInt(100)))
 	if !w.IsItemOnCooldown("shield") {

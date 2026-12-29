@@ -228,7 +228,11 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 	if dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py+1.62, pz) > 4.6 {
 		return map[string]any{"ok": false, "reason": "too_far", "hint": "走不到箱子旁。"}
 	}
-	if tb.RCON == nil || tb.RCON.Password == "" {
+	hasRCON := tb.RCON != nil && tb.RCON.Password != ""
+	if !hasRCON {
+		if tb.Client != nil {
+			return tb.useChestProto(ctx, op, bx, by, bz, args)
+		}
 		return map[string]any{"ok": false, "reason": "rcon_unavailable", "hint": "RCON 未配置，无法读写箱子。"}
 	}
 
@@ -242,6 +246,10 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 	}
 	rawList, err := tb.RCON.ExecBatch(readCmds)
 	if err != nil {
+		if tb.Client != nil {
+			tb.closeWindow(winID)
+			return tb.useChestProto(ctx, op, bx, by, bz, args)
+		}
 		return map[string]any{"ok": false, "op": op, "reason": "rcon_error", "error": err.Error()}
 	}
 
@@ -666,7 +674,8 @@ func (tb *Toolbox) useSmelt(ctx context.Context, args map[string]any) map[string
 	if !found {
 		return map[string]any{"ok": false, "reason": "no_furnace", "hint": "附近 12 格内没找到熔炉。"}
 	}
-	if tb.RCON == nil || tb.RCON.Password == "" {
+	hasRCON := tb.RCON != nil && tb.RCON.Password != ""
+	if !hasRCON && tb.Client == nil {
 		return map[string]any{"ok": false, "reason": "rcon_unavailable", "hint": "RCON 未配置，无法操作熔炉。"}
 	}
 
@@ -677,12 +686,19 @@ func (tb *Toolbox) useSmelt(ctx context.Context, args map[string]any) map[string
 	if dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py+1.62, pz) > 4.6 {
 		return map[string]any{"ok": false, "reason": "too_far", "pos": [3]int{bx, by, bz}, "hint": "走不到熔炉旁。"}
 	}
+	if !hasRCON {
+		return tb.useSmeltProto(ctx, op, bx, by, bz, args)
+	}
 
 	winID, _ := tb.openBlockWindow(ctx, bx, by, bz)
 	defer tb.closeWindow(winID)
 
 	raw, err := tb.RCON.ExecOne(tb.dimCmd(fmt.Sprintf("data get block %d %d %d Items", bx, by, bz)))
 	if err != nil {
+		if tb.Client != nil {
+			tb.closeWindow(winID)
+			return tb.useSmeltProto(ctx, op, bx, by, bz, args)
+		}
 		return map[string]any{"ok": false, "op": op, "reason": "rcon_error", "error": err.Error()}
 	}
 	slots := parseContainerSlots(raw)
