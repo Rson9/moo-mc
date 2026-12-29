@@ -98,3 +98,47 @@ func TestNonPhysicalToolDoesNotBlockOnActionMu(t *testing.T) {
 		t.Fatalf("non-physical tool 'task' blocked on ActionMu")
 	}
 }
+
+func TestTaskRunnerLookaheadQueueAndPreWake(t *testing.T) {
+	tr := NewTaskRunner()
+	preWoke := make(chan struct{}, 2)
+	tr.SetCallbacks(func() {
+		select {
+		case preWoke <- struct{}{}:
+		default:
+		}
+	}, nil, nil)
+
+	releaseFirst := make(chan struct{})
+	secondStarted := make(chan struct{})
+
+	tr.start(context.Background(), "gather", "第一批采木", 5*time.Second, 10, func(ctx context.Context, id string) (string, string, map[string]int) {
+		tr.updateProgress(id, 7, 10, "已采 7/10")
+		<-releaseFirst
+		return "completed", "第一批完成", nil
+	})
+
+	// 70% progress should trigger lookahead pre-wake BEFORE task 1 completes.
+	select {
+	case <-preWoke:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("expected 70%% lookahead pre-wake callback")
+	}
+
+	// Queue second task while first is still running.
+	snap, queued := tr.queueNext(context.Background(), "explore", "第二批探索", 5*time.Second, 2, func(ctx context.Context, id string) (string, string, map[string]int) {
+		close(secondStarted)
+		return "completed", "第二批完成", nil
+	})
+	if !queued || snap.Status != "queued" {
+		t.Fatalf("expected queued snapshot, got queued=%v snap=%+v", queued, snap)
+	}
+
+	// Finish first task -> second task must launch automatically with 0ms gap.
+	close(releaseFirst)
+	select {
+	case <-secondStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected queued second task to auto-launch seamlessly")
+	}
+}

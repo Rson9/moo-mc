@@ -29,13 +29,23 @@ type TaskSnapshot struct {
 	InvDelta       map[string]int `json:"inv_delta,omitempty"`
 }
 
-// TaskRunner coordinates a single non-blocking background task goroutine for the agent.
+type queuedTaskSpec struct {
+	kind       string
+	label      string
+	maxDur     time.Duration
+	totalSteps int
+	fn         func(ctx context.Context, id string) (status string, summary string, invDelta map[string]int)
+}
+
+// TaskRunner coordinates a single non-blocking background task goroutine for the agent,
+// plus a 1-slot lookahead queue so the next task starts with 0ms gap as soon as the current task finishes.
 // Physical world actions inside the task acquire Toolbox.ActionMu per step so foreground
 // actions or 20Hz survival reflexes can preempt the background task cleanly without deadlocks.
 type TaskRunner struct {
 	mu       sync.Mutex
 	seq      atomic.Uint64
 	active   *runningTask
+	queued   *queuedTaskSpec
 	last     *TaskSnapshot
 	events   []string
 	onWake   func()
@@ -44,15 +54,16 @@ type TaskRunner struct {
 }
 
 type runningTask struct {
-	id         string
-	kind       string
-	label      string
-	startedAt  time.Time
-	cancel     context.CancelFunc
-	done       chan struct{}
-	progress   string
-	doneSteps  int
-	totalSteps int
+	id          string
+	kind        string
+	label       string
+	startedAt   time.Time
+	cancel      context.CancelFunc
+	done        chan struct{}
+	progress    string
+	doneSteps   int
+	totalSteps  int
+	preWoke     bool
 }
 
 func NewTaskRunner() *TaskRunner {
@@ -77,13 +88,14 @@ func (tr *TaskRunner) HasActive() bool {
 	return tr.active != nil
 }
 
-// Cancel interrupts any active background task without blocking (safe for 20Hz reflex loop).
+// Cancel interrupts any active background task and clears any queued lookahead task.
 func (tr *TaskRunner) Cancel() bool {
 	if tr == nil {
 		return false
 	}
 	tr.mu.Lock()
 	rt := tr.active
+	tr.queued = nil
 	tr.mu.Unlock()
 	if rt == nil {
 		return false
@@ -92,13 +104,14 @@ func (tr *TaskRunner) Cancel() bool {
 	return true
 }
 
-// CancelAndWait cancels any running background task and waits up to timeout for it to exit.
+// CancelAndWait cancels any running background task (and clears queued next task) and waits up to timeout for exit.
 func (tr *TaskRunner) CancelAndWait(timeout time.Duration) bool {
 	if tr == nil {
 		return false
 	}
 	tr.mu.Lock()
 	rt := tr.active
+	tr.queued = nil
 	tr.mu.Unlock()
 	if rt == nil {
 		return false
@@ -135,6 +148,9 @@ func (tr *TaskRunner) ActiveSummary() map[string]any {
 	}
 	if tr.active.totalSteps > 0 {
 		out["total_steps"] = tr.active.totalSteps
+	}
+	if tr.queued != nil {
+		out["queued_next"] = fmt.Sprintf("%s: %s", tr.queued.kind, tr.queued.label)
 	}
 	return out
 }
@@ -181,6 +197,8 @@ func (tr *TaskRunner) DrainEvents() []string {
 }
 
 func (tr *TaskRunner) updateProgress(id string, doneSteps, totalSteps int, progress string) {
+	var shouldPreWake bool
+	var onWake func()
 	tr.mu.Lock()
 	if tr.active != nil && tr.active.id == id {
 		tr.active.doneSteps = doneSteps
@@ -190,12 +208,53 @@ func (tr *TaskRunner) updateProgress(id string, doneSteps, totalSteps int, progr
 		if progress != "" {
 			tr.active.progress = progress
 		}
+		// Lookahead pre-thinking: when >=70% complete and no next task is queued yet,
+		// wake the LLM early so it can queue the next task while this one finishes seamlessly.
+		if !tr.active.preWoke && tr.queued == nil && tr.active.totalSteps >= 2 &&
+			tr.active.doneSteps*10 >= tr.active.totalSteps*7 {
+			tr.active.preWoke = true
+			shouldPreWake = true
+			onWake = tr.onWake
+		}
 	}
 	onAct := tr.onAction
 	tr.mu.Unlock()
 	if onAct != nil && progress != "" {
 		onAct(truncateRunes(progress, 36))
 	}
+	if shouldPreWake && onWake != nil {
+		onWake()
+	}
+}
+
+// queueNext stores a lookahead task to run immediately with 0ms gap once the active task finishes.
+// If no task is currently running, it starts immediately.
+func (tr *TaskRunner) queueNext(parentCtx context.Context, kind, label string, maxDur time.Duration, totalSteps int, fn func(ctx context.Context, id string) (status string, summary string, invDelta map[string]int)) (TaskSnapshot, bool) {
+	tr.mu.Lock()
+	if tr.active != nil {
+		tr.queued = &queuedTaskSpec{
+			kind:       kind,
+			label:      label,
+			maxDur:     maxDur,
+			totalSteps: totalSteps,
+			fn:         fn,
+		}
+		onLog := tr.onLog
+		tr.mu.Unlock()
+		if onLog != nil {
+			onLog("SYS", fmt.Sprintf("[TASK] 已预排队下一任务 (%s): %s", kind, label))
+		}
+		return TaskSnapshot{
+			ID:         "queued",
+			Kind:       kind,
+			Label:      label,
+			Status:     "queued",
+			Progress:   "等待当前任务结束后无缝衔接",
+			TotalSteps: totalSteps,
+		}, true
+	}
+	tr.mu.Unlock()
+	return tr.start(parentCtx, kind, label, maxDur, totalSteps, fn), false
 }
 
 func (tr *TaskRunner) start(parentCtx context.Context, kind, label string, maxDur time.Duration, totalSteps int, fn func(ctx context.Context, id string) (status string, summary string, invDelta map[string]int)) TaskSnapshot {
@@ -267,8 +326,13 @@ func (tr *TaskRunner) start(parentCtx context.Context, kind, label string, maxDu
 			Summary:        summary,
 			InvDelta:       invDelta,
 		}
+		var nextSpec *queuedTaskSpec
 		if tr.active == rt {
 			tr.active = nil
+			if status == "completed" && tr.queued != nil && parentCtx.Err() == nil {
+				nextSpec = tr.queued
+				tr.queued = nil
+			}
 		}
 		tr.last = snap
 		ev := fmt.Sprintf("后台任务 %s(%s) %s，耗时 %.1fs：%s", id, kind, status, elapsed, summary)
@@ -283,7 +347,10 @@ func (tr *TaskRunner) start(parentCtx context.Context, kind, label string, maxDu
 		if onLog != nil {
 			onLog("SYS", fmt.Sprintf("[TASK %s] %s (%.1fs): %s", id, status, elapsed, summary))
 		}
-		if onWake != nil {
+		if nextSpec != nil {
+			// Seamlessly launch the pre-queued lookahead task with 0ms pause!
+			go tr.start(parentCtx, nextSpec.kind, nextSpec.label, nextSpec.maxDur, nextSpec.totalSteps, nextSpec.fn)
+		} else if onWake != nil {
 			onWake()
 		}
 	}()
@@ -420,10 +487,14 @@ func (tb *Toolbox) Task(args map[string]any) map[string]any {
 		tr.CancelAndWait(2 * time.Second)
 		return map[string]any{"ok": true, "cancelled": true, "last": tr.Status()}
 
-	case "start":
+	case "start", "queue":
+		isQueue := action == "queue"
+		if q, _ := args["queue"].(bool); q {
+			isQueue = true
+		}
 		kind := strings.ToLower(strings.TrimSpace(strArg(args, "kind")))
 		label := strings.TrimSpace(strArg(args, "description"))
-		maxSec := intArg(args, "max_sec", 90)
+		maxSec := intArg(args, "max_sec", 120)
 		if maxSec < 10 {
 			maxSec = 10
 		}
@@ -433,7 +504,38 @@ func (tb *Toolbox) Task(args map[string]any) map[string]any {
 		maxDur := time.Duration(maxSec) * time.Second
 		parentCtx := tb.getSessionContext()
 
+		dispatch := func(k, lbl string, tot int, fn func(ctx context.Context, id string) (string, string, map[string]int), hint string) map[string]any {
+			if isQueue {
+				snap, queued := tr.queueNext(parentCtx, k, lbl, maxDur, tot, fn)
+				if queued {
+					return map[string]any{"ok": true, "queued": true, "task": snap, "hint": "已加入无缝预排队队列，当前任务结束后 0ms 立即接棒执行。"}
+				}
+				return map[string]any{"ok": true, "task": snap, "hint": hint}
+			}
+			snap := tr.start(parentCtx, k, lbl, maxDur, tot, fn)
+			return map[string]any{"ok": true, "task": snap, "hint": hint}
+		}
+
 		switch kind {
+		case "auto":
+			focus := strings.ToLower(strings.TrimSpace(strArg(args, "target")))
+			if focus == "" {
+				focus = "survival"
+			}
+			radius := intArg(args, "radius", 24)
+			if radius < 8 {
+				radius = 8
+			}
+			if radius > 40 {
+				radius = 40
+			}
+			if label == "" {
+				label = fmt.Sprintf("自主持续生存巡航 (%s)", focus)
+			}
+			return dispatch("auto", label, 0, func(ctx context.Context, id string) (string, string, map[string]int) {
+				return tb.runAutoSurvivalTask(ctx, tr, id, focus, radius)
+			}, "自主持续生存巡航已启动，本地引擎将连续收割、采集与探索，无需你逐格思考。")
+
 		case "gather":
 			target := strings.TrimSpace(strArg(args, "target"))
 			if target == "" {
@@ -456,10 +558,9 @@ func (tb *Toolbox) Task(args map[string]any) map[string]any {
 			if label == "" {
 				label = fmt.Sprintf("后台采集 %s x%d", target, count)
 			}
-			snap := tr.start(parentCtx, "gather", label, maxDur, count, func(ctx context.Context, id string) (string, string, map[string]int) {
+			return dispatch("gather", label, count, func(ctx context.Context, id string) (string, string, map[string]int) {
 				return tb.runGatherTask(ctx, tr, id, target, count, radius)
-			})
-			return map[string]any{"ok": true, "task": snap, "hint": "后台采集已启动，无需等待完成；你可以自由聊天/观察或等待任务完成通知。"}
+			}, "后台采集已启动，无需等待完成；你可以自由聊天/观察或用 action=queue 预排队下一个任务。")
 
 		case "farm":
 			crop := strings.TrimSpace(strArg(args, "target"))
@@ -476,10 +577,9 @@ func (tb *Toolbox) Task(args map[string]any) map[string]any {
 			if label == "" {
 				label = fmt.Sprintf("后台收割并补种 %s", crop)
 			}
-			snap := tr.start(parentCtx, "farm", label, maxDur, 0, func(ctx context.Context, id string) (string, string, map[string]int) {
+			return dispatch("farm", label, 0, func(ctx context.Context, id string) (string, string, map[string]int) {
 				return tb.runFarmTask(ctx, tr, id, crop, radius)
-			})
-			return map[string]any{"ok": true, "task": snap, "hint": "后台农田收种任务已启动，成熟作物将自动收割并补种。"}
+			}, "后台农田收种任务已启动，成熟作物将自动收割并补种。")
 
 		case "follow":
 			target := strings.TrimSpace(strArg(args, "target"))
@@ -496,10 +596,9 @@ func (tb *Toolbox) Task(args map[string]any) map[string]any {
 			if label == "" {
 				label = fmt.Sprintf("后台跟随 %s", target)
 			}
-			snap := tr.start(parentCtx, "follow", label, maxDur, 0, func(ctx context.Context, id string) (string, string, map[string]int) {
+			return dispatch("follow", label, 0, func(ctx context.Context, id string) (string, string, map[string]int) {
 				return tb.runFollowTask(ctx, tr, id, target, float64(dist))
-			})
-			return map[string]any{"ok": true, "task": snap, "hint": "后台跟随已启动，期间可随时聊天或 cancel。"}
+			}, "后台跟随已启动，期间可随时聊天或 cancel。")
 
 		case "explore":
 			dir := strings.TrimSpace(strArg(args, "direction"))
@@ -513,10 +612,9 @@ func (tb *Toolbox) Task(args map[string]any) map[string]any {
 			if label == "" {
 				label = "后台漫游探索周边"
 			}
-			snap := tr.start(parentCtx, "explore", label, maxDur, hops, func(ctx context.Context, id string) (string, string, map[string]int) {
+			return dispatch("explore", label, hops, func(ctx context.Context, id string) (string, string, map[string]int) {
 				return tb.runExploreTask(ctx, tr, id, dir, hops)
-			})
-			return map[string]any{"ok": true, "task": snap, "hint": "后台探索已启动，角色会持续漫游并在结束后汇报发现。"}
+			}, "后台探索已启动，角色会持续漫游并在结束后汇报发现。")
 
 		case "steps":
 			rawSteps, ok := args["steps"].([]any)
@@ -555,7 +653,7 @@ func (tb *Toolbox) Task(args map[string]any) map[string]any {
 			if label == "" {
 				label = fmt.Sprintf("后台顺序执行 %d 步动作", len(parsed))
 			}
-			snap := tr.start(parentCtx, "steps", label, maxDur, len(parsed), func(ctx context.Context, id string) (string, string, map[string]int) {
+			return dispatch("steps", label, len(parsed), func(ctx context.Context, id string) (string, string, map[string]int) {
 				var startDeath uint64
 				var beforeInv map[string]int
 				if tb.World != nil {
@@ -594,14 +692,13 @@ func (tb *Toolbox) Task(args map[string]any) map[string]any {
 					tr.updateProgress(id, doneCount, len(parsed), stepDesc)
 				}
 				return "completed", fmt.Sprintf("已完成 %d/%d 步动作", doneCount, len(parsed)), tb.diffInvSafe(beforeInv)
-			})
-			return map[string]any{"ok": true, "task": snap, "hint": "后台多步队列已启动，将无缝连续执行。"}
+			}, "后台多步队列已启动，将无缝连续执行。")
 
 		default:
 			return map[string]any{
 				"ok":     false,
 				"reason": "unknown_kind:" + kind,
-				"hint":   "支持的 kind：gather / farm / follow / explore / steps",
+				"hint":   "支持的 kind：auto / gather / farm / follow / explore / steps",
 			}
 		}
 
@@ -819,6 +916,115 @@ func (tb *Toolbox) runFollowTask(ctx context.Context, tr *TaskRunner, id, target
 	}
 }
 
+func (tb *Toolbox) hasInventoryMatch(substr string) bool {
+	if tb.World == nil {
+		return false
+	}
+	for k, n := range tb.World.InvSummary() {
+		if n > 0 && strings.Contains(k, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+// runAutoSurvivalTask runs a continuous local Go survival autopilot (eat, harvest mature crops,
+// gather nearby wood/ore matching available tools, or scout terrain) with zero LLM pauses.
+func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, focus string, radius int) (string, string, map[string]int) {
+	if tb.World == nil {
+		return "failed", "world_not_ready", nil
+	}
+	tb.World.Mu.RLock()
+	startDeath := tb.World.DeathSeq
+	tb.World.Mu.RUnlock()
+	beforeInv := tb.World.InvSummary()
+
+	actions := 0
+	for cycle := 0; cycle < 16; cycle++ {
+		if ctx.Err() != nil {
+			return "completed", fmt.Sprintf("自主巡航结束（连续完成 %d 项生存动作）", actions), tb.diffInvSafe(beforeInv)
+		}
+		if abort, why := tb.taskDeathOrCrisis(startDeath); abort {
+			return "cancelled", why, tb.diffInvSafe(beforeInv)
+		}
+
+		// 1. Eat if hungry
+		tb.World.Mu.RLock()
+		food := tb.World.Food
+		tb.World.Mu.RUnlock()
+		if food <= 14 {
+			tr.updateProgress(id, actions, 0, "自动补充食物")
+			tb.runPhysicalStep(ctx, "use", map[string]any{"action": "eat"})
+		}
+
+		// 2. Check mature wheat/crops nearby when farming or general survival
+		if focus == "farm" || focus == "survival" {
+			_, summary, _ := tb.runFarmTask(ctx, tr, id, "wheat", 14)
+			if strings.Contains(summary, "收割") && !strings.Contains(summary, "暂无成熟") {
+				actions++
+				continue
+			}
+		}
+
+		// 3. Pick a productive gather target based on focus and equipped tools
+		var targets []string
+		hasPick := tb.hasInventoryMatch("pickaxe")
+		switch focus {
+		case "mine", "iron", "coal":
+			if hasPick {
+				targets = []string{"iron_ore", "coal_ore", "copper_ore"}
+			}
+		case "wood", "log":
+			targets = []string{"oak_log", "birch_log", "spruce_log", "log"}
+		default:
+			if hasPick {
+				targets = []string{"iron_ore", "coal_ore", "oak_log", "log"}
+			} else {
+				targets = []string{"oak_log", "birch_log", "spruce_log", "log"}
+			}
+		}
+
+		gathered := false
+		for _, tgt := range targets {
+			if ctx.Err() != nil {
+				break
+			}
+			tr.updateProgress(id, actions, 0, fmt.Sprintf("巡航采集 %s", tgt))
+			res := tb.runPhysicalStep(ctx, "dig", map[string]any{
+				"target": tgt,
+				"count":  3,
+				"radius": radius,
+			})
+			dugCount := 0
+			if v, ok := res["dug_count"].(int); ok {
+				dugCount = v
+			} else if v, ok := res["count"].(int); ok {
+				dugCount = v
+			} else if arr, ok := res["dug"].([]any); ok {
+				dugCount = len(arr)
+			} else if s, ok := res["dug"].(string); ok && s != "" {
+				dugCount = 1
+			}
+			if dugCount > 0 {
+				actions += dugCount
+				gathered = true
+				break
+			}
+		}
+		if gathered {
+			continue
+		}
+
+		// 4. Otherwise smoothly roam/explore terrain so character never stands idle
+		tr.updateProgress(id, actions, 0, "巡航探索周边地形")
+		res := tb.runPhysicalStep(ctx, "go", map[string]any{"mode": "explore"})
+		if okv, _ := res["ok"].(bool); okv {
+			actions++
+		}
+	}
+	return "completed", fmt.Sprintf("自主巡航一轮完成（共执行 %d 项动作）", actions), tb.diffInvSafe(beforeInv)
+}
+
 func (tb *Toolbox) runExploreTask(ctx context.Context, tr *TaskRunner, id, dir string, hops int) (string, string, map[string]int) {
 	var startDeath uint64
 	if tb.World != nil {
@@ -868,8 +1074,8 @@ func taskToolDef(desc map[string]any) ToolDef {
 				"type": "object",
 				"properties": map[string]any{
 					"description": desc,
-					"action":      map[string]any{"type": "string", "enum": []string{"start", "status", "cancel"}, "description": "start=启动后台任务(自动取消旧任务), status=查看进度, cancel=立即中止"},
-					"kind":        map[string]any{"type": "string", "enum": []string{"gather", "farm", "follow", "explore", "steps"}, "description": "start 时必填：gather=自动循环采集方块并拾取, farm=自动收割成熟作物并补种, follow=持续跟随指定玩家, explore=持续探索周边, steps=后台无缝顺序执行多步工具队列"},
+					"action":      map[string]any{"type": "string", "enum": []string{"start", "queue", "status", "cancel"}, "description": "start=立即启动后台任务(替换旧任务), queue=预排队下一任务(当前任务结束后0ms无缝接棒), status=查看进度, cancel=立即中止"},
+					"kind":        map[string]any{"type": "string", "enum": []string{"auto", "gather", "farm", "follow", "explore", "steps"}, "description": "start/queue 时必填：auto=自主持续生存巡航(吃/收种/采集/探索零停顿), gather=自动循环采集方块并拾取, farm=自动收割成熟作物并补种, follow=持续跟随指定玩家, explore=持续探索周边, steps=后台无缝顺序执行多步工具队列"},
 					"target":      map[string]any{"type": "string", "description": "gather 目标方块(如 oak_log/log/coal_ore/iron_ore/stone)、farm 作物(wheat/carrots/potatoes/beetroots)、或 follow 目标玩家名(如 moo)"},
 					"count":       map[string]any{"type": "integer", "description": "gather 采集数量(1~32, 默认8) 或 explore 推进段数(1~8, 默认4)"},
 					"radius":      map[string]any{"type": "integer", "description": "搜索半径（gather 默认28，farm 默认16）"},

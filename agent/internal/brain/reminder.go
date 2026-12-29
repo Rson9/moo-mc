@@ -100,10 +100,10 @@ func matchConsecutiveSingleTool(history []Message) string {
 		return ""
 	}
 	// Skip conversational/one-shot tools where batching does not apply.
-	if toolName == "chat" || toolName == "im" || toolName == "mark" || toolName == "todo" {
+	if toolName == "chat" || toolName == "im" || toolName == "mark" || toolName == "todo" || toolName == "task" {
 		return ""
 	}
-	return fmt.Sprintf("你已连续两轮每轮只调用了 1 次 `%s`。若后续步骤彼此独立或可预判，可在同一轮并行发起多个工具调用（或使用支持批量参数的模式）以显著提升效率。", toolName)
+	return fmt.Sprintf("你已连续两轮每轮只调用了 1 次 `%s`。若后续步骤彼此独立或可预判，可在同一轮并行发起多个工具调用（或使用支持批量参数的模式）；若是连续采集/种田/跟随/探索或多步动作，请优先调用 `task(action=\"start\", kind=\"gather\"|\"farm\"|\"auto\"|\"steps\")` 交给本地引擎零停顿执行，以显著提升效率。", toolName)
 }
 
 // matchConsecutiveObserveOnly triggers when the last 4 assistant tool turns all

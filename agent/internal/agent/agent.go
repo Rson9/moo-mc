@@ -1037,8 +1037,21 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 			idleBurstSteps = 0
 			continue
 		}
+		// Optional continuous autopilot for livestreams (AUTO_SURVIVE_IDLE=true):
+		// whenever no background task is running and the brain just paused/replied without issuing
+		// a physical tool, immediately kick off continuous local survival autopilot so yoo never stalls.
+		if !tb.HasActiveTask() && !calledTools && strings.EqualFold(os.Getenv("AUTO_SURVIVE_IDLE"), "true") && a.hasActivePresence(tb.World) {
+			_ = tb.Task(map[string]any{
+				"action":      "start",
+				"kind":        "auto",
+				"target":      "survival",
+				"max_sec":     120,
+				"description": "自主持续生存巡航",
+			})
+		}
+
 		// While an async background task is running smoothly and no new chat/danmaku arrived,
-		// pause LLM polling until the task finishes, a message/reflex wakes triggerCh, or 15s supervisor check-in.
+		// pause LLM polling until the task finishes/pre-wakes (70%), a message/reflex wakes triggerCh, or 25s supervisor check-in.
 		if tb.HasActiveTask() {
 			idleBurstSteps = 0
 			continuingTools = false
@@ -1046,7 +1059,7 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 			case <-ctx.Done():
 				return
 			case <-a.triggerCh:
-			case <-time.After(15 * time.Second):
+			case <-time.After(25 * time.Second):
 			}
 			continue
 		}
