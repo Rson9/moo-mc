@@ -1698,9 +1698,148 @@ func playerInvToWindowSlot(invSlot int) int {
 	}
 }
 
-// readPlainNetworkSlot decodes a single MC 26.4.1 network ItemStack.
-// When addCount > 0 (arbitrary DataComponent binary payloads), it returns the decoded
-// itemID/count along with exact=false so callers stop advancing past unknown component bytes.
+func readNetworkNBT(r *bytes.Reader) error {
+	dec := nbt.NewDecoder(r)
+	dec.NetworkFormat(true)
+	var tag any
+	_, err := dec.Decode(&tag)
+	return err
+}
+
+// skipMC2641DataComponent advances r past a single MC 26.4.1 (Protocol 779) DataComponent value
+// (protocol IDs exported from official vanilla 26.4.1 registries.json).
+// Returns true if the component payload was consumed exactly; false if the component format is
+// complex/unknown so callers must stop advancing past this slot.
+func skipMC2641DataComponent(r *bytes.Reader, compID int32, slot *Slot) bool {
+	switch compID {
+	case 3: // minecraft:damage
+		var dmg pk.VarInt
+		if _, err := dmg.ReadFrom(r); err != nil {
+			return false
+		}
+		slot.Damage = int32(dmg)
+		return true
+
+	case 1, 2, 12, 19, 31, 42, 49, 51, 66, 76, 86: // single-VarInt components (max_stack_size, max_damage, rarity, repair_cost, enchantable, additional_trade_cost, map_id, map_post_processing, ominous_bottle_amplifier, base_color, cooking_fuel)
+		var v pk.VarInt
+		_, err := v.ReadFrom(r)
+		return err == nil
+
+	case 4, 20, 34, 121: // 0-byte unit components (unbreakable, creative_slot_lock, glider, waxed)
+		return true
+
+	case 21: // minecraft:enchantment_glint_override
+		var b pk.Boolean
+		_, err := b.ReadFrom(r)
+		return err == nil
+
+	case 48, 55, 85: // 4-byte scalar components (dyed_color int, potion_duration_scale float, compostable float)
+		var v pk.Int
+		_, err := v.ReadFrom(r)
+		return err == nil
+
+	case 10, 35, 74: // Identifier string components (item_model, tooltip_style, note_block_sound)
+		var s pk.String
+		_, err := s.ReadFrom(r)
+		return err == nil
+
+	case 0, 6, 9, 22, 61, 62, 63: // single network NBT (custom_data, custom_name, item_name, intangible_projectile, entity_data, bucket_entity_data, block_entity_data)
+		return readNetworkNBT(r) == nil
+
+	case 11: // minecraft:lore (VarInt count + count * network NBT)
+		var cnt pk.VarInt
+		if _, err := cnt.ReadFrom(r); err != nil || cnt < 0 || cnt > 256 {
+			return false
+		}
+		for i := 0; i < int(cnt); i++ {
+			if err := readNetworkNBT(r); err != nil {
+				return false
+			}
+		}
+		return true
+
+	case 13, 46: // minecraft:enchantments / minecraft:stored_enchantments (VarInt count + count*(VarInt id, VarInt level))
+		var cnt pk.VarInt
+		if _, err := cnt.ReadFrom(r); err != nil || cnt < 0 || cnt > 64 {
+			return false
+		}
+		for i := 0; i < int(cnt); i++ {
+			var eid, lvl pk.VarInt
+			if _, err := eid.ReadFrom(r); err != nil {
+				return false
+			}
+			if _, err := lvl.ReadFrom(r); err != nil {
+				return false
+			}
+			if cnt > 0 {
+				slot.Enchanted = true
+			}
+		}
+		return true
+
+	case 18: // minecraft:tooltip_display (bool hide_tooltip + VarInt count + count * VarInt hidden_comp_id)
+		var hide pk.Boolean
+		if _, err := hide.ReadFrom(r); err != nil {
+			return false
+		}
+		var cnt pk.VarInt
+		if _, err := cnt.ReadFrom(r); err != nil || cnt < 0 || cnt > 128 {
+			return false
+		}
+		for i := 0; i < int(cnt); i++ {
+			var cid pk.VarInt
+			if _, err := cid.ReadFrom(r); err != nil {
+				return false
+			}
+		}
+		return true
+
+	case 54: // minecraft:potion_contents (simple vanilla potions without custom MobEffectInstance list)
+		var hasPot pk.Boolean
+		if _, err := hasPot.ReadFrom(r); err != nil {
+			return false
+		}
+		if hasPot {
+			var pid pk.VarInt
+			if _, err := pid.ReadFrom(r); err != nil {
+				return false
+			}
+		}
+		var hasCol pk.Boolean
+		if _, err := hasCol.ReadFrom(r); err != nil {
+			return false
+		}
+		if hasCol {
+			var col pk.Int
+			if _, err := col.ReadFrom(r); err != nil {
+				return false
+			}
+		}
+		var effCnt pk.VarInt
+		if _, err := effCnt.ReadFrom(r); err != nil || effCnt != 0 {
+			return false
+		}
+		var hasName pk.Boolean
+		if _, err := hasName.ReadFrom(r); err != nil {
+			return false
+		}
+		if hasName {
+			var nm pk.String
+			if _, err := nm.ReadFrom(r); err != nil {
+				return false
+			}
+		}
+		return true
+
+	default:
+		return false
+	}
+}
+
+// readPlainNetworkSlot decodes a single MC 26.4.1 network ItemStack, including common survival
+// DataComponents (damage, enchantments, repair_cost, custom_name, lore, etc.).
+// When an unknown/complex component is encountered, it returns the decoded itemID/count along
+// with exact=false so callers stop advancing past unknown component bytes.
 func readPlainNetworkSlot(r *bytes.Reader) (slot Slot, exact bool, ok bool) {
 	var count pk.VarInt
 	if _, err := count.ReadFrom(r); err != nil {
@@ -1724,8 +1863,17 @@ func readPlainNetworkSlot(r *bytes.Reader) (slot Slot, exact bool, ok bool) {
 	if _, err := remCount.ReadFrom(r); err != nil {
 		return slot, false, true
 	}
-	if addCount > 0 {
-		return slot, false, true
+	if addCount > 0 || remCount > 0 {
+		slot.HasComps = true
+	}
+	for i := int32(0); i < int32(addCount); i++ {
+		var compID pk.VarInt
+		if _, err := compID.ReadFrom(r); err != nil {
+			return slot, false, true
+		}
+		if !skipMC2641DataComponent(r, int32(compID), &slot) {
+			return slot, false, true
+		}
 	}
 	for i := int32(0); i < int32(remCount); i++ {
 		var compID pk.VarInt

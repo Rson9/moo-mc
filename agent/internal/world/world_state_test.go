@@ -642,6 +642,54 @@ func TestWorldPacketHandlers(t *testing.T) {
 		t.Fatalf("ContainerSetContent decode mismatch: state=%d count=%d slot0=%+v", w.WindowStateID, w.OpenSlotCount, w.OpenSlots[0])
 	}
 
+	// Verify S2CPlayContainerSetContent (winID=0) decodes slots past damaged/enchanted gear (e.g. armor in slot 5)
+	helmetID := findItemID(t, "iron_helmet")
+	pickID := findItemID(t, "iron_pickaxe")
+	logID := findItemID(t, "oak_log")
+	var invBuf bytes.Buffer
+	_, _ = pk.VarInt(0).WriteTo(&invBuf)  // winID=0 (player inventory)
+	_, _ = pk.VarInt(99).WriteTo(&invBuf) // stateID
+	_, _ = pk.VarInt(46).WriteTo(&invBuf) // 46 slots
+	for s := 0; s < 46; s++ {
+		switch s {
+		case 5: // head armor: damaged iron_helmet (comp 3: damage=17)
+			_, _ = pk.VarInt(1).WriteTo(&invBuf)
+			_, _ = pk.VarInt(helmetID).WriteTo(&invBuf)
+			_, _ = pk.VarInt(1).WriteTo(&invBuf) // addCount=1
+			_, _ = pk.VarInt(0).WriteTo(&invBuf) // remCount=0
+			_, _ = pk.VarInt(3).WriteTo(&invBuf) // minecraft:damage
+			_, _ = pk.VarInt(17).WriteTo(&invBuf)
+		case 9: // main inv: damaged + enchanted iron_pickaxe (comp 3 + comp 13)
+			_, _ = pk.VarInt(1).WriteTo(&invBuf)
+			_, _ = pk.VarInt(pickID).WriteTo(&invBuf)
+			_, _ = pk.VarInt(2).WriteTo(&invBuf) // addCount=2
+			_, _ = pk.VarInt(0).WriteTo(&invBuf) // remCount=0
+			_, _ = pk.VarInt(3).WriteTo(&invBuf) // minecraft:damage
+			_, _ = pk.VarInt(42).WriteTo(&invBuf)
+			_, _ = pk.VarInt(13).WriteTo(&invBuf) // minecraft:enchantments
+			_, _ = pk.VarInt(1).WriteTo(&invBuf)  // 1 enchantment
+			_, _ = pk.VarInt(15).WriteTo(&invBuf) // enchant id
+			_, _ = pk.VarInt(3).WriteTo(&invBuf)  // level 3
+		case 36: // hotbar slot 0: plain 16x oak_log
+			_, _ = pk.VarInt(16).WriteTo(&invBuf)
+			_, _ = pk.VarInt(logID).WriteTo(&invBuf)
+			_, _ = pk.VarInt(0).WriteTo(&invBuf)
+			_, _ = pk.VarInt(0).WriteTo(&invBuf)
+		default:
+			_, _ = pk.VarInt(0).WriteTo(&invBuf) // empty slot
+		}
+	}
+	w.HandlePacket(pk.Packet{ID: proto.S2CPlayContainerSetContent, Data: invBuf.Bytes()})
+	if w.Inv[5].Name != "iron_helmet" || w.Inv[5].Damage != 17 {
+		t.Fatalf("slot 5 helmet mismatch: %+v", w.Inv[5])
+	}
+	if w.Inv[9].Name != "iron_pickaxe" || w.Inv[9].Damage != 42 || !w.Inv[9].Enchanted {
+		t.Fatalf("slot 9 pickaxe mismatch: %+v", w.Inv[9])
+	}
+	if w.Inv[36].Name != "oak_log" || w.Inv[36].Count != 16 {
+		t.Fatalf("slot 36 oak_log truncated after component slots: %+v", w.Inv[36])
+	}
+
 	// Verify S2CPlayMerchantOffers decodes plain villager trade
 	w.HandlePacket(pk.Marshal(
 		proto.S2CPlayMerchantOffers,
