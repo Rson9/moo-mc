@@ -61,6 +61,15 @@ type worldEffectDTO struct {
 	Lvl  int32  `json:"l"`
 }
 
+type worldSoundDTO struct {
+	Name  string  `json:"n"`
+	X     float64 `json:"x"`
+	Y     float64 `json:"y"`
+	Z     float64 `json:"z"`
+	Vol   float32 `json:"v"`
+	Pitch float32 `json:"p"`
+}
+
 type worldStateDTO struct {
 	TS       int64             `json:"ts"`
 	Online   bool              `json:"online"`
@@ -91,6 +100,7 @@ type worldStateDTO struct {
 	Inv      *worldInvDTO      `json:"inv,omitempty"`
 	Entities []worldEntityDTO  `json:"entities"`
 	Chat     []GameChatMsg     `json:"chat,omitempty"`
+	Sounds   []worldSoundDTO   `json:"sounds,omitempty"`
 	Chunks   map[string]uint32 `json:"chunks,omitempty"`
 	Dirty    []string          `json:"dirty,omitempty"`
 }
@@ -400,6 +410,7 @@ func (a *MooAgent) handleWorldStream(ctx context.Context, rw http.ResponseWriter
 	var lastInvHash uint64
 	var lastDirtySeq uint64
 	var lastChatID uint64
+	var lastSoundSeq uint64
 	var lastEmit time.Time
 
 	emit := func(force bool) bool {
@@ -413,6 +424,31 @@ func (a *MooAgent) handleWorldStream(ctx context.Context, rw http.ResponseWriter
 		if len(chats) > 0 {
 			dto.Chat = chats
 		}
+		a.mu.RLock()
+		wRef := a.world
+		a.mu.RUnlock()
+		latestSoundSeq := lastSoundSeq
+		if wRef != nil {
+			if force && lastSoundSeq == 0 {
+				_, latestSoundSeq = wRef.SoundsSince(^uint64(0))
+			} else {
+				var evs []world.SoundEvent
+				evs, latestSoundSeq = wRef.SoundsSince(lastSoundSeq)
+				if len(evs) > 0 {
+					dto.Sounds = make([]worldSoundDTO, 0, len(evs))
+					for _, se := range evs {
+						dto.Sounds = append(dto.Sounds, worldSoundDTO{
+							Name:  se.Name,
+							X:     math.Round(se.X*10) / 10,
+							Y:     math.Round(se.Y*10) / 10,
+							Z:     math.Round(se.Z*10) / 10,
+							Vol:   float32(math.Round(float64(se.Vol)*100) / 100),
+							Pitch: float32(math.Round(float64(se.Pitch)*100) / 100),
+						})
+					}
+				}
+			}
+		}
 
 		// Compare pose/action/entities/chunks without timestamp to avoid redundant sends when idle
 		savedTS := dto.TS
@@ -422,7 +458,7 @@ func (a *MooAgent) handleWorldStream(ctx context.Context, rw http.ResponseWriter
 			return true
 		}
 		coreStr := string(coreBytes)
-		if !force && !chunksChanged && !invChanged && len(dto.Dirty) == 0 && len(dto.Chat) == 0 && coreStr == lastCore && time.Since(lastEmit) < 1200*time.Millisecond {
+		if !force && !chunksChanged && !invChanged && len(dto.Dirty) == 0 && len(dto.Chat) == 0 && len(dto.Sounds) == 0 && coreStr == lastCore && time.Since(lastEmit) < 1200*time.Millisecond {
 			return true
 		}
 		lastCore = coreStr
@@ -430,6 +466,7 @@ func (a *MooAgent) handleWorldStream(ctx context.Context, rw http.ResponseWriter
 		lastInvHash = invHash
 		lastDirtySeq = latestSeq
 		lastChatID = latestChatID
+		lastSoundSeq = latestSoundSeq
 		lastEmit = time.Now()
 
 		dto.TS = savedTS

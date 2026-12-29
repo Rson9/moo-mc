@@ -171,6 +171,10 @@ type World struct {
 	DirtySeq         uint64
 	DirtySections    []DirtySectionEntry
 
+	// Real-time vanilla MC sound events decoded from S2CPlaySound / S2CPlaySoundEntity
+	SoundSeq     uint64
+	RecentSounds []SoundEvent
+
 	LastOverlayMsg string
 	LastOverlayAt  time.Time
 	UsingMainHand  bool
@@ -205,6 +209,80 @@ type DirtySectionEntry struct {
 	CX  int32
 	SY  int
 	CZ  int32
+}
+
+type SoundEvent struct {
+	Seq   uint64
+	Name  string
+	X     float64
+	Y     float64
+	Z     float64
+	Vol   float32
+	Pitch float32
+}
+
+// SoundsSince returns all sound events recorded after sinceSeq and the latest SoundSeq.
+func (w *World) SoundsSince(sinceSeq uint64) ([]SoundEvent, uint64) {
+	if w == nil {
+		return nil, sinceSeq
+	}
+	w.Mu.RLock()
+	defer w.Mu.RUnlock()
+	latest := w.SoundSeq
+	if latest <= sinceSeq || len(w.RecentSounds) == 0 {
+		return nil, latest
+	}
+	var out []SoundEvent
+	for _, s := range w.RecentSounds {
+		if s.Seq > sinceSeq {
+			out = append(out, s)
+		}
+	}
+	return out, latest
+}
+
+func (w *World) recordSoundLocked(name string, x, y, z float64, vol, pitch float32) {
+	if name == "" {
+		return
+	}
+	w.SoundSeq++
+	w.RecentSounds = append(w.RecentSounds, SoundEvent{
+		Seq:   w.SoundSeq,
+		Name:  name,
+		X:     x,
+		Y:     y,
+		Z:     z,
+		Vol:   vol,
+		Pitch: pitch,
+	})
+	if len(w.RecentSounds) > 48 {
+		w.RecentSounds = w.RecentSounds[len(w.RecentSounds)-48:]
+	}
+}
+
+func readSoundHolder(r *bytes.Reader) (string, bool) {
+	var id pk.VarInt
+	if _, err := id.ReadFrom(r); err != nil {
+		return "", false
+	}
+	if id > 0 {
+		return proto.SoundEventNameByID(int32(id) - 1), true
+	}
+	var loc pk.Identifier
+	if _, err := loc.ReadFrom(r); err != nil {
+		return "", false
+	}
+	var hasRange pk.Boolean
+	if _, err := hasRange.ReadFrom(r); err != nil {
+		return "", false
+	}
+	if hasRange {
+		var rng pk.Float
+		if _, err := rng.ReadFrom(r); err != nil {
+			return "", false
+		}
+	}
+	return strings.TrimPrefix(string(loc), "minecraft:"), true
 }
 
 func (w *World) recordDirtySectionLocked(cx int32, sy int, cz int32) {
@@ -760,6 +838,71 @@ func (w *World) HandlePacket(p pk.Packet) {
 			w.HeldSlot = int(slot)
 			w.Mu.Unlock()
 		}
+
+	case proto.S2CPlaySound:
+		r := bytes.NewReader(p.Data)
+		name, ok := readSoundHolder(r)
+		if !ok || name == "" {
+			return
+		}
+		var (
+			source      pk.VarInt
+			ix, iy, iz  pk.Int
+			vol, pitch  pk.Float
+		)
+		if _, err := source.ReadFrom(r); err != nil {
+			return
+		}
+		if _, err := ix.ReadFrom(r); err != nil {
+			return
+		}
+		if _, err := iy.ReadFrom(r); err != nil {
+			return
+		}
+		if _, err := iz.ReadFrom(r); err != nil {
+			return
+		}
+		if _, err := vol.ReadFrom(r); err != nil {
+			return
+		}
+		if _, err := pitch.ReadFrom(r); err != nil {
+			return
+		}
+		w.Mu.Lock()
+		w.recordSoundLocked(name, float64(ix)/8.0, float64(iy)/8.0, float64(iz)/8.0, float32(vol), float32(pitch))
+		w.Mu.Unlock()
+
+	case proto.S2CPlaySoundEntity:
+		r := bytes.NewReader(p.Data)
+		name, ok := readSoundHolder(r)
+		if !ok || name == "" {
+			return
+		}
+		var (
+			source, entID pk.VarInt
+			vol, pitch    pk.Float
+		)
+		if _, err := source.ReadFrom(r); err != nil {
+			return
+		}
+		if _, err := entID.ReadFrom(r); err != nil {
+			return
+		}
+		if _, err := vol.ReadFrom(r); err != nil {
+			return
+		}
+		if _, err := pitch.ReadFrom(r); err != nil {
+			return
+		}
+		w.Mu.Lock()
+		sx, sy, sz := w.X, w.Y, w.Z
+		if int32(entID) != w.EntityID {
+			if e, ok := w.Entities[int32(entID)]; ok && e != nil {
+				sx, sy, sz = e.X, e.Y, e.Z
+			}
+		}
+		w.recordSoundLocked(name, sx, sy, sz, float32(vol), float32(pitch))
+		w.Mu.Unlock()
 
 	case proto.S2CPlayContainerSetSlot:
 		var (

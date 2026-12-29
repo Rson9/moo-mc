@@ -689,10 +689,14 @@ export class MooWebGLViewer {
 
   setMuted(muted) {
     this.sfxMuted = !!muted;
+    if (window.MooMcAudio) window.MooMcAudio.setMuted(this.sfxMuted);
   }
 
   _playSfx(kind) {
     if (this.sfxMuted || this.paused) return;
+    if (window.MooMcAudio && window.MooMcAudio.playLocalKind(kind, this.worldMeta.dim)) {
+      return;
+    }
     try {
       if (!this.audioCtx) {
         const AC = window.AudioContext || window.webkitAudioContext;
@@ -972,6 +976,23 @@ export class MooWebGLViewer {
     }
 
     this.worldMeta.dim = s.dim || "overworld";
+    if (window.MooMcAudio) {
+      window.MooMcAudio.setDim(this.worldMeta.dim);
+      if (!this.sfxMuted && !this.paused && Array.isArray(s.sounds) && s.sounds.length > 0) {
+        const px = this.curPose.ready ? this.curPose.x : (s.x || 0);
+        const py = this.curPose.ready ? this.curPose.y : (s.y || 0);
+        const pz = this.curPose.ready ? this.curPose.z : (s.z || 0);
+        for (let i = 0; i < s.sounds.length; i++) {
+          const ev = s.sounds[i];
+          if (!ev || !ev.n) continue;
+          const dx = (ev.x ?? px) - px;
+          const dy = (ev.y ?? py) - py;
+          const dz = (ev.z ?? pz) - pz;
+          const dist = Math.hypot(dx, dy, dz);
+          window.MooMcAudio.playEvent(ev.n, ev.v ?? 1, ev.p ?? 1, dist);
+        }
+      }
+    }
     this.worldMeta.dayTime = s.dayTime ?? 6000;
     const newHp = s.hp ?? 20;
     if (this.curPose.ready && newHp < this.prevHp - 0.1) {

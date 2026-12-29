@@ -1002,3 +1002,46 @@ func TestSyncEquipmentFromSNBTNestedKeyIsolation(t *testing.T) {
 		t.Fatalf("head/feet mismatch: head=%+v feet=%+v", w.Inv[5], w.Inv[8])
 	}
 }
+
+func TestSoundPacketsDecoding(t *testing.T) {
+	w := New()
+	w.EntityID = 42
+	w.X, w.Y, w.Z = 10, 64, -5
+	w.Entities[99] = &Entity{ID: 99, TypeName: "skeleton", X: 14, Y: 64, Z: -2}
+
+	// 1. S2CPlaySound with registry holder (id=1 -> registry 0 = entity.allay.ambient_with_item)
+	w.HandlePacket(pk.Marshal(
+		proto.S2CPlaySound,
+		pk.VarInt(1),     // holder ID 0+1
+		pk.VarInt(4),     // block source
+		pk.Int(80),       // x=10.0
+		pk.Int(512),      // y=64.0
+		pk.Int(-40),      // z=-5.0
+		pk.Float(0.8),    // volume
+		pk.Float(1.1),    // pitch
+		pk.Long(1234567), // seed
+	))
+	// 2. S2CPlaySoundEntity with inline holder (id=0 + Identifier + hasRange=false)
+	w.HandlePacket(pk.Marshal(
+		proto.S2CPlaySoundEntity,
+		pk.VarInt(0),
+		pk.Identifier("minecraft:entity.skeleton.shoot"),
+		pk.Boolean(false),
+		pk.VarInt(5),  // hostile
+		pk.VarInt(99), // skeleton entity
+		pk.Float(1.0),
+		pk.Float(0.95),
+		pk.Long(999),
+	))
+
+	evs, seq := w.SoundsSince(0)
+	if seq != 2 || len(evs) != 2 {
+		t.Fatalf("expected 2 decoded sounds, got seq=%d evs=%+v", seq, evs)
+	}
+	if evs[0].Name != proto.SoundEventNameByID(0) || evs[0].X != 10 || evs[0].Y != 64 || evs[0].Z != -5 {
+		t.Fatalf("sound[0] mismatch: %+v", evs[0])
+	}
+	if evs[1].Name != "entity.skeleton.shoot" || evs[1].X != 14 || evs[1].Z != -2 {
+		t.Fatalf("sound[1] mismatch: %+v", evs[1])
+	}
+}
