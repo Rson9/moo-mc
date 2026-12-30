@@ -128,3 +128,89 @@ func TestPlanTwoStageActivatesDiggingPastPartialDeadEndWall(t *testing.T) {
 		t.Fatalf("expected Stage 2 digging to solve past dead-end wall, got status=%s usable=%v len=%d", res.status, usable, len(res.path))
 	}
 }
+
+func TestWalkAcrossFarmlandNeverBunnyHopsOrTramples(t *testing.T) {
+	w, ctl := newTestWorldAndCtrl(t, 4.5, 63.9375, 6.5)
+	fillTestBox(t, w, 2, 62, 4, 12, 62, 9, "dirt")
+	// Lay farmland (0.9375 tall) with planted wheat, transitioning onto full-height dirt and oak_log border.
+	setTestBlock(t, w, 4, 63, 6, "farmland")
+	setTestBlock(t, w, 4, 64, 6, "wheat")
+	setTestBlock(t, w, 5, 63, 6, "farmland")
+	setTestBlock(t, w, 5, 64, 6, "wheat")
+	setTestBlock(t, w, 6, 63, 6, "dirt")
+	setTestBlock(t, w, 7, 63, 6, "oak_log")
+	w.OnGround = true
+
+	ctl.SetTarget(&Vec3{X: 7.5, Y: 64.0, Z: 6.5})
+
+	for tick := 0; tick < 45; tick++ {
+		ctl.Step()
+		w.Mu.RLock()
+		x, y, vy := w.X, w.Y, w.VY
+		w.Mu.RUnlock()
+		if y > 64.05 || vy > 0.05 {
+			t.Fatalf("tick %d: bot falsely jumped while walking off farmland (x=%.3f y=%.4f vy=%.4f) -> would trample farmland!", tick, x, y, vy)
+		}
+	}
+	w.Mu.RLock()
+	finalX, finalY := w.X, w.Y
+	w.Mu.RUnlock()
+	if finalX < 7.2 || finalY < 63.99 {
+		t.Fatalf("expected smooth step-up onto oak_log at x>=7.2 y=64.0, got x=%.3f y=%.4f", finalX, finalY)
+	}
+}
+
+func TestPathfinderNeverDropsOntoFarmlandOrPlugsIrrigationWater(t *testing.T) {
+	w, ch := makeFlatChunk(t, "grass_block")
+	w.Dimension = "overworld"
+	logSt := blockStateID(t, "oak_log")
+	farmSt := blockStateID(t, "farmland")
+	wheatSt := blockStateID(t, "wheat")
+	waterSt := blockStateID(t, "water")
+
+	// Village farm: x=5..11, z=4..10 at y=63, oak_log perimeter, central water channel at x=8, z=5..9.
+	for x := 5; x <= 11; x++ {
+		for z := 4; z <= 10; z++ {
+			switch {
+			case x == 5 || x == 11 || z == 4 || z == 10:
+				ch.SetBlockState(x, 63, z, logSt)
+			case x == 8:
+				ch.SetBlockState(x, 63, z, waterSt)
+			default:
+				ch.SetBlockState(x, 63, z, farmSt)
+				ch.SetBlockState(x, 64, z, wheatSt)
+			}
+		}
+	}
+
+	if !IsProtectedWaterChannel(w, 8, 63, 7) {
+		t.Fatalf("expected village irrigation water at (8,63,7) to be protected")
+	}
+
+	m := newDefaultMovements(w)
+	m.CanPlace = true
+	m.ScaffoldCount = 64
+
+	res := newAStar(Move{pos: BlockPos{5, 64, 7}}, m, newGoalNear(11, 64, 7, 0.5), testThinkTimeout, 2000).compute()
+	if res.status != "success" || len(res.path) == 0 {
+		t.Fatalf("expected border path around village farm, got status=%s", res.status)
+	}
+	for _, step := range res.path {
+		for _, pl := range step.toPlace {
+			if pl.pos.X == 8 && pl.pos.Y == 63 {
+				t.Fatalf("pathfinder attempted to plug farm irrigation water at %+v with scaffold!", pl.pos)
+			}
+		}
+		if w.GetBlockName(step.pos.X, step.pos.Y, step.pos.Z) == "water" {
+			t.Fatalf("pathfinder swam through farm irrigation trench at %+v instead of walking around border", step.pos)
+		}
+	}
+
+	// Raised block at (5, 64, 7) -> player at (5, 65, 7) must NOT drop 1 block onto farmland (6, 64, 7).
+	ch.SetBlockState(5, 64, 7, logSt)
+	for _, mv := range m.GetNeighbors(BlockPos{5, 65, 7}) {
+		if w.GetBlockName(mv.pos.X, mv.pos.Y-1, mv.pos.Z) == "farmland" && mv.pos.Y < 65 {
+			t.Fatalf("generated illegal 1-block drop onto farmland at %+v (100%% tramples crops)", mv.pos)
+		}
+	}
+}

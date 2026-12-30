@@ -1561,22 +1561,44 @@ func (ctl *Controller) step() {
 			}
 		} else if onGround && !turningInPlace {
 			needJump := tgt.Y > pos.Y+StepHeight
-			if !needJump && dist > 0.05 {
-				// Probe slightly ahead to see if a full-height (> StepHeight) obstacle blocks feet while head+1 is clear
+			feetFloor := ctl.world.GetBlockName(
+				int(math.Floor(pos.X)),
+				int(math.Floor(pos.Y-0.2)),
+				int(math.Floor(pos.Z)),
+			)
+			if !needJump && dist > 0.05 && feetFloor != "farmland" {
+				// Probe slightly ahead in world-Y space so partial-height floors (farmland/dirt_path=0.9375,
+				// soul_sand=0.875, bottom slabs=0.5) never mistake an adjacent y-level block (stepUp <= 0.6)
+				// for a wall and bunny-hop/trample farmland.
 				ux, uz := dx/dist, dz/dist
 				probeX := pos.X + ux*0.45
 				probeZ := pos.Z + uz*0.45
 				bx := int(math.Floor(probeX))
 				bz := int(math.Floor(probeZ))
-				by := int(math.Floor(pos.Y + 0.05))
-				st0 := ctl.world.GetBlockState(bx, by, bz)
-				_, h0, s0 := blockCollisionBounds(proto.BlockNameByState(st0), proto.BlockFlagsByState(st0))
-				st1 := ctl.world.GetBlockState(bx, by+1, bz)
-				_, _, s1 := blockCollisionBounds(proto.BlockNameByState(st1), proto.BlockFlagsByState(st1))
-				st2 := ctl.world.GetBlockState(bx, by+2, bz)
-				_, _, s2 := blockCollisionBounds(proto.BlockNameByState(st2), proto.BlockFlagsByState(st2))
-				if s0 && h0 > StepHeight && h0 <= 1.0 && !s1 && !s2 {
-					needJump = true
+				yBase := int(math.Floor(pos.Y))
+				yTop := int(math.Floor(pos.Y + StepHeight))
+				for by := yBase; by <= yTop; by++ {
+					st0 := ctl.world.GetBlockState(bx, by, bz)
+					nm0 := proto.BlockNameByState(st0)
+					if nm0 == "farmland" {
+						continue
+					}
+					_, h0, s0 := blockCollisionBounds(nm0, proto.BlockFlagsByState(st0))
+					if !s0 || h0 > 1.0 {
+						continue
+					}
+					stepUp := (float64(by) + h0) - pos.Y
+					if stepUp <= StepHeight || stepUp > 1.25 {
+						continue
+					}
+					st1 := ctl.world.GetBlockState(bx, by+1, bz)
+					_, _, s1 := blockCollisionBounds(proto.BlockNameByState(st1), proto.BlockFlagsByState(st1))
+					st2 := ctl.world.GetBlockState(bx, by+2, bz)
+					_, _, s2 := blockCollisionBounds(proto.BlockNameByState(st2), proto.BlockFlagsByState(st2))
+					if !s1 && !s2 {
+						needJump = true
+						break
+					}
 				}
 			}
 			if needJump {

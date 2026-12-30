@@ -1060,6 +1060,16 @@ func (tb *Toolbox) observeMatch(args map[string]any) map[string]any {
 		matchClipped = true
 	}
 
+	floorArg := strArg(args, "floor")
+	volArg := strArg(args, "volume")
+	if volArg == "" && floorArg == "" {
+		if b := strArg(args, "block"); b != "" {
+			volArg = b
+		} else if q := strArg(args, "query"); q != "" {
+			volArg = q
+		}
+	}
+
 	fp := [3]int{1, 2, 1}
 	if rawFP, ok := args["footprint"]; ok && rawFP != nil {
 		p, ok2 := parseInt3(rawFP)
@@ -1067,7 +1077,7 @@ func (tb *Toolbox) observeMatch(args map[string]any) map[string]any {
 			return map[string]any{"ok": false, "reason": "invalid_params", "hint": "footprint 必须为 [dx,dy,dz] 正整数数组（每维 1..12）。"}
 		}
 		fp = p
-	} else if strArg(args, "volume") != "" && strArg(args, "floor") == "" {
+	} else if volArg != "" && floorArg == "" {
 		// When searching for a specific block type without a floor constraint, default footprint to 1x1x1.
 		fp = [3]int{1, 1, 1}
 	}
@@ -1086,8 +1096,8 @@ func (tb *Toolbox) observeMatch(args map[string]any) map[string]any {
 		Scope:       scope,
 		Origin:      origin,
 		Footprint:   fp,
-		Floor:       strArg(args, "floor"),
-		Volume:      strArg(args, "volume"),
+		Floor:       floorArg,
+		Volume:      volArg,
 		Sky:         skyPtr,
 		Reachable:   boolArg(args, "reachable", false),
 		NearBlock:   strArg(args, "near"),

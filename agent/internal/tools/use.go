@@ -1749,10 +1749,11 @@ func (tb *Toolbox) useSleep(ctx context.Context, args map[string]any) map[string
 
 func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[string]any {
 	var equipped string
-	if kw := normalizeItemKeyword(strArg(args, "item")); kw != "" {
-		slot := tb.ensureInHotbarByKeyword(kw)
+	itemKw := normalizeItemKeyword(strArg(args, "item"))
+	if itemKw != "" {
+		slot := tb.ensureInHotbarByKeyword(itemKw)
 		if slot < 0 {
-			return map[string]any{"ok": false, "reason": "no_item", "hint": fmt.Sprintf("背包里没有 %s", kw)}
+			return map[string]any{"ok": false, "reason": "no_item", "hint": fmt.Sprintf("背包里没有 %s", itemKw)}
 		}
 		tb.selectHotbar(slot)
 		equipped = tb.World.HeldItem().Name
@@ -1891,27 +1892,83 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 				"hint":   "在主世界或末地使用充能的重生锚会直接爆炸！仅下界可安全使用重生锚。",
 			}
 		}
-		// Tilling needs AIR directly above the soil (vanilla HoeItem). Grass/flowers on top silently make the
-		// hoe do nothing, so clear replaceable plants first and report anything else that blocks it.
-		if strings.HasSuffix(held, "_hoe") && isHoeTillable(fresh) {
+		// Tilling needs AIR directly above the soil (vanilla HoeItem) and the player not standing right on top of
+		// the tile being converted to 0.9375-high farmland or bobbing in an irrigation trench.
+		isHoe := strings.HasSuffix(held, "_hoe") || strings.HasSuffix(itemKw, "_hoe")
+		if isHoe && isHoeTillable(fresh) {
+			tb.stepBesideTillTarget(ctx, bx, by, bz)
 			if reason, hint := tb.prepareTillSpot(ctx, bx, by, bz); reason != "" {
 				return map[string]any{"ok": false, "reason": reason, "block": fresh, "pos": [3]int{bx, by, bz}, "item": equipped, "hint": hint}
 			}
 		}
+		// Goto, prepareTillSpot (digBlockAt), or 20Hz Reflex can switch HeldSlot away from itemKw before packet send.
+		// Always re-assert the requested item in hotbar right before firing C2SPlayUseItemOn!
+		equipSlot := -1
+		if itemKw != "" {
+			equipSlot = tb.ensureInHotbarByKeyword(itemKw)
+			if equipSlot < 0 {
+				return map[string]any{"ok": false, "reason": "no_item", "hint": fmt.Sprintf("背包里没有 %s", itemKw)}
+			}
+			tb.World.Mu.Lock()
+			changed := tb.World.HeldSlot != equipSlot
+			tb.World.HeldSlot = equipSlot
+			tb.World.Mu.Unlock()
+			if tb.Client != nil {
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlaySetCarriedItem, pk.Short(equipSlot)))
+			}
+			if changed {
+				time.Sleep(55 * time.Millisecond)
+			}
+			equipped = tb.World.HeldItem().Name
+			held = equipped
+			isHoe = strings.HasSuffix(held, "_hoe")
+		}
+		aimY := float64(by) + 0.5
+		hitY := float32(0.5)
+		if !isBlockSwitch {
+			aimY = float64(by) + 0.95
+			hitY = 1.0
+		}
+		tb.Ctrl.LookAt(float64(bx)+0.5, aimY, float64(bz)+0.5)
+		time.Sleep(45 * time.Millisecond)
+
 		stateBefore := tb.World.GetBlockState(bx, by, bz)
 		aboveBefore := tb.World.GetBlockState(bx, by+1, bz)
 		heldBefore := tb.World.HeldItem()
-		_ = tb.Client.WritePacket(pk.Marshal(
-			proto.C2SPlayUseItemOn, pk.VarInt(0),
-			pk.Long(world.EncodeBlockPos(bx, by, bz)),
-			pk.VarInt(1), pk.Float(0.5), pk.Float(0.5), pk.Float(0.5),
-			pk.Boolean(false), pk.Boolean(false), pk.VarInt(tb.Ctrl.NextSeq()),
-		))
+		sendUseOn := func() {
+			if tb.Client == nil {
+				return
+			}
+			_ = tb.Client.WritePacket(pk.Marshal(
+				proto.C2SPlayUseItemOn, pk.VarInt(0),
+				pk.Long(world.EncodeBlockPos(bx, by, bz)),
+				pk.VarInt(1), pk.Float(0.5), pk.Float(hitY), pk.Float(0.5),
+				pk.Boolean(false), pk.Boolean(false), pk.VarInt(tb.Ctrl.NextSeq()),
+			))
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+			tb.World.RecordSwing()
+		}
+		sendUseOn()
 		time.Sleep(250 * time.Millisecond)
-		if strings.HasSuffix(held, "_hoe") {
-			// Block updates can lag a few ticks behind the interaction ack; give tilling time to show up.
-			for i := 0; i < 6 && tb.World.GetBlockState(bx, by, bz) == stateBefore; i++ {
-				time.Sleep(100 * time.Millisecond)
+		if isHoe && isHoeTillable(fresh) {
+			for i := 0; i < 3 && tb.World.GetBlockState(bx, by, bz) == stateBefore; i++ {
+				time.Sleep(80 * time.Millisecond)
+			}
+			// If a transient combat/reflex tick desynced the click, re-assert slot and retry once.
+			if tb.World.GetBlockState(bx, by, bz) == stateBefore && equipSlot >= 0 {
+				if tb.Client != nil {
+					_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlaySetCarriedItem, pk.Short(equipSlot)))
+				}
+				tb.World.Mu.Lock()
+				tb.World.HeldSlot = equipSlot
+				tb.World.Mu.Unlock()
+				time.Sleep(55 * time.Millisecond)
+				tb.Ctrl.LookAt(float64(bx)+0.5, float64(by)+0.95, float64(bz)+0.5)
+				time.Sleep(35 * time.Millisecond)
+				sendUseOn()
+				for i := 0; i < 4 && tb.World.GetBlockState(bx, by, bz) == stateBefore; i++ {
+					time.Sleep(90 * time.Millisecond)
+				}
 			}
 		}
 		if text := strArg(args, "text"); text != "" && proto.BlockHasTag(fresh, proto.BlockTagSign) {

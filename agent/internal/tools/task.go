@@ -1129,12 +1129,20 @@ func (tb *Toolbox) runFarmTask(ctx context.Context, tr *TaskRunner, id, crop str
 		return "failed", "world_not_ready", nil
 	}
 	cropBlock, _, seedItem := cropSeedItem(crop)
+	beforeInv := tb.World.InvSummary()
 	tb.World.Mu.RLock()
 	startDeath := tb.World.DeathSeq
 	px, py, pz := int(math.Floor(tb.World.X)), int(math.Floor(tb.World.Y)), int(math.Floor(tb.World.Z))
+	tb.World.Mu.RUnlock()
+
+	// Phase 0: Unplug any scaffold block (e.g. cobblestone) blocking a 1-block gap in an active farm's irrigation channel
+	// so the two opposing water sources re-form an infinite water source before we scan hydrated soil!
+	unplugged := tb.unplugFarmIrrigation(ctx, tr, id, px, py, pz, radius)
+
+	tb.World.Mu.RLock()
+	px, py, pz = int(math.Floor(tb.World.X)), int(math.Floor(tb.World.Y)), int(math.Floor(tb.World.Z))
 	var mature [][3]int
 	var emptyFarmland [][3]int
-	var tillableHydrated [][3]int
 	for dx := -radius; dx <= radius; dx++ {
 		for dz := -radius; dz <= radius; dz++ {
 			for dy := -6; dy <= 6; dy++ {
@@ -1147,31 +1155,26 @@ func (tb *Toolbox) runFarmTask(ctx context.Context, tr *TaskRunner, id, crop str
 					}
 				} else if blk == "farmland" && world.IsAir(tb.World.GetBlockNameLocked(bx, by+1, bz)) {
 					emptyFarmland = append(emptyFarmland, [3]int{bx, by + 1, bz})
-				} else if (blk == "dirt" || blk == "grass_block") &&
-					tb.tillHeadroomLocked(bx, by, bz) &&
-					tb.hasHydratedWaterNearbyLocked(bx, by, bz) {
-					tillableHydrated = append(tillableHydrated, [3]int{bx, by, bz})
 				}
 			}
 		}
 	}
 	tb.World.Mu.RUnlock()
-	beforeInv := tb.World.InvSummary()
+	tillableHydrated := tb.collectFarmBedTillable(px, py, pz, radius)
 
-	sortNear := func(pts [][3]int, limit int) [][3]int {
-		sort.Slice(pts, func(i, j int) bool {
-			di := (pts[i][0]-px)*(pts[i][0]-px) + (pts[i][2]-pz)*(pts[i][2]-pz)
-			dj := (pts[j][0]-px)*(pts[j][0]-px) + (pts[j][2]-pz)*(pts[j][2]-pz)
+	if len(mature) > 24 {
+		sort.Slice(mature, func(i, j int) bool {
+			di := (mature[i][0]-px)*(mature[i][0]-px) + (mature[i][2]-pz)*(mature[i][2]-pz)
+			dj := (mature[j][0]-px)*(mature[j][0]-px) + (mature[j][2]-pz)*(mature[j][2]-pz)
 			return di < dj
 		})
-		if len(pts) > limit {
-			pts = pts[:limit]
-		}
-		return pts
+		mature = mature[:24]
 	}
-	mature = sortNear(mature, 24)
-	emptyFarmland = sortNear(emptyFarmland, 16)
-	tillableHydrated = sortNear(tillableHydrated, 24)
+	sortFarmSnakeOrder(mature)
+	sortFarmSnakeOrder(emptyFarmland)
+	if len(emptyFarmland) > 24 {
+		emptyFarmland = emptyFarmland[:24]
+	}
 
 	harvested := 0
 	replanted := 0
@@ -1221,9 +1224,8 @@ func (tb *Toolbox) runFarmTask(ctx context.Context, tr *TaskRunner, id, crop str
 		}
 	}
 
-	// Phase 3: Auto-repair / rebuild farmland near water when no mature/planted crops were tended!
+	// Phase 3: Restore trampled farm plot tiles (strictly scoped to the farm bed / border frame).
 	if len(tillableHydrated) > 0 {
-		// If we're out of wheat_seeds, cut nearby grass briefly to gather seeds first.
 		if seedItem == "wheat_seeds" && tb.World.InvSummary()[seedItem] == 0 {
 			if grassPos := tb.findGatherPositions("short_grass", 16, 6); len(grassPos) > 0 {
 				tr.updateProgress(id, 0, len(grassPos), "割草收集小麦种子以重建农田")
@@ -1240,7 +1242,7 @@ func (tb *Toolbox) runFarmTask(ctx context.Context, tr *TaskRunner, id, crop str
 					if abort, why := tb.taskDeathOrCrisis(startDeath); abort {
 						return "cancelled", fmt.Sprintf("%s（已开垦 %d、种植 %d）", why, tilled, replanted), tb.diffInvSafe(beforeInv)
 					}
-					tr.updateProgress(id, i, len(tillableHydrated), fmt.Sprintf("水边开垦重建农田 (%d/%d)", i+1, len(tillableHydrated)))
+					tr.updateProgress(id, i, len(tillableHydrated), fmt.Sprintf("修复重耕农田地块 (%d/%d)", i+1, len(tillableHydrated)))
 					tillRes := tb.runPhysicalStep(ctx, "use", map[string]any{
 						"action": "interact",
 						"item":   hoe,
@@ -1261,7 +1263,9 @@ func (tb *Toolbox) runFarmTask(ctx context.Context, tr *TaskRunner, id, crop str
 		}
 	}
 
-	// Phase 4: speed up with bone meal (age +2..5 per use), then harvest + replant what became mature.
+	// Phase 4: Compost surplus seeds (>24, keeping >=20 reserve) into nearby composter when bone_meal == 0,
+	// then speed up immature crops with bone meal and harvest + replant what matured.
+	composted := tb.compostSurplusSeeds(ctx, tr, id, seedItem, radius, startDeath)
 	if n := tb.World.InvSummary()["bone_meal"]; n > 0 {
 		boneUsed, boneHarvested, boneReplanted := tb.boneMealAndHarvest(ctx, tr, id, cropBlock, seedItem, radius, startDeath)
 		_ = boneUsed
@@ -1269,11 +1273,18 @@ func (tb *Toolbox) runFarmTask(ctx context.Context, tr *TaskRunner, id, crop str
 		replanted += boneReplanted
 	}
 
-	if harvested == 0 && replanted == 0 && tilled == 0 {
-		return "failed", fmt.Sprintf("附近 %d 格内暂无成熟 %s，且缺少种子/锄头或水边可开垦土地", radius, cropBlock), tb.diffInvSafe(beforeInv)
+	if unplugged == 0 && harvested == 0 && replanted == 0 && tilled == 0 && composted == 0 {
+		return "failed", fmt.Sprintf("附近 %d 格内暂无成熟 %s，且缺少种子/锄头或可修复农田地块", radius, cropBlock), tb.diffInvSafe(beforeInv)
 	}
-	tr.updateProgress(id, harvested+tilled+replanted, harvested+tilled+replanted, fmt.Sprintf("农田经营完成：收割 %d、开垦 %d、种植 %d", harvested, tilled, replanted))
-	return "completed", fmt.Sprintf("农田经营完成：收割 %s %d 格，开垦耕地 %d 格，种植 %d 格", cropBlock, harvested, tilled, replanted), tb.diffInvSafe(beforeInv)
+	msg := fmt.Sprintf("农田经营完成：收割 %s %d 格，修复耕地 %d 格，种植 %d 格", cropBlock, harvested, tilled, replanted)
+	if unplugged > 0 {
+		msg += fmt.Sprintf("，疏通水渠 %d 格", unplugged)
+	}
+	if composted > 0 {
+		msg += fmt.Sprintf("，堆肥制骨粉 %d 个", composted)
+	}
+	tr.updateProgress(id, harvested+tilled+replanted, harvested+tilled+replanted, msg)
+	return "completed", msg, tb.diffInvSafe(beforeInv)
 }
 
 func (tb *Toolbox) runFollowTask(ctx context.Context, tr *TaskRunner, id, targetPlayer string, keepDist float64) (string, string, map[string]int) {

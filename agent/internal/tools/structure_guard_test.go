@@ -293,3 +293,75 @@ func TestStructureRegistryAndDiff(t *testing.T) {
 		t.Fatalf("repair result=%v", res)
 	}
 }
+
+func TestVillageFarmSelfHealingUnplugAndScopedBed(t *testing.T) {
+	w := newTestChunkWorld()
+	ch := w.Chunks[world.ChunkKey{X: 0, Z: 0}]
+	set := func(x, y, z int, n string) { ch.SetBlockState(x, y, z, blockStateID(n)) }
+
+	// Fill surrounding village lawn at y=63 with grass_block (including x=9..12 within 4m of water at x=6).
+	for x := 1; x <= 14; x++ {
+		for z := 1; z <= 14; z++ {
+			set(x, 62, z, "dirt")
+			set(x, 63, z, "grass_block")
+		}
+	}
+	// Build a damaged village farm at x=3..9, z=3..11 (oak_log border with a missing log gap at x=9,z=6,
+	// central water channel at x=6,z=4..10 plugged by cobblestone at (6,63,8), composter at (4,64,4),
+	// surviving farmland at (4,63,6),(5,63,10),(7,63,5),(8,63,9), and trampled dirt/grass inside).
+	for x := 3; x <= 9; x++ {
+		set(x, 63, 3, "oak_log")
+		set(x, 63, 11, "oak_log")
+	}
+	for z := 4; z <= 10; z++ {
+		set(3, 63, z, "oak_log")
+		if z != 6 { // simulate missing border log opening onto village lawn
+			set(9, 63, z, "oak_log")
+		}
+		set(6, 63, z, "water")
+	}
+	set(6, 63, 8, "cobblestone") // scaffold plug inside irrigation trench!
+	set(4, 63, 4, "dirt")
+	set(4, 64, 4, "composter") // village composter must not be tilled under
+
+	surviving := [][3]int{{4, 63, 6}, {5, 63, 10}, {7, 63, 5}, {8, 63, 9}}
+	for _, f := range surviving {
+		set(f[0], f[1], f[2], "farmland")
+		set(f[0], f[1]+1, f[2], "wheat")
+	}
+	set(5, 63, 6, "dirt")
+	set(7, 63, 7, "grass_block")
+
+	w.PositionReady = true
+	w.X, w.Y, w.Z = 5.5, 64.0, 6.5
+	tb := &Toolbox{World: w, WorldMem: NewWorldMemoryStore(filepath.Join(t.TempDir(), "wm.json"))}
+
+	plugs := tb.findPluggedIrrigationBlocks(6, 64, 7, 10)
+	if len(plugs) != 1 || plugs[0] != [3]int{6, 63, 8} {
+		t.Fatalf("expected plugged irrigation block [6 63 8], got %v", plugs)
+	}
+
+	// Simulate unplugging water and verify scoped farm-bed retilling.
+	set(6, 63, 8, "water")
+	toTill := tb.collectFarmBedTillable(6, 64, 7, 12)
+	if len(toTill) == 0 {
+		t.Fatalf("expected trampled farm bed cells to be collected")
+	}
+	for _, p := range toTill {
+		if p[0] < 4 || p[0] > 8 || p[2] < 4 || p[2] > 10 || p[0] == 6 {
+			t.Fatalf("collectFarmBedTillable leaked outside farm bed or into water trench: %v", p)
+		}
+		if p == [3]int{4, 63, 4} {
+			t.Fatalf("must not attempt to till dirt underneath composter at [4 63 4]")
+		}
+	}
+
+	// Verify observe(mode="match", block="farmland") aliases block->volume instead of matching dirt floors.
+	obs := tb.observeMatch(map[string]any{"mode": "match", "block": "farmland", "radius": float64(10)})
+	if okv, _ := obs["ok"].(bool); !okv {
+		t.Fatalf("observe match failed: %v", obs)
+	}
+	if total, _ := obs["total"].(int); total != len(surviving) {
+		t.Fatalf("expected observe(mode=match, block=farmland) to match %d farmland blocks, got total=%v (%v)", len(surviving), obs["total"], obs)
+	}
+}

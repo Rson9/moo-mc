@@ -138,6 +138,9 @@ func (tb *Toolbox) BlockOps() *motion.BlockOps {
 			return reason == ""
 		},
 		PlaceBlock: func(ctx context.Context, x, y, z int) bool {
+			if tb.World != nil && motion.IsProtectedWaterChannel(tb.World, x, y, z) {
+				return false
+			}
 			item := tb.findScaffoldItem()
 			if item == "" {
 				return false

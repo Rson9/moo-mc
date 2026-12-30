@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/minorcell/moo-mc/agent/internal/telemetry"
+	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
 // Dry footing: floating / treading water is the wrong place to do work. Mining while !onGround is 5x slower
@@ -23,6 +24,10 @@ const (
 // nearestDryStand returns the closest standable cell (by horizontal then vertical distance) within radius of
 // (cx,cy,cz), scanning y in [cy-1, cy+3]. stand reports whether a cell is a safe dry standing position.
 func nearestDryStand(cx, cy, cz, radius int, stand func(x, y, z int) bool) ([3]int, bool) {
+	return nearestDryStandScored(cx, cy, cz, radius, stand, nil)
+}
+
+func nearestDryStandScored(cx, cy, cz, radius int, stand func(x, y, z int) bool, penalty func(x, y, z int) float64) ([3]int, bool) {
 	type cand struct {
 		p [3]int
 		d float64
@@ -31,9 +36,13 @@ func nearestDryStand(cx, cy, cz, radius int, stand func(x, y, z int) bool) ([3]i
 	for dx := -radius; dx <= radius; dx++ {
 		for dz := -radius; dz <= radius; dz++ {
 			for y := cy - 1; y <= cy+3; y++ {
-				if stand(cx+dx, y, cz+dz) {
+				x, z := cx+dx, cz+dz
+				if stand(x, y, z) {
 					d := math.Hypot(float64(dx), float64(dz)) + 0.6*math.Abs(float64(y-cy))
-					cands = append(cands, cand{[3]int{cx + dx, y, cz + dz}, d})
+					if penalty != nil {
+						d += penalty(x, y, z)
+					}
+					cands = append(cands, cand{[3]int{x, y, z}, d})
 				}
 			}
 		}
@@ -97,7 +106,11 @@ func (tb *Toolbox) ensureDryFooting(ctx context.Context, name string, args map[s
 	bp := [3]int{int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))}
 	feet := tb.World.GetBlockName(bp[0], bp[1], bp[2])
 	eye := tb.World.GetBlockName(bp[0], int(math.Floor(py+1.62)), bp[2])
-	inWater := feet == "water" || feet == "bubble_column" || eye == "water" || eye == "bubble_column"
+	under := tb.World.GetBlockName(bp[0], int(math.Floor(py-0.45)), bp[2])
+	// Treading water at the top of a 1-block trench bobs py to y+0.02..0.20 (feet="air", under="water").
+	surfaceBobbing := (under == "water" || under == "bubble_column") &&
+		!world.IsSolid(feet) && feet != "lily_pad" && !strings.HasSuffix(feet, "_carpet")
+	inWater := feet == "water" || feet == "bubble_column" || eye == "water" || eye == "bubble_column" || surfaceBobbing
 	if !inWater {
 		return false, ""
 	}
@@ -120,12 +133,18 @@ func (tb *Toolbox) ensureDryFooting(ctx context.Context, name string, args map[s
 	tb.lastDryAttempt = time.Now()
 	tb.dryMu.Unlock()
 
-	target, ok := nearestDryStand(bp[0], bp[1], bp[2], dryFootingMaxRadius, tb.isSafeStand)
+	target, ok := nearestDryStandScored(bp[0], bp[1], bp[2], dryFootingMaxRadius, tb.isSafeStand, func(x, y, z int) float64 {
+		if tb.World.GetBlockName(x, y-1, z) == "farmland" {
+			return 3.5 // prefer stepping onto log/grass/stone banks rather than climbing onto farmland crops
+		}
+		return 0
+	})
 	if !ok {
 		return false, "在水面且 16 格内找不到干燥落脚点，无法先上岸；操作效率/成功率会很低，建议先走到有陆地的方向。"
 	}
 	t0 := time.Now()
-	res := tb.Ctrl.Goto(ctx, float64(target[0])+0.5, float64(target[1]), float64(target[2])+0.5, 1.2, 8*time.Second)
+	// Use tight radius 0.45 (not 1.2) so an adjacent shore 1.0m from a 1-block water trench actually pulls us ashore!
+	res := tb.Ctrl.Goto(ctx, float64(target[0])+0.5, float64(target[1]), float64(target[2])+0.5, 0.45, 8*time.Second)
 	telemetry.Emit("footing", map[string]any{"tool": name, "ok": res.OK, "reason": res.Reason, "dist": int(math.Hypot(float64(target[0]-bp[0]), float64(target[2]-bp[2]))), "dur_ms": time.Since(t0).Milliseconds()})
 	return true, ""
 }

@@ -254,11 +254,19 @@ func (m *Movements) envPenalty(pos BlockPos) float64 {
 		}
 	}
 	if below == "farmland" {
-		// Avoid trampling players' farmland crops when a nearby path exists.
-		pen += 2.2
+		// Avoid cutting through farmland crop beds during transit when a border path exists.
+		pen += 6.5
 	}
 	feetSt := m.w.GetBlockState(pos.X, pos.Y, pos.Z)
 	feet := proto.BlockNameByState(feetSt)
+	if isWaterLike(feet) {
+		if IsProtectedWaterChannel(m.w, pos.X, pos.Y, pos.Z) {
+			// Never use farm irrigation trenches or 1-block canals as walkways / standing spots.
+			pen += 18.0
+		} else {
+			pen += 2.2
+		}
+	}
 	if feet == "pointed_dripstone" || feet == "icicle" || feet == "sulfur_spike" {
 		if m.RetreatSafe {
 			pen += 1000.0
@@ -389,6 +397,45 @@ func isOpenableBlock(name string) bool {
 
 func isSafeWater(name string) bool {
 	return isWaterLike(name)
+}
+
+func isFarmCropOrSoil(name string) bool {
+	switch name {
+	case "farmland", "wheat", "carrots", "potatoes", "beetroots",
+		"melon_stem", "pumpkin_stem", "attached_melon_stem", "attached_pumpkin_stem",
+		"torchflower_crop", "pitcher_crop", "sugar_cane":
+		return true
+	}
+	return false
+}
+
+// IsProtectedWaterChannel reports whether a water cell at (x, y, z) hydrates nearby farmland/crops
+// (within vanilla's 4-block hydration radius) or forms a 1-block-wide enclosed canal/trough between
+// solid banks. Scaffolding must never plug these water sources, and navigation should walk around them.
+func IsProtectedWaterChannel(w *world.World, x, y, z int) bool {
+	if w == nil || !w.HasChunkAt(x, z) {
+		return false
+	}
+	if !isWaterLike(w.GetBlockName(x, y, z)) {
+		return false
+	}
+	if (world.IsSolid(w.GetBlockName(x-1, y, z)) && world.IsSolid(w.GetBlockName(x+1, y, z))) ||
+		(world.IsSolid(w.GetBlockName(x, y, z-1)) && world.IsSolid(w.GetBlockName(x, y, z+1))) {
+		return true
+	}
+	for dx := -4; dx <= 4; dx++ {
+		for dz := -4; dz <= 4; dz++ {
+			if !w.HasChunkAt(x+dx, z+dz) {
+				continue
+			}
+			for dy := -1; dy <= 2; dy++ {
+				if isFarmCropOrSoil(w.GetBlockName(x+dx, y+dy, z+dz)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // getBlock mirrors Movements.getBlock in lib/movements.js.
@@ -647,6 +694,9 @@ func (m *Movements) getMoveForward(node BlockPos, dir [2]int, neighbors *[]Move)
 			blockD.name != "lava" && blockD.name != "fire" && !isWaterLike(blockD.name) {
 			return
 		}
+		if isWaterLike(blockD.name) && IsProtectedWaterChannel(m.w, blockD.pos.X, blockD.pos.Y, blockD.pos.Z) {
+			return // Never plug farm irrigation channels or narrow 1-block canals with scaffold blocks!
+		}
 		toPlace = append(toPlace, placeAction{pos: blockD.pos, useOne: false})
 		cost += m.PlaceCost
 	}
@@ -661,8 +711,11 @@ func (m *Movements) getMoveForward(node BlockPos, dir [2]int, neighbors *[]Move)
 		return
 	}
 
-	if m.getBlock(node, 0, 0, 0).liquid {
+	curLiquid := m.getBlock(node, 0, 0, 0).liquid
+	if curLiquid {
 		cost += m.LiquidCost
+	} else if blockC.liquid {
+		cost += 3.5
 	}
 
 	*neighbors = append(*neighbors, Move{
@@ -692,6 +745,9 @@ func (m *Movements) getMoveJumpUp(node BlockPos, dir [2]int, neighbors *[]Move) 
 	baseH := m.effectiveStandingHeight(node, block0)
 	if blockC.height-baseH > 1.2 {
 		return // Too high to jump (excludes fences/walls at 1.5 and full-block jumps from half-slabs)
+	}
+	if blockC.name == "farmland" && !m.RetreatSafe {
+		cost += 35.0
 	}
 
 	cost += m.safeOrBreak(blockA, &toBreak)
@@ -813,6 +869,13 @@ func (m *Movements) getMoveDiagonal(node BlockPos, dir [2]int, neighbors *[]Move
 		if !blockD.safe {
 			return // don't self-immolate
 		}
+		dropFloor := m.getBlock(node, dir[0], -2, dir[1])
+		if dropFloor.physical && dropFloor.name == "farmland" && !m.RetreatSafe {
+			return // 1-block drop onto 0.9375 farmland has fallDistance 1.0625 > 0.5 and tramples crops
+		}
+		if !m.getBlock(node, 0, 0, 0).liquid && blockD.liquid {
+			cost += 3.5
+		}
 		*neighbors = append(*neighbors, Move{
 			pos:  BlockPos{X: blockC.pos.X, Y: blockC.pos.Y - 1, Z: blockC.pos.Z},
 			cost: cost,
@@ -832,6 +895,10 @@ func (m *Movements) getLandingBlock(node BlockPos, dir [2]int) (blockInfo, bool)
 			return blockLand, true
 		}
 		if blockLand.physical {
+			if blockLand.name == "farmland" && !m.RetreatSafe {
+				// Any >= 1-block drop onto farmland exceeds vanilla's 0.5 fallDistance trample threshold.
+				return blockInfo{}, false
+			}
 			landAirY := blockLand.pos.Y + 1
 			if node.Y-landAirY <= m.MaxDropDown {
 				return m.getBlock(blockLand.pos, 0, 1, 0), true
@@ -879,6 +946,9 @@ func (m *Movements) getMoveDropDown(node BlockPos, dir [2]int, neighbors *[]Move
 
 	if blockC.liquid {
 		return // dont go underwater
+	}
+	if !m.getBlock(node, 0, 0, 0).liquid && blockLand.liquid {
+		cost += 3.5
 	}
 	if drop := node.Y - blockLand.pos.Y; drop >= 2 {
 		// Discourage blindly dropping into deep pits/caves when a flat route exists.
@@ -1009,6 +1079,9 @@ func (m *Movements) getMoveWaterExit(node BlockPos, dir [2]int, neighbors *[]Mov
 	var toPlace []placeAction
 	var toBreak []BlockPos
 	cost := 2.0 + m.LiquidCost
+	if blockC.name == "farmland" && !m.RetreatSafe {
+		cost += 35.0
+	}
 	cost += m.passOrOpen(blockB, &toPlace, &toBreak)
 	if cost > 100 {
 		return
@@ -1033,7 +1106,8 @@ func (m *Movements) getMoveParkour(node BlockPos, dir [2]int, neighbors *[]Move)
 		return
 	}
 	cur := m.getBlock(node, 0, 0, 0)
-	if cur.liquid || cur.climbable || !m.getBlock(node, 0, -1, 0).physical {
+	takeoffFloor := m.getBlock(node, 0, -1, 0)
+	if cur.liquid || cur.climbable || !takeoffFloor.physical || takeoffFloor.name == "farmland" {
 		return
 	}
 	// Require solid headroom above takeoff (y+2) and over the 1-block gap (y, y+1, y+2).
