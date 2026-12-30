@@ -63,10 +63,11 @@ func (tb *Toolbox) stepBesideTillTarget(ctx context.Context, bx, by, bz int) {
 	overTile := px+0.32 > float64(bx) && px-0.32 < float64(bx+1) &&
 		pz+0.32 > float64(bz) && pz-0.32 < float64(bz+1) &&
 		math.Abs(py-float64(by+1)) < 0.9
+	belowSoilTop := py < float64(by)+0.5
 	under := tb.World.GetBlockName(int(math.Floor(px)), int(math.Floor(py-0.45)), int(math.Floor(pz)))
 	inWater := under == "water" || under == "bubble_column" ||
 		tb.World.GetBlockName(int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))) == "water"
-	if !overTile && !inWater {
+	if !overTile && !inWater && !belowSoilTop {
 		return
 	}
 	type standCand struct {
@@ -83,7 +84,7 @@ func (tb *Toolbox) stepBesideTillTarget(ctx context.Context, bx, by, bz int) {
 			if hd > 2.6 {
 				continue
 			}
-			for dy := 0; dy <= 2; dy++ {
+			for dy := 1; dy <= 2; dy++ {
 				sx, sy, sz := bx+dx, by+dy, bz+dz
 				if !tb.isSafeStand(sx, sy, sz) {
 					continue

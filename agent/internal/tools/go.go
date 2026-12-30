@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	pk "github.com/Tnze/go-mc/net/packet"
 	"github.com/minorcell/moo-mc/agent/internal/motion"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/spatial"
@@ -595,14 +594,11 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 		deg := float32(numArg(args, "degrees", 90))
 		tb.World.Mu.Lock()
 		tb.World.Yaw += deg
-		yaw, pitch := tb.World.Yaw, tb.World.Pitch
-		onGround := tb.World.OnGround
 		tb.World.Mu.Unlock()
-		var flags byte
-		if onGround {
-			flags = 1
+		if tb.Client != nil {
+			// Let physics.go:Step() transmit the updated yaw paired with ClientTickEnd.
+			time.Sleep(55 * time.Millisecond)
 		}
-		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayMovePlayerRot, pk.Float(yaw), pk.Float(pitch), pk.Byte(flags)))
 		return map[string]any{"ok": true, "mode": "turn", "degrees": deg}
 
 	case "tp":

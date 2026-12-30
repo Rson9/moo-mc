@@ -1266,7 +1266,6 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 					w.Mu.Lock()
 					w.Pitch = 90.0
 					w.Mu.Unlock()
-					_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayMovePlayerRot, pk.Float(curYaw), pk.Float(90.0), pk.Byte(1)))
 					_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(curYaw), pk.Float(90.0)))
 				}
 				if clutchPrevSlot >= 0 && clutchPrevSlot < 9 && clutchPrevSlot != curSlot {
@@ -1301,7 +1300,6 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 							w.Mu.Lock()
 							w.Pitch = 90.0
 							w.Mu.Unlock()
-							_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayMovePlayerRot, pk.Float(curYaw), pk.Float(90.0), pk.Byte(0)))
 							if cItem == "water_bucket" {
 								_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(curYaw), pk.Float(90.0)))
 								clutchScoopPending = true
@@ -1356,7 +1354,6 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 								w.Mu.Lock()
 								w.Yaw, w.Pitch = pYaw, pPitch
 								w.Mu.Unlock()
-								_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayMovePlayerRot, pk.Float(pYaw), pk.Float(pPitch), pk.Byte(0)))
 								_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(pYaw), pk.Float(pPitch)))
 								msg := fmt.Sprintf("坠落深渊/虚空，自动投掷末影珍珠拉回 [%.0f,%.0f,%.0f]", tx, ty, tz)
 								a.Log("SYS", "[REFLEX] "+msg)
@@ -1418,14 +1415,9 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 			tPitch := float32(-math.Atan2(dy, horiz) * 180.0 / math.Pi)
 			w.Mu.Lock()
 			w.Yaw, w.Pitch = tYaw, tPitch
-			onGndShield := w.OnGround
 			w.Mu.Unlock()
-			// Always sync facing rotation to the server! Vanilla shield ONLY blocks frontal ±90° attacks/blasts.
-			var rotFlags byte
-			if onGndShield {
-				rotFlags = 1
-			}
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayMovePlayerRot, pk.Float(tYaw), pk.Float(tPitch), pk.Byte(rotFlags)))
+			// Never send C2SPlayMovePlayerRot here: newTickReflex runs inside physics.go:Step() right before
+			// Step() re-reads w.Yaw/w.Pitch and sends the single per-tick MovePlayerPosRot + ClientTickEnd!
 			if !shieldRaised {
 				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(1), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(tYaw), pk.Float(tPitch)))
 				w.Mu.Lock()

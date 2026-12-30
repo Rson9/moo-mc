@@ -370,7 +370,6 @@ func (tb *Toolbox) useCrossbowAttack(ctx context.Context, target *world.Entity, 
 		evx, evy, evz := e.VX, e.VY, e.VZ
 		freshVel := !e.LastMoveAt.IsZero() && time.Since(e.LastMoveAt) < 400*time.Millisecond
 		px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
-		onGround := tb.World.OnGround
 		tb.World.Mu.RUnlock()
 
 		dist := dist3(ex, ey, ez, px, py, pz)
@@ -380,11 +379,9 @@ func (tb *Toolbox) useCrossbowAttack(ctx context.Context, target *world.Entity, 
 		leadX, leadY, leadZ := leadBowTarget(ex, ey+targetCenterHeight(target.TypeName), ez, evx, evy, evz, freshVel, dist)
 		yaw, pitch := calcBowAnglesArc(px, py+1.62, pz, leadX, leadY, leadZ, false)
 		tb.Ctrl.LookAngles(yaw, pitch)
-		var flags byte
-		if onGround {
-			flags = 1
+		if tb.Client != nil {
+			time.Sleep(55 * time.Millisecond)
 		}
-		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayMovePlayerRot, pk.Float(yaw), pk.Float(pitch), pk.Byte(flags)))
 		// Step 1: Load crossbow (~1.35s vanilla base charge time) ONLY if not already charged!
 		alreadyCharged := tb.World.HeldItem().ChargedProjectile
 		if !alreadyCharged {
@@ -409,7 +406,9 @@ func (tb *Toolbox) useCrossbowAttack(ctx context.Context, target *world.Entity, 
 		tb.World.Mu.RUnlock()
 		yaw, pitch = calcBowAnglesArc(px, py+1.62, pz, ex, ey+targetCenterHeight(target.TypeName), ez, false)
 		tb.Ctrl.LookAngles(yaw, pitch)
-		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayMovePlayerRot, pk.Float(yaw), pk.Float(pitch), pk.Byte(flags)))
+		if tb.Client != nil {
+			time.Sleep(55 * time.Millisecond)
+		}
 		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(yaw), pk.Float(pitch)))
 		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
 		fired++

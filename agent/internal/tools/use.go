@@ -890,7 +890,6 @@ func (tb *Toolbox) useBowAttack(ctx context.Context, target *world.Entity, bowSl
 			freshVel = !e.LastMoveAt.IsZero() && time.Since(e.LastMoveAt) < 400*time.Millisecond
 		}
 		px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
-		onGround := tb.World.OnGround
 		tb.World.Mu.RUnlock()
 		if !exists {
 			break
@@ -948,12 +947,12 @@ func (tb *Toolbox) useBowAttack(ctx context.Context, target *world.Entity, bowSl
 		tb.World.Mu.Lock()
 		tb.World.Yaw, tb.World.Pitch = yaw, pitch
 		tb.World.Mu.Unlock()
-		var flags byte
-		if onGround {
-			flags = 1
+		if tb.Client != nil {
+			// Wait 1 physics tick so physics.go:Step() sends the single per-tick MovePlayerPosRot + ClientTickEnd
+			// (MC 26.4.1 kicks with invalid_player_movement if >=2 MovePlayer packets arrive before ClientTickEnd!).
+			time.Sleep(55 * time.Millisecond)
 		}
-		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayMovePlayerRot, pk.Float(yaw), pk.Float(pitch), pk.Byte(flags)))
-		// Start drawing bow (main hand = 0)
+		// Start drawing bow (main hand = 0); C2SPlayUseItem also embeds exact (yaw, pitch).
 		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(yaw), pk.Float(pitch)))
 
 		// Hold draw for 1.05s (full charge = 20 ticks), tracking target's live motion mid-draw.
@@ -971,7 +970,6 @@ func (tb *Toolbox) useBowAttack(ctx context.Context, target *world.Entity, bowSl
 				freshVel = !live.LastMoveAt.IsZero() && time.Since(live.LastMoveAt) < 400*time.Millisecond
 			}
 			px, py, pz = tb.World.X, tb.World.Y, tb.World.Z
-			onGround = tb.World.OnGround
 			tb.World.Mu.RUnlock()
 			liveDist := dist3(ex, ey, ez, px, py, pz)
 			leadX, leadY, leadZ = leadBowTarget(ex, ey+targetCenterHeight(target.TypeName), ez, evx, evy, evz, freshVel, liveDist)
@@ -979,11 +977,6 @@ func (tb *Toolbox) useBowAttack(ctx context.Context, target *world.Entity, bowSl
 			tb.World.Mu.Lock()
 			tb.World.Yaw, tb.World.Pitch = yaw, pitch
 			tb.World.Mu.Unlock()
-			flags = 0
-			if onGround {
-				flags = 1
-			}
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayMovePlayerRot, pk.Float(yaw), pk.Float(pitch), pk.Byte(flags)))
 		}
 
 		// Release fully charged arrow!
@@ -1952,25 +1945,14 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 			hx := float64(bx) + float64(cx)
 			hy := float64(by) + float64(cy)
 			hz := float64(bz) + float64(cz)
-			yaw, pitch := tb.Ctrl.LookAtFast(hx, hy, hz)
+			tb.Ctrl.LookAtFast(hx, hy, hz)
 			if tb.Client == nil {
 				return
 			}
-			tb.World.Mu.RLock()
-			spx, spy, spz := tb.World.X, tb.World.Y, tb.World.Z
-			onGnd := tb.World.OnGround
-			tb.World.Mu.RUnlock()
-			var mflags byte
-			if onGnd {
-				mflags = 1
-			}
-			_ = tb.Client.WritePacket(pk.Marshal(
-				proto.C2SPlayMovePlayerPosRot,
-				pk.Double(spx), pk.Double(spy), pk.Double(spz),
-				pk.Float(yaw), pk.Float(pitch),
-				pk.Byte(mflags),
-			))
-			time.Sleep(25 * time.Millisecond)
+			// Never write C2SPlayMovePlayer* outside physics.go:Step()! MC 26.4.1 enforces at most 1 MovePlayer
+			// packet per ClientTickEnd (0x0D) and kicks with invalid_player_movement on duplicate move packets.
+			// Sleeping 60ms lets Step() transmit the updated look + ClientTickEnd cleanly.
+			time.Sleep(60 * time.Millisecond)
 			_ = tb.Client.WritePacket(pk.Marshal(
 				proto.C2SPlayUseItemOn, pk.VarInt(0),
 				pk.Long(world.EncodeBlockPos(bx, by, bz)),
