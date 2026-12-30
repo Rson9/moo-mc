@@ -22,6 +22,7 @@ import (
 	"github.com/minorcell/moo-mc/agent/internal/brain"
 	"github.com/minorcell/moo-mc/agent/internal/discord"
 	"github.com/minorcell/moo-mc/agent/internal/motion"
+	"github.com/minorcell/moo-mc/agent/internal/policy"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/rcon"
 	"github.com/minorcell/moo-mc/agent/internal/telemetry"
@@ -37,7 +38,8 @@ type Config struct {
 	BaseURL          string
 	WireAPI          string
 	ExtraHeaders     map[string]string
-	Model            string
+	Model              string
+	ModelPresets       []string
 	ReasoningEffort    string
 	PlannerModel       string
 	PlannerIntervalMin int
@@ -191,12 +193,7 @@ func (a *MooAgent) isPeerBot(sender string) bool {
 	}
 	a.mu.RLock()
 	peers := a.cfg.PeerBots
-	self := strings.ToLower(strings.TrimSpace(a.cfg.Username))
 	a.mu.RUnlock()
-	if len(peers) == 0 && self != "moo" {
-		// Default peer bot when running as a sibling agent (e.g. yoo alongside moo).
-		peers = []string{"moo"}
-	}
 	for _, p := range peers {
 		if strings.ToLower(strings.TrimSpace(p)) == s {
 			return true
@@ -206,8 +203,8 @@ func (a *MooAgent) isPeerBot(sender string) bool {
 }
 
 func isUrgentPeerMessage(body string) bool {
-	for _, kw := range []string{"⚠️", "SOS", "sos", "救命", "快撤", "别下去", "封口", "封死", "紧急", "围死", "着火", "快跑", "小心背后"} {
-		if strings.Contains(body, kw) {
+	for _, kw := range policy.Get().Chat.UrgentKeywords {
+		if kw != "" && strings.Contains(body, kw) {
 			return true
 		}
 	}
@@ -259,7 +256,8 @@ func (a *MooAgent) enqueuePlayerChat(sender, body string) {
 		if a.lastPeerWakeAt == nil {
 			a.lastPeerWakeAt = make(map[string]time.Time)
 		}
-		if prev, ok := a.lastPeerWakeAt[key]; !ok || now.Sub(prev) >= 60*time.Second {
+		peerCooldown := time.Duration(policy.Get().Chat.PeerWakeCooldownSec) * time.Second
+		if prev, ok := a.lastPeerWakeAt[key]; !ok || now.Sub(prev) >= peerCooldown {
 			a.lastPeerWakeAt[key] = now
 			shouldWake = true
 		}

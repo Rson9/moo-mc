@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/minorcell/moo-mc/agent/internal/policy"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
@@ -73,17 +74,17 @@ func CountPlankEquivalents(inv map[string]int) int {
 // FindBestCompressibleItem returns an item with >= 18 units (saves at least 1 full slot or significant bulk)
 // that can be compressed 9-to-1 into a storage block to free backpack space without discarding anything!
 func FindBestCompressibleItem(inv map[string]int) (rawItem string, blockItem string, crafts int) {
+	ip := policy.Get().Inventory
 	bestCrafts := 0
 	for item, blk := range compressibleBlockRecipes {
 		cnt := inv[item]
-		// Only compress when holding enough to meaningfully reclaim space (>= 18 for common bulk, >= 9 when inv is tight & >=2 stacks or >=27)
-		if cnt < 18 {
+		if cnt < ip.CompressMinCount {
 			continue
 		}
-		// Keep a small working reserve (9 units) of coal/iron_ingot/wheat so crafting/torches stay instant.
+		// Keep a small working reserve of coal/iron_ingot/wheat so crafting/torches stay instant.
 		reserve := 0
 		if item == "coal" || item == "iron_ingot" || item == "wheat" {
-			reserve = 9
+			reserve = ip.CompressReserveCount
 		}
 		c := (cnt - reserve) / 9
 		if c > bestCrafts {
@@ -455,22 +456,30 @@ func ScoreInventorySlotsWithContext(inv [46]world.Slot, dim string, activeGoal s
 			u.AssetValue = math.Max(20, u.Weight*0.7)
 		}
 
+		ip := policy.Get().Inventory
+		if ov, hasOv := ip.ItemValueOverrides[n]; hasOv {
+			u.AssetValue = ov
+			u.CarryUtility = ov
+			u.Reason = "policy_override"
+		}
+
 		// When trained Colab InvNet weights are loaded, blend contextual neural score with hard safety anchors!
-		if hasNeuralInv && u.Reason != "rare_or_enchanted" && u.Reason != "nether_piglin_disguise" && u.Reason != "high_asset_store_safe" && u.Reason != "nether_unusable_store" {
+		if hasNeuralInv && u.Reason != "rare_or_enchanted" && u.Reason != "nether_piglin_disguise" && u.Reason != "high_asset_store_safe" && u.Reason != "nether_unusable_store" && u.Reason != "policy_override" {
 			feats := ExtractInvSlotFeatures(sl, bestToolSlot[i], stackRank, dim, activeGoal, usedSlots, wearingGold)
 			if nnW, ok := PredictNeuralInvWeight(feats); ok {
-				u.CarryUtility = nnW*0.70 + u.CarryUtility*0.30
+				bw := ip.NeuralBlendWeight
+				u.CarryUtility = nnW*bw + u.CarryUtility*(1.0-bw)
 			}
 		}
 		u.Weight = u.CarryUtility
 
 		// Map (AssetValue, CarryUtility) to the 5-way SlotAction decision matrix.
 		switch {
-		case u.CarryUtility >= 45:
+		case u.CarryUtility >= ip.KeepCarryThreshold:
 			u.Action = SlotActionKeep
-		case u.AssetValue >= 35 && u.CarryUtility < 45:
+		case u.AssetValue >= ip.HighAssetThreshold && u.CarryUtility < ip.KeepCarryThreshold:
 			u.Action = SlotActionStore // High asset, low carry -> store or expand chest, NEVER discard!
-		case u.AssetValue >= 15 && u.CarryUtility < 45:
+		case u.AssetValue >= ip.LowAssetThreshold && u.CarryUtility < ip.KeepCarryThreshold:
 			u.Action = SlotActionStore // Moderate surplus -> store if chest available (or expand if plenty of wood)
 		default:
 			u.Action = SlotActionDiscard // Low asset (<15) AND low carry (<15) -> safe to discard when space is tight

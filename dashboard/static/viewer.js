@@ -309,7 +309,7 @@ export class MooWebGLViewer {
 
     this.fpHand = createFirstPersonHand("");
     this.camera.add(this.fpHand);
-    this.playerName = "moo";
+    this.playerName = "";
 
     const isUltra = this.quality === "ultra";
     const isLow = this.quality === "low";

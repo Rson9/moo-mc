@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/minorcell/moo-mc/agent/internal/policy"
 	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 	"github.com/minorcell/moo-mc/agent/internal/tools"
 )
@@ -193,11 +194,12 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 		lastRunAt       time.Time
 	)
 	for {
+		pp := policy.Get().Planner
 		a.mu.RLock()
 		intervalMin := a.cfg.PlannerIntervalMin
 		a.mu.RUnlock()
 		if intervalMin <= 0 {
-			intervalMin = 8
+			intervalMin = pp.IntervalMin
 		}
 		wait := time.Duration(intervalMin) * time.Minute
 		if firstDelay > 0 {
@@ -206,6 +208,7 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 		}
 		timer := time.NewTimer(wait)
 		wakeReason := "periodic"
+		coalesce := time.Duration(pp.EventCoalesceSec) * time.Second
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -216,12 +219,12 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 			if r != "" {
 				wakeReason = r
 			}
-			// Coalesce rapid macro bursts (minimum 20s between event-triggered Slow Brain runs)
-			if since := time.Since(lastRunAt); !lastRunAt.IsZero() && since < 20*time.Second {
+			// Coalesce rapid macro bursts between event-triggered Slow Brain runs
+			if since := time.Since(lastRunAt); !lastRunAt.IsZero() && since < coalesce {
 				select {
 				case <-ctx.Done():
 					return
-				case <-time.After(20*time.Second - since):
+				case <-time.After(coalesce - since):
 				}
 			}
 		}
@@ -257,7 +260,8 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 			}
 		}
 		lastObservedDim = snapDim
-		diagSinceMs := nowMs - int64((8 * time.Minute).Milliseconds())
+		diagWindow := time.Duration(policy.Get().Planner.DiagWindowMin) * time.Minute
+		diagSinceMs := nowMs - int64(diagWindow.Milliseconds())
 		if waterlineMs > diagSinceMs {
 			diagSinceMs = waterlineMs
 		}
@@ -312,9 +316,9 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 		}
 
 		// Deterministic Go circuit-breaker gate for reset_todos:
-		// Requires BOTH 15-minute cooldown AND quantitative severe anomaly so minor tool errors
+		// Requires BOTH configurable cooldown AND quantitative severe anomaly so minor tool errors
 		// never wipe active tactical todos.
-		const resetCooldownMs = int64((15 * time.Minute) / time.Millisecond)
+		resetCooldownMs := int64((time.Duration(policy.Get().Planner.ResetCooldownMin) * time.Minute) / time.Millisecond)
 		commitNowMs := time.Now().UnixMilli()
 		if plan.ResetTodos {
 			severe, reason := diagStats.SevereAnomaly()

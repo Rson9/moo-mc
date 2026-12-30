@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/minorcell/moo-mc/agent/internal/policy"
 )
 
 // RuntimeConfig lives in /agent-data/config.json and hot-reloads automatically on file edit
@@ -27,8 +29,9 @@ type RuntimeConfig struct {
 	IdleMaxSec         int    `json:"idle_max_sec"`
 	InvincibleBuffs    bool     `json:"invincible_buffs"`
 	RespawnInPlace     bool     `json:"respawn_in_place"`
-	Goal               string   `json:"goal,omitempty"`
-	PeerBots           []string `json:"peer_bots,omitempty"`
+	Goal               string          `json:"goal,omitempty"`
+	PeerBots           []string        `json:"peer_bots,omitempty"`
+	Policy             json.RawMessage `json:"policy,omitempty"`
 }
 
 func (a *MooAgent) configFilePath() string {
@@ -123,8 +126,17 @@ func (a *MooAgent) reloadRuntimeConfigIfChanged() {
 	a.cfg.InvincibleBuffs = rc.InvincibleBuffs
 	a.cfg.RespawnInPlace = rc.RespawnInPlace
 	a.cfg.Goal = strings.TrimSpace(rc.Goal)
-	if len(rc.PeerBots) > 0 {
+	if rc.PeerBots != nil {
 		a.cfg.PeerBots = rc.PeerBots
+	}
+	if len(rc.Policy) > 0 {
+		if pcfg, err := policy.MergeJSON(rc.Policy); err == nil {
+			policy.Set(pcfg)
+		} else {
+			a.Log("WARN", fmt.Sprintf("config.json policy 段解析失败（保持原策略参数）: %v", err))
+		}
+	} else {
+		policy.Set(policy.Default())
 	}
 	model, effort, maxCtx, goal := a.cfg.Model, a.cfg.ReasoningEffort, a.cfg.MaxContextTokens, a.cfg.Goal
 	idleThrottle, idleMin, idleMax := a.cfg.IdleThrottle, a.cfg.IdleMinSec, a.cfg.IdleMaxSec

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/minorcell/moo-mc/agent/internal/motion"
+	"github.com/minorcell/moo-mc/agent/internal/policy"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 	"github.com/minorcell/moo-mc/agent/internal/world"
@@ -487,6 +488,7 @@ func SelectBestCruiseGoal(
 // Dave Mark compensation, 5-way dual-axis storage ladder (Compress -> Stash -> ExpandStorage -> Discard),
 // proactive tool-deficit urgency, momentum hysteresis, and failure-count exponential decay.
 func SelectBestCruiseGoalIAUS(g IAUSGoalContext) CruiseGoalCandidate {
+	gp := policy.Get().Goal
 	isOverworld := g.Dim == "" || g.Dim == "overworld"
 	isNether := g.Dim == "the_nether"
 
@@ -497,17 +499,17 @@ func SelectBestCruiseGoalIAUS(g IAUSGoalContext) CruiseGoalCandidate {
 		}
 		w := baseWeight
 		if allowMomentum && g.PrevGoal != "" && g.PrevGoal == kind {
-			w *= 1.18 // Momentum/Hysteresis: prevent goal flickering across adjacent ticks
+			w *= gp.MomentumMultiplier // Momentum/Hysteresis: prevent goal flickering across adjacent ticks
 		}
 		if fc := g.FailedCounts[kind]; fc > 0 {
-			w *= math.Pow(0.45, float64(fc)) // Exponential backoff on repeatedly failing goals
+			w *= math.Pow(gp.FailureDecayBase, float64(fc)) // Exponential backoff on repeatedly failing goals
 		}
 		cands = append(cands, CruiseGoalCandidate{Kind: kind, Target: target, Weight: w})
 	}
 
-	// 1. P0 Hunger & Healing urgency (steep nonlinear curve: food<=14 climbs sharply to 100)
-	if g.Food <= 14 && g.EdibleFood > 0 {
-		hungerAxis := iausLogistic(float64(15-g.Food), 0.55, 2.5)
+	// 1. P0 Hunger & Healing urgency (steep nonlinear curve)
+	if g.Food <= gp.EatFoodTrigger && g.EdibleFood > 0 {
+		hungerAxis := iausLogistic(float64(gp.EatFoodTrigger+1-g.Food), 0.55, 2.5)
 		hpBoost := 1.0
 		if g.HP > 0 && g.HP < 16 {
 			hpBoost = 1.08
@@ -536,15 +538,14 @@ func SelectBestCruiseGoalIAUS(g IAUSGoalContext) CruiseGoalCandidate {
 	}
 
 	// 3. P1 Underground escape when cruising Overworld (unless explicitly mining)
-	if isOverworld && g.Underground && g.Pos.Y < 58 && g.Focus != "mine" && g.Focus != "iron" && g.Focus != "coal" {
-		depthAxis := iausLogistic(float64(60-g.Pos.Y), 0.18, 8.0)
+	if isOverworld && g.Underground && g.Pos.Y < gp.UndergroundEscapeMaxY && g.Focus != "mine" && g.Focus != "iron" && g.Focus != "coal" {
+		depthAxis := iausLogistic(float64(gp.UndergroundEscapeMaxY+2-g.Pos.Y), 0.18, 8.0)
 		add("escape_surface", "", 88.0+4.0*depthAxis, true)
 	}
 
 	// 4. P1.5 Smart 4-step Dual-Axis Inventory Pressure Ladder (Compress -> Stash -> ExpandStorage -> Discard)
-	// Nonlinear pressure curve: calm below 28/36, steep surge from 30..36/36!
-	invPressure := iausLogistic(float64(g.UsedSlots), 0.55, 31.0)
-	if g.UsedSlots >= 28 {
+	invPressure := iausLogistic(float64(g.UsedSlots), 0.55, gp.InvPressureMidSlots)
+	if g.UsedSlots >= gp.InvPressureStartSlots {
 		// Step 4a: Lossless 9-to-1 block compression (iron/gold/coal/redstone/lapis/wheat -> storage blocks)
 		if g.HasCompressible {
 			add("compress_inv", "", 85.0+8.0*invPressure, false)
@@ -553,25 +554,25 @@ func SelectBestCruiseGoalIAUS(g IAUSGoalContext) CruiseGoalCandidate {
 		if g.HasNearbyChest && (g.LowestSlotWeight < 40 || g.ValuableStoreSlots > 0) {
 			score := iausCompensate(invPressure*0.95, 2)
 			add("stash", "", 80.0+12.0*score, true)
-		} else if !g.HasNearbyChest && g.CanExpandStorage && g.UsedSlots >= 30 && g.ValuableStoreSlots >= 2 {
+		} else if !g.HasNearbyChest && g.CanExpandStorage && g.UsedSlots >= gp.InvExpandMinSlots && g.ValuableStoreSlots >= 2 {
 			// Step 4c: No free chest nearby, we carry wood (>=8 planks), AND we have valuable surplus -> craft & place new chest!
 			score := iausCompensate(invPressure*0.92, 2)
 			add("expand_storage", "", 79.0+11.0*score, false)
-		} else if g.UsedSlots >= 34 && (g.TrashSlots > 0 || g.LowestSlotWeight <= 12) {
-			// Step 4d: Discard ONLY genuine low-asset trash (< 15) when critically full
+		} else if g.UsedSlots >= gp.InvDiscardMinSlots && (g.TrashSlots > 0 || g.LowestSlotWeight <= gp.TrashWeightCutoff) {
+			// Step 4d: Discard ONLY genuine low-asset trash when critically full
 			add("drop_clutter", "", 78.0+6.0*invPressure, false)
 		}
 	}
 
 	// 5. Safe nearby dropped item pickup
-	if g.HasNearbyDrop && g.UsedSlots < 34 {
+	if g.HasNearbyDrop && g.UsedSlots < gp.InvDiscardMinSlots {
 		roomAxis := iausLogistic(float64(36-g.UsedSlots), 0.5, 4.0)
 		add("pickup_drop", "", 70.0+7.0*roomAxis, true)
 	}
 
 	// 6. Overworld food replenishment
-	if isOverworld && g.EdibleFood < 6 && g.HasNearbyFoodAnimal && (g.Focus == "survival" || g.Focus == "hunt") {
-		deficitAxis := float64(6-g.EdibleFood) / 6.0
+	if isOverworld && g.EdibleFood < gp.FoodDeficitTarget && g.HasNearbyFoodAnimal && (g.Focus == "survival" || g.Focus == "hunt") {
+		deficitAxis := float64(gp.FoodDeficitTarget-g.EdibleFood) / float64(gp.FoodDeficitTarget)
 		add("hunt", "", 66.0+10.0*deficitAxis, true)
 	}
 
@@ -602,13 +603,13 @@ func SelectBestCruiseGoalIAUS(g IAUSGoalContext) CruiseGoalCandidate {
 		case "wood", "log":
 			add("gather", "log", 65.0, true)
 		default:
-			if woodCount < 16 {
+			if woodCount < gp.WoodTargetLogs {
 				add("gather", "log", 64.0, true)
 			}
-			if pickTier >= 2 && ironCount < 16 {
+			if pickTier >= 2 && ironCount < gp.IronTargetCount {
 				add("gather", "iron_ore", 62.0, true)
 			}
-			if pickTier >= 1 && coalCount < 20 {
+			if pickTier >= 1 && coalCount < gp.CoalTargetCount {
 				add("gather", "coal_ore", 54.0, true)
 			}
 			add("gather", "log", 44.0, true)

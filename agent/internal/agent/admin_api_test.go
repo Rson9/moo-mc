@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/minorcell/moo-mc/agent/internal/policy"
 )
 
 func TestAdminAPIAuthRateLimitAndHotReload(t *testing.T) {
@@ -180,5 +182,29 @@ func TestAdminAPIEdgeCases(t *testing.T) {
 	rXFF.Header.Set("X-Forwarded-For", "198.51.100.7, 10.0.0.1")
 	if got := clientIPFromRequest(rXFF); got != "198.51.100.7" {
 		t.Fatalf("expected first XFF IP 198.51.100.7, got %q", got)
+	}
+
+	// Zero hardcoded peer bot names: empty PeerBots must NEVER treat "moo" as a peer bot.
+	bot.mu.Lock()
+	bot.cfg.Username = "yoo"
+	bot.cfg.PeerBots = nil
+	bot.mu.Unlock()
+	if bot.isPeerBot("moo") {
+		t.Fatalf("isPeerBot(moo) must be false when PeerBots is empty")
+	}
+
+	// POST /api/admin/config hot-reloads policy overrides into atomic policy store.
+	prevPolicy := *policy.Get()
+	defer policy.Set(prevPolicy)
+	reqPol := httptest.NewRequest(http.MethodPost, "/api/admin/config", bytes.NewBufferString(`{"policy":{"planner":{"anomaly_deaths":5},"goal":{"hunt_explore_hops":4}}}`))
+	reqPol.RemoteAddr = "10.0.0.1:1111"
+	reqPol.Header.Set("X-Admin-Password", "Secret#123")
+	rrPol := httptest.NewRecorder()
+	bot.handleAdminConfig(rrPol, reqPol)
+	if rrPol.Code != http.StatusOK {
+		t.Fatalf("expected 200 on policy POST, got %d: %s", rrPol.Code, rrPol.Body.String())
+	}
+	if policy.Get().Planner.AnomalyDeaths != 5 || policy.Get().Goal.HuntExploreHops != 4 {
+		t.Fatalf("expected hot-updated policy, got %+v", policy.Get())
 	}
 }

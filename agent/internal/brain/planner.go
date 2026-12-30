@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/minorcell/moo-mc/agent/internal/policy"
 	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 )
 
@@ -124,6 +125,7 @@ func extractJSONObject(raw string) string {
 // EvaluateStrategicPlan computes a StrategicPlan asynchronously WITHOUT mutating b.strategy,
 // so the caller can perform an optimistic CAS epoch check before committing and discard stale plans.
 func (b *Brain) EvaluateStrategicPlan(ctx context.Context, snapshotText, plannerModel, plannerEffort string) (StrategicPlan, error) {
+	pp := policy.Get().Planner
 	b.mu.Lock()
 	model := strings.TrimSpace(plannerModel)
 	if model == "" {
@@ -131,9 +133,7 @@ func (b *Brain) EvaluateStrategicPlan(ctx context.Context, snapshotText, planner
 	}
 	effort := strings.TrimSpace(plannerEffort)
 	if effort == "" {
-		// Use "medium" with generous max_tokens (8192) so reasoning models (e.g., hy4-flash)
-		// don't exhaust max_tokens inside reasoning_content and truncate JSON content to "".
-		effort = "medium"
+		effort = pp.DefaultEffort
 	}
 	b.mu.Unlock()
 
@@ -142,7 +142,7 @@ func (b *Brain) EvaluateStrategicPlan(ctx context.Context, snapshotText, planner
 		{Role: "user", Content: snapshotText},
 	}
 
-	res, err := b.chatWithModel(ctx, model, effort, msgs, nil, "", 16384, 90*time.Second)
+	res, err := b.chatWithModel(ctx, model, effort, msgs, nil, "", pp.MaxTokens, 90*time.Second)
 	if err != nil {
 		telemetry.Emit("planner_run", map[string]any{
 			"model": model, "effort": effort, "ok": false, "err": telemetry.TruncateRunes(err.Error(), 240),

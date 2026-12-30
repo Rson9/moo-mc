@@ -9,6 +9,7 @@ import (
 
 	pk "github.com/Tnze/go-mc/net/packet"
 	"github.com/minorcell/moo-mc/agent/internal/motion"
+	"github.com/minorcell/moo-mc/agent/internal/policy"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/spatial"
 	"github.com/minorcell/moo-mc/agent/internal/tools"
@@ -59,15 +60,16 @@ func (a *MooAgent) reflexLoop(ctx context.Context, tb *tools.Toolbox) {
 					continue
 				}
 			}
+			rp := policy.Get().Reflex
 			// Non-destructive temporary pause for mid-journey eating at a movement safe-point
 			// ONLY while GotoGoal is actively walking between waypoints (never during chest/enchant/place/dig!).
-			if tb.Ctrl.IsInGotoWalk() && time.Since(lastEatAt) >= 8*time.Second && tb.Ctrl.SafeToCancel() {
+			if tb.Ctrl.IsInGotoWalk() && time.Since(lastEatAt) >= time.Duration(rp.EatCooldownSec)*time.Second && tb.Ctrl.SafeToCancel() {
 				tb.World.Mu.RLock()
 				hp, food, posReady := tb.World.Health, tb.World.Food, tb.World.PositionReady
 				mainBusy := tb.World.UsingMainHand || tb.World.DigActive
 				prevSlot := tb.World.HeldSlot
 				tb.World.Mu.RUnlock()
-				if posReady && !mainBusy && hp > 0 && (food <= 14 || (hp <= 15 && food < 20)) {
+				if posReady && !mainBusy && hp > 0 && (food <= rp.EatFoodThreshold || (hp <= rp.EatHealHPThreshold && food < 20)) {
 					tb.Ctrl.PauseForTemporary()
 					ok := tb.ReflexEat(ctx)
 					// Restore previous hotbar slot so interrupted tool/walk keeps expected held item.
@@ -88,7 +90,7 @@ func (a *MooAgent) reflexLoop(ctx context.Context, tb *tools.Toolbox) {
 		}
 
 		a.runReflexTick(ctx, tb, &lastEatAt, &lastDefendAt, &lastRetreatAt, &lastHazardLogAt)
-		if time.Since(lastMaintenanceAt) >= 25*time.Second {
+		if time.Since(lastMaintenanceAt) >= time.Duration(policy.Get().Reflex.MaintenanceSec)*time.Second {
 			lastMaintenanceAt = time.Now()
 			if up := tb.AutoEquipBestGear(); len(up) > 0 {
 				a.Log("SYS", fmt.Sprintf("[REFLEX] 自动换上更优装备: %s", strings.Join(up, ", ")))

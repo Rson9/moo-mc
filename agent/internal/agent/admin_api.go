@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/minorcell/moo-mc/agent/internal/policy"
 )
 
 type adminFailWindow struct {
@@ -161,21 +163,29 @@ func (a *MooAgent) handleAdminConfig(rw http.ResponseWriter, r *http.Request) {
 			"paused":             a.paused,
 		}
 		online := a.online
+		var presets []string
+		seenPreset := make(map[string]bool)
+		addPreset := func(m string) {
+			m = strings.TrimSpace(m)
+			if m != "" && !seenPreset[m] {
+				seenPreset[m] = true
+				presets = append(presets, m)
+			}
+		}
+		for _, m := range a.cfg.ModelPresets {
+			addPreset(m)
+		}
+		addPreset(a.cfg.Model)
+		addPreset(a.cfg.PlannerModel)
 		a.mu.RUnlock()
 		alertEnabled := a.alerter != nil && a.alerter.Enabled()
 		_ = json.NewEncoder(rw).Encode(map[string]any{
 			"ok":           true,
 			"config":       cfg,
+			"policy":       policy.Get(),
 			"online":       online,
 			"alertEnabled": alertEnabled,
-			"modelPresets": []string{
-				"hy4-flash",
-				"deepseek-v4.1-flash",
-				"muse-ember-1.1",
-				"mimo-v2.6-flash",
-				"glm-5.3-flash",
-				"beam-contributor",
-			},
+			"modelPresets": presets,
 		})
 		return
 	}
@@ -185,18 +195,20 @@ func (a *MooAgent) handleAdminConfig(rw http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Model            *string `json:"model"`
-		ReasoningEffort  *string `json:"reasoning_effort"`
-		MaxContextTokens *int    `json:"max_context_tokens"`
-		ThinkIntervalSec *int    `json:"think_interval_sec"`
-		IdleThrottle     *bool   `json:"idle_throttle"`
-		IdleMinSec       *int    `json:"idle_min_sec"`
-		IdleMaxSec       *int    `json:"idle_max_sec"`
-		InvincibleBuffs  *bool   `json:"invincible_buffs"`
-		RespawnInPlace   *bool   `json:"respawn_in_place"`
-		Goal             *string `json:"goal"`
-		Paused           *bool   `json:"paused"`
-		WakeNow          bool    `json:"wake_now"`
+		Model            *string         `json:"model"`
+		ReasoningEffort  *string         `json:"reasoning_effort"`
+		MaxContextTokens *int            `json:"max_context_tokens"`
+		ThinkIntervalSec *int            `json:"think_interval_sec"`
+		IdleThrottle     *bool           `json:"idle_throttle"`
+		IdleMinSec       *int            `json:"idle_min_sec"`
+		IdleMaxSec       *int            `json:"idle_max_sec"`
+		InvincibleBuffs  *bool           `json:"invincible_buffs"`
+		RespawnInPlace   *bool           `json:"respawn_in_place"`
+		Goal             *string         `json:"goal"`
+		PeerBots         *[]string       `json:"peer_bots"`
+		Policy           json.RawMessage `json:"policy"`
+		Paused           *bool           `json:"paused"`
+		WakeNow          bool            `json:"wake_now"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		rw.WriteHeader(http.StatusBadRequest)
@@ -273,6 +285,18 @@ func (a *MooAgent) handleAdminConfig(rw http.ResponseWriter, r *http.Request) {
 	if req.Goal != nil {
 		rc.Goal = strings.TrimSpace(*req.Goal)
 		a.cfg.Goal = rc.Goal
+	}
+	if req.PeerBots != nil {
+		rc.PeerBots = *req.PeerBots
+		a.cfg.PeerBots = rc.PeerBots
+	}
+	if len(req.Policy) > 0 && strings.TrimSpace(string(req.Policy)) != "null" {
+		if pcfg, err := policy.MergeJSON(req.Policy); err == nil {
+			applied := policy.Set(pcfg)
+			if rawPol, err := json.Marshal(applied); err == nil {
+				rc.Policy = rawPol
+			}
+		}
 	}
 	if req.Paused != nil {
 		a.paused = *req.Paused

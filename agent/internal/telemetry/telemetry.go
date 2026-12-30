@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/minorcell/moo-mc/agent/internal/policy"
 	_ "modernc.org/sqlite"
 )
 
@@ -416,18 +417,19 @@ type RecentStats struct {
 }
 
 // SevereAnomaly reports whether deterministic quantitative metrics justify a hard todo reset
-// (preventing Slow Brain from wiping active tactical todos on minor 3~5 normal tool errors).
+// (thresholds dynamically loaded from policy.Get().Planner so they can be hot-tuned via config.json).
 func (s RecentStats) SevereAnomaly() (bool, string) {
-	if s.Deaths >= 2 {
+	p := policy.Get().Planner
+	if s.Deaths >= int64(p.AnomalyDeaths) {
 		return true, fmt.Sprintf("deaths=%d", s.Deaths)
 	}
-	if s.PFStuck+s.PFNoPath >= 6 {
+	if s.PFStuck+s.PFNoPath >= int64(p.AnomalyPathFails) {
 		return true, fmt.Sprintf("stuck=%d,no_path=%d", s.PFStuck, s.PFNoPath)
 	}
-	if s.Turns >= 12 && float64(s.ObsOnly)/float64(s.Turns) >= 0.55 {
+	if s.Turns >= int64(p.AnomalyObsMinTurns) && float64(s.ObsOnly)/float64(s.Turns) >= p.AnomalyObsRatio {
 		return true, fmt.Sprintf("obs_only=%d/%d", s.ObsOnly, s.Turns)
 	}
-	if s.MaxSameToolFail >= 10 {
+	if s.MaxSameToolFail >= int64(p.AnomalySameToolFails) {
 		return true, fmt.Sprintf("max_same_tool_fail=%d", s.MaxSameToolFail)
 	}
 	return false, ""

@@ -958,7 +958,7 @@
       <button id="btnInvClose" class="inv-close-x" type="button" title="关闭 (E)">✕</button>
       <div class="inv-preview">
         <div id="invPreviewFace" class="inv-preview-face"></div>
-        <div id="invPreviewName" class="mc-font inv-preview-name">moo</div>
+        <div id="invPreviewName" class="mc-font inv-preview-name">--</div>
       </div>
       <div id="invSlotsLayer"></div>
     </div>
@@ -970,13 +970,13 @@
   </section>
 
   <script type="module">
-    import { MooWebGLViewer } from "/viewer.js?v=20261230l";
+    import { MooWebGLViewer } from "/viewer.js?v=20261230m";
 
     const $mcChat = document.getElementById("mcChat");
     const $brandTitle = document.getElementById("brandTitle");
     const $invPreviewFace = document.getElementById("invPreviewFace");
     const $invPreviewName = document.getElementById("invPreviewName");
-    let currentPlayerName = "moo";
+    let currentPlayerName = "";
 
     const $lamp = document.getElementById("lamp");
     const $action = document.getElementById("action");
@@ -1759,7 +1759,7 @@
       <div id="adminFormView" style="display:none;">
         <div class="admin-field">
           <label for="cfgModel">模型（支持下拉快选或自定义模型 ID）</label>
-          <input id="cfgModel" type="text" list="cfgModelPresets" placeholder="hy4-flash" />
+          <input id="cfgModel" type="text" list="cfgModelPresets" placeholder="输入或选择模型 ID" />
           <datalist id="cfgModelPresets"></datalist>
         </div>
         <div class="admin-row">

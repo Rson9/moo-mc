@@ -70,6 +70,6 @@ jobs:
 
           sleep 3
           docker ps --format 'table {{.Names}}\t{{.Status}}'
-          curl -fsS -m 5 http://127.0.0.1:18080/api/overview >/dev/null
+          curl -fsS -m 5 http://127.0.0.1:18080/api/map-memory >/dev/null
           echo "Deploy verified: IMAGE_TAG=${IMAGE_TAG}"
           EOF

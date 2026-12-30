@@ -36,7 +36,7 @@ func main() {
 	if *addrFlag != "" {
 		addr = *addrFlag
 	}
-	username := envOr("MC_USERNAME", "moo")
+	username := envOr("MC_USERNAME", "player")
 	if *userFlag != "" {
 		username = *userFlag
 	}
@@ -58,13 +58,14 @@ func main() {
 		Username:         username,
 		AuthPass:         authPass,
 		PeerBots:         parseCSVList(os.Getenv("PEER_BOTS")),
-		BaseURL:          envOr("OPENAI_BASE_URL", "https://opencode.ai/zen/go/v1"),
+		BaseURL:          envOr("OPENAI_BASE_URL", ""),
 		WireAPI:          envOr("OPENAI_WIRE_API", "chat_completions"),
 		ExtraHeaders:     parseExtraHeaders(os.Getenv("OPENAI_EXTRA_HEADERS")),
-		Model:            envOr("OPENAI_MODEL", "deepseek-v4.1-flash"),
+		Model:            envOr("OPENAI_MODEL", ""),
+		ModelPresets:     parseCSVList(os.Getenv("OPENAI_MODEL_PRESETS")),
 		ReasoningEffort:  envOr("REASONING_EFFORT", "none"),
 		APIKey:           os.Getenv("OPENAI_API_KEY"),
-		SessionID:        envOr("OPENCODE_SESSION", "moo-agent-session-1"),
+		SessionID:        envOr("OPENCODE_SESSION", username+"-agent-session-1"),
 		ThinkIntervalSec: envInt("THINK_INTERVAL_SEC", 0),
 		IdleMinSec:       envInt("IDLE_MIN_SEC", 20),
 		IdleMaxSec:       envInt("IDLE_MAX_SEC", 60),

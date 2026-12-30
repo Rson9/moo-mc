@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/minorcell/moo-mc/agent/internal/motion"
+	"github.com/minorcell/moo-mc/agent/internal/policy"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 	"github.com/minorcell/moo-mc/agent/internal/world"
@@ -921,7 +922,7 @@ func (tb *Toolbox) runGatherTask(ctx context.Context, tr *TaskRunner, id, target
 	dugTotal := 0
 	emptyTries := 0
 	exploreHops := 0
-	const maxGatherExploreHops = 2
+	maxGatherExploreHops := policy.Get().Goal.GatherExploreHops
 	for dugTotal < want {
 		if ctx.Err() != nil {
 			return "cancelled", fmt.Sprintf("已采集 %s %d/%d 后中止", target, dugTotal, want), tb.diffInvSafe(beforeInv)
@@ -1448,6 +1449,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 				goal = CruiseGoalCandidate{Kind: kind, Weight: 80}
 			}
 		}
+		gp := policy.Get().Goal
 		if !lethalEmergency && goal.Kind != "compress_inv" && goal.Kind != "expand_storage" {
 			if nnProbs := PredictNeuralGoalScoresMasked(obsVec, validNNMask); nnProbs != nil {
 				for k, p := range nnProbs {
@@ -1456,10 +1458,10 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 						nnTopKind = k
 					}
 				}
-				if len(validList) > 1 && rand.Float64() < 0.08 {
+				if len(validList) > 1 && rand.Float64() < gp.ExploreEpsilon {
 					pick := validList[rand.Intn(len(validList))]
 					applyActionChoice(pick, "explore")
-				} else if nnTopKind != "" && nnTopProb >= 0.28 && failedGoals[nnTopKind] == 0 {
+				} else if nnTopKind != "" && nnTopProb >= gp.NNMinProb && failedGoals[nnTopKind] == 0 {
 					applyActionChoice(nnTopKind, "nn")
 				}
 			}
@@ -1702,9 +1704,9 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 				}
 				failedGoals["expand_storage"]++
 			}
-			if beforeUsed >= 32 && trashSlots > 0 {
+			if beforeUsed >= gp.InvDiscardMinSlots-2 && trashSlots > 0 {
 				tb.ActionMu.Lock()
-				dropped, _, ok := tb.AutoDropLowestClutter(12.0)
+				dropped, _, ok := tb.AutoDropLowestClutter(gp.TrashWeightCutoff)
 				tb.ActionMu.Unlock()
 				if ok {
 					sessionDropped[dropped] = time.Now()
@@ -1718,7 +1720,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 
 		case "drop_clutter":
 			tb.ActionMu.Lock()
-			dropped, _, ok := tb.AutoDropLowestClutter(12.0)
+			dropped, _, ok := tb.AutoDropLowestClutter(gp.TrashWeightCutoff)
 			tb.ActionMu.Unlock()
 			if ok {
 				sessionDropped[dropped] = time.Now()
@@ -1985,7 +1987,7 @@ func (tb *Toolbox) runHuntTask(ctx context.Context, tr *TaskRunner, id string, c
 
 	hunted := 0
 	exploreHops := 0
-	const maxHuntExploreHops = 3
+	maxHuntExploreHops := policy.Get().Goal.HuntExploreHops
 	for attempts := 0; attempts < count*2 && hunted < count; {
 		if ctx.Err() != nil {
 			return "cancelled", fmt.Sprintf("狩猎中止（已猎获 %d/%d 只）", hunted, count), tb.diffInvSafe(beforeInv)

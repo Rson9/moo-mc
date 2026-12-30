@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/minorcell/moo-mc/agent/internal/policy"
 	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 	"github.com/minorcell/moo-mc/agent/internal/tools"
 	"github.com/minorcell/moo-mc/agent/internal/world"
@@ -213,8 +214,8 @@ func (b *Brain) UpdateRuntimeConfig(model, reasoningEffort string, maxContextTok
 
 func (b *Brain) buildSystemPromptLocked() string {
 	out := SystemPrompt
-	if u := strings.TrimSpace(b.cfg.Username); u != "" && u != "moo" {
-		out = strings.Replace(out, "你是 moo，", "你是 "+u+"，", 1)
+	if u := strings.TrimSpace(b.cfg.Username); u != "" {
+		out = fmt.Sprintf("你的游戏角色名是 %s。\n\n%s", u, out)
 	}
 	if b.cfg.Goal != "" {
 		out += "\n\n## 当前主线目标\n" + b.cfg.Goal
@@ -696,10 +697,11 @@ func (b *Brain) compactIfNeeded(ctx context.Context, _ int) {
 	if ctx.Err() != nil {
 		return
 	}
+	bp := policy.Get().Brain
 	b.mu.Lock()
-	threshold := int(math.Round(float64(b.cfg.MaxContextTokens) * 0.8))
+	threshold := int(math.Round(float64(b.cfg.MaxContextTokens) * bp.CompactTriggerRatio))
 	overTokens := b.lastPromptTokens >= threshold && len(b.history) >= 6
-	overMsgs := len(b.history) >= 140
+	overMsgs := len(b.history) >= bp.MaxHistoryMsgs
 	if !overTokens && !overMsgs {
 		b.mu.Unlock()
 		return
@@ -718,7 +720,7 @@ func (b *Brain) compactIfNeeded(ctx context.Context, _ int) {
 	b.mu.Lock()
 	compactModel := b.cfg.Model
 	b.mu.Unlock()
-	res, err := b.chatWithModel(ctx, compactModel, "none", msgs, nil, "", 1200, 45*time.Second)
+	res, err := b.chatWithModel(ctx, compactModel, "none", msgs, nil, "", bp.CompactMaxTokens, 45*time.Second)
 	if err != nil {
 		if ctx.Err() != nil {
 			return
@@ -929,13 +931,14 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 	obsOnlyStreak := countTrailingObserveOnlyTurns(b.history)
 	b.mu.Unlock()
 
+	bp := policy.Get().Brain
 	hasRCON := tb != nil && tb.RCON != nil && tb.RCON.Password != ""
 	var excludeTools []string
 	observeMasked := false
-	if obsOnlyStreak >= 2 {
+	if obsOnlyStreak >= bp.HardMaskObserveStreak {
 		excludeTools = append(excludeTools, "observe")
 		observeMasked = true
-		maskNote := "【硬性护栏】你已连续 2 轮仅调用 observe 而未行动，本轮已临时隐藏 observe 工具。请基于已知环境直接执行物理行动（go/dig/place/use/task）或回应消息。"
+		maskNote := fmt.Sprintf("【硬性护栏】你已连续 %d 轮仅调用 observe 而未行动，本轮已临时隐藏 observe 工具。请基于已知环境直接执行物理行动（go/dig/place/use/task）或回应消息。", obsOnlyStreak)
 		if reminderText != "" {
 			reminderText += "\n" + maskNote
 		} else {
@@ -969,7 +972,7 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 		tb.World.Mu.RUnlock()
 	}
 
-	res, err := b.chat(ctx, msgs, toolDefs, "auto", 8192, 45*time.Second)
+	res, err := b.chat(ctx, msgs, toolDefs, "auto", bp.StepMaxTokens, 45*time.Second)
 	if err != nil && ctx.Err() == nil && isRetryableLLMError(err) {
 		b.log("WARN", fmt.Sprintf("LLM 请求异常(%v)，500ms 后重试一次...", truncateRunes(err.Error(), 60)))
 		select {
@@ -1319,9 +1322,9 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 
 	b.mu.Lock()
 	b.history = append(b.history, stepMsgs...)
-	// Batch-fold old tool outputs every 16 new messages (instead of every turn!) so LLM prefix
+	// Batch-fold old tool outputs periodically (instead of every turn!) so LLM prefix
 	// cache stays intact across consecutive turns while preventing unbounded context growth.
-	if len(b.history)-b.lastFoldHistLen >= 16 {
+	if len(b.history)-b.lastFoldHistLen >= bp.BatchFoldInterval {
 		b.foldOldObserveOutputsLocked()
 		b.lastFoldHistLen = len(b.history)
 	}
