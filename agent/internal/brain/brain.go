@@ -45,6 +45,8 @@ const summaryPrompt = "请为接手后续行动的模型生成一份简洁、结
 
 type Config struct {
 	BaseURL          string
+	WireAPI          string            // "chat_completions" (default) | "responses" (OpenAI Responses SSE API)
+	ExtraHeaders     map[string]string // Optional custom HTTP headers per request
 	Model            string
 	ReasoningEffort  string
 	APIKey           string
@@ -337,6 +339,9 @@ func (b *Brain) chat(ctx context.Context, messages []Message, toolDefs []tools.T
 }
 
 func (b *Brain) chatWithModel(ctx context.Context, model, effort string, messages []Message, toolDefs []tools.ToolDef, toolChoice string, maxTokens int, timeout time.Duration) (*chatResult, error) {
+	if strings.EqualFold(strings.TrimSpace(b.cfg.WireAPI), "responses") {
+		return b.chatResponsesAPI(ctx, model, effort, messages, toolDefs, toolChoice, maxTokens, timeout)
+	}
 	t0 := time.Now()
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -369,6 +374,11 @@ func (b *Brain) chatWithModel(ctx context.Context, model, effort string, message
 	req.Header.Set("Authorization", "Bearer "+b.cfg.APIKey)
 	if b.cfg.SessionID != "" {
 		req.Header.Set("x-opencode-session", b.cfg.SessionID)
+	}
+	for k, v := range b.cfg.ExtraHeaders {
+		if strings.TrimSpace(k) != "" {
+			req.Header.Set(k, v)
+		}
 	}
 
 	resp, err := b.httpClient.Do(req)
@@ -428,7 +438,9 @@ func isRetryableLLMError(err error) bool {
 		strings.Contains(low, "http 429") ||
 		strings.Contains(low, "http 502") ||
 		strings.Contains(low, "http 503") ||
-		strings.Contains(low, "http 504")
+		strings.Contains(low, "http 504") ||
+		strings.Contains(low, "temporarily unavailable") ||
+		strings.Contains(low, "stream ended without")
 }
 
 func (b *Brain) recordUsage(u chatUsage, latencyMs int64, action, target string) {

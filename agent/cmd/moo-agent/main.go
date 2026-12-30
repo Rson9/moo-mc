@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -56,6 +57,8 @@ func main() {
 		Username:         username,
 		AuthPass:         authPass,
 		BaseURL:          envOr("OPENAI_BASE_URL", "https://opencode.ai/zen/go/v1"),
+		WireAPI:          envOr("OPENAI_WIRE_API", "chat_completions"),
+		ExtraHeaders:     parseExtraHeaders(os.Getenv("OPENAI_EXTRA_HEADERS")),
 		Model:            envOr("OPENAI_MODEL", "deepseek-v4.1-flash"),
 		ReasoningEffort:  envOr("REASONING_EFFORT", "none"),
 		APIKey:           os.Getenv("OPENAI_API_KEY"),
@@ -172,4 +175,35 @@ func envInt(k string, def int) int {
 		}
 	}
 	return def
+}
+
+func parseExtraHeaders(raw string) map[string]string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	if strings.HasPrefix(raw, "{") {
+		var m map[string]string
+		if json.Unmarshal([]byte(raw), &m) == nil && len(m) > 0 {
+			return m
+		}
+	}
+	out := make(map[string]string)
+	for _, pair := range strings.Split(raw, ",") {
+		k, v, ok := strings.Cut(pair, ":")
+		if !ok {
+			k, v, ok = strings.Cut(pair, "=")
+		}
+		if ok {
+			k = strings.TrimSpace(k)
+			v = strings.TrimSpace(v)
+			if k != "" {
+				out[k] = v
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

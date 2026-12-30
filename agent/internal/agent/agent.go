@@ -35,7 +35,9 @@ type Config struct {
 	Username         string
 	AuthPass         string
 	BaseURL          string
-	Model              string
+	WireAPI          string
+	ExtraHeaders     map[string]string
+	Model            string
 	ReasoningEffort    string
 	PlannerModel       string
 	PlannerIntervalMin int
@@ -329,6 +331,8 @@ func New(cfg Config) *MooAgent {
 	}
 	a.brain = brain.New(brain.Config{
 		BaseURL:          cfg.BaseURL,
+		WireAPI:          cfg.WireAPI,
+		ExtraHeaders:     cfg.ExtraHeaders,
 		Model:            cfg.Model,
 		ReasoningEffort:  cfg.ReasoningEffort,
 		APIKey:           cfg.APIKey,
