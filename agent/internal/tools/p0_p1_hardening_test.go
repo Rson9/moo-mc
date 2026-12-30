@@ -40,6 +40,17 @@ func TestPoisonFoodsRejectedFromAutoEat(t *testing.T) {
 	if p := foodPriority("cooked_beef"); p <= 0 {
 		t.Fatalf("expected cooked_beef positive priority, got %d", p)
 	}
+	// Verify useEat refuses to auto-eat rotten_flesh / spider_eye even when it's the only food in inventory.
+	w := world.New()
+	w.Health = 10
+	w.Food = 10
+	w.Inv[36] = world.Slot{Name: "rotten_flesh", Count: 5}
+	w.Inv[37] = world.Slot{Name: "spider_eye", Count: 2}
+	tb := &Toolbox{World: w}
+	res := tb.useEat(context.Background(), map[string]any{})
+	if ok, _ := res["ok"].(bool); ok || res["reason"] != "no_food" {
+		t.Fatalf("expected useEat to reject poison-only inventory with no_food, got %+v", res)
+	}
 }
 
 func TestUseAttackShortCircuitsAfterReflexKill(t *testing.T) {

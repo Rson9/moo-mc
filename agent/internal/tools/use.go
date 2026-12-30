@@ -528,10 +528,10 @@ func (tb *Toolbox) useEat(ctx context.Context, args map[string]any) map[string]a
 		}
 	}
 	if slot < 0 {
-		slot = tb.ensureInHotbar(func(n string) bool { return world.FoodNames[n] })
+		slot = tb.ensureInHotbar(func(n string) bool { return foodPriority(n) > 0 })
 	}
 	if slot < 0 {
-		return map[string]any{"ok": false, "reason": "no_food", "hint": "背包里没有食物。"}
+		return map[string]any{"ok": false, "reason": "no_food", "hint": "背包里没有安全可食用的食物（已自动过滤腐肉/蜘蛛眼/毒马铃薯/河豚等负面食物）。"}
 	}
 	tb.Ctrl.Stop()
 	tb.selectHotbar(slot)
