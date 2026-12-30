@@ -468,7 +468,7 @@ func TestContainerAndWorkstationAndDigPlaceBuild(t *testing.T) {
 	if r := tb.Place(context.Background(), map[string]any{}); r["reason"] != "missing_item" {
 		t.Fatalf("expected missing_item, got %+v", r)
 	}
-	if r := tb.Place(context.Background(), map[string]any{"item": "stone", "facing": "up"}); r["reason"] != "invalid_params" {
+	if r := tb.Place(context.Background(), map[string]any{"item": "stone", "facing": "diagonal"}); r["reason"] != "invalid_params" {
 		t.Fatalf("expected invalid facing error, got %+v", r)
 	}
 	if r := tb.Place(context.Background(), map[string]any{"item": "stone", "half": "mid"}); r["reason"] != "invalid_params" {

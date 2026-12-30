@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -29,17 +30,29 @@ func TestFacingYawRoundTrip(t *testing.T) {
 		{"east", 1, 0},
 	}
 	for _, tc := range cases {
-		yaw, ok := parseFacing(tc.dir)
-		if !ok {
-			t.Fatalf("parseFacing(%q) failed", tc.dir)
+		yaw, _, hasPitch, ok := parseFacing(tc.dir)
+		if !ok || hasPitch {
+			t.Fatalf("parseFacing(%q) failed: hasPitch=%v ok=%v", tc.dir, hasPitch, ok)
 		}
 		gotDir, gotDX, gotDZ := yawToCardinal(yaw)
 		if gotDir != tc.dir || gotDX != tc.dx || gotDZ != tc.dz {
 			t.Errorf("yawToCardinal(%v) = (%q, %d, %d), want (%q, %d, %d)", yaw, gotDir, gotDX, gotDZ, tc.dir, tc.dx, tc.dz)
 		}
 	}
-	if _, ok := parseFacing("up"); ok {
-		t.Errorf("parseFacing(up) should fail")
+	if _, pitchUp, hp, ok := parseFacing("up"); !ok || !hp || pitchUp <= 0 {
+		t.Errorf("parseFacing(up) expected vertical pitch>0, got pitch=%v hp=%v ok=%v", pitchUp, hp, ok)
+	}
+	if _, pitchDown, hp, ok := parseFacing("down"); !ok || !hp || pitchDown >= 0 {
+		t.Errorf("parseFacing(down) expected vertical pitch<0, got pitch=%v hp=%v ok=%v", pitchDown, hp, ok)
+	}
+	if p, ok := facingPitchForBlock("observer", "up"); !ok || p >= 0 {
+		t.Errorf("observer facing=up should pitch<0, got %v %v", p, ok)
+	}
+	if p, ok := facingPitchForBlock("piston", "up"); !ok || p <= 0 {
+		t.Errorf("piston facing=up should pitch>0, got %v %v", p, ok)
+	}
+	if _, _, _, ok := parseFacing("diagonal"); ok {
+		t.Errorf("parseFacing(diagonal) should fail")
 	}
 }
 
@@ -105,5 +118,65 @@ func TestFindPlaceSupportHalfAndDiagnoseNotPlaced(t *testing.T) {
 	hint, _ := res["hint"].(string)
 	if !strings.Contains(hint, "oak_planks") || !strings.Contains(hint, "facing") {
 		t.Errorf("expected actionable hint mentioning blocking oak_planks and facing, got: %s", hint)
+	}
+
+	// Hopper spout targeting: facing="east" should lock onto face=4 (west face of east neighbor) even when floor is closer.
+	supHopperEast, ok := tb.findPlaceSupportWithPreference(1, 70, 0, 0.5, 71.62, 0.5, false, "", hopperTargetFace("east"))
+	if !ok || supHopperEast.face != 4 || supHopperEast.refX != 2 {
+		t.Errorf("expected hopper facing=east to lock onto east neighbor face=4, got ok=%v sup=%+v", ok, supHopperEast)
+	}
+	supHopperDown, ok := tb.findPlaceSupportWithPreference(1, 70, 0, 0.5, 71.62, 0.5, false, "", hopperTargetFace("down"))
+	if !ok || supHopperDown.face != 1 || supHopperDown.refY != 69 {
+		t.Errorf("expected hopper facing=down to lock onto floor face=1, got ok=%v sup=%+v", ok, supHopperDown)
+	}
+}
+
+func TestVanillaSmeltAndEnchantGuardrailsAndBuildValidation(t *testing.T) {
+	smeltYes := []string{"beef", "minecraft:porkchop", "potato", "raw_iron", "iron_ore", "cobblestone", "oak_log", "red_terracotta", "iron_chestplate", "ancient_debris"}
+	for _, it := range smeltYes {
+		if !isVanillaSmeltable(it) {
+			t.Errorf("expected %q to be smeltable", it)
+		}
+	}
+	smeltNo := []string{"rotten_flesh", "spider_eye", "bread", "cooked_beef", "coal", "dirt", "diamond", "red_glazed_terracotta", ""}
+	for _, it := range smeltNo {
+		if isVanillaSmeltable(it) {
+			t.Errorf("expected %q NOT to be smeltable", it)
+		}
+	}
+
+	enchYes := []string{"diamond_pickaxe", "iron_chestplate", "book", "bow", "elytra", "fishing_rod", "trident"}
+	for _, it := range enchYes {
+		if !isVanillaEnchantable(it) {
+			t.Errorf("expected %q to be enchantable", it)
+		}
+	}
+	enchNo := []string{"rotten_flesh", "cobblestone", "iron_ingot", "oak_planks", ""}
+	for _, it := range enchNo {
+		if isVanillaEnchantable(it) {
+			t.Errorf("expected %q NOT to be enchantable", it)
+		}
+	}
+
+	// useEnchant should fast-reject non-enchantable inventory item before searching for workstation.
+	w := world.New()
+	w.Inv[36] = world.Slot{Name: "rotten_flesh", Count: 12}
+	tb := &Toolbox{World: w}
+	if r := tb.useEnchant(context.Background(), map[string]any{"item": "rotten_flesh"}); r["reason"] != "not_enchantable" {
+		t.Errorf("expected useEnchant(rotten_flesh) reason=not_enchantable, got %+v", r)
+	}
+
+	// Build should validate facing & half parameters early.
+	if r := tb.Build(context.Background(), map[string]any{
+		"shape": "solid", "item": "oak_stairs", "facing": "sideways",
+		"from": []any{0.0, 64.0, 0.0}, "to": []any{1.0, 64.0, 1.0},
+	}); r["reason"] != "invalid_params" {
+		t.Errorf("expected Build invalid facing -> invalid_params, got %+v", r)
+	}
+	if r := tb.Build(context.Background(), map[string]any{
+		"shape": "solid", "item": "oak_slab", "half": "middle",
+		"from": []any{0.0, 64.0, 0.0}, "to": []any{1.0, 64.0, 1.0},
+	}); r["reason"] != "invalid_params" {
+		t.Errorf("expected Build invalid half -> invalid_params, got %+v", r)
 	}
 }

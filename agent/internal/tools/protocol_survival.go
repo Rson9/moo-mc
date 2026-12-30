@@ -292,7 +292,41 @@ func parseChestTransferReqs(args map[string]any, defaultCount int) []chestTransf
 	return reqs
 }
 
-// useSmeltProto implements furnace/blast_furnace/smoker inspect, put, and take over pure MC 26.4.1
+// isVanillaSmeltable returns true if item is a valid vanilla Minecraft 26.4.1 furnace/smoker/blast_furnace input.
+// Prevents wasting furnace slots/time on non-smeltable items like rotten_flesh, spider_eye, bread, or dirt.
+func isVanillaSmeltable(item string) bool {
+	name := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(item)), "minecraft:")
+	if name == "" {
+		return false
+	}
+	switch name {
+	case "beef", "porkchop", "chicken", "mutton", "rabbit", "cod", "salmon", "potato", "kelp",
+		"raw_iron", "raw_gold", "raw_copper", "ancient_debris",
+		"cobblestone", "cobbled_deepslate", "stone", "sand", "red_sand", "sandstone", "red_sandstone",
+		"clay", "clay_ball", "netherrack", "nether_bricks", "stone_bricks",
+		"deepslate_bricks", "deepslate_tiles", "polished_blackstone_bricks",
+		"quartz_block", "basalt", "wet_sponge", "cactus", "chorus_fruit", "sea_pickle", "resin_clump":
+		return true
+	}
+	if strings.HasSuffix(name, "_ore") ||
+		strings.HasSuffix(name, "_log") ||
+		strings.HasSuffix(name, "_wood") {
+		return true
+	}
+	if strings.HasSuffix(name, "_terracotta") && !strings.HasSuffix(name, "_glazed_terracotta") {
+		return true
+	}
+	if strings.HasPrefix(name, "iron_") || strings.HasPrefix(name, "golden_") || strings.HasPrefix(name, "chainmail_") {
+		for _, suf := range []string{"_sword", "_pickaxe", "_axe", "_shovel", "_hoe", "_helmet", "_chestplate", "_leggings", "_boots", "_horse_armor"} {
+			if strings.HasSuffix(name, suf) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// useSmeltProto implements furnace/blast_furnace/smoker inspect, put, take, and clear_input over pure MC 26.4.1
 // protocol (slots 0=input, 1=fuel, 2=output, 3..38=player inv 9..44) with zero RCON.
 func (tb *Toolbox) useSmeltProto(ctx context.Context, op string, bx, by, bz int, args map[string]any) map[string]any {
 	if tb.Client == nil {
@@ -339,6 +373,37 @@ func (tb *Toolbox) useSmeltProto(ctx context.Context, op string, bx, by, bz int,
 			"output": readSlotDesc(2),
 		}
 
+	case "clear_input", "clear":
+		tb.World.Mu.RLock()
+		var inSlot, outSlot world.Slot
+		if len(tb.World.OpenSlots) > 0 {
+			inSlot = tb.World.OpenSlots[0]
+		}
+		if len(tb.World.OpenSlots) > 2 {
+			outSlot = tb.World.OpenSlots[2]
+		}
+		tb.World.Mu.RUnlock()
+		var cleared []map[string]any
+		if inSlot.Count > 0 && inSlot.Name != "" {
+			tb.clickContainerSlot(winID, 0, 0, clickModeQuickMove)
+			time.Sleep(100 * time.Millisecond)
+			cleared = append(cleared, map[string]any{"slot": "input", "item": inSlot.Name, "count": int(inSlot.Count)})
+		}
+		if op == "clear" && outSlot.Count > 0 && outSlot.Name != "" {
+			tb.clickContainerSlot(winID, 2, 0, clickModeQuickMove)
+			time.Sleep(100 * time.Millisecond)
+			cleared = append(cleared, map[string]any{"slot": "output", "item": outSlot.Name, "count": int(outSlot.Count)})
+		}
+		if len(cleared) == 0 {
+			return map[string]any{"ok": false, "op": op, "pos": [3]int{bx, by, bz}, "reason": "input_empty", "hint": "熔炉输入槽目前为空，无需清理。"}
+		}
+		return map[string]any{
+			"ok":      true,
+			"op":      op,
+			"pos":     [3]int{bx, by, bz},
+			"cleared": cleared,
+		}
+
 	case "take":
 		tb.World.Mu.RLock()
 		var outSlot world.Slot
@@ -364,6 +429,57 @@ func (tb *Toolbox) useSmeltProto(ctx context.Context, op string, bx, by, bz int,
 		slotArg := strings.ToLower(strings.TrimSpace(strArg(args, "slot")))
 		if itemKw == "" && fuelKw == "" {
 			return map[string]any{"ok": false, "op": "put", "reason": "missing_item", "hint": "请指定要放入熔炉的物品 item 或燃料 fuel。"}
+		}
+
+		// Pre-validate input item against vanilla smeltable whitelist before clicking any container slot.
+		targetItemSlot := int16(0)
+		if slotArg == "fuel" {
+			targetItemSlot = 1
+		}
+		if itemKw != "" && targetItemSlot == 0 {
+			tb.World.Mu.RLock()
+			var pSlots [36]world.Slot
+			if len(tb.World.OpenSlots) >= 39 {
+				copy(pSlots[:], tb.World.OpenSlots[3:39])
+			} else {
+				copy(pSlots[:], tb.World.Inv[9:45])
+			}
+			tb.World.Mu.RUnlock()
+			matchedName := ""
+			for i := 0; i < 36; i++ {
+				if pSlots[i].Count > 0 && matchesItemKeyword(pSlots[i].Name, itemKw) {
+					matchedName = pSlots[i].Name
+					break
+				}
+			}
+			if matchedName != "" {
+				if slotArg == "" && isFuelItem(matchedName) && !isVanillaSmeltable(matchedName) {
+					targetItemSlot = 1
+				} else if !isVanillaSmeltable(matchedName) {
+					return map[string]any{
+						"ok":     false,
+						"op":     "put",
+						"pos":    [3]int{bx, by, bz},
+						"item":   matchedName,
+						"reason": "not_smeltable",
+						"hint":   fmt.Sprintf("原版 Minecraft 中 %s 无法在熔炉烧制（例如腐肉不能烤熟），请勿放入熔炉；烤肉请用生肉(beef/porkchop/chicken/mutton/cod/salmon)或生土豆(potato)，加燃料请传 fuel 或 slot=\"fuel\"。", matchedName),
+					}
+				}
+			}
+		}
+
+		// Auto-eject any non-smeltable junk stuck in furnace slot 0 before loading a valid smeltable item.
+		if itemKw != "" && targetItemSlot == 0 {
+			tb.World.Mu.RLock()
+			var cur0 world.Slot
+			if len(tb.World.OpenSlots) > 0 {
+				cur0 = tb.World.OpenSlots[0]
+			}
+			tb.World.Mu.RUnlock()
+			if cur0.Count > 0 && cur0.Name != "" && !isVanillaSmeltable(cur0.Name) {
+				tb.clickContainerSlot(winID, 0, 0, clickModeQuickMove)
+				time.Sleep(100 * time.Millisecond)
+			}
 		}
 
 		placeIntoFurnace := func(kw string, targetSlot int16, wantCount int) (string, int) {
@@ -419,7 +535,7 @@ func (tb *Toolbox) useSmeltProto(ctx context.Context, op string, bx, by, bz int,
 				if delta > 0 {
 					return s.Name, delta
 				}
-				// If quick-move didn't place into targetSlot (e.g. non-smeltable or slot occupied), try explicit pickup->place once.
+				// If quick-move didn't place into targetSlot (e.g. slot occupied), try explicit pickup->place once.
 				if wantCount <= 0 || wantCount >= int(s.Count) {
 					tb.clickContainerSlot(winID, winSlot, 0, clickModePickup)
 					tb.clickContainerSlot(winID, targetSlot, 0, clickModePickup)
@@ -440,12 +556,8 @@ func (tb *Toolbox) useSmeltProto(ctx context.Context, op string, bx, by, bz int,
 		var loaded []map[string]any
 		wantCnt := int(numArg(args, "count", 0))
 		if itemKw != "" {
-			tgt := int16(0)
-			if slotArg == "fuel" {
-				tgt = 1
-			}
-			if name, cnt := placeIntoFurnace(itemKw, tgt, wantCnt); cnt > 0 {
-				loaded = append(loaded, map[string]any{"slot": tgt, "item": name, "count": cnt})
+			if name, cnt := placeIntoFurnace(itemKw, targetItemSlot, wantCnt); cnt > 0 {
+				loaded = append(loaded, map[string]any{"slot": targetItemSlot, "item": name, "count": cnt})
 			}
 		}
 		if fuelKw != "" {
@@ -465,7 +577,7 @@ func (tb *Toolbox) useSmeltProto(ctx context.Context, op string, bx, by, bz int,
 		}
 
 	default:
-		return map[string]any{"ok": false, "op": op, "reason": "invalid_op", "hint": "熔炉操作 op 仅支持 inspect / put / take。"}
+		return map[string]any{"ok": false, "op": op, "reason": "invalid_op", "hint": "熔炉操作 op 仅支持 inspect / put / take / clear_input。"}
 	}
 }
 

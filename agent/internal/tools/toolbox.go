@@ -443,7 +443,7 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "place",
-				Description: "放置背包里的方块或物品（自动从背包调到快捷栏；对当前脚下坐标放置实体方块会自动跳起垫脚）。支持单坐标 (x,y,z) 或批量 positions 序列。定向或多格方块（床、门、楼梯、箱子、熔炉、活塞等）可传 facing 指定水平朝向；半砖/倒置楼梯/活板门可传 half。",
+				Description: "放置背包里的方块或物品（自动从背包调到快捷栏；对当前脚下坐标放置实体方块会自动跳起垫脚）。支持单坐标 (x,y,z) 或批量 positions 序列。定向方块（床、门、楼梯、箱子、熔炉、活塞、侦测器、发射器、漏斗等）可传 facing 指定六向朝向（放 hopper 时传 facing 会自动潜行将漏斗嘴接入该方向的箱子/熔炉/漏斗）；半砖/倒置楼梯/活板门可传 half。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -453,7 +453,7 @@ func Definitions() []ToolDef {
 						"y":           map[string]any{"type": "number"},
 						"z":           map[string]any{"type": "number"},
 						"positions":   map[string]any{"type": "array", "items": map[string]any{"type": "array", "items": map[string]any{"type": "number"}}, "description": "可选：同材质批量放置坐标序列 [[x,y,z], ...]（最多 16 格）"},
-						"facing":      map[string]any{"type": "string", "enum": []string{"north", "south", "east", "west"}, "description": "可选：放置时的水平朝向（north=-Z, south=+Z, east=+X, west=-X），用于控制床/门/楼梯/箱子/熔炉等定向方块朝向"},
+						"facing":      map[string]any{"type": "string", "enum": []string{"north", "south", "east", "west", "up", "down"}, "description": "可选：六向朝向（north=-Z, south=+Z, east=+X, west=-X, up=+Y, down=-Y），控制床/门/楼梯/箱子/熔炉/活塞/侦测器/发射器朝向，或控制 hopper 漏斗嘴接入方向"},
 						"half":        map[string]any{"type": "string", "enum": []string{"bottom", "top"}, "description": "可选：放置于方块下半格(bottom)或上半格(top)，用于半砖/倒置楼梯/活板门"},
 					},
 					"required": []string{"description", "item"},
@@ -464,13 +464,13 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "use",
-				Description: "全能交互：eat、attack、sleep、chest(inspect/take/put，支持 items 批量存取)、craft、smelt(inspect/put/take)、trade(list/buy)、enchant(附魔台 inspect/apply)、anvil(铁砧合成/修复/重命名)、smith(锻造台升级)、brew(酿造台 inspect/put/take)、grind(砂轮拆附魔/修复)、stonecut(切石机)、interact(投末影之眼/喝药水/抛喷溅药水/瞄准珍珠/钓鱼/打水/喂动物/开关)、equip(支持 items)、drop(支持 items)、dismount。",
+				Description: "全能交互：eat、attack、sleep、chest(inspect/take/put，支持 items 批量存取)、craft、smelt(inspect/put/take/clear_input，仅允许原版可烧物，腐肉等不可烧)、trade(list/buy)、enchant(附魔台 inspect/apply)、anvil(铁砧合成/修复穿戴或背包装备/重命名)、smith(锻造台升级)、brew(酿造台 inspect/put/take)、grind(砂轮拆附魔/修复)、stonecut(切石机)、interact(投末影之眼/喝药水/抛喷溅药水/瞄准珍珠/钓鱼/打水/喂动物/开关)、equip(支持 items 及 op=unequip)、drop(支持 items)、dismount。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"description": desc,
 						"action":      map[string]any{"type": "string", "enum": []string{"eat", "attack", "sleep", "chest", "craft", "smelt", "trade", "enchant", "anvil", "smith", "brew", "grind", "stonecut", "interact", "equip", "drop", "dismount"}},
-						"op":          map[string]any{"type": "string", "description": "inspect / take / put / list / buy / apply"},
+						"op":          map[string]any{"type": "string", "description": "inspect / take / put / clear_input / list / buy / apply / unequip"},
 						"chest_op":    map[string]any{"type": "string", "enum": []string{"inspect", "take", "put"}},
 						"target":      map[string]any{"type": "string"},
 						"block":       map[string]any{"type": "string"},
@@ -543,7 +543,7 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "build",
-				Description: "声明式分层建造/清障工具（最多 128 格）。按从下到上逐层自动清障、补料、放置并重试，适合高效搭墙、地板、屋顶、空心屋或清理区域。",
+				Description: "声明式分层建造/清障工具（最多 128 格）。按从下到上逐层自动清障、补料、放置并重试，支持可选 facing/half，适合高效搭墙、地板、斜坡楼梯屋顶、半砖屋檐、漏斗阵列、空心屋或清理区域。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -553,6 +553,8 @@ func Definitions() []ToolDef {
 						"from":        map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "起始角坐标 [x1,y1,z1]"},
 						"to":          map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "对角坐标 [x2,y2,z2]"},
 						"blocks":      map[string]any{"type": "array", "items": map[string]any{"type": "array", "items": map[string]any{"type": "number"}}, "description": "shape=blocks 时的坐标列表 [[x,y,z], ...]"},
+						"facing":      map[string]any{"type": "string", "enum": []string{"north", "south", "east", "west", "up", "down"}, "description": "可选：统一六向朝向（适用于楼梯屋顶、漏斗流水线、活塞阵列等）"},
+						"half":        map[string]any{"type": "string", "enum": []string{"bottom", "top"}, "description": "可选：统一上下半格（bottom/top，适用于半砖屋檐、倒置楼梯、活板门）"},
 					},
 					"required": []string{"description", "shape"},
 				},
@@ -579,7 +581,7 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "cmd",
-				Description: "管理员命令工具（平时尽量不使用，建造/采集/耕种/战斗均应靠原版生存操作完成；仅在长距离传送、紧急危险脱困或玩家明确要求时使用；tp 务必写玩家名 moo 而非 @p/@s，且选有实心方块的地面坐标）：支持单条 command 或批量 commands（一次最多 20 条，单次 RCON 批量顺序执行）。可执行几乎所有 Minecraft 命令（仅服管开关服/白名单/OP 不可用）。对 fill 可先设 dry_run=true 零破坏预览影响的方块和矿石/箱子告警。",
+				Description: "管理员命令工具（平时尽量不使用，建造/采集/耕种/战斗均应靠原版生存操作完成；仅在长距离传送、紧急危险脱困或玩家明确要求时使用；tp 务必写自己的游戏名而非 @p/@s，且选有实心方块的地面坐标）：支持单条 command 或批量 commands（一次最多 20 条，单次 RCON 批量顺序执行）。可执行几乎所有 Minecraft 命令（仅服管开关服/白名单/OP 不可用）。对 fill 可先设 dry_run=true 零破坏预览影响的方块和矿石/箱子告警。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{

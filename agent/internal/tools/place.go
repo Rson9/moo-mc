@@ -37,18 +37,61 @@ func faceName(face int32) string {
 	}
 }
 
-func parseFacing(s string) (yaw float32, ok bool) {
+func parseFacing(s string) (yaw float32, pitch float32, hasPitch bool, ok bool) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "south":
-		return 0, true
+		return 0, 0, false, true
 	case "west":
-		return 90, true
+		return 90, 0, false, true
 	case "north":
-		return 180, true
+		return 180, 0, false, true
 	case "east":
-		return -90, true
+		return -90, 0, false, true
+	case "up":
+		return 0, 85, true, true
+	case "down":
+		return 0, -85, true, true
+	default:
+		return 0, 0, false, false
+	}
+}
+
+// facingPitchForBlock returns the exact head pitch needed so vertical directional blocks
+// (piston/dispenser/dropper/crafter vs observer) land with the requested facing ("up" or "down").
+func facingPitchForBlock(heldName, facingArg string) (float32, bool) {
+	isObserver := strings.Contains(strings.ToLower(heldName), "observer")
+	switch strings.ToLower(strings.TrimSpace(facingArg)) {
+	case "up":
+		if isObserver {
+			return -85, true
+		}
+		return 85, true
+	case "down":
+		if isObserver {
+			return 85, true
+		}
+		return -85, true
 	default:
 		return 0, false
+	}
+}
+
+// hopperTargetFace maps a desired hopper spout direction ("down", "north", "south", "west", "east")
+// to the support face index in findPlaceSupport so clicking that face locks the hopper spout directly into the neighbor.
+func hopperTargetFace(facingArg string) int32 {
+	switch strings.ToLower(strings.TrimSpace(facingArg)) {
+	case "down":
+		return 1 // top face of block below (tx, ty-1, tz)
+	case "south":
+		return 2 // north face of +Z neighbor (tx, ty, tz+1)
+	case "north":
+		return 3 // south face of -Z neighbor (tx, ty, tz-1)
+	case "east":
+		return 4 // west face of +X neighbor (tx+1, ty, tz)
+	case "west":
+		return 5 // east face of -X neighbor (tx-1, ty, tz)
+	default:
+		return -1
 	}
 }
 
@@ -104,6 +147,10 @@ func (tb *Toolbox) findBlockingEntity(tx, ty, tz int) (*world.Entity, bool) {
 // findPlaceSupport finds an adjacent solid block to place against, preferring the closest visible face to player eyes.
 // half may be "", "bottom", or "top" to control click Y on side faces and ceiling/floor preference.
 func (tb *Toolbox) findPlaceSupport(tx, ty, tz int, eyeX, eyeY, eyeZ float64, onlyBelow bool, half string) (placeSupport, bool) {
+	return tb.findPlaceSupportWithPreference(tx, ty, tz, eyeX, eyeY, eyeZ, onlyBelow, half, -1)
+}
+
+func (tb *Toolbox) findPlaceSupportWithPreference(tx, ty, tz int, eyeX, eyeY, eyeZ float64, onlyBelow bool, half string, preferFace int32) (placeSupport, bool) {
 	sideY := float32(0.5)
 	if half == "top" {
 		sideY = 0.75
@@ -151,6 +198,10 @@ func (tb *Toolbox) findPlaceSupport(tx, ty, tz int, eyeX, eyeY, eyeZ float64, on
 		}
 		if (eyeX-hx)*nx+(eyeY-hy)*ny+(eyeZ-hz)*nz < -0.05 {
 			score += 2.5
+		}
+		if preferFace >= 0 && c.face == preferFace {
+			// Strongly lock onto the requested target block face (e.g., hopper spout into furnace/chest).
+			score -= 100.0
 		}
 		switch half {
 		case "top":
@@ -490,15 +541,18 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 		return out
 	}
 	facingArg := strings.ToLower(strings.TrimSpace(strArg(args, "facing")))
-	var explicitYaw float32
+	var explicitYaw, explicitPitch float32
 	hasExplicitFacing := false
+	hasExplicitPitch := false
 	if facingArg != "" {
-		y, ok := parseFacing(facingArg)
+		y, p, hp, ok := parseFacing(facingArg)
 		if !ok {
-			return map[string]any{"ok": false, "reason": "invalid_params", "hint": "facing 仅支持 north / south / east / west。"}
+			return map[string]any{"ok": false, "reason": "invalid_params", "hint": "facing 仅支持 north / south / east / west / up / down。"}
 		}
 		explicitYaw = y
+		explicitPitch = p
 		hasExplicitFacing = true
+		hasExplicitPitch = hp
 	}
 	halfArg := strings.ToLower(strings.TrimSpace(strArg(args, "half")))
 	if halfArg != "" && halfArg != "bottom" && halfArg != "top" {
@@ -552,7 +606,7 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 		tx, ty, tz = int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
 	} else {
 		rad := float64(yawDeg) * math.Pi / 180.0
-		if hasExplicitFacing {
+		if hasExplicitFacing && !hasExplicitPitch {
 			rad = float64(explicitYaw) * math.Pi / 180.0
 		}
 		tx = int(math.Floor(px - math.Sin(rad)*1.5))
@@ -593,7 +647,11 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 			}
 		}
 	}
-	sup, ok := tb.findPlaceSupport(tx, ty, tz, px, py+1.62, pz, isSeed, halfArg)
+	preferFace := int32(-1)
+	if heldName == "hopper" && hasExplicitFacing {
+		preferFace = hopperTargetFace(facingArg)
+	}
+	sup, ok := tb.findPlaceSupportWithPreference(tx, ty, tz, px, py+1.62, pz, isSeed, halfArg, preferFace)
 	if !ok {
 		return map[string]any{"ok": false, "reason": "no_support", "hint": "目标周围没有实体支撑方块，换个靠地或靠墙的坐标再放。"}
 	}
@@ -602,6 +660,7 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 	needSneak := world.IsContainer(supName) || world.IsFurnace(supName) || world.IsDoor(supName) ||
 		world.IsBed(supName) || world.IsFenceGate(supName) ||
 		proto.BlockHasTag(supName, proto.BlockTagTrapdoor|proto.BlockTagButton|proto.BlockTagSign|proto.BlockTagCauldron|proto.BlockTagAnvil) ||
+		supName == "hopper" || supName == "dispenser" || supName == "dropper" || supName == "crafter" ||
 		supName == "lever" || supName == "bell" || supName == "crafting_table" ||
 		supName == "enchanting_table" || supName == "lectern" || supName == "brewing_stand" ||
 		supName == "stonecutter" || supName == "grindstone" || supName == "smithing_table" ||
@@ -623,7 +682,13 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 	prevYaw, prevPitch := tb.World.Yaw, tb.World.Pitch
 	tb.World.Mu.RUnlock()
 	var finalYaw, finalPitch float32
-	if hasExplicitFacing {
+	if hasExplicitPitch {
+		// Vertical facing ("up"/"down") controls piston/observer/dispenser/dropper/crafter orientation via head pitch.
+		if blockPitch, ok := facingPitchForBlock(heldName, facingArg); ok {
+			explicitPitch = blockPitch
+		}
+		finalYaw, finalPitch = tb.Ctrl.LookAnglesFast(prevYaw, explicitPitch)
+	} else if hasExplicitFacing {
 		// Preserve exact cardinal yaw for directional/multi-block placement while pitching naturally toward support.
 		curX, curY, curZ := tb.World.Pos()
 		horiz := math.Hypot(hx-curX, hz-curZ)
@@ -698,6 +763,10 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 	tb.World.RecordSwing()
 
 	usedFacing, fdx, fdz := yawToCardinal(finalYaw)
+	if hasExplicitPitch {
+		usedFacing = facingArg
+		fdx, fdz = 0, 0
+	}
 	for i := 0; i < 20; i++ {
 		time.Sleep(15 * time.Millisecond)
 		if cur := tb.World.GetBlockName(tx, ty, tz); cur != prevBlk {

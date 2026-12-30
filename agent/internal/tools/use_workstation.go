@@ -121,12 +121,47 @@ func (tb *Toolbox) readWindowProps() map[int16]int16 {
 	return out
 }
 
+// isVanillaEnchantable returns true if item can be enchanted on a vanilla Minecraft enchanting table.
+func isVanillaEnchantable(item string) bool {
+	name := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(item)), "minecraft:")
+	if name == "" {
+		return false
+	}
+	switch name {
+	case "book", "bow", "crossbow", "trident", "fishing_rod", "shield", "elytra", "mace",
+		"flint_and_steel", "shears", "brush", "carrot_on_a_stick", "warped_fungus_on_a_stick",
+		"compass", "recovery_compass", "carved_pumpkin", "turtle_helmet":
+		return true
+	}
+	for _, suf := range []string{"_sword", "_pickaxe", "_axe", "_shovel", "_hoe", "_helmet", "_chestplate", "_leggings", "_boots"} {
+		if strings.HasSuffix(name, suf) {
+			return true
+		}
+	}
+	return false
+}
+
 // useEnchant supports inspecting all 3 enchantment table offers (levels + preview clue)
 // and applying option 1/2/3 via C2SPlayContainerButtonClick.
 func (tb *Toolbox) useEnchant(ctx context.Context, args map[string]any) map[string]any {
 	itemKw := strArg(args, "item")
 	if itemKw == "" {
 		return map[string]any{"ok": false, "reason": "missing_item", "hint": "请指定要附魔的装备或书 item。"}
+	}
+	if tb.World != nil {
+		if slot := tb.findAnyPlayerSlotByKeyword(itemKw); slot >= 9 && slot <= 44 {
+			tb.World.Mu.RLock()
+			foundName := tb.World.Inv[slot].Name
+			tb.World.Mu.RUnlock()
+			if foundName != "" && !isVanillaEnchantable(foundName) {
+				return map[string]any{
+					"ok":     false,
+					"reason": "not_enchantable",
+					"item":   foundName,
+					"hint":   fmt.Sprintf("原版 Minecraft 中 %s 不可在附魔台附魔（仅支持工具/武器/护甲/弓/弩/三叉戟/鱼竿/鞘翅/书等）。", foundName),
+				}
+			}
+		}
 	}
 	op := strings.ToLower(strArg(args, "op"))
 	if op == "" {

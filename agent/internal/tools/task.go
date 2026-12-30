@@ -920,6 +920,8 @@ func (tb *Toolbox) runGatherTask(ctx context.Context, tr *TaskRunner, id, target
 
 	dugTotal := 0
 	emptyTries := 0
+	exploreHops := 0
+	const maxGatherExploreHops = 2
 	for dugTotal < want {
 		if ctx.Err() != nil {
 			return "cancelled", fmt.Sprintf("已采集 %s %d/%d 后中止", target, dugTotal, want), tb.diffInvSafe(beforeInv)
@@ -936,7 +938,14 @@ func (tb *Toolbox) runGatherTask(ctx context.Context, tr *TaskRunner, id, target
 			if dugTotal > 0 {
 				return "completed", fmt.Sprintf("附近可采 %s 已耗尽，共采集 %d 个", target, dugTotal), tb.diffInvSafe(beforeInv)
 			}
-			return "failed", fmt.Sprintf("附近 %d 格未找到可采集的 %s", radius, target), tb.diffInvSafe(beforeInv)
+			if exploreHops < maxGatherExploreHops {
+				exploreHops++
+				emptyTries = 0
+				tr.updateProgress(id, dugTotal, want, fmt.Sprintf("附近暂无 %s，向外扩展搜索新区域 (%d/%d)", target, exploreHops, maxGatherExploreHops))
+				_ = tb.runPhysicalStep(ctx, "go", map[string]any{"mode": "explore"})
+				continue
+			}
+			return "failed", fmt.Sprintf("向外扩展搜索 %d 次后仍未在 %d 格内找到可采集的 %s", exploreHops, radius, target), tb.diffInvSafe(beforeInv)
 		}
 		// GOAP check: before digging a batch of blocks, craft an optimal tool on the spot if required or strictly faster!
 		if firstBlk := tb.World.GetBlockName(positions[0][0], positions[0][1], positions[0][2]); firstBlk != "" {
@@ -971,7 +980,14 @@ func (tb *Toolbox) runGatherTask(ctx context.Context, tr *TaskRunner, id, target
 			if dugTotal > 0 {
 				return "completed", fmt.Sprintf("附近可达 %s 已采完，共采集 %d 个", target, dugTotal), tb.diffInvSafe(beforeInv)
 			}
-			return "failed", fmt.Sprintf("附近 %d 格的 %s 均不可达或无法挖掘", radius, target), tb.diffInvSafe(beforeInv)
+			if exploreHops < maxGatherExploreHops {
+				exploreHops++
+				emptyTries = 0
+				tr.updateProgress(id, dugTotal, want, fmt.Sprintf("附近 %s 不可达，向外扩展探索新区域 (%d/%d)", target, exploreHops, maxGatherExploreHops))
+				_ = tb.runPhysicalStep(ctx, "go", map[string]any{"mode": "explore"})
+				continue
+			}
+			return "failed", fmt.Sprintf("向外扩展搜索 %d 次后附近 %d 格的 %s 均不可达或无法挖掘", exploreHops, radius, target), tb.diffInvSafe(beforeInv)
 		}
 	}
 	return "completed", fmt.Sprintf("采集完成：%s x%d", target, dugTotal), tb.diffInvSafe(beforeInv)
@@ -1968,7 +1984,9 @@ func (tb *Toolbox) runHuntTask(ctx context.Context, tr *TaskRunner, id string, c
 	beforeInv := tb.World.InvSummary()
 
 	hunted := 0
-	for attempts := 0; attempts < count*2 && hunted < count; attempts++ {
+	exploreHops := 0
+	const maxHuntExploreHops = 3
+	for attempts := 0; attempts < count*2 && hunted < count; {
 		if ctx.Err() != nil {
 			return "cancelled", fmt.Sprintf("狩猎中止（已猎获 %d/%d 只）", hunted, count), tb.diffInvSafe(beforeInv)
 		}
@@ -1980,8 +1998,15 @@ func (tb *Toolbox) runHuntTask(ctx context.Context, tr *TaskRunner, id string, c
 			if hunted > 0 {
 				return "completed", fmt.Sprintf("狩猎完成（猎获 %d 只，附近已无更多食用动物）", hunted), tb.diffInvSafe(beforeInv)
 			}
-			return "failed", fmt.Sprintf("附近 %d 格内暂无牛/猪/羊/鸡可狩猎", radius), tb.diffInvSafe(beforeInv)
+			if exploreHops < maxHuntExploreHops {
+				exploreHops++
+				tr.updateProgress(id, hunted, count, fmt.Sprintf("附近 %d 格暂无动物，向外扩展搜索 (%d/%d)", radius, exploreHops, maxHuntExploreHops))
+				_ = tb.runPhysicalStep(ctx, "go", map[string]any{"mode": "explore"})
+				continue
+			}
+			return "failed", fmt.Sprintf("向外扩展搜索 %d 次后仍未发现牛/猪/羊/鸡可狩猎", exploreHops), tb.diffInvSafe(beforeInv)
 		}
+		attempts++
 		tr.updateProgress(id, hunted, count, fmt.Sprintf("追击并狩猎 %s (%d/%d)", name, hunted+1, count))
 		px, py, pz := tb.World.Pos()
 		if dist3(px, py, pz, pos[0], pos[1], pos[2]) > 4.0 {
@@ -2054,7 +2079,7 @@ func taskToolDef(desc map[string]any) ToolDef {
 					"description": desc,
 					"action":      map[string]any{"type": "string", "enum": []string{"start", "queue", "status", "cancel"}, "description": "start=立即启动后台任务(替换旧任务), queue=预排队下一任务(当前任务结束后0ms无缝接棒), status=查看进度, cancel=立即中止"},
 					"kind":        map[string]any{"type": "string", "enum": []string{"auto", "gather", "farm", "follow", "explore", "stash", "hunt", "bridge", "mine", "steps"}, "description": "start/queue 时必填：auto=自主持续生存巡航, gather=循环采集方块, farm=收割补种, stash=整理存箱, hunt=狩猎食用动物, bridge=沿方向自动清障连续铺桥(最多96格), mine=沿方向自动安全掘进矿道+挖沿途矿脉+插火把(最多32格), follow=持续跟随玩家, explore=探索周边, steps=后台无缝顺序执行多步队列"},
-					"target":      map[string]any{"type": "string", "description": "gather 目标方块(如 oak_log/log/coal_ore/iron_ore/stone)、farm 作物(wheat/carrots/potatoes/beetroots)、或 follow 目标玩家名(如 moo)"},
+					"target":      map[string]any{"type": "string", "description": "gather 目标方块(如 oak_log/log/coal_ore/iron_ore/stone)、farm 作物(wheat/carrots/potatoes/beetroots)、或 follow 目标玩家名"},
 					"count":       map[string]any{"type": "integer", "description": "gather 采集数量(1~32, 默认8) 或 explore 推进段数(1~8, 默认4)"},
 					"radius":      map[string]any{"type": "integer", "description": "搜索半径（gather 默认28，farm 默认16）"},
 					"distance":    map[string]any{"type": "integer", "description": "follow 保持距离（格，默认4）"},

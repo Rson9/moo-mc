@@ -654,7 +654,11 @@ func (tb *Toolbox) useSmelt(ctx context.Context, args map[string]any) map[string
 				if r["ok"] == true {
 					okList = append(okList, map[string]any{"item": r["item"], "count": r["count"], "slot": r["slot"]})
 				} else {
-					failList = append(failList, map[string]any{"item": spec.Item, "reason": r["reason"]})
+					fe := map[string]any{"item": spec.Item, "reason": r["reason"]}
+					if h, _ := r["hint"].(string); h != "" {
+						fe["hint"] = h
+					}
+					failList = append(failList, fe)
 					if r["reason"] == "interrupted_by_damage" {
 						break
 					}
@@ -666,6 +670,12 @@ func (tb *Toolbox) useSmelt(ctx context.Context, args map[string]any) map[string
 			}
 			if len(failList) > 0 {
 				out["failed"] = failList
+				if len(okList) == 0 {
+					out["reason"] = failList[0]["reason"]
+					if h, _ := failList[0]["hint"].(string); h != "" {
+						out["hint"] = h
+					}
+				}
 			}
 			return out
 		}
@@ -746,8 +756,18 @@ func (tb *Toolbox) useSmelt(ctx context.Context, args map[string]any) map[string
 
 		fSlot := 0
 		slotHint := strings.ToLower(strArg(args, "slot"))
-		if slotHint == "fuel" || (slotHint == "" && isFuelItem(sl.Name)) {
+		if slotHint == "fuel" || (slotHint == "" && isFuelItem(sl.Name) && !isVanillaSmeltable(sl.Name)) {
 			fSlot = 1
+		}
+		if fSlot == 0 && !isVanillaSmeltable(sl.Name) {
+			return map[string]any{
+				"ok":     false,
+				"op":     "put",
+				"pos":    [3]int{bx, by, bz},
+				"item":   sl.Name,
+				"reason": "not_smeltable",
+				"hint":   fmt.Sprintf("原版 Minecraft 中 %s 无法在熔炉烧制（例如腐肉不能烤熟），请勿放入熔炉；烤肉请用生肉或生土豆，加燃料请传 fuel 或 slot=\"fuel\"。", sl.Name),
+			}
 		}
 		var existing *containerSlot
 		for i := range slots {
@@ -831,7 +851,33 @@ func (tb *Toolbox) useSmelt(ctx context.Context, args map[string]any) map[string
 		tb.syncInventoryNow()
 		return map[string]any{"ok": true, "op": "take", "pos": [3]int{bx, by, bz}, "item": outItem.Name, "count": outItem.Count}
 
+	case "clear_input", "clear":
+		var inItem *containerSlot
+		for i := range slots {
+			if slots[i].Slot == 0 {
+				inItem = &slots[i]
+				break
+			}
+		}
+		if inItem == nil || inItem.Count <= 0 {
+			return map[string]any{"ok": false, "op": op, "reason": "input_empty", "pos": [3]int{bx, by, bz}, "hint": "熔炉输入槽目前为空，无需清理。"}
+		}
+		tb.syncInventoryNow()
+		emptyP := tb.findEmptyPlayerSlot()
+		if emptyP < 0 {
+			return map[string]any{"ok": false, "op": op, "reason": "inventory_full", "hint": "背包已满，无法取出输入槽物品。"}
+		}
+		pSlotName := playerInvSlotName(emptyP)
+		if _, err := tb.RCON.ExecBatch([]string{
+			tb.dimCmd(fmt.Sprintf("item replace entity %s %s from block %d %d %d container.0", tb.Username, pSlotName, bx, by, bz)),
+			tb.dimCmd(fmt.Sprintf("item replace block %d %d %d container.0 with air", bx, by, bz)),
+		}); err != nil {
+			return map[string]any{"ok": false, "op": op, "reason": "rcon_error", "error": err.Error()}
+		}
+		tb.syncInventoryNow()
+		return map[string]any{"ok": true, "op": op, "pos": [3]int{bx, by, bz}, "item": inItem.Name, "count": inItem.Count}
+
 	default:
-		return map[string]any{"ok": false, "reason": "unknown_op:" + op, "hint": "smelt 的 op 支持 inspect / put / take"}
+		return map[string]any{"ok": false, "reason": "unknown_op:" + op, "hint": "smelt 的 op 支持 inspect / put / take / clear_input"}
 	}
 }

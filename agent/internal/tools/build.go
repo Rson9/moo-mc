@@ -170,6 +170,16 @@ func (tb *Toolbox) Build(ctx context.Context, args map[string]any) map[string]an
 	if !isClear && item == "" {
 		return map[string]any{"ok": false, "reason": "missing_item", "hint": "建造需要指定 item（如 cobblestone / oak_planks），或将 shape 设为 clear。"}
 	}
+	facingArg := strings.ToLower(strings.TrimSpace(strArg(args, "facing")))
+	if facingArg != "" {
+		if _, _, _, ok := parseFacing(facingArg); !ok {
+			return map[string]any{"ok": false, "reason": "invalid_params", "hint": "facing 仅支持 north / south / east / west / up / down。"}
+		}
+	}
+	halfArg := strings.ToLower(strings.TrimSpace(strArg(args, "half")))
+	if halfArg != "" && halfArg != "bottom" && halfArg != "top" {
+		return map[string]any{"ok": false, "reason": "invalid_params", "hint": "half 仅支持 bottom / top。"}
+	}
 
 	var positions [][3]int
 	if shape == "blocks" {
@@ -354,13 +364,20 @@ func (tb *Toolbox) Build(ctx context.Context, args map[string]any) map[string]an
 			}
 		}
 
-		res := tb.Place(ctx, map[string]any{
+		placeArgs := map[string]any{
 			"item":     item,
 			"x":        float64(p[0]),
 			"y":        float64(p[1]),
 			"z":        float64(p[2]),
 			"_no_move": true,
-		})
+		}
+		if facingArg != "" {
+			placeArgs["facing"] = facingArg
+		}
+		if halfArg != "" {
+			placeArgs["half"] = halfArg
+		}
+		res := tb.Place(ctx, placeArgs)
 		if ok, _ := res["ok"].(bool); ok {
 			placed++
 		} else {
