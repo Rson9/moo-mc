@@ -1,7 +1,6 @@
 package tools
 
 import (
-	_ "embed"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -134,9 +133,6 @@ func readNetBin(data []byte, off *int) (*mlpNet, error) {
 	return &mlpNet{Layers: layers}, nil
 }
 
-//go:embed default_policy_weights.bin
-var embeddedPolicyWeights []byte
-
 // ParseNeuralPolicyBytes parses a compact binary MOOW v1 weights buffer produced by ml/train_colab.py.
 func ParseNeuralPolicyBytes(data []byte, path string, mt time.Time) (*NeuralPolicyBundle, error) {
 	if len(data) < 12 || string(data[0:4]) != nnMagic {
@@ -210,13 +206,6 @@ func GetNeuralPolicy() *NeuralPolicyBundle {
 	p := defaultWeightsPath()
 	st, err := os.Stat(p)
 	if err != nil {
-		// Fall back seamlessly to the binary-embedded default policy weights so Docker/bare-metal
-		// deployments always have active GoalNet + InvNet even before disk weights are synced!
-		if nnPolicyGlobal == nil && len(embeddedPolicyWeights) > 0 {
-			if bundle, bErr := ParseNeuralPolicyBytes(embeddedPolicyWeights, "embedded://default_policy_weights.bin", time.Time{}); bErr == nil {
-				nnPolicyGlobal = bundle
-			}
-		}
 		return nnPolicyGlobal
 	}
 	if nnPolicyGlobal != nil && nnPolicyGlobal.Path == p && nnPolicyGlobal.ModTime.Equal(st.ModTime()) {

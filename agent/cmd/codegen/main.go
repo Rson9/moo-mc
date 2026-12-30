@@ -999,6 +999,7 @@ type entityPropJSON struct {
 type itemComponentExtra struct {
 	FuelBurnTicks     int32
 	ConsumeSeconds    float32
+	IsDrink           bool
 	HasHarmfulEffect  bool
 	ClearsAllEffects  bool
 	CuresPoison       bool
@@ -1087,6 +1088,7 @@ func loadItemComponents(reportsDir, jarPath string) map[string]itemComponentExtr
 		}
 		if consRaw, ok := doc.Components["minecraft:consumable"]; ok {
 			var cons struct {
+				Animation        string   `json:"animation"`
 				ConsumeSeconds   *float64 `json:"consume_seconds"`
 				OnConsumeEffects []struct {
 					Type    string          `json:"type"`
@@ -1099,6 +1101,7 @@ func loadItemComponents(reportsDir, jarPath string) map[string]itemComponentExtr
 				} else {
 					ex.ConsumeSeconds = 1.6
 				}
+				ex.IsDrink = cons.Animation == "drink"
 				for _, eff := range cons.OnConsumeEffects {
 					switch eff.Type {
 					case "minecraft:clear_all_effects":
@@ -1201,6 +1204,7 @@ type ItemRuntimeProps struct {
 	IsFuel              bool
 	FuelBurnTicks       int32
 	ConsumeSeconds      float32
+	IsDrink             bool
 	HasHarmfulEffect    bool
 	ClearsAllEffects    bool
 	CuresPoison         bool
@@ -1248,9 +1252,9 @@ type EntityRuntimeProps struct {
 		p := items[k]
 		ex := compExtras[k]
 		isFuel := p.IsFuel || ex.FuelBurnTicks > 0
-		fmt.Fprintf(&buf, "\t%q: {%d, %d, %d, %g, %v, %q, %v, %d, %g, %v, %v, %v, %v, %v, %g, %g, %g, %g, %g},\n",
+		fmt.Fprintf(&buf, "\t%q: {%d, %d, %d, %g, %v, %q, %v, %d, %g, %v, %v, %v, %v, %v, %v, %g, %g, %g, %g, %g},\n",
 			k, p.MaxStack, p.MaxDamage, p.FoodNutrition, p.FoodSaturation, p.CanAlwaysEat,
-			p.EquipSlot, isFuel, ex.FuelBurnTicks, ex.ConsumeSeconds,
+			p.EquipSlot, isFuel, ex.FuelBurnTicks, ex.ConsumeSeconds, ex.IsDrink,
 			ex.HasHarmfulEffect, ex.ClearsAllEffects, ex.CuresPoison, ex.TeleportOnConsume, ex.DeathProtection,
 			p.Armor, p.ArmorToughness, p.KnockbackResistance, p.AttackDamage, p.AttackSpeed)
 	}

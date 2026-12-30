@@ -19,6 +19,67 @@ import (
 	"github.com/google/uuid"
 )
 
+var (
+	dynEnchantMu    sync.RWMutex
+	dynEnchantNames []string
+)
+
+// SetDynamicEnchantmentRegistry stores the server-authoritative minecraft:enchantment ID -> name table
+// received in S2CConfigurationRegistryData during the Configuration phase.
+func SetDynamicEnchantmentRegistry(names []string) {
+	cp := make([]string, len(names))
+	copy(cp, names)
+	dynEnchantMu.Lock()
+	dynEnchantNames = cp
+	dynEnchantMu.Unlock()
+}
+
+// EnchantmentNameByID returns the enchantment name for the dynamic protocol ID sent on the wire.
+func EnchantmentNameByID(id int32) string {
+	dynEnchantMu.RLock()
+	defer dynEnchantMu.RUnlock()
+	if id < 0 || int(id) >= len(dynEnchantNames) {
+		return ""
+	}
+	return dynEnchantNames[id]
+}
+
+func parseConfigRegistryData(data []byte) {
+	r := bytes.NewReader(data)
+	var regID pk.Identifier
+	if _, err := regID.ReadFrom(r); err != nil {
+		return
+	}
+	if strings.TrimPrefix(string(regID), "minecraft:") != "enchantment" {
+		return
+	}
+	var cnt pk.VarInt
+	if _, err := cnt.ReadFrom(r); err != nil || cnt < 0 || cnt > 512 {
+		return
+	}
+	names := make([]string, 0, int(cnt))
+	for i := 0; i < int(cnt); i++ {
+		var entryID pk.Identifier
+		if _, err := entryID.ReadFrom(r); err != nil {
+			return
+		}
+		var hasData pk.Boolean
+		if _, err := hasData.ReadFrom(r); err != nil {
+			return
+		}
+		if hasData {
+			dec := nbt.NewDecoder(r)
+			dec.NetworkFormat(true)
+			var dummy any
+			if _, err := dec.Decode(&dummy); err != nil {
+				return
+			}
+		}
+		names = append(names, strings.TrimPrefix(string(entryID), "minecraft:"))
+	}
+	SetDynamicEnchantmentRegistry(names)
+}
+
 type PlayerPos struct {
 	X, Y, Z    float64
 	DX, DY, DZ float64
@@ -257,6 +318,9 @@ func (c *Client) configure() error {
 			if err := p.Scan(&id); err == nil {
 				_ = c.WritePacket(pk.Marshal(C2SConfigurationPong, id))
 			}
+
+		case S2CConfigurationRegistryData:
+			parseConfigRegistryData(p.Data)
 
 		case S2CConfigurationSelectKnownPacks:
 			// Reply with 0 known packs so server sends all needed data without mismatch.

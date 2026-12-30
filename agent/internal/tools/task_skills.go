@@ -43,43 +43,33 @@ func (tb *Toolbox) pickBridgeBlock() string {
 	}
 	inv := tb.World.InvSummary()
 	isNether := tb.World.DimName() == "the_nether"
-	// In the Nether, Ghast fireballs (power 1) destroy blocks with BlastResistance < 4.0 (e.g. netherrack=0.4).
-	// Strictly prefer blast-resistant blocks (BlastResistance >= 4.2: cobblestone/cobbled_deepslate/blackstone/basalt/stone)
-	// from MC 26.4.1 BlockRuntimeProps before ever falling back to fragile terrain blocks!
-	blastSafePrefs := []string{
-		"cobblestone", "cobbled_deepslate", "blackstone", "basalt",
-		"stone", "deepslate", "andesite", "diorite", "granite", "tuff", "stone_bricks",
-		"nether_bricks", "polished_blackstone", "smooth_basalt",
-	}
-	if isNether {
-		for _, p := range blastSafePrefs {
-			if inv[p] > 0 {
-				if bp, ok := proto.BlockProps(p); ok && bp.BlastResistance >= 4.2 {
-					return p
-				}
-			}
+	// Single deterministic rule driven purely by MC 26.4.1 BlockRuntimeProps:
+	// - Must be a carried, non-falling, full-cube bulk terrain block (no hardcoded block lists).
+	// - In the_nether: strictly require BlastResistance >= 4.2 (Ghast-proof); never silently fall back to netherrack!
+	// - Tie-break deterministically by (BlastResistance desc, count desc, name asc).
+	best := ""
+	var bestRes float32 = -1
+	bestCnt := -1
+	for name, cnt := range inv {
+		if cnt <= 0 || !isBulkTerrainBlock(name) || proto.BlockHasTag(name, proto.BlockTagFalling) {
+			continue
 		}
-		// Any other carried full-cube blast-resistant stone/brick block (excluding valuable ores/containers).
-		for name, cnt := range inv {
-			if cnt <= 0 || !isBulkTerrainBlock(name) {
-				continue
-			}
-			if bp, ok := proto.BlockProps(name); ok && bp.FullCube && bp.BlastResistance >= 4.2 {
-				return name
-			}
+		bp, ok := proto.BlockProps(name)
+		if !ok || !bp.FullCube || bp.HasFluid || bp.Replaceable {
+			continue
 		}
-	}
-	prefs := []string{
-		"cobblestone", "cobbled_deepslate", "blackstone", "basalt",
-		"stone", "andesite", "diorite", "granite", "tuff", "dirt", "netherrack",
-		"oak_planks", "spruce_planks", "birch_planks", "cherry_planks", "stone_bricks",
-	}
-	for _, p := range prefs {
-		if inv[p] > 0 {
-			return p
+		if isNether && bp.BlastResistance < 4.2 {
+			continue
+		}
+		if bp.BlastResistance > bestRes ||
+			(bp.BlastResistance == bestRes && cnt > bestCnt) ||
+			(bp.BlastResistance == bestRes && cnt == bestCnt && (best == "" || name < best)) {
+			best = name
+			bestRes = bp.BlastResistance
+			bestCnt = cnt
 		}
 	}
-	return ""
+	return best
 }
 
 func isValuableTunnelOre(name string) bool {

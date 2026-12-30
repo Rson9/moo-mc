@@ -11,12 +11,39 @@ import (
 )
 
 func TestAuditCriticalFixes(t *testing.T) {
-	// Bug #2: Embedded policy_weights.bin loads automatically even when disk weights path doesn't exist.
+	// Bug #2 (zero silent fallback): missing weights file returns nil transparently; explicit path loads cleanly.
 	SetNeuralPolicyForTest(nil)
 	t.Setenv("MOO_NN_WEIGHTS_PATH", "/nonexistent/policy_weights.bin")
-	b := GetNeuralPolicy()
-	if b == nil || !b.Loaded || b.GoalNet == nil || b.InvNet == nil {
-		t.Fatalf("expected embedded fallback policy_weights.bin to load, got %+v", b)
+	if b := GetNeuralPolicy(); b != nil {
+		t.Fatalf("expected nil when weights file does not exist (no hidden fallback), got %+v", b)
+	}
+
+	// Native binary enchantment decoding from server dynamic registry (zero stale merge fallback!).
+	proto.SetDynamicEnchantmentRegistry([]string{"efficiency", "silk_touch", "mending"})
+	defer proto.SetDynamicEnchantmentRegistry(nil)
+	pickID := int32(0)
+	for id := int32(1); id < 2000; id++ {
+		if proto.ItemNameByID(id) == "diamond_pickaxe" {
+			pickID = id
+			break
+		}
+	}
+	var ebuf bytes.Buffer
+	_, _ = pk.VarInt(0).WriteTo(&ebuf)
+	_, _ = pk.VarInt(3).WriteTo(&ebuf)
+	_, _ = pk.Short(37).WriteTo(&ebuf)
+	_, _ = pk.VarInt(1).WriteTo(&ebuf)
+	_, _ = pk.VarInt(pickID).WriteTo(&ebuf)
+	_, _ = pk.VarInt(1).WriteTo(&ebuf)
+	_, _ = pk.VarInt(0).WriteTo(&ebuf)
+	_, _ = pk.VarInt(13).WriteTo(&ebuf) // minecraft:enchantments
+	_, _ = pk.VarInt(1).WriteTo(&ebuf)  // 1 enchant
+	_, _ = pk.VarInt(1).WriteTo(&ebuf)  // id=1 -> silk_touch
+	_, _ = pk.VarInt(1).WriteTo(&ebuf)  // level=1
+	ew := world.New()
+	ew.HandlePacket(pk.Packet{ID: proto.S2CPlayContainerSetSlot, Data: ebuf.Bytes()})
+	if ew.Inv[37].Enchants["silk_touch"] != 1 {
+		t.Fatalf("expected native binary enchantment decode silk_touch=1, got %+v", ew.Inv[37])
 	}
 
 	// Bug #3: Mature wheat/carrots/potatoes/beetroots detected via LookupCropAge (int vs string bug fixed).

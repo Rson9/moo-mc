@@ -56,18 +56,24 @@ func estimateGatherSec(dist float64, blockName string, count int, toolName strin
 }
 
 func pickBestFuel(inv map[string]int) string {
-	// Strictly pick verified MC 26.4.1 flammable fuels (FuelBurnTicks > 0), never crimson/warped wood!
-	for _, f := range []string{"coal", "charcoal", "dried_kelp_block", "oak_planks", "spruce_planks", "birch_planks", "jungle_planks", "acacia_planks", "dark_oak_planks", "mangrove_planks", "cherry_planks", "bamboo_planks", "pale_oak_planks"} {
-		if inv[f] > 0 && fuelBurnTicks(f) > 0 {
-			return f
-		}
-	}
+	// Single deterministic truth from MC 26.4.1 ItemRuntimeProps.FuelBurnTicks:
+	// pick highest burn-tick regular fuel (excluding bulk lava_bucket & progression blaze_rod).
+	best := ""
+	var bestTicks int32
 	for name, cnt := range inv {
-		if cnt > 0 && name != "lava_bucket" && fuelBurnTicks(name) > 0 {
-			return name
+		if cnt <= 0 || name == "lava_bucket" || name == "blaze_rod" {
+			continue
+		}
+		bt := fuelBurnTicks(name)
+		if bt <= 0 {
+			continue
+		}
+		if bt > bestTicks || (bt == bestTicks && (best == "" || name < best)) {
+			bestTicks = bt
+			best = name
 		}
 	}
-	return ""
+	return best
 }
 
 // PlanOptimalToolPath searches across ALL candidate tool acquisition paths (direct craft from

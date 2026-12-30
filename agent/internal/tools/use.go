@@ -142,19 +142,10 @@ func (tb *Toolbox) bestFoodName() string {
 }
 
 func drinkDuration(itemName string) time.Duration {
-	if p, ok := proto.ItemProps(itemName); ok && p.ConsumeSeconds > 0 {
-		if p.ClearsAllEffects || p.CuresPoison || itemName == "potion" || itemName == "ominous_bottle" {
-			return time.Duration(math.Round(float64(p.ConsumeSeconds)*1000))*time.Millisecond + 150*time.Millisecond
-		}
+	if p, ok := proto.ItemProps(itemName); ok && p.IsDrink && p.ConsumeSeconds > 0 {
+		return time.Duration(math.Round(float64(p.ConsumeSeconds)*1000))*time.Millisecond + 150*time.Millisecond
 	}
-	switch itemName {
-	case "potion", "milk_bucket", "ominous_bottle":
-		return 1750 * time.Millisecond
-	case "honey_bottle":
-		return 2150 * time.Millisecond
-	default:
-		return 0
-	}
+	return 0
 }
 
 func compassDirection(dx, dz float64) (string, int) {

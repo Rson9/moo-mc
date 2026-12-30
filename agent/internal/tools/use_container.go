@@ -610,10 +610,7 @@ func fuelBurnTicks(name string) int32 {
 }
 
 func isFuelItem(name string) bool {
-	if p, ok := proto.ItemProps(name); ok {
-		return p.FuelBurnTicks > 0 || p.IsFuel
-	}
-	return proto.ItemHasTag(name, proto.ItemTagFurnaceFuel)
+	return fuelBurnTicks(name) > 0
 }
 
 func parseFurnaceSNBT(raw string) (input, fuel, output any) {

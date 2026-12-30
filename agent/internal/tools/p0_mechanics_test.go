@@ -82,9 +82,14 @@ func TestPickBridgeBlockBlastResistanceInNether(t *testing.T) {
 	w := world.New()
 	w.Dimension = "minecraft:the_nether"
 	w.Inv[36] = world.Slot{Name: "netherrack", Count: 64}
-	w.Inv[37] = world.Slot{Name: "basalt", Count: 32}
 	tb := &Toolbox{World: w}
 
+	// Strictly refuse fragile netherrack (0.4) in the Nether — no silent fallback!
+	if got := tb.pickBridgeBlock(); got != "" {
+		t.Fatalf("in Nether with only netherrack expected empty (no fragile fallback), got %q", got)
+	}
+
+	w.Inv[37] = world.Slot{Name: "basalt", Count: 32}
 	if got := tb.pickBridgeBlock(); got != "basalt" {
 		t.Fatalf("in Nether expected blast-resistant basalt (4.2) over netherrack (0.4), got %q", got)
 	}

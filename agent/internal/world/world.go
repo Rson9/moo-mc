@@ -937,19 +937,18 @@ func (w *World) HandlePacket(p pk.Packet) {
 			w.WindowStateID = int32(stateID)
 		}
 		if winID == 0 && slotIdx >= 0 && int(slotIdx) < len(w.Inv) {
-			w.Inv[slotIdx] = mergeSlotMetadata(w.Inv[slotIdx], slot)
+			w.Inv[slotIdx] = slot
 		} else if winID == -2 {
 			if idx := playerInvToWindowSlot(int(slotIdx)); idx >= 0 {
-				w.Inv[idx] = mergeSlotMetadata(w.Inv[idx], slot)
+				w.Inv[idx] = slot
 			}
 		} else if int32(winID) == w.OpenWindowID && slotIdx >= 0 && int(slotIdx) < len(w.OpenSlots) {
-			w.OpenSlots[slotIdx] = mergeSlotMetadata(w.OpenSlots[slotIdx], slot)
+			w.OpenSlots[slotIdx] = slot
 			// Mirror trailing 36 player-inventory slots back into w.Inv[9..44] so w.Inv never goes stale while a container is open.
 			if w.OpenSlotCount >= 36 {
 				invBase := w.OpenSlotCount - 36
 				if int(slotIdx) >= invBase && int(slotIdx) < invBase+36 {
-					invIdx := 9 + int(slotIdx) - invBase
-					w.Inv[invIdx] = mergeSlotMetadata(w.Inv[invIdx], slot)
+					w.Inv[9+int(slotIdx)-invBase] = slot
 				}
 			}
 		}
@@ -1914,8 +1913,12 @@ func skipMC2641DataComponent(r *bytes.Reader, compID int32, slot *Slot) bool {
 			if _, err := lvl.ReadFrom(r); err != nil {
 				return false
 			}
-			if cnt > 0 {
-				slot.Enchanted = true
+			slot.Enchanted = true
+			if nm := proto.EnchantmentNameByID(int32(eid)); nm != "" && lvl > 0 {
+				if slot.Enchants == nil {
+					slot.Enchants = make(map[string]int, int(cnt))
+				}
+				slot.Enchants[nm] = int(lvl)
 			}
 		}
 		return true
@@ -2128,7 +2131,7 @@ func (w *World) handleContainerSetContent(data []byte) {
 	}
 	if int32(winID) == 0 && len(decoded) > 0 {
 		for i := 0; i < len(decoded) && i < len(w.Inv); i++ {
-			w.Inv[i] = mergeSlotMetadata(w.Inv[i], decoded[i])
+			w.Inv[i] = decoded[i]
 		}
 		w.InvSynced = true
 	} else if int32(winID) != 0 && int32(winID) == w.OpenWindowID {
@@ -2139,33 +2142,17 @@ func (w *World) handleContainerSetContent(data []byte) {
 			}
 		}
 		for i := 0; i < len(decoded) && i < len(w.OpenSlots); i++ {
-			w.OpenSlots[i] = mergeSlotMetadata(w.OpenSlots[i], decoded[i])
+			w.OpenSlots[i] = decoded[i]
 		}
 		// Mirror trailing 36 player-inventory slots from open container window into w.Inv[9..44].
 		if hasCount && int(slotCount) >= 36 {
 			invBase := int(slotCount) - 36
 			for i := invBase; i < len(decoded) && i < invBase+36; i++ {
-				invIdx := 9 + (i - invBase)
-				w.Inv[invIdx] = mergeSlotMetadata(w.Inv[invIdx], decoded[i])
+				w.Inv[9+(i-invBase)] = decoded[i]
 			}
 		}
 	}
 	w.Mu.Unlock()
-}
-
-// mergeSlotMetadata preserves already-known Enchants/Potion metadata when a network slot sync
-// updates the same item stack without decoding dynamic enchantment registry names.
-func mergeSlotMetadata(prev, next Slot) Slot {
-	if next.Count <= 0 || next.Name == "" || prev.Name != next.Name {
-		return next
-	}
-	if next.Enchanted && len(next.Enchants) == 0 && len(prev.Enchants) > 0 {
-		next.Enchants = prev.Enchants
-	}
-	if next.Potion == "" && prev.Potion != "" && next.HasComps {
-		next.Potion = prev.Potion
-	}
-	return next
 }
 
 // readMerchantItemCost decodes MC 26.4.1 ItemCost (itemID VarInt + count VarInt + predicateCount VarInt).

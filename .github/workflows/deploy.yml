@@ -47,6 +47,10 @@ jobs:
           ssh-keyscan -H "$VM_HOST" >> ~/.ssh/known_hosts 2>/dev/null
 
           scp -i ~/.ssh/id_deploy docker-compose.yml "${VM_USER}@${VM_HOST}:${VM_DEPLOY_DIR}/docker-compose.yml"
+          if [ -f ml/policy_weights.bin ]; then
+            ssh -i ~/.ssh/id_deploy "${VM_USER}@${VM_HOST}" "mkdir -p '${VM_DEPLOY_DIR}/agent-data'"
+            scp -i ~/.ssh/id_deploy ml/policy_weights.bin "${VM_USER}@${VM_HOST}:${VM_DEPLOY_DIR}/agent-data/policy_weights.bin"
+          fi
 
           ssh -i ~/.ssh/id_deploy "${VM_USER}@${VM_HOST}" \
             "IMAGE_TAG='${IMAGE_TAG}' VM_DEPLOY_DIR='${VM_DEPLOY_DIR}' GHCR_USER='${GHCR_USER}' GHCR_TOKEN='${GHCR_TOKEN}' bash -s" <<'EOF'
