@@ -1520,7 +1520,9 @@ func (ctl *Controller) step() {
 	ctl.mu.Lock()
 	forceSneakNow := ctl.forceSneak
 	ctl.mu.Unlock()
-	if forceSneakNow || (tgt == nil && !inWater && !inLava && onGround && ctl.isHangingOverDropOrLava(pos)) {
+	onMagmaBlock := onGround && ctl.world != nil &&
+		ctl.world.GetBlockName(int(math.Floor(pos.X)), int(math.Floor(pos.Y-0.2)), int(math.Floor(pos.Z))) == "magma_block"
+	if forceSneakNow || onMagmaBlock || (tgt == nil && !inWater && !inLava && onGround && ctl.isHangingOverDropOrLava(pos)) {
 		ctrl.sneak = true
 	}
 
@@ -1700,7 +1702,7 @@ func (ctl *Controller) step() {
 		ctl.mu.Lock()
 	forceSneak := ctl.forceSneak
 	ctl.mu.Unlock()
-	if forceSneak || (tgt == nil && onGround && ctl.isHangingOverDropOrLava(pos)) {
+	if forceSneak || onMagmaBlock || (tgt == nil && onGround && ctl.isHangingOverDropOrLava(pos)) {
 		ctrl.sneak = true
 	}
 	ctl.applyLavaGuard(pos, &vel, onGround)

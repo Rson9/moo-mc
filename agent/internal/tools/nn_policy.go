@@ -345,7 +345,11 @@ func ExtractGoalFeatures(
 		f[29] = 1
 	}
 	f[30] = clampF32(float32(nearestHostileDist)/40.0, 0, 1)
-	if dec := EvaluateToolForGoal(invMap, "stone", 8, hasNearbyTable); dec.ShouldCraft || HasLowDurabilityTool(invSlots, world.ToolPickaxe) {
+	probeBlk := "stone"
+	if dim == "the_nether" {
+		probeBlk = "basalt"
+	}
+	if dec := EvaluateToolForGoal(invMap, probeBlk, 8, hasNearbyTable); dec.ShouldCraft {
 		f[31] = 1
 	}
 	return f
@@ -368,6 +372,14 @@ func PredictNeuralInvWeight(feats [nnInvFeatDim]float32) (float64, bool) {
 // PredictNeuralGoalScores evaluates GoalNet on the 32-dim observation vector and returns
 // per-action scores indexed by action kind, or nil if no trained model is loaded.
 func PredictNeuralGoalScores(obs [nnGoalObsDim]float32) map[string]float64 {
+	return PredictNeuralGoalScoresMasked(obs, nil)
+}
+
+// PredictNeuralGoalScoresMasked evaluates GoalNet with an Action Mask: actions with
+// validMask[kind] == false are masked out before softmax so GoalNet NEVER overrides
+// with an action whose preconditions are unmet (e.g., craft_tool without materials or
+// gather_ore with no nearby ore). If validMask is nil, all actions are eligible.
+func PredictNeuralGoalScoresMasked(obs [nnGoalObsDim]float32, validMask map[string]bool) map[string]float64 {
 	b := GetNeuralPolicy()
 	if b == nil || !b.Loaded || b.GoalNet == nil {
 		return nil
@@ -376,22 +388,35 @@ func PredictNeuralGoalScores(obs [nnGoalObsDim]float32) map[string]float64 {
 	if len(logits) != nnGoalNumActions {
 		return nil
 	}
-	// Softmax to normalized probabilities [0..1]
-	maxL := logits[0]
-	for _, v := range logits[1:] {
-		if v > maxL {
-			maxL = v
+	maxL := float32(-math.MaxFloat32)
+	validCount := 0
+	for i, k := range nnGoalActionKinds {
+		if validMask != nil && !validMask[k] {
+			continue
 		}
+		validCount++
+		if logits[i] > maxL {
+			maxL = logits[i]
+		}
+	}
+	if validCount == 0 {
+		return nil
 	}
 	var sum float64
 	probs := make([]float64, nnGoalNumActions)
-	for i, v := range logits {
-		p := math.Exp(float64(v - maxL))
+	for i, k := range nnGoalActionKinds {
+		if validMask != nil && !validMask[k] {
+			continue
+		}
+		p := math.Exp(float64(logits[i] - maxL))
 		probs[i] = p
 		sum += p
 	}
-	res := make(map[string]float64, nnGoalNumActions)
+	res := make(map[string]float64, validCount)
 	for i, k := range nnGoalActionKinds {
+		if validMask != nil && !validMask[k] {
+			continue
+		}
 		res[k] = probs[i] / sum
 	}
 	return res

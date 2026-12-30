@@ -141,6 +141,7 @@ type Movements struct {
 	BreakCostFn                    func(x, y, z int) float64
 	Avoidance                      []AvoidanceZone
 	PreferSurface                  bool
+	RetreatSafe                    bool
 	VisitedPenalty                 map[BlockPos]int
 }
 
@@ -285,14 +286,23 @@ func (m *Movements) envPenalty(pos BlockPos) float64 {
 		}
 	}
 	if lavaNear {
-		pen += 3.5
+		if m.RetreatSafe {
+			// During crisis retreat, NEVER route alongside lava/fire!
+			pen += 1000.0
+		} else {
+			pen += 3.5
+		}
 	}
 	if voidEdges > 0 {
 		pen += 6.0 * float64(voidEdges)
 	}
 	if cliffEdges > 0 && cliffEdges < 4 {
-		// Mildly prefer wide safe terrain over scraping cliff/ledge edges without blocking narrow bridges.
-		pen += 0.9 * float64(cliffEdges)
+		if m.RetreatSafe {
+			pen += 150.0 * float64(cliffEdges)
+		} else {
+			// Mildly prefer wide safe terrain over scraping cliff/ledge edges without blocking narrow bridges.
+			pen += 0.9 * float64(cliffEdges)
+		}
 	}
 
 	// When navigating on the Overworld surface (explore/wander/GoalXZ), penalize diving under cave roofs.
@@ -1718,6 +1728,12 @@ func (ctl *Controller) planTwoStage(startBlock BlockPos, goal Goal, goalHint *Bl
 	startH := goal.Heuristic(startBlock)
 	avoid := buildHostileAvoidance(ctl.world, goalHint)
 	preferSurf := shouldPreferSurface(ctl.world, startBlock, goal, goalHint)
+	retreatSafe := false
+	if ctl.world != nil {
+		ctl.world.Mu.RLock()
+		retreatSafe = ctl.world.Retreating
+		ctl.world.Mu.RUnlock()
+	}
 
 	var res astarResult
 	usable := false
@@ -1726,7 +1742,11 @@ func (ctl *Controller) planTwoStage(startBlock BlockPos, goal Goal, goalHint *Bl
 		movements := newDefaultMovements(ctl.world)
 		movements.Avoidance = avoid
 		movements.PreferSurface = preferSurf
+		movements.RetreatSafe = retreatSafe
 		movements.VisitedPenalty = visited
+		if retreatSafe {
+			movements.MaxDropDown = 2
+		}
 		res = newAStar(Move{pos: startBlock}, movements, goal, defaultThinkTimeout, 6000).compute()
 		if len(res.path) > 0 {
 			endH1 = goal.Heuristic(res.path[len(res.path)-1].pos)

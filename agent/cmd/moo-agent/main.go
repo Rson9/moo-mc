@@ -18,6 +18,7 @@ import (
 	"github.com/minorcell/moo-mc/agent/internal/alert"
 	"github.com/minorcell/moo-mc/agent/internal/motion"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 	"github.com/minorcell/moo-mc/agent/internal/tools"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
@@ -56,6 +57,7 @@ func main() {
 		MCAddr:           addr,
 		Username:         username,
 		AuthPass:         authPass,
+		PeerBots:         parseCSVList(os.Getenv("PEER_BOTS")),
 		BaseURL:          envOr("OPENAI_BASE_URL", "https://opencode.ai/zen/go/v1"),
 		WireAPI:          envOr("OPENAI_WIRE_API", "chat_completions"),
 		ExtraHeaders:     parseExtraHeaders(os.Getenv("OPENAI_EXTRA_HEADERS")),
@@ -82,7 +84,21 @@ func main() {
 	}
 
 	bot := agent.New(cfg)
+	defer telemetry.Close()
 	bot.Run(ctx)
+}
+
+func parseCSVList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func runProbe(ctx context.Context, addr, username, authPass string) {

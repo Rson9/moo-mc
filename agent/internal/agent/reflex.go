@@ -386,7 +386,31 @@ func (a *MooAgent) runReflexTick(
 				time.Sleep(60 * time.Millisecond)
 			}
 			tb.Ctrl.Stop()
+			// Immediately eat safe food after escaping lava/fire if food < 18 so natural regen
+			// counteracts afterburn instead of slowly burning to death!
+			if hp < 18 && food < 18 && time.Since(*lastEatAt) >= 2*time.Second {
+				*lastEatAt = time.Now()
+				if eatRes := tb.Use(ctx, map[string]any{"action": "eat"}); eatRes["ok"] == true {
+					if already, _ := eatRes["alreadyFull"].(bool); !already {
+						emsg := fmt.Sprintf("脱离岩浆/火焰后强制进食抗余火: %v (HP=%.0f, food=%v)", eatRes["ate"], hp, eatRes["food"])
+						a.Log("SYS", "[REFLEX] "+emsg)
+						tb.RecordReflexEvent(emsg)
+					}
+				}
+			}
 			return
+		}
+	}
+	// Active afterburn or Wither DoT survival hold: force-eat safe food to restore natural regen (food >= 18).
+	if ((onFire && !hasFireRes && hp < 18 && food < 18) || (w.EffectLevel(world.EffectWither) > 0 && hp < 16 && food < 20)) &&
+		time.Since(*lastEatAt) >= 2*time.Second {
+		*lastEatAt = time.Now()
+		if eatRes := tb.Use(ctx, map[string]any{"action": "eat"}); eatRes["ok"] == true {
+			if already, _ := eatRes["alreadyFull"].(bool); !already {
+				emsg := fmt.Sprintf("燃烧/凋灵掉血强制进食回血: %v (HP=%.0f, food=%v)", eatRes["ate"], hp, eatRes["food"])
+				a.Log("SYS", "[REFLEX] "+emsg)
+				tb.RecordReflexEvent(emsg)
+			}
 		}
 	}
 
@@ -407,7 +431,31 @@ func (a *MooAgent) runReflexTick(
 			tb.Ctrl.SetTarget(&upTarget)
 			time.Sleep(500 * time.Millisecond)
 			tb.Ctrl.Stop()
+			// Immediately eat safe food after escaping lava/fire if food < 18 so natural regen
+			// counteracts afterburn instead of slowly burning to death!
+			if hp < 18 && food < 18 && time.Since(*lastEatAt) >= 2*time.Second {
+				*lastEatAt = time.Now()
+				if eatRes := tb.Use(ctx, map[string]any{"action": "eat"}); eatRes["ok"] == true {
+					if already, _ := eatRes["alreadyFull"].(bool); !already {
+						emsg := fmt.Sprintf("脱离岩浆/火焰后强制进食抗余火: %v (HP=%.0f, food=%v)", eatRes["ate"], hp, eatRes["food"])
+						a.Log("SYS", "[REFLEX] "+emsg)
+						tb.RecordReflexEvent(emsg)
+					}
+				}
+			}
 			return
+		}
+	}
+	// Active afterburn or Wither DoT survival hold: force-eat safe food to restore natural regen (food >= 18).
+	if ((onFire && !hasFireRes && hp < 18 && food < 18) || (w.EffectLevel(world.EffectWither) > 0 && hp < 16 && food < 20)) &&
+		time.Since(*lastEatAt) >= 2*time.Second {
+		*lastEatAt = time.Now()
+		if eatRes := tb.Use(ctx, map[string]any{"action": "eat"}); eatRes["ok"] == true {
+			if already, _ := eatRes["alreadyFull"].(bool); !already {
+				emsg := fmt.Sprintf("燃烧/凋灵掉血强制进食回血: %v (HP=%.0f, food=%v)", eatRes["ate"], hp, eatRes["food"])
+				a.Log("SYS", "[REFLEX] "+emsg)
+				tb.RecordReflexEvent(emsg)
+			}
 		}
 	}
 
@@ -616,6 +664,7 @@ func (a *MooAgent) runReflexTick(
 		}
 		var msg string
 		if defeated {
+			tb.RecordReflexKill(closestThreat.ID, closestThreat.TypeName)
 			afterInv := w.InvSummary()
 			var gained []string
 			for k, v := range afterInv {
@@ -762,7 +811,8 @@ func findRetreatTarget(w *world.World, px, py, pz float64, hostiles []world.Enti
 					head := w.GetBlockName(tx, ty+1, tz)
 					if world.IsSolid(below) && below != "lava" && below != "magma_block" && below != "cactus" && below != "fire" &&
 						world.IsPassable(feet) && feet != "lava" && feet != "fire" && feet != "soul_fire" &&
-						world.IsPassable(head) && head != "lava" && head != "fire" {
+						world.IsPassable(head) && head != "lava" && head != "fire" &&
+						!isAdjacentToLavaOrCliff(w, tx, ty, tz) {
 						return float64(tx) + 0.5, float64(ty), float64(tz) + 0.5, true
 					}
 				}
@@ -770,6 +820,25 @@ func findRetreatTarget(w *world.World, px, py, pz float64, hostiles []world.Enti
 		}
 	}
 	return 0, 0, 0, false
+}
+
+func isAdjacentToLavaOrCliff(w *world.World, x, y, z int) bool {
+	for _, d := range [4][2]int{{1, 0}, {-1, 0}, {0, 1}, {0, -1}} {
+		nx, nz := x+d[0], z+d[1]
+		for dy := -2; dy <= 1; dy++ {
+			b := w.GetBlockName(nx, y+dy, nz)
+			if b == "lava" || b == "fire" || b == "soul_fire" {
+				return true
+			}
+		}
+		if world.IsPassable(w.GetBlockName(nx, y, nz)) &&
+			world.IsPassable(w.GetBlockName(nx, y-1, nz)) &&
+			world.IsPassable(w.GetBlockName(nx, y-2, nz)) &&
+			world.IsPassable(w.GetBlockName(nx, y-3, nz)) {
+			return true
+		}
+	}
+	return false
 }
 
 func findNearestSafeEscape(w *world.World, ix, iy, iz int) (motion.Vec3, bool) {

@@ -73,13 +73,16 @@ func TestObserveReadSliceShowsFenceGapAndElevation(t *testing.T) {
 		t.Fatalf("expected %q in slice layers, got %s", wantRow, string(rawLayers))
 	}
 
-	// Oversized slice rejected cleanly
+	// Oversized slice is auto-clipped to a legal window instead of hard-failing
 	big := tb.ObserveDispatch(map[string]any{
 		"mode": "read",
 		"repr": "slice",
 		"box":  []any{float64(0), float64(60), float64(0), float64(40), float64(75), float64(40)},
 	})
-	if ok, _ := big["ok"].(bool); ok || big["reason"] != "slice_too_large" {
-		t.Fatalf("expected slice_too_large, got %+v", big)
+	if ok, _ := big["ok"].(bool); !ok {
+		t.Fatalf("expected auto-clipped slice ok=true, got %+v", big)
+	}
+	if clipped, _ := big["clipped"].(bool); !clipped {
+		t.Fatalf("expected clipped=true on oversized slice, got %+v", big)
 	}
 }

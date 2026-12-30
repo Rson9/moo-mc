@@ -125,6 +125,7 @@ func (b *Brain) chatResponsesAPI(ctx context.Context, model, effort string, mess
 		return nil, err
 	}
 	defer resp.Body.Close()
+	ttftMs := time.Since(t0).Milliseconds()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		respBytes, _ := io.ReadAll(resp.Body)
@@ -137,10 +138,25 @@ func (b *Brain) chatResponsesAPI(ctx context.Context, model, effort string, mess
 		if err != nil {
 			return nil, err
 		}
-		return parseResponsesObject(respBytes, time.Since(t0).Milliseconds())
+		totalMs := time.Since(t0).Milliseconds()
+		out, err := parseResponsesObject(respBytes, totalMs)
+		if out != nil {
+			out.TTFTMs = ttftMs
+			if totalMs >= ttftMs {
+				out.StreamMs = totalMs - ttftMs
+			}
+		}
+		return out, err
 	}
 
-	return parseResponsesSSE(resp.Body, t0)
+	out, err := parseResponsesSSE(resp.Body, t0)
+	if out != nil {
+		out.TTFTMs = ttftMs
+		if out.LatencyMs >= ttftMs {
+			out.StreamMs = out.LatencyMs - ttftMs
+		}
+	}
+	return out, err
 }
 
 func messageContentText(content any) string {

@@ -648,14 +648,13 @@ func (tb *Toolbox) observeRead(args map[string]any) map[string]any {
 		resolvedRef = "self"
 	}
 
+	requestedBox := box.Array()
+	clipped := false
 	vol := box.Volume()
 	if vol > 32768 {
-		return map[string]any{
-			"ok":     false,
-			"reason": "region_too_large",
-			"volume": vol,
-			"hint":   "read 单次上限 32,768 格（如 32×32×32），请缩小 box 后分片读取。",
-		}
+		box = clipBoxAround(box, selfPos(tb.World), 32, 32, 32)
+		vol = box.Volume()
+		clipped = true
 	}
 
 	out := map[string]any{
@@ -664,6 +663,11 @@ func (tb *Toolbox) observeRead(args map[string]any) map[string]any {
 		"repr":   repr,
 		"box":    box.Array(),
 		"volume": vol,
+	}
+	if clipped {
+		out["clipped"] = true
+		out["requested_box"] = requestedBox
+		out["clip_hint"] = "请求范围超过 32,768 格上限，已自动裁剪至合法窗口返回。"
 	}
 	if resolvedRef != "" {
 		out["ref"] = resolvedRef
@@ -802,12 +806,16 @@ func (tb *Toolbox) observeRead(args map[string]any) map[string]any {
 		dy := box.MaxY - box.MinY + 1
 		dz := box.MaxZ - box.MinZ + 1
 		if dx*dz > 900 || dy > 8 {
-			return map[string]any{
-				"ok":     false,
-				"reason": "slice_too_large",
-				"box":    box.Array(),
-				"hint":   "slice 视图要求水平面积 ≤ 900 格且高度 ≤ 8 层（如 24×4×24），请缩小 box 后查看。",
-			}
+			reqArr := box.Array()
+			box = clipBoxAround(box, selfPos(tb.World), 30, 8, 30)
+			dx = box.MaxX - box.MinX + 1
+			dy = box.MaxY - box.MinY + 1
+			dz = box.MaxZ - box.MinZ + 1
+			out["box"] = box.Array()
+			out["volume"] = box.Volume()
+			out["clipped"] = true
+			out["requested_box"] = reqArr
+			out["clip_hint"] = "slice 请求超过 900 格面积或 8 层高度上限，已自动裁剪至合法窗口返回。"
 		}
 		// Count non-air visible block frequencies to assign deterministic single-char symbols.
 		counts := map[string]int{}
@@ -1042,8 +1050,11 @@ func (tb *Toolbox) observeMatch(args map[string]any) map[string]any {
 		}
 	}
 
+	matchClipped := false
+	reqScope := scope.Array()
 	if scope.Volume() > 131072 {
-		return map[string]any{"ok": false, "reason": "region_too_large", "volume": scope.Volume(), "hint": "match 搜索范围过大，请缩小 radius 或 box。"}
+		scope = clipBoxAround(scope, origin, 64, 32, 64)
+		matchClipped = true
 	}
 
 	fp := [3]int{1, 2, 1}
@@ -1085,7 +1096,7 @@ func (tb *Toolbox) observeMatch(args map[string]any) map[string]any {
 	}
 
 	cands, total := tb.spatialEngine().Match(req)
-	return map[string]any{
+	res := map[string]any{
 		"ok":         true,
 		"mode":       "match",
 		"scope":      scope.Array(),
@@ -1093,6 +1104,12 @@ func (tb *Toolbox) observeMatch(args map[string]any) map[string]any {
 		"total":      total,
 		"candidates": cands,
 	}
+	if matchClipped {
+		res["clipped"] = true
+		res["requested_box"] = reqScope
+		res["clip_hint"] = "match 搜索范围超过 131,072 格上限，已自动裁剪至合法窗口返回。"
+	}
+	return res
 }
 
 // -----------------------------------------------------------------------------
@@ -1261,6 +1278,44 @@ func (tb *Toolbox) observeDiff(args map[string]any) map[string]any {
 		"reason": "invalid_params",
 		"hint":   "diff 模式请传 action=\"snapshot\"+box、since=\"snap_id\"，或 box_a+box_b。",
 	}
+}
+
+func selfPos(w *world.World) [3]int {
+	if w == nil {
+		return [3]int{}
+	}
+	px, py, pz := w.Pos()
+	return [3]int{int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))}
+}
+
+// clipAxis trims [lo, hi] to at most maxLen cells while keeping anchor inside when possible.
+func clipAxis(lo, hi, anchor, maxLen int) (int, int) {
+	if hi-lo+1 <= maxLen {
+		return lo, hi
+	}
+	center := anchor
+	if center < lo || center > hi {
+		center = (lo + hi) / 2
+	}
+	half := maxLen / 2
+	nlo := center - half
+	nhi := nlo + maxLen - 1
+	if nlo < lo {
+		nlo = lo
+		nhi = lo + maxLen - 1
+	}
+	if nhi > hi {
+		nhi = hi
+		nlo = hi - maxLen + 1
+	}
+	return nlo, nhi
+}
+
+func clipBoxAround(b spatial.Box, anchor [3]int, maxX, maxY, maxZ int) spatial.Box {
+	b.MinX, b.MaxX = clipAxis(b.MinX, b.MaxX, anchor[0], maxX)
+	b.MinY, b.MaxY = clipAxis(b.MinY, b.MaxY, anchor[1], maxY)
+	b.MinZ, b.MaxZ = clipAxis(b.MinZ, b.MaxZ, anchor[2], maxZ)
+	return b
 }
 
 func boolArg(args map[string]any, key string, def bool) bool {

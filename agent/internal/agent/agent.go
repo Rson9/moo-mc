@@ -34,6 +34,7 @@ type Config struct {
 	MCAddr           string
 	Username         string
 	AuthPass         string
+	PeerBots         []string
 	BaseURL          string
 	WireAPI          string
 	ExtraHeaders     map[string]string
@@ -115,6 +116,7 @@ type MooAgent struct {
 	lastWebViewAt         time.Time
 	lastHurtEventAt       time.Time
 	lastGameChatInterrupt map[string]time.Time
+	lastPeerWakeAt        map[string]time.Time
 	viewMu          sync.Mutex
 	viewCache     map[string]cachedView
 	streams       *streamHub
@@ -184,6 +186,45 @@ func (a *MooAgent) enqueueInput(line string) {
 	}
 }
 
+func (a *MooAgent) isPeerBot(sender string) bool {
+	s := strings.ToLower(strings.TrimSpace(sender))
+	if s == "" {
+		return false
+	}
+	a.mu.RLock()
+	peers := a.cfg.PeerBots
+	self := strings.ToLower(strings.TrimSpace(a.cfg.Username))
+	a.mu.RUnlock()
+	if len(peers) == 0 && self != "moo" {
+		// Default peer bot when running as a sibling agent (e.g. yoo alongside moo).
+		peers = []string{"moo"}
+	}
+	for _, p := range peers {
+		if strings.ToLower(strings.TrimSpace(p)) == s {
+			return true
+		}
+	}
+	return false
+}
+
+func isUrgentPeerMessage(body string) bool {
+	for _, kw := range []string{"⚠️", "SOS", "sos", "救命", "快撤", "别下去", "封口", "封死", "紧急", "围死", "着火", "快跑", "小心背后"} {
+		if strings.Contains(body, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *MooAgent) enqueueInputSilent(text string) {
+	a.mu.Lock()
+	a.pendingInputs = append(a.pendingInputs, text)
+	if len(a.pendingInputs) > 20 {
+		a.pendingInputs = a.pendingInputs[len(a.pendingInputs)-20:]
+	}
+	a.mu.Unlock()
+}
+
 func (a *MooAgent) enqueuePlayerChat(sender, body string) {
 	s := strings.TrimSpace(sender)
 	if s == "" ||
@@ -194,7 +235,45 @@ func (a *MooAgent) enqueuePlayerChat(sender, body string) {
 		return
 	}
 	a.Log("CHAT", fmt.Sprintf("[游戏公屏] <%s> %s", s, body))
-	telemetry.Emit("chat", map[string]any{"dir": "in", "channel": "mc", "sender": s, "text": telemetry.TruncateRunes(body, 400)})
+	isPeer := a.isPeerBot(s)
+	urgent := isUrgentPeerMessage(body)
+	telemetry.Emit("chat", map[string]any{
+		"dir":     "in",
+		"channel": "mc",
+		"sender":  s,
+		"is_peer": isPeer,
+		"urgent":  urgent,
+		"text":    telemetry.TruncateRunes(body, 400),
+	})
+	if isPeer {
+		// Peer bot chatter NEVER interrupts active go/dig/place/build unless explicit urgent/SOS!
+		// Non-urgent peer messages are queued with [同伴Bot] prefix so they don't pollute
+		// compaction real_user_cnt or ping-pong interrupt pathfinding.
+		if urgent && a.shouldInterruptForGameChat(s, body) {
+			a.bumpChatSeq()
+			a.enqueueInput(fmt.Sprintf("[同伴Bot][紧急] %s：%s", s, body))
+			return
+		}
+		key := strings.ToLower(s)
+		now := time.Now()
+		shouldWake := false
+		a.mu.Lock()
+		if a.lastPeerWakeAt == nil {
+			a.lastPeerWakeAt = make(map[string]time.Time)
+		}
+		if prev, ok := a.lastPeerWakeAt[key]; !ok || now.Sub(prev) >= 60*time.Second {
+			a.lastPeerWakeAt[key] = now
+			shouldWake = true
+		}
+		tb := a.toolbox
+		a.mu.Unlock()
+		if shouldWake && (tb == nil || !tb.HasActiveTask()) {
+			a.enqueueInput(fmt.Sprintf("[同伴Bot] %s：%s", s, body))
+		} else {
+			a.enqueueInputSilent(fmt.Sprintf("[同伴Bot] %s：%s", s, body))
+		}
+		return
+	}
 	if a.shouldInterruptForGameChat(s, body) {
 		a.bumpChatSeq()
 	}
@@ -330,6 +409,7 @@ func New(cfg Config) *MooAgent {
 		adminGuard:    newAdminGuard(),
 	}
 	a.brain = brain.New(brain.Config{
+		Username:         cfg.Username,
 		BaseURL:          cfg.BaseURL,
 		WireAPI:          cfg.WireAPI,
 		ExtraHeaders:     cfg.ExtraHeaders,
@@ -402,6 +482,11 @@ func (a *MooAgent) renderMilestones() string {
 	parts = append(parts, fmt.Sprintf("维度=%s, 等级=%d, 已探区块=%d", dim, exp, w.VisitedChunkCount()))
 	if len(armor) > 0 {
 		parts = append(parts, "护甲=["+strings.Join(armor, ",")+"]")
+	}
+	if a.worldMem != nil {
+		if facts := a.worldMem.FormatFacts(); facts != "" {
+			parts = append(parts, "持久世界事实=["+facts+"]")
+		}
 	}
 	return strings.Join(parts, "；")
 }
@@ -706,6 +791,9 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			}
 		},
 		OnWinGame: func() {
+			if a.worldMem != nil {
+				a.worldMem.SetFact("ender_dragon_slain", "true", "已触发终末之诗/返回传送门，末影龙已击杀，无需重复刷珍珠找要塞")
+			}
 			if client != nil {
 				a.Log("SYS", "触发终末之诗（末地返回传送门），自动跳过字幕返回主世界...")
 				go func(c *proto.Client) {
@@ -1026,8 +1114,19 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 		a.mu.Unlock()
 
 		if len(queued) > 0 {
-			burstSteps = 0 // Fresh user/player/timer intent grants a fresh fast-burst budget!
-			wakeReason = "pending_input"
+			hasNonPeer := false
+			for _, q := range queued {
+				if !strings.HasPrefix(q, "[同伴Bot] ") {
+					hasNonPeer = true
+					break
+				}
+			}
+			if hasNonPeer {
+				burstSteps = 0 // Fresh human/urgent/timer intent grants a fresh fast-burst budget!
+				wakeReason = "pending_input"
+			} else {
+				wakeReason = "peer_chat_buffered"
+			}
 		}
 		a.brain.SetNextWakeReason(wakeReason)
 
@@ -1160,7 +1259,9 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 		if calledTools && burstSteps < maxCommittedBurst {
 			burstSteps++
 			wakeReason = "burst_continue"
-			a.sleepOrWake(ctx, tb.World, 1500*time.Millisecond)
+			tSleep := time.Now()
+			a.sleepOrWake(ctx, tb.World, 250*time.Millisecond)
+			a.brain.SetLastTurnCooldownMs(time.Since(tSleep).Milliseconds())
 			continue
 		}
 

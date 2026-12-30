@@ -30,15 +30,27 @@ type POI struct {
 	AccessCount int            `json:"access_count,omitempty"`
 }
 
-type worldMemoryFile struct {
-	POIs []POI `json:"pois"`
+// WorldFact represents a durable, structured milestone or ground-truth world fact
+// (e.g. ender_dragon_slain, entered_end, end_portal_active, dragon_egg_seen) that survives
+// both context compaction and process restarts.
+type WorldFact struct {
+	Key       string `json:"key"`
+	Value     string `json:"value"`
+	Detail    string `json:"detail,omitempty"`
+	UpdatedAt int64  `json:"updated_at"`
 }
 
-// WorldMemoryStore persists automatically discovered POIs and chest contents across sessions.
+type worldMemoryFile struct {
+	POIs  []POI                `json:"pois"`
+	Facts map[string]WorldFact `json:"facts,omitempty"`
+}
+
+// WorldMemoryStore persists automatically discovered POIs, chest contents, and durable world facts across sessions.
 type WorldMemoryStore struct {
 	mu       sync.RWMutex
 	filePath string
 	pois     map[string]POI
+	facts    map[string]WorldFact
 	dirty    bool
 }
 
@@ -49,6 +61,7 @@ func NewWorldMemoryStore(filePath string) *WorldMemoryStore {
 	wm := &WorldMemoryStore{
 		filePath: filePath,
 		pois:     make(map[string]POI),
+		facts:    make(map[string]WorldFact),
 	}
 	// Drop legacy noisy/untracked POIs from disk on load if their block is no longer tracked.
 	if raw, err := os.ReadFile(filePath); err == nil {
@@ -64,10 +77,83 @@ func NewWorldMemoryStore(filePath string) *WorldMemoryStore {
 				}
 				wm.pois[p.Key] = p
 			}
+			for k, fact := range f.Facts {
+				if k != "" && fact.Value != "" {
+					if fact.Key == "" {
+						fact.Key = k
+					}
+					wm.facts[k] = fact
+				}
+			}
 			wm.pruneLocked()
 		}
 	}
 	return wm
+}
+
+// SetFact persists a durable world-state fact on the World-State Blackboard.
+func (wm *WorldMemoryStore) SetFact(key, value, detail string) {
+	if wm == nil {
+		return
+	}
+	k := strings.TrimSpace(key)
+	v := strings.TrimSpace(value)
+	d := strings.TrimSpace(detail)
+	if k == "" || v == "" {
+		return
+	}
+	wm.mu.Lock()
+	defer wm.mu.Unlock()
+	if prev, ok := wm.facts[k]; ok && prev.Value == v && prev.Detail == d {
+		return
+	}
+	wm.facts[k] = WorldFact{
+		Key:       k,
+		Value:     v,
+		Detail:    d,
+		UpdatedAt: time.Now().Unix(),
+	}
+	wm.dirty = true
+	wm.persistLocked()
+}
+
+// GetFact returns a durable fact from the World-State Blackboard.
+func (wm *WorldMemoryStore) GetFact(key string) (WorldFact, bool) {
+	if wm == nil {
+		return WorldFact{}, false
+	}
+	wm.mu.RLock()
+	defer wm.mu.RUnlock()
+	f, ok := wm.facts[strings.TrimSpace(key)]
+	return f, ok
+}
+
+// FormatFacts renders persistent world milestones as a compact single-line summary
+// injected at the top of compaction checkpoints and system prompts.
+func (wm *WorldMemoryStore) FormatFacts() string {
+	if wm == nil {
+		return ""
+	}
+	wm.mu.RLock()
+	defer wm.mu.RUnlock()
+	if len(wm.facts) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(wm.facts))
+	for k := range wm.facts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		f := wm.facts[k]
+		if f.Detail != "" {
+			parts = append(parts, fmt.Sprintf("%s=%s(%s)", f.Key, f.Value, f.Detail))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s=%s", f.Key, f.Value))
+		}
+	}
+	return strings.Join(parts, "; ")
 }
 
 func poiKey(dim string, pos [3]int) string {
@@ -99,6 +185,8 @@ func classifyPOIBlock(name string) (kind string, perChunk bool) {
 		return "workstation", false
 	case "nether_portal", "end_portal", "end_portal_frame", "respawn_anchor", "lodestone":
 		return "portal", false
+	case "dragon_egg":
+		return "milestone", false
 	case "bell", "spawner", "trial_spawner":
 		return "village", false
 	case "farmland":
@@ -114,6 +202,8 @@ func classifyPOIBlock(name string) (kind string, perChunk bool) {
 
 func poiPriority(kind string) int {
 	switch kind {
+	case "milestone":
+		return 110
 	case "portal":
 		return 100
 	case "bed":
@@ -150,7 +240,7 @@ func (wm *WorldMemoryStore) persistLocked() {
 		}
 		return list[i].Key < list[j].Key
 	})
-	raw, err := json.MarshalIndent(worldMemoryFile{POIs: list}, "", "  ")
+	raw, err := json.MarshalIndent(worldMemoryFile{POIs: list, Facts: wm.facts}, "", "  ")
 	if err != nil {
 		return
 	}
@@ -164,8 +254,33 @@ func (wm *WorldMemoryStore) persistLocked() {
 }
 
 func (wm *WorldMemoryStore) pruneLocked() {
-	// Long-term memory has no hard cap: spatial clustering + stale loaded-chunk pruning
-	// naturally keep the archive clean while preserving everything the agent has discovered.
+	// Keep all high-value facilities (portal, milestone, bed, chest, workstation, village) unbounded,
+	// while capping noisy transient terrain POIs (ore, farm) by recency so world_memory.json stays compact.
+	caps := map[string]int{
+		"ore":  180,
+		"farm": 120,
+	}
+	for kind, limit := range caps {
+		var entries []POI
+		for _, p := range wm.pois {
+			if p.Kind == kind {
+				entries = append(entries, p)
+			}
+		}
+		if len(entries) <= limit {
+			continue
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			if entries[i].UpdatedAt != entries[j].UpdatedAt {
+				return entries[i].UpdatedAt > entries[j].UpdatedAt
+			}
+			return entries[i].Key < entries[j].Key
+		})
+		for _, evict := range entries[limit:] {
+			delete(wm.pois, evict.Key)
+			wm.dirty = true
+		}
+	}
 }
 
 // RecordChestContents updates the remembered contents of a chest/barrel/shulker and persists to disk.
@@ -333,6 +448,28 @@ func (wm *WorldMemoryStore) ScanLoadedChunks(w *world.World) int {
 		wm.dirty = true
 	}
 	for _, d := range discovered {
+		// Automatically record high-signal world milestones on the persistent blackboard.
+		switch d.block {
+		case "dragon_egg":
+			wm.facts["dragon_egg_seen"] = WorldFact{
+				Key: "dragon_egg_seen", Value: "true",
+				Detail:    fmt.Sprintf("%s@[%d,%d,%d]", dim, d.pos[0], d.pos[1], d.pos[2]),
+				UpdatedAt: now,
+			}
+			wm.facts["ender_dragon_slain"] = WorldFact{
+				Key: "ender_dragon_slain", Value: "true",
+				Detail:    fmt.Sprintf("已见龙蛋于%s@[%d,%d,%d]，无需再刷珍珠/找要塞打龙", dim, d.pos[0], d.pos[1], d.pos[2]),
+				UpdatedAt: now,
+			}
+			wm.dirty = true
+		case "end_portal":
+			wm.facts["end_portal_active"] = WorldFact{
+				Key: "end_portal_active", Value: "true",
+				Detail:    fmt.Sprintf("%s@[%d,%d,%d]", dim, d.pos[0], d.pos[1], d.pos[2]),
+				UpdatedAt: now,
+			}
+			wm.dirty = true
+		}
 		k := poiKey(dim, d.pos)
 		if existing, ok := wm.pois[k]; ok {
 			if existing.Block != d.block || existing.Kind != d.kind {
@@ -379,6 +516,17 @@ func (wm *WorldMemoryStore) ScanLoadedChunks(w *world.World) int {
 		}
 		wm.dirty = true
 		added++
+	}
+	if dim == "the_nether" {
+		if _, exists := wm.facts["entered_nether"]; !exists {
+			wm.facts["entered_nether"] = WorldFact{Key: "entered_nether", Value: "true", UpdatedAt: now}
+			wm.dirty = true
+		}
+	} else if dim == "the_end" {
+		if _, exists := wm.facts["entered_end"]; !exists {
+			wm.facts["entered_end"] = WorldFact{Key: "entered_end", Value: "true", UpdatedAt: now}
+			wm.dirty = true
+		}
 	}
 	wm.pruneLocked()
 	wm.persistLocked()

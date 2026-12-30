@@ -61,9 +61,69 @@ type Toolbox struct {
 	failedBlocks   map[[3]int]failedBlockEntry
 	fullChestMu    sync.Mutex
 	fullChests     map[[3]int]time.Time
+	reflexKillMu   sync.Mutex
+	reflexKills    []reflexKillEntry
+	chatCooldownMu sync.Mutex
+	lastChatAt     time.Time
+	lastChatText   string
 	openWinID      int32
 	openWinPos     [3]int
 	tempTablePos   *[3]int
+}
+
+type reflexKillEntry struct {
+	EntityID int32
+	TypeName string
+	At       time.Time
+}
+
+// RecordReflexKill remembers a mob defeated by the local reflex layer so any in-flight
+// LLM use(attack) targeting the same mob short-circuits cleanly instead of failing.
+func (tb *Toolbox) RecordReflexKill(entityID int32, typeName string) {
+	if tb == nil {
+		return
+	}
+	now := time.Now()
+	tb.reflexKillMu.Lock()
+	kept := tb.reflexKills[:0]
+	for _, k := range tb.reflexKills {
+		if now.Sub(k.At) <= 10*time.Second {
+			kept = append(kept, k)
+		}
+	}
+	tb.reflexKills = append(kept, reflexKillEntry{EntityID: entityID, TypeName: strings.ToLower(typeName), At: now})
+	tb.reflexKillMu.Unlock()
+}
+
+// WasRecentlyKilledByReflex checks whether wanted ("entity:123", mob type, or empty)
+// matches a mob killed by local reflex within the last 8 seconds.
+func (tb *Toolbox) WasRecentlyKilledByReflex(wanted string) (string, bool) {
+	if tb == nil {
+		return "", false
+	}
+	now := time.Now()
+	w := strings.ToLower(strings.TrimSpace(wanted))
+	var wantID int32
+	if strings.HasPrefix(w, "entity:") {
+		if id, err := strconv.ParseInt(strings.TrimPrefix(w, "entity:"), 10, 32); err == nil {
+			wantID = int32(id)
+		}
+	}
+	tb.reflexKillMu.Lock()
+	defer tb.reflexKillMu.Unlock()
+	for i := len(tb.reflexKills) - 1; i >= 0; i-- {
+		k := tb.reflexKills[i]
+		if now.Sub(k.At) > 8*time.Second {
+			continue
+		}
+		if wantID != 0 && k.EntityID == wantID {
+			return k.TypeName, true
+		}
+		if w == "" || (wantID == 0 && (k.TypeName == w || strings.Contains(k.TypeName, w))) {
+			return k.TypeName, true
+		}
+	}
+	return "", false
 }
 
 // MarkChestFull records a chest coordinate as full for 5 minutes so auto-stash never loops on a full chest.
@@ -266,6 +326,31 @@ func (tb *Toolbox) isRecentlyDropped(itemName string) bool {
 		return false
 	}
 	return true
+}
+
+// DefinitionsFor returns the active tool schema list, automatically omitting `cmd`
+// when RCON is unavailable and excluding any temporarily masked tool names (e.g. `observe`).
+func DefinitionsFor(hasRCON bool, exclude ...string) []ToolDef {
+	all := Definitions()
+	skip := make(map[string]bool, len(exclude)+1)
+	if !hasRCON {
+		skip["cmd"] = true
+	}
+	for _, name := range exclude {
+		if name != "" {
+			skip[name] = true
+		}
+	}
+	if len(skip) == 0 {
+		return all
+	}
+	out := make([]ToolDef, 0, len(all))
+	for _, td := range all {
+		if !skip[td.Function.Name] {
+			out = append(out, td)
+		}
+	}
+	return out
 }
 
 func Definitions() []ToolDef {
@@ -1969,6 +2054,25 @@ func (tb *Toolbox) sendChat(raw string) map[string]any {
 	if len(chunks) == 0 {
 		return map[string]any{"ok": false, "reason": "empty"}
 	}
+	joined := strings.Join(chunks, " ")
+	// Anti-ping-pong throttle: suppress rapid low-information pleasantries (<30s since last chat)
+	// while always allowing coordinates, questions, numbers, or urgent alerts through immediately.
+	hasInfo := strings.ContainsAny(joined, "?？0123456789⚠️")
+	tb.chatCooldownMu.Lock()
+	sinceLast := time.Since(tb.lastChatAt)
+	sameText := strings.TrimSpace(joined) == strings.TrimSpace(tb.lastChatText)
+	if !tb.lastChatAt.IsZero() && ((sameText && sinceLast < 60*time.Second) || (!hasInfo && sinceLast < 30*time.Second)) {
+		tb.chatCooldownMu.Unlock()
+		return map[string]any{
+			"ok":     false,
+			"reason": "chat_cooldown",
+			"hint":   "刚刚才发过公屏消息，无需高频客套互聊；请专注执行任务，有坐标/进度变更或紧急情况再发。",
+		}
+	}
+	tb.lastChatAt = time.Now()
+	tb.lastChatText = joined
+	tb.chatCooldownMu.Unlock()
+
 	for i, chunk := range chunks {
 		if i > 0 {
 			time.Sleep(220 * time.Millisecond)
@@ -1977,7 +2081,7 @@ func (tb *Toolbox) sendChat(raw string) map[string]any {
 			return map[string]any{"ok": false, "error": err.Error(), "sent_parts": i}
 		}
 	}
-	res := map[string]any{"ok": true, "said": strings.Join(chunks, " ")}
+	res := map[string]any{"ok": true, "said": joined}
 	if len(chunks) > 1 {
 		res["parts"] = len(chunks)
 	}

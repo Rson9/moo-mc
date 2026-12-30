@@ -25,9 +25,10 @@ type RuntimeConfig struct {
 	IdleThrottle       *bool  `json:"idle_throttle"`
 	IdleMinSec         int    `json:"idle_min_sec"`
 	IdleMaxSec         int    `json:"idle_max_sec"`
-	InvincibleBuffs    bool   `json:"invincible_buffs"`
-	RespawnInPlace     bool   `json:"respawn_in_place"`
-	Goal               string `json:"goal,omitempty"`
+	InvincibleBuffs    bool     `json:"invincible_buffs"`
+	RespawnInPlace     bool     `json:"respawn_in_place"`
+	Goal               string   `json:"goal,omitempty"`
+	PeerBots           []string `json:"peer_bots,omitempty"`
 }
 
 func (a *MooAgent) configFilePath() string {
@@ -53,6 +54,7 @@ func (a *MooAgent) ensureAndLoadRuntimeConfig() {
 			InvincibleBuffs:  a.cfg.InvincibleBuffs,
 			RespawnInPlace:   a.cfg.RespawnInPlace,
 			Goal:             a.cfg.Goal,
+			PeerBots:         a.cfg.PeerBots,
 		}
 		if raw, err := json.MarshalIndent(initial, "", "  "); err == nil {
 			_ = os.WriteFile(p, append(raw, '\n'), 0644)
@@ -121,6 +123,9 @@ func (a *MooAgent) reloadRuntimeConfigIfChanged() {
 	a.cfg.InvincibleBuffs = rc.InvincibleBuffs
 	a.cfg.RespawnInPlace = rc.RespawnInPlace
 	a.cfg.Goal = strings.TrimSpace(rc.Goal)
+	if len(rc.PeerBots) > 0 {
+		a.cfg.PeerBots = rc.PeerBots
+	}
 	model, effort, maxCtx, goal := a.cfg.Model, a.cfg.ReasoningEffort, a.cfg.MaxContextTokens, a.cfg.Goal
 	idleThrottle, idleMin, idleMax := a.cfg.IdleThrottle, a.cfg.IdleMinSec, a.cfg.IdleMaxSec
 	a.mu.Unlock()

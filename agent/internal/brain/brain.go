@@ -44,6 +44,7 @@ const summaryPrefix = "[上下文摘要]"
 const summaryPrompt = "请为接手后续行动的模型生成一份简洁、结构清晰的中文上下文摘要，不要继续执行任务。\n按以下 5 项分点精炼输出（总计不超过 400 字，仅输出纯文本，不调用工具）：\n1. 当前目标与未完成事项（含玩家交代的要求）\n2. 关键坐标与设施约定（房屋、箱子、流水线、矿洞等）\n3. 重要背包/箱子库存状态\n4. 最近已完成的关键进展\n5. 重要教训与约定（避免重复踩坑）\n合并已有摘要，区分历史观察与当前状态，不要编造或把失败写成已完成。"
 
 type Config struct {
+	Username         string
 	BaseURL          string
 	WireAPI          string            // "chat_completions" (default) | "responses" (OpenAI Responses SSE API)
 	ExtraHeaders     map[string]string // Optional custom HTTP headers per request
@@ -130,12 +131,20 @@ type Brain struct {
 	worldMemoryProvider func() string
 	strategy            StrategicPlan
 	nextWakeReason      string
+	lastTurnCooldownMs  int64
 }
 
 // SetNextWakeReason tags the upcoming Step() with the scheduler wake source for structured telemetry.
 func (b *Brain) SetNextWakeReason(reason string) {
 	b.mu.Lock()
 	b.nextWakeReason = reason
+	b.mu.Unlock()
+}
+
+// SetLastTurnCooldownMs records inter-turn sleep/cooldown latency for telemetry diagnostics.
+func (b *Brain) SetLastTurnCooldownMs(ms int64) {
+	b.mu.Lock()
+	b.lastTurnCooldownMs = ms
 	b.mu.Unlock()
 }
 
@@ -199,6 +208,9 @@ func (b *Brain) UpdateRuntimeConfig(model, reasoningEffort string, maxContextTok
 
 func (b *Brain) buildSystemPromptLocked() string {
 	out := SystemPrompt
+	if u := strings.TrimSpace(b.cfg.Username); u != "" && u != "moo" {
+		out = strings.Replace(out, "你是 moo，", "你是 "+u+"，", 1)
+	}
 	if b.cfg.Goal != "" {
 		out += "\n\n## 当前主线目标\n" + b.cfg.Goal
 	}
@@ -327,7 +339,9 @@ type chatResult struct {
 	ToolCalls    []ToolCall
 	FinishReason string
 	Usage        chatUsage
-	LatencyMs    int64
+	LatencyMs    int64 // Total end-to-end latency (TTFT + full body read)
+	TTFTMs       int64 // Time to HTTP response headers (TTFT)
+	StreamMs     int64 // Body read / generation time after headers
 }
 
 func (b *Brain) chat(ctx context.Context, messages []Message, toolDefs []tools.ToolDef, toolChoice string, maxTokens int, timeout time.Duration) (*chatResult, error) {
@@ -351,8 +365,14 @@ func (b *Brain) chatWithModel(ctx context.Context, model, effort string, message
 		"temperature": 0.4,
 		"messages":    messages,
 	}
-	if effort != "" && effort != "none" && !strings.Contains(strings.ToLower(model), "reasoner") {
-		bodyMap["reasoning_effort"] = effort
+	lowModel := strings.ToLower(model)
+	if effort != "" && !strings.Contains(lowModel, "reasoner") {
+		if effort != "none" {
+			bodyMap["reasoning_effort"] = effort
+		} else if strings.Contains(lowModel, "hy4") || strings.Contains(lowModel, "gemini") {
+			// Models like hy4-flash default to deep thinking if reasoning_effort is omitted.
+			bodyMap["reasoning_effort"] = "none"
+		}
 	}
 	if maxTokens > 0 {
 		bodyMap["max_tokens"] = maxTokens
@@ -386,8 +406,16 @@ func (b *Brain) chatWithModel(ctx context.Context, model, effort string, message
 		return nil, err
 	}
 	defer resp.Body.Close()
-	latencyMs := time.Since(t0).Milliseconds()
-	respBytes, _ := io.ReadAll(resp.Body)
+	ttftMs := time.Since(t0).Milliseconds()
+	respBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	totalMs := time.Since(t0).Milliseconds()
+	streamMs := totalMs - ttftMs
+	if streamMs < 0 {
+		streamMs = 0
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("LLM HTTP %d: %s", resp.StatusCode, truncateRunes(string(respBytes), 200))
 	}
@@ -419,7 +447,9 @@ func (b *Brain) chatWithModel(ctx context.Context, model, effort string, message
 			TotalTokens:      parsed.Usage.TotalTokens,
 			CachedTokens:     parsed.Usage.PromptTokensDetails.CachedTokens,
 		},
-		LatencyMs: latencyMs,
+		LatencyMs: totalMs,
+		TTFTMs:    ttftMs,
+		StreamMs:  streamMs,
 	}
 	if len(parsed.Choices) > 0 {
 		out.Content = parsed.Choices[0].Message.Content
@@ -493,7 +523,20 @@ func collectRealUserMessages(history []Message, maxRunes int) []string {
 		if msgPart == "" {
 			continue
 		}
-		msgPart = truncateRunes(msgPart, 240)
+		// Filter out peer-bot chatter ([同伴Bot]) so another AI's public chat is NEVER
+		// elevated to top-priority human player directives across compactions.
+		var humanLines []string
+		for _, line := range strings.Split(msgPart, "\n") {
+			tl := strings.TrimSpace(line)
+			if tl == "" || strings.HasPrefix(tl, "[同伴Bot]") {
+				continue
+			}
+			humanLines = append(humanLines, tl)
+		}
+		if len(humanLines) == 0 {
+			continue
+		}
+		msgPart = truncateRunes(strings.Join(humanLines, "\n"), 240)
 		lr := len([]rune(msgPart))
 		if used+lr > maxRunes && len(collected) > 0 {
 			break
@@ -630,14 +673,17 @@ func (b *Brain) compactIfNeeded(ctx context.Context, _ int) {
 	b.mu.Unlock()
 
 	realUserMsgs := collectRealUserMessages(snapshot, 2400)
-	transcript := flattenMessagesForSummary(snapshot, 24000)
+	transcript := flattenMessagesForSummary(snapshot, 14000)
 
 	msgs := []Message{
 		{Role: "system", Content: summaryPrompt},
 		{Role: "user", Content: "以下是完整行动与对话记录，请生成给下一阶段接续执行的交接摘要（务必保留玩家/Discord 交代的长期目标与当前进度）：\n\n" + transcript},
 	}
 
-	res, err := b.chat(ctx, msgs, nil, "", 0, 60*time.Second)
+	b.mu.Lock()
+	compactModel := b.cfg.Model
+	b.mu.Unlock()
+	res, err := b.chatWithModel(ctx, compactModel, "none", msgs, nil, "", 1400, 45*time.Second)
 	if err != nil {
 		if ctx.Err() != nil {
 			return
@@ -713,22 +759,121 @@ func hashOutput(s string) uint64 {
 	return h.Sum64()
 }
 
+// countTrailingObserveOnlyTurns counts how many consecutive recent assistant turns
+// called ONLY `observe` (zero physical/chat/task tools).
+func countTrailingObserveOnlyTurns(history []Message) int {
+	streak := 0
+	for i := len(history) - 1; i >= 0; i-- {
+		m := history[i]
+		if m.Role != "assistant" {
+			continue
+		}
+		if len(m.ToolCalls) == 0 {
+			break
+		}
+		allObs := true
+		for _, tc := range m.ToolCalls {
+			if tc.Function.Name != "observe" {
+				allObs = false
+				break
+			}
+		}
+		if !allObs {
+			break
+		}
+		streak++
+	}
+	return streak
+}
+
+// foldOldObserveOutputsLocked collapses raw voxel JSON from older observe tool outputs,
+// keeping only the 2 most recent observe outputs verbatim to curb context bloat & compaction churn.
+func (b *Brain) foldOldObserveOutputsLocked() {
+	kept := 0
+	for i := len(b.history) - 1; i >= 0; i-- {
+		m := &b.history[i]
+		if m.Role != "tool" || m.Name != "observe" {
+			continue
+		}
+		s, ok := m.Content.(string)
+		if !ok || len(s) <= 220 || strings.Contains(s, `"folded_observe":true`) {
+			kept++
+			continue
+		}
+		if kept < 2 {
+			kept++
+			continue
+		}
+		// Extract minimal metadata (mode / pos / dim / ok) for a compact 1-line summary.
+		var meta struct {
+			OK   *bool  `json:"ok"`
+			Mode string `json:"mode"`
+			Env  *struct {
+				Pos any    `json:"pos"`
+				Dim string `json:"dim"`
+			} `json:"env"`
+		}
+		_ = json.Unmarshal([]byte(s), &meta)
+		summary := map[string]any{
+			"folded_observe": true,
+			"orig_chars":     len(s),
+			"note":           "历史观察体素已折叠以节省上下文",
+		}
+		if meta.Mode != "" {
+			summary["mode"] = meta.Mode
+		}
+		if meta.Env != nil {
+			if meta.Env.Pos != nil {
+				summary["pos"] = meta.Env.Pos
+			}
+			if meta.Env.Dim != "" {
+				summary["dim"] = meta.Env.Dim
+			}
+		}
+		if raw, err := json.Marshal(summary); err == nil {
+			m.Content = string(raw)
+		}
+	}
+}
+
 // Step executes a single LLM decision + tool call cycle.
 // If userInput is non-empty, it is committed as a user message along with the model response.
 // Returns (textReply, calledTools, err).
 func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (string, bool, error) {
 	b.mu.Lock()
 	sysContent := b.buildSystemPromptLocked()
+	milestoneFn := b.milestoneProvider
 	b.mu.Unlock()
+	if milestoneFn != nil {
+		if ms := strings.TrimSpace(milestoneFn()); ms != "" {
+			sysContent += "\n\n## 持久世界进度与里程碑（不可遗忘）\n" + ms
+		}
+	}
 	systemMsg := Message{Role: "system", Content: sysContent}
-	toolDefs := tools.Definitions()
 
 	b.mu.Lock()
 	msgs := make([]Message, 0, 3+len(b.history))
 	msgs = append(msgs, systemMsg)
 	msgs = append(msgs, b.history...)
 	reminderText, reminderNames := BuildSystemReminder(b.history, DefaultReminderRules)
+	obsOnlyStreak := countTrailingObserveOnlyTurns(b.history)
 	b.mu.Unlock()
+
+	hasRCON := tb != nil && tb.RCON != nil && tb.RCON.Password != ""
+	var excludeTools []string
+	observeMasked := false
+	if obsOnlyStreak >= 2 {
+		excludeTools = append(excludeTools, "observe")
+		observeMasked = true
+		maskNote := "【硬性护栏】你已连续 2 轮仅调用 observe 而未行动，本轮已临时隐藏 observe 工具。请基于已知环境直接执行物理行动（go/dig/place/use/task）或回应消息。"
+		if reminderText != "" {
+			reminderText += "\n" + maskNote
+		} else {
+			reminderText = maskNote
+		}
+		reminderNames = append(reminderNames, "hard_mask_observe")
+	}
+	toolDefs := tools.DefinitionsFor(hasRCON, excludeTools...)
 
 	var pendingUser *Message
 	if strings.TrimSpace(userInput) != "" {
@@ -801,22 +946,28 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 	b.mu.Lock()
 	wakeReason := b.nextWakeReason
 	b.nextWakeReason = ""
+	cooldownMs := b.lastTurnCooldownMs
+	b.lastTurnCooldownMs = 0
 	histLen := len(b.history)
 	curModel := b.cfg.Model
 	b.mu.Unlock()
 	telemetry.Emit("brain_turn", map[string]any{
-		"wake_reason":   wakeReason,
-		"model":         curModel,
-		"tools":         names,
-		"reply_len":     len([]rune(strings.TrimSpace(res.Content))),
-		"prompt_tok":    res.Usage.PromptTokens,
-		"cached_tok":    res.Usage.CachedTokens,
-		"comp_tok":      res.Usage.CompletionTokens,
-		"total_tok":     res.Usage.TotalTokens,
-		"llm_ms":        res.LatencyMs,
-		"reminders":     reminderNames,
-		"history_len":   histLen,
-		"finish_reason": res.FinishReason,
+		"wake_reason":      wakeReason,
+		"model":            curModel,
+		"tools":            names,
+		"reply_len":        len([]rune(strings.TrimSpace(res.Content))),
+		"prompt_tok":       res.Usage.PromptTokens,
+		"cached_tok":       res.Usage.CachedTokens,
+		"comp_tok":         res.Usage.CompletionTokens,
+		"total_tok":        res.Usage.TotalTokens,
+		"llm_ms":           res.LatencyMs,
+		"ttft_ms":          res.TTFTMs,
+		"stream_ms":        res.StreamMs,
+		"turn_cooldown_ms": cooldownMs,
+		"observe_masked":   observeMasked,
+		"reminders":        reminderNames,
+		"history_len":      histLen,
+		"finish_reason":    res.FinishReason,
 	})
 
 	var contentVal any = res.Content
@@ -1097,6 +1248,7 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 
 	b.mu.Lock()
 	b.history = append(b.history, stepMsgs...)
+	b.foldOldObserveOutputsLocked()
 	b.saveMemoryLocked()
 	b.mu.Unlock()
 	b.compactIfNeeded(ctx, 12)

@@ -94,15 +94,12 @@ func (tb *Toolbox) Use(ctx context.Context, args map[string]any) map[string]any 
 
 // foodPriority ranks all 44 vanilla MC 26.4.1 foods directly from generated ItemRuntimeProps
 // (FoodSaturation*10 + FoodNutrition*4), strongly preferring high-saturation foods for rapid combat healing
-// while demoting harmful/debuff foods (rotten_flesh, pufferfish, spider_eye, poisonous_potato, raw chicken).
+// while STRICTLY rejecting harmful/debuff foods (pufferfish, spider_eye, poisonous_potato, rotten_flesh,
+// raw chicken, chorus_fruit) for automatic eating so Reflex never poisons/starves the agent.
 func foodPriority(name string) int {
 	switch name {
-	case "pufferfish", "spider_eye", "poisonous_potato":
-		return 1
-	case "rotten_flesh":
-		return 2
-	case "chicken":
-		return 5
+	case "pufferfish", "spider_eye", "poisonous_potato", "rotten_flesh", "chicken", "chorus_fruit":
+		return 0
 	}
 	if p, ok := proto.ItemProps(name); ok && p.FoodNutrition > 0 {
 		// Reserve golden_apple slightly below top staple meals so we don't waste it on normal hunger,
@@ -1088,6 +1085,17 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		target = tb.findRangedTarget(100, wanted)
 	}
 	if target == nil {
+		// Short-circuit Brain-Reflex combat race: if local reflex already killed this target
+		// during LLM think latency, report clean success immediately instead of failing.
+		if killedType, ok := tb.WasRecentlyKilledByReflex(wanted); ok {
+			return map[string]any{
+				"ok":                         true,
+				"defeated":                   true,
+				"already_defeated_by_reflex": true,
+				"target":                     killedType,
+				"hint":                       fmt.Sprintf("目标 %s 刚已被本地反射层击杀，无需重复攻击。", killedType),
+			}
+		}
 		// Check if there IS a flying/distant target out of melee reach when lacking bow/arrows.
 		if far := tb.findRangedTarget(100, wanted); far != nil {
 			px, py, pz := tb.World.Pos()
@@ -1878,14 +1886,100 @@ func (tb *Toolbox) useEquip(args map[string]any) map[string]any {
 	return tb.useEquipSingle(args)
 }
 
-func (tb *Toolbox) useEquipSingle(args map[string]any) map[string]any {
-	kw := strings.ToLower(strArg(args, "item"))
-	if kw == "" {
-		return map[string]any{"ok": false, "reason": "missing_item", "hint": "请指定要装备的物品名称。"}
+func (tb *Toolbox) findEquippedSlotByKeyword(kw string) int {
+	kw = normalizeItemKeyword(kw)
+	if kw == "" || tb.World == nil {
+		return -1
 	}
+	tb.World.Mu.RLock()
+	defer tb.World.Mu.RUnlock()
+	for _, idx := range []int{5, 6, 7, 8, 45} {
+		s := tb.World.Inv[idx]
+		if s.Count > 0 && s.Name != "" && (s.Name == kw || strings.Contains(s.Name, kw)) {
+			return idx
+		}
+	}
+	return -1
+}
+
+func (tb *Toolbox) findEmptyMainInvSlot() int {
+	if tb.World == nil {
+		return -1
+	}
+	tb.World.Mu.RLock()
+	defer tb.World.Mu.RUnlock()
+	for i := 9; i <= 44; i++ {
+		if tb.World.Inv[i].Count == 0 || tb.World.Inv[i].Name == "" {
+			return i
+		}
+	}
+	return -1
+}
+
+// unequipSlotToInv moves a worn armor/offhand item (slots 5..8 or 45) into an empty main-inventory slot.
+func (tb *Toolbox) unequipSlotToInv(slotIdx int) (string, int, bool) {
+	if slotIdx < 5 || (slotIdx > 8 && slotIdx != 45) {
+		return "", -1, false
+	}
+	tb.syncInventoryNow()
+	tb.World.Mu.RLock()
+	cur := tb.World.Inv[slotIdx]
+	tb.World.Mu.RUnlock()
+	if cur.Count <= 0 || cur.Name == "" {
+		return "", -1, false
+	}
+	emptyIdx := tb.findEmptyMainInvSlot()
+	if emptyIdx < 0 {
+		return cur.Name, -1, false
+	}
+	if !tb.movePlayerSlot(slotIdx, emptyIdx) {
+		return cur.Name, -1, false
+	}
+	return cur.Name, emptyIdx, true
+}
+
+func (tb *Toolbox) useEquipSingle(args map[string]any) map[string]any {
+	op := strings.ToLower(strings.TrimSpace(strArg(args, "op")))
+	kw := strings.ToLower(strArg(args, "item"))
 	targetSlot := strings.ToLower(strArg(args, "slot"))
 	if targetSlot == "" {
 		targetSlot = "hand"
+	}
+
+	// Support explicit unequip (op="unequip" or item="none"/"air") for armor/offhand slots.
+	if op == "unequip" || kw == "none" || kw == "air" {
+		dstIdx := -1
+		switch targetSlot {
+		case "off-hand", "offhand":
+			dstIdx = 45
+		case "head":
+			dstIdx = 5
+		case "torso", "chest":
+			dstIdx = 6
+		case "legs":
+			dstIdx = 7
+		case "feet":
+			dstIdx = 8
+		default:
+			if kw != "" && kw != "none" && kw != "air" {
+				dstIdx = tb.findEquippedSlotByKeyword(kw)
+			}
+		}
+		if dstIdx < 0 {
+			return map[string]any{"ok": false, "reason": "invalid_slot", "hint": "卸下装备需要指定 slot（head / torso / legs / feet / off-hand）或已穿戴的装备名。"}
+		}
+		name, movedTo, ok := tb.unequipSlotToInv(dstIdx)
+		if !ok {
+			if name == "" {
+				return map[string]any{"ok": false, "reason": "slot_empty", "slot": targetSlot, "hint": "该装备槽当前为空。"}
+			}
+			return map[string]any{"ok": false, "reason": "inv_full", "item": name, "slot": targetSlot, "hint": "背包已满，请先腾出至少 1 个空位再卸下装备。"}
+		}
+		return map[string]any{"ok": true, "unequipped": name, "slot": targetSlot, "invSlot": movedTo}
+	}
+
+	if kw == "" {
+		return map[string]any{"ok": false, "reason": "missing_item", "hint": "请指定要装备的物品名称。"}
 	}
 
 	if targetSlot == "hand" {

@@ -127,34 +127,51 @@ func (l *logger) loop() {
 	)
 	closeCur := func() {
 		if curFile != nil {
+			_ = curFile.Sync()
 			_ = curFile.Close()
 			curFile = nil
 		}
 	}
 	defer closeCur()
 
-	for line := range l.ch {
-		day := time.Now().Format("2006-01-02")
-		if day != curDay || curFile == nil {
-			closeCur()
-			curDay = day
-			p := filepath.Join(l.dir, "telemetry_"+day+".jsonl")
-			f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-			if err != nil {
+	syncTicker := time.NewTicker(10 * time.Second)
+	defer syncTicker.Stop()
+	dirty := false
+
+	for {
+		select {
+		case line, ok := <-l.ch:
+			if !ok {
+				return
+			}
+			day := time.Now().Format("2006-01-02")
+			if day != curDay || curFile == nil {
+				closeCur()
+				curDay = day
+				p := filepath.Join(l.dir, "telemetry_"+day+".jsonl")
+				f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+				if err != nil {
+					continue
+				}
+				curFile = f
+				if st, err := f.Stat(); err == nil {
+					curSize = st.Size()
+				} else {
+					curSize = 0
+				}
+			}
+			if curSize+int64(len(line)) > maxDailyBytes {
 				continue
 			}
-			curFile = f
-			if st, err := f.Stat(); err == nil {
-				curSize = st.Size()
-			} else {
-				curSize = 0
+			if n, err := curFile.Write(line); err == nil {
+				curSize += int64(n)
+				dirty = true
 			}
-		}
-		if curSize+int64(len(line)) > maxDailyBytes {
-			continue
-		}
-		if n, err := curFile.Write(line); err == nil {
-			curSize += int64(n)
+		case <-syncTicker.C:
+			if dirty && curFile != nil {
+				_ = curFile.Sync()
+				dirty = false
+			}
 		}
 	}
 }

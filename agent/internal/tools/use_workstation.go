@@ -223,12 +223,48 @@ func (tb *Toolbox) useEnchant(ctx context.Context, args map[string]any) map[stri
 }
 
 // useAnvil combines/repairs/enchants two items (or renames) on an anvil.
+// Automatically unequips worn armor/offhand items (slots 5..8, 45) into inventory before opening
+// the anvil and re-equips the repaired item afterward so worn gear can always be repaired cleanly.
 func (tb *Toolbox) useAnvil(ctx context.Context, args map[string]any) map[string]any {
 	item1 := strArg(args, "item")
 	item2 := strArg(args, "second_item")
 	rename := strArg(args, "rename")
 	if item1 == "" {
 		return map[string]any{"ok": false, "reason": "missing_item", "hint": "铁砧需要指定主物品 item，以及可选副物品 second_item 或 rename。"}
+	}
+
+	// Auto-unequip worn item1 (or item2) if it isn't in main inventory (9..44) but is currently equipped.
+	autoUnequippedSlot := -1
+	autoUnequippedName := ""
+	tb.syncInventoryNow()
+	if tb.findAnyPlayerSlotByKeyword(item1) < 0 {
+		if eqSlot := tb.findEquippedSlotByKeyword(item1); eqSlot >= 0 {
+			name, _, ok := tb.unequipSlotToInv(eqSlot)
+			if !ok {
+				return map[string]any{
+					"ok":     false,
+					"reason": "inv_full",
+					"item":   name,
+					"hint":   fmt.Sprintf("%s 正穿在身上，但背包已满无法自动卸下到铁砧修复；请先存箱或腾出 1 个空位。", name),
+				}
+			}
+			autoUnequippedSlot = eqSlot
+			autoUnequippedName = name
+		}
+	}
+	if autoUnequippedSlot >= 0 {
+		defer func(origSlot int, origName string) {
+			tb.syncInventoryNow()
+			// Re-equip repaired item back to its original armor/offhand slot if still empty.
+			tb.World.Mu.RLock()
+			slotEmpty := tb.World.Inv[origSlot].Count == 0
+			tb.World.Mu.RUnlock()
+			if slotEmpty {
+				if src := tb.findAnyPlayerSlotByKeyword(origName); src >= 9 {
+					_ = tb.movePlayerSlot(src, origSlot)
+				}
+			}
+		}(autoUnequippedSlot, autoUnequippedName)
 	}
 
 	winID, pos, _, errRes := tb.openWorkstation(ctx, []string{"anvil"}, args)

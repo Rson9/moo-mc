@@ -61,6 +61,7 @@ func isValuableTunnelOre(name string) bool {
 		"gold_ore", "deepslate_gold_ore",
 		"coal_ore", "deepslate_coal_ore",
 		"emerald_ore", "deepslate_emerald_ore",
+		"nether_quartz_ore", "nether_gold_ore",
 		"ancient_debris":
 		return true
 	}
@@ -134,6 +135,9 @@ func (tb *Toolbox) runBridgeTask(ctx context.Context, tr *TaskRunner, id, dir st
 		}
 
 		if lavaHit && burstEnd < step {
+			if built == 0 {
+				return "failed", fmt.Sprintf("前方 [%d,%d,%d] 紧邻岩浆，未铺出任何格", lavaPos[0], lavaPos[1], lavaPos[2]), tb.diffInvSafe(beforeInv)
+			}
 			return "completed", fmt.Sprintf("前方 [%d,%d,%d] 遇到岩浆，安全停在已铺 %d/%d 格处", lavaPos[0], lavaPos[1], lavaPos[2], built, length), tb.diffInvSafe(beforeInv)
 		}
 
@@ -212,6 +216,9 @@ func (tb *Toolbox) runBridgeTask(ctx context.Context, tr *TaskRunner, id, dir st
 			"x": float64(targetX), "y": float64(baseY), "z": float64(targetZ), "radius": 0.9,
 		})
 		if okv, _ := res["ok"].(bool); !okv {
+			if built == 0 {
+				return "failed", fmt.Sprintf("向%s推进至第 0/%d 格即受阻停步", dirLabel, length), tb.diffInvSafe(beforeInv)
+			}
 			return "completed", fmt.Sprintf("向%s推进至第 %d/%d 格受阻停步", dirLabel, built, length), tb.diffInvSafe(beforeInv)
 		}
 		built = placedUpTo
