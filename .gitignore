@@ -11,3 +11,6 @@ node_modules/
 dashboard/dist/
 *.tsbuildinfo
 .DS_Store
+
+__pycache__/
+*.pyc
