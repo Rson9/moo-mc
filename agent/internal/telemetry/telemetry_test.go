@@ -130,4 +130,12 @@ func TestSQLiteWALTelemetryAndBinaryRLTrace(t *testing.T) {
 	if got0 != 0.75 || got31 != 1.0 {
 		t.Fatalf("obs_blob float32 mismatch: got0=%v got31=%v", got0, got31)
 	}
+
+	// Verify SummarizeRecent works against a live initialized WAL database.
+	Init(dir)
+	defer Close()
+	summary := SummarizeRecent(15 * 60 * 1e9)
+	if summary == "" {
+		t.Fatalf("expected non-empty SummarizeRecent output")
+	}
 }

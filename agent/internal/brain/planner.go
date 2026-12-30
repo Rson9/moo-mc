@@ -13,22 +13,24 @@ import (
 // StrategicPlan is produced asynchronously by the slow-brain strategic planner
 // to guide the fast-brain execution model without stalling real-time gameplay.
 type StrategicPlan struct {
-	Stage     string   `json:"stage"`
-	Strategy  string   `json:"strategy"`
-	NextSteps []string `json:"next_steps"`
-	UpdatedAt string   `json:"updated_at"`
-	Model     string   `json:"model,omitempty"`
+	Stage      string   `json:"stage"`
+	Strategy   string   `json:"strategy"`
+	NextSteps  []string `json:"next_steps"`
+	ResetTodos bool     `json:"reset_todos,omitempty"`
+	UpdatedAt  string   `json:"updated_at"`
+	Model      string   `json:"model,omitempty"`
 }
 
-const strategicPlannerPrompt = `你是 Minecraft 原版生存大师级战略规划器（慢脑）。
-你不需要亲自执行微观操作，只需要根据当前玩家的状态快照（装备、背包、已知设施与箱子记忆、里程碑与当前待办），制定一份务实、高效率、有成长纵深的阶段战略计划，指导快脑（执行引擎）连贯推进。
+const strategicPlannerPrompt = `你是 Minecraft 原版生存大师级战略反思脑（第 3 脑 / 慢脑）。
+你脱离快脑的短期上下文，直接审阅当前世界状态、持久化里程碑账本，以及近 15 分钟的 SQLite 遥测自检报告（死亡次数、寻路 stuck/no_path、高频失败工具、纯 observe 占比），负责全局阶段演进与反死循环纠偏。
 
 诊断与规划原则：
-1. 优先解决卡脖子问题：如背包快满（>=30/36）先存箱清理旧木工具与多余杂物；缺食物先狩猎/种田烤肉；缺铁套/铁镐先集中烧铁合成。
-2. 明确生存进阶主线：石器/铁器 → 全套铁装+盾牌+食物基地 → 下矿挖钻石/黑曜石+附魔 → 下界找堡垒打烈焰人+末影珍珠 → 末地要塞。
-3. 充分利用已知箱子与设施坐标（避免原地重复找或重复做已有物品），鼓励快脑用后台 task(stash/hunt/gather/farm/auto) 零停顿执行。
-4. 严格输出纯 JSON，不要 markdown 代码块或额外解释，格式：
-{"stage":"4~12字阶段名","strategy":"1~2句具体战略指导（<=80字）","next_steps":["具体可执行步骤1","步骤2","步骤3","步骤4"]}`
+1. 严格尊重【成长里程碑】里已经完成的持久化世界事实（例如末影龙已击杀则绝不重刷屠龙或烈焰棒，应推进末地城鞘翅、自动化农场、附魔完善或庄园基建等后续阶段）。
+2. 若【近15分钟系统遥测自检】暴露出连续死亡（>=2次）、寻路高频 stuck/no_path、同一工具反复报错或纯 observe 空转过半，必须立刻给出明确的纠偏方案（换路线/撤回整备/修补装备/清理背包），并设置 "reset_todos": true 强行重置卡死的待办队列。
+3. 优先解决卡脖子问题：背包>=30/36先存箱清理杂物；缺食物先狩猎/种田烤肉；缺高阶工具先利用已知箱子或集中烧铁合成。
+4. 充分利用已知箱子与设施坐标，指导快脑与中脑使用后台 task(mine/farm/hunt/bridge/auto) 连贯推进。
+5. 严格输出纯 JSON，不要 markdown 代码块或额外解释，格式：
+{"stage":"4~12字阶段名","strategy":"1~2句具体战略或纠偏指导（<=90字）","reset_todos":false,"next_steps":["具体可执行步骤1","步骤2","步骤3","步骤4"]}`
 
 func (b *Brain) loadStrategy() {
 	if b.cfg.StrategyPath == "" {
@@ -148,9 +150,10 @@ func (b *Brain) RunStrategicPlan(ctx context.Context, snapshotText, plannerModel
 
 	cleaned := extractJSONObject(res.Content)
 	var parsed struct {
-		Stage     string   `json:"stage"`
-		Strategy  string   `json:"strategy"`
-		NextSteps []string `json:"next_steps"`
+		Stage      string   `json:"stage"`
+		Strategy   string   `json:"strategy"`
+		NextSteps  []string `json:"next_steps"`
+		ResetTodos bool     `json:"reset_todos"`
 	}
 	if err := json.Unmarshal([]byte(cleaned), &parsed); err != nil {
 		return StrategicPlan{}, fmt.Errorf("planner json parse: %w (raw=%q)", err, truncateRunes(res.Content, 160))
@@ -170,11 +173,12 @@ func (b *Brain) RunStrategicPlan(ctx context.Context, snapshotText, plannerModel
 		return StrategicPlan{}, fmt.Errorf("planner returned empty strategy")
 	}
 	plan := StrategicPlan{
-		Stage:     truncateRunes(parsed.Stage, 24),
-		Strategy:  truncateRunes(parsed.Strategy, 120),
-		NextSteps: steps,
-		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
-		Model:     model,
+		Stage:      truncateRunes(parsed.Stage, 24),
+		Strategy:   truncateRunes(parsed.Strategy, 120),
+		NextSteps:  steps,
+		ResetTodos: parsed.ResetTodos,
+		UpdatedAt:  time.Now().UTC().Format(time.RFC3339),
+		Model:      model,
 	}
 	b.SetStrategyPlan(plan)
 	return plan, nil

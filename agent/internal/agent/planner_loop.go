@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 	"github.com/minorcell/moo-mc/agent/internal/tools"
 )
 
@@ -110,6 +111,9 @@ func (a *MooAgent) buildStrategicSnapshot(tb *tools.Toolbox) string {
 	if td := strings.TrimSpace(a.todos.RenderForPrompt()); td != "" {
 		sb.WriteString("\n【当前待办】\n" + td + "\n")
 	}
+	if diag := strings.TrimSpace(telemetry.SummarizeRecent(15 * time.Minute)); diag != "" {
+		sb.WriteString("\n【近15分钟系统遥测自检（telemetry.db）】\n" + diag + "\n")
+	}
 	a.mu.RLock()
 	if len(a.recentSummary) > 0 {
 		sb.WriteString("\n【最近行动小结】\n" + strings.Join(a.recentSummary, "\n") + "\n")
@@ -192,7 +196,7 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 				break
 			}
 		}
-		if !hasActiveTodo && len(plan.NextSteps) > 0 {
+		if (plan.ResetTodos || !hasActiveTodo) && len(plan.NextSteps) > 0 {
 			newItems := make([]tools.TodoItem, 0, len(plan.NextSteps))
 			for i, st := range plan.NextSteps {
 				status := "pending"
@@ -202,6 +206,9 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 				newItems = append(newItems, tools.TodoItem{Text: st, Status: status})
 			}
 			_ = a.todos.Replace(newItems)
+			if plan.ResetTodos {
+				a.Log("SYS", "[PLANNER] 慢脑检测到死循环/低效瓶颈，已重置待办队列强行纠偏")
+			}
 		}
 	}
 }

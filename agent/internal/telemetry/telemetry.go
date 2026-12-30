@@ -351,6 +351,112 @@ func DBPath() string {
 	return l.dbPath
 }
 
+// SummarizeRecent queries telemetry.db (read-only WAL snapshot) over the last `window`
+// and returns a compact quantitative self-diagnosis block for the Strategic Slow Brain (Brain #3).
+func SummarizeRecent(window time.Duration) string {
+	dbPath := DBPath()
+	if dbPath == "" || window <= 0 {
+		return ""
+	}
+	db, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro&_busy_timeout=2000")
+	if err != nil {
+		return ""
+	}
+	defer db.Close()
+
+	since := time.Now().Add(-window).UnixMilli()
+	var parts []string
+
+	// 1. Brain efficiency & observe ratio
+	var turns, totalTok, cachedTok, avgMs, obsOnly int64
+	_ = db.QueryRow(`
+		SELECT COUNT(*), COALESCE(SUM(total_tok),0), COALESCE(SUM(cached_tok),0),
+		       COALESCE(CAST(AVG(llm_ms) AS INTEGER),0),
+		       COALESCE(SUM(CASE WHEN tools='observe' THEN 1 ELSE 0 END),0)
+		FROM brain_turns WHERE ts_ms >= ?`, since).Scan(&turns, &totalTok, &cachedTok, &avgMs, &obsOnly)
+	var comps int64
+	_ = db.QueryRow(`SELECT COUNT(*) FROM compactions WHERE ts_ms >= ?`, since).Scan(&comps)
+	if turns > 0 {
+		cachePct := 0.0
+		if totalTok > 0 {
+			cachePct = float64(cachedTok) * 100.0 / float64(totalTok)
+		}
+		obsPct := float64(obsOnly) * 100.0 / float64(turns)
+		parts = append(parts, fmt.Sprintf("大脑：%d轮 | 均耗%dms | 缓存%.0f%% | 纯observe占比%.0f%% | 压缩%d次",
+			turns, avgMs, cachePct, obsPct, comps))
+	}
+
+	// 2. Survival: deaths & damage count
+	var deaths, damages int64
+	_ = db.QueryRow(`SELECT COALESCE(SUM(CASE WHEN kind='death' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN kind='damage' THEN 1 ELSE 0 END),0) FROM vitals WHERE ts_ms >= ?`, since).Scan(&deaths, &damages)
+	if deaths > 0 || damages > 0 {
+		var deathDetails []string
+		if deaths > 0 {
+			if rows, err := db.Query(`SELECT dim, reason, x, y, z FROM vitals WHERE ts_ms >= ? AND kind='death' ORDER BY ts_ms DESC LIMIT 3`, since); err == nil {
+				for rows.Next() {
+					var dim, reason string
+					var x, y, z int64
+					if rows.Scan(&dim, &reason, &x, &y, &z) == nil {
+						deathDetails = append(deathDetails, fmt.Sprintf("%s@%s[%d,%d,%d]", reason, dim, x, y, z))
+					}
+				}
+				rows.Close()
+			}
+		}
+		line := fmt.Sprintf("生存：死亡%d次 / 受伤%d次", deaths, damages)
+		if len(deathDetails) > 0 {
+			line += "（死因：" + strings.Join(deathDetails, "; ") + "）"
+		}
+		parts = append(parts, line)
+	}
+
+	// 3. Pathfinding health
+	var pfTotal, pfOK, pfStuck, pfNoPath int64
+	_ = db.QueryRow(`
+		SELECT COUNT(*), COALESCE(SUM(ok),0),
+		       COALESCE(SUM(CASE WHEN reason='stuck' THEN 1 ELSE 0 END),0),
+		       COALESCE(SUM(CASE WHEN reason='no_path' THEN 1 ELSE 0 END),0)
+		FROM pathfinds WHERE ts_ms >= ?`, since).Scan(&pfTotal, &pfOK, &pfStuck, &pfNoPath)
+	if pfTotal > 0 {
+		parts = append(parts, fmt.Sprintf("寻路：%d次（成功%.0f%%, stuck=%d, no_path=%d）",
+			pfTotal, float64(pfOK)*100.0/float64(pfTotal), pfStuck, pfNoPath))
+	}
+
+	// 4. Top failing tools
+	if rows, err := db.Query(`
+		SELECT tool, reason, COUNT(*) AS cnt
+		FROM tool_calls WHERE ts_ms >= ? AND ok = 0
+		GROUP BY tool, reason ORDER BY cnt DESC LIMIT 4`, since); err == nil {
+		var fails []string
+		for rows.Next() {
+			var tool, reason string
+			var cnt int64
+			if rows.Scan(&tool, &reason, &cnt) == nil {
+				if reason == "" {
+					reason = "fail"
+				}
+				fails = append(fails, fmt.Sprintf("%s(%s)×%d", tool, reason, cnt))
+			}
+		}
+		rows.Close()
+		if len(fails) > 0 {
+			parts = append(parts, "高频失败工具："+strings.Join(fails, ", "))
+		}
+	}
+
+	// 5. RL trace & goal planner stats
+	var rlAuto, rlExpert int64
+	_ = db.QueryRow(`
+		SELECT COALESCE(SUM(CASE WHEN source='auto' THEN 1 ELSE 0 END),0),
+		       COALESCE(SUM(CASE WHEN source='brain_expert' THEN 1 ELSE 0 END),0)
+		FROM rl_traces WHERE ts_ms >= ?`, since).Scan(&rlAuto, &rlExpert)
+	if rlAuto+rlExpert > 0 {
+		parts = append(parts, fmt.Sprintf("中脑采样：auto=%d条, brain_expert=%d条", rlAuto, rlExpert))
+	}
+
+	return strings.Join(parts, "\n")
+}
+
 // Close flushes pending records, checkpoints WAL, and shuts down the background writer.
 func Close() {
 	globalMu.Lock()
