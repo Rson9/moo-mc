@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 )
 
 // StrategicPlan is produced asynchronously by the slow-brain strategic planner
@@ -127,11 +129,9 @@ func (b *Brain) EvaluateStrategicPlan(ctx context.Context, snapshotText, planner
 	}
 	effort := strings.TrimSpace(plannerEffort)
 	if effort == "" {
-		if strings.Contains(strings.ToLower(model), "reasoner") {
-			effort = "medium"
-		} else {
-			effort = "high"
-		}
+		// Use "medium" with generous max_tokens (8192) so reasoning models (e.g., hy4-flash)
+		// don't exhaust max_tokens inside reasoning_content and truncate JSON content to "".
+		effort = "medium"
 	}
 	b.mu.Unlock()
 
@@ -140,8 +140,11 @@ func (b *Brain) EvaluateStrategicPlan(ctx context.Context, snapshotText, planner
 		{Role: "user", Content: snapshotText},
 	}
 
-	res, err := b.chatWithModel(ctx, model, effort, msgs, nil, "", 4096, 90*time.Second)
+	res, err := b.chatWithModel(ctx, model, effort, msgs, nil, "", 8192, 90*time.Second)
 	if err != nil {
+		telemetry.Emit("planner_run", map[string]any{
+			"model": model, "effort": effort, "ok": false, "err": telemetry.TruncateRunes(err.Error(), 240),
+		})
 		return StrategicPlan{}, err
 	}
 	b.recordUsage(res.Usage, res.LatencyMs, "planner", model)
@@ -154,7 +157,14 @@ func (b *Brain) EvaluateStrategicPlan(ctx context.Context, snapshotText, planner
 		ResetTodos bool     `json:"reset_todos"`
 	}
 	if err := json.Unmarshal([]byte(cleaned), &parsed); err != nil {
-		return StrategicPlan{}, fmt.Errorf("planner json parse: %w (raw=%q)", err, truncateRunes(res.Content, 160))
+		errMsg := fmt.Sprintf("planner json parse: %v (finish=%s, comp_tok=%d, raw=%q)", err, res.FinishReason, res.Usage.CompletionTokens, truncateRunes(res.Content, 160))
+		telemetry.Emit("planner_run", map[string]any{
+			"model": model, "effort": effort, "ok": false,
+			"finish_reason": res.FinishReason, "latency_ms": res.LatencyMs,
+			"prompt_tok": res.Usage.PromptTokens, "comp_tok": res.Usage.CompletionTokens,
+			"err": telemetry.TruncateRunes(errMsg, 240),
+		})
+		return StrategicPlan{}, fmt.Errorf("%s", errMsg)
 	}
 	parsed.Stage = strings.TrimSpace(parsed.Stage)
 	parsed.Strategy = strings.TrimSpace(parsed.Strategy)
@@ -168,16 +178,29 @@ func (b *Brain) EvaluateStrategicPlan(ctx context.Context, snapshotText, planner
 		}
 	}
 	if parsed.Stage == "" && parsed.Strategy == "" {
+		telemetry.Emit("planner_run", map[string]any{
+			"model": model, "effort": effort, "ok": false,
+			"finish_reason": res.FinishReason, "latency_ms": res.LatencyMs,
+			"prompt_tok": res.Usage.PromptTokens, "comp_tok": res.Usage.CompletionTokens,
+			"err": "empty_strategy",
+		})
 		return StrategicPlan{}, fmt.Errorf("planner returned empty strategy")
 	}
-	return StrategicPlan{
+	plan := StrategicPlan{
 		Stage:      truncateRunes(parsed.Stage, 24),
 		Strategy:   truncateRunes(parsed.Strategy, 120),
 		NextSteps:  steps,
 		ResetTodos: parsed.ResetTodos,
 		UpdatedAt:  time.Now().UTC().Format(time.RFC3339),
 		Model:      model,
-	}, nil
+	}
+	telemetry.Emit("planner_run", map[string]any{
+		"model": model, "effort": effort, "ok": true,
+		"finish_reason": res.FinishReason, "latency_ms": res.LatencyMs,
+		"prompt_tok": res.Usage.PromptTokens, "comp_tok": res.Usage.CompletionTokens,
+		"stage": plan.Stage, "strategy": plan.Strategy, "reset_todos": plan.ResetTodos,
+	})
+	return plan, nil
 }
 
 // RunStrategicPlan evaluates and immediately commits a fresh StrategicPlan.

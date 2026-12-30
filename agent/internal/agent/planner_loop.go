@@ -276,6 +276,7 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 		a.plannerMu.Unlock()
 
 		plan, err := a.brain.EvaluateStrategicPlan(planCtx, snap, plannerModel, "")
+		wasPreempted := planCtx.Err() != nil && ctx.Err() == nil
 
 		a.plannerMu.Lock()
 		a.plannerCancel = nil
@@ -286,7 +287,7 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 			if ctx.Err() != nil {
 				return
 			}
-			if planCtx.Err() != nil {
+			if wasPreempted {
 				a.Log("SYS", fmt.Sprintf("[PLANNER] 慢脑旧请求(%s)因宏观状态变化已抢占取消，立即使用新快照重算", wakeReason))
 				continue
 			}

@@ -318,6 +318,23 @@ CREATE TABLE IF NOT EXISTS lifecycles (
 );
 CREATE INDEX IF NOT EXISTS idx_lifecycles_ts ON lifecycles(ts_ms);
 
+CREATE TABLE IF NOT EXISTS planner_runs (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts_ms INTEGER NOT NULL,
+	model TEXT NOT NULL DEFAULT '',
+	effort TEXT NOT NULL DEFAULT '',
+	ok INTEGER NOT NULL DEFAULT 0,
+	finish_reason TEXT NOT NULL DEFAULT '',
+	latency_ms INTEGER NOT NULL DEFAULT 0,
+	prompt_tok INTEGER NOT NULL DEFAULT 0,
+	comp_tok INTEGER NOT NULL DEFAULT 0,
+	stage TEXT NOT NULL DEFAULT '',
+	strategy TEXT NOT NULL DEFAULT '',
+	reset_todos INTEGER NOT NULL DEFAULT 0,
+	err TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_planner_runs_ts ON planner_runs(ts_ms);
+
 CREATE TABLE IF NOT EXISTS misc_events (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	ts_ms INTEGER NOT NULL,
@@ -735,7 +752,7 @@ func (l *logger) pruneOld() {
 	tables := []string{
 		"brain_turns", "tool_calls", "compactions", "vitals", "reflexes",
 		"tasks", "chats", "pathfinds", "goal_decisions", "inv_evals",
-		"auto_steps", "rl_traces", "lifecycles", "misc_events",
+		"auto_steps", "rl_traces", "lifecycles", "planner_runs", "misc_events",
 	}
 	for _, tbl := range tables {
 		_, _ = l.db.Exec("DELETE FROM "+tbl+" WHERE ts_ms < ?", cutoff)
@@ -895,6 +912,15 @@ func (l *logger) insertOne(tx *sql.Tx, ev *rawEvent) {
 		_, _ = tx.Exec(
 			`INSERT INTO lifecycles(ts_ms,kind,username,model,detail) VALUES(?,?,?,?,?)`,
 			ev.tsMs, asStr(f["kind"]), asStr(f["username"]), asStr(f["model"]), asStr(f["detail"]),
+		)
+	case "planner_run":
+		_, _ = tx.Exec(
+			`INSERT INTO planner_runs(ts_ms,model,effort,ok,finish_reason,latency_ms,prompt_tok,comp_tok,stage,strategy,reset_todos,err)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+			ev.tsMs, asStr(f["model"]), asStr(f["effort"]), boolToInt(asBool(f["ok"])),
+			asStr(f["finish_reason"]), asInt(f["latency_ms"]), asInt(f["prompt_tok"]),
+			asInt(f["comp_tok"]), asStr(f["stage"]), asStr(f["strategy"]),
+			boolToInt(asBool(f["reset_todos"])), asStr(f["err"]),
 		)
 	default:
 		b, err := json.Marshal(f)
