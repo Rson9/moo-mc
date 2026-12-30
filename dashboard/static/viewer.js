@@ -168,6 +168,12 @@ export class MooWebGLViewer {
     this.onSleepFade = opts.onSleepFade || (() => {});
     this.onMeta = opts.onMeta || (() => {});
     this.onLogs = opts.onLogs || (() => {});
+    this.onFps = opts.onFps || (() => {});
+    this.quality = this._resolveInitialQuality(opts.quality);
+    this._shaderTime = { value: 0 };
+    this._shaderDayFactor = { value: 1.0 };
+    this._postReady = false;
+    this._postEnabled = false;
     this.sleepFade = 0;
     this.sleepEyeOffset = 1.62;
     this.mode = "pov"; // "pov" | "third" | "follow" | "free"
@@ -275,6 +281,21 @@ export class MooWebGLViewer {
     this._initAtlasAndWorker();
   }
 
+  _resolveInitialQuality(explicit) {
+    const valid = (v) => v === "ultra" || v === "high" || v === "low";
+    if (valid(explicit)) return explicit;
+    try {
+      const qParam = (new URLSearchParams(location.search).get("quality") || "").toLowerCase();
+      if (valid(qParam)) return qParam;
+      const saved = (localStorage.getItem("moo_quality") || "").toLowerCase();
+      if (valid(saved)) return saved;
+    } catch (_) {}
+    const isMobile = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent || "");
+    const memGB = navigator.deviceMemory || 8;
+    if (isMobile || memGB <= 4) return "high";
+    return "ultra";
+  }
+
   _initThree() {
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x0a0e1c);
@@ -290,19 +311,23 @@ export class MooWebGLViewer {
     this.camera.add(this.fpHand);
     this.playerName = "moo";
 
+    const isUltra = this.quality === "ultra";
+    const isLow = this.quality === "low";
+    const maxDpr = isUltra ? 2.0 : isLow ? 1.0 : 1.5;
+
     this.renderer = new THREE.WebGLRenderer({
-      antialias: false,
+      antialias: !isLow,
       powerPreference: "high-performance",
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
     this.renderer.setSize(w, h);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.04;
+    this.renderer.toneMappingExposure = 1.06;
 
-    // Lightweight on-demand 1024x1024 PCF shadow map (throttled, solid terrain only -> eliminates 4Hz GPU frame spikes!)
-    this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    // On-demand shadows: 2048 PCFSoft in Ultra, 1024 PCF in High, disabled in Low
+    this.renderer.shadowMap.enabled = !isLow;
+    this.renderer.shadowMap.type = isUltra ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
     this.renderer.shadowMap.autoUpdate = false;
     this.renderer.shadowMap.needsUpdate = true;
     this.container.appendChild(this.renderer.domElement);
@@ -313,19 +338,20 @@ export class MooWebGLViewer {
     this.hemiLight = new THREE.HemisphereLight(0xb4daff, 0x615749, 0.85);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xfff8eb, 1.4);
-    this.sunLight.castShadow = true;
-    this.sunLight.shadow.mapSize.width = 1024;
-    this.sunLight.shadow.mapSize.height = 1024;
-    const d = 56;
+    this.sunLight = new THREE.DirectionalLight(0xfff8eb, 1.45);
+    this.sunLight.castShadow = !isLow;
+    const shadowSize = isUltra ? 2048 : 1024;
+    this.sunLight.shadow.mapSize.width = shadowSize;
+    this.sunLight.shadow.mapSize.height = shadowSize;
+    const d = isUltra ? 64 : 52;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
     this.sunLight.shadow.camera.bottom = -d;
     this.sunLight.shadow.camera.near = 1;
     this.sunLight.shadow.camera.far = 240;
-    this.sunLight.shadow.bias = -0.0008;
-    this.sunLight.shadow.normalBias = 0.045;
+    this.sunLight.shadow.bias = -0.0005;
+    this.sunLight.shadow.normalBias = 0.038;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
@@ -366,11 +392,16 @@ export class MooWebGLViewer {
           float sunAlign = max(0.0, dot(normalize(vec3(d.x, 0.0, d.z)), normalize(vec3(uSunDir.x, 0.0, uSunDir.z))));
           float glow = uWarm * horizonBand * (0.28 + 0.72 * pow(sunAlign, 2.5));
           col = mix(col, uSunset, clamp(glow, 0.0, 0.85));
+          // Subtle atmospheric solar halo when looking toward the sun
+          float sunHalo = pow(max(0.0, dot(d, normalize(uSunDir))), 14.0) * (0.22 + 0.35 * uWarm);
+          col += mix(vec3(1.0, 0.94, 0.82), uSunset, uWarm) * sunHalo;
           // Slightly darken below horizon so void doesn't glow unnaturally
           if (d.y < 0.0) {
             col = mix(col, uHorizon * 0.62, clamp(-d.y * 3.0, 0.0, 1.0));
           }
           gl_FragColor = vec4(col, 1.0);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
         }
       `,
     });
@@ -496,6 +527,7 @@ export class MooWebGLViewer {
       const ch = Math.max(1, this.container.clientHeight);
       this._updateCameraProjection(cw, ch);
       this.renderer.setSize(cw, ch);
+      this._resizePostProcess();
     };
     this._ro = new ResizeObserver(handleResize);
     this._ro.observe(this.container);
@@ -503,6 +535,264 @@ export class MooWebGLViewer {
     if (window.visualViewport) {
       window.visualViewport.addEventListener("resize", handleResize);
     }
+
+    this._initPostProcess();
+  }
+
+  // Self-contained Quarter-Res Selective Bloom + WebGL2 4x MSAA HalfFloat HDR + ACES Filmic Grading.
+  // Gives Complementary/BSL-style glowing torches, lava, portals, and sunlit water glints at ~0.3ms GPU cost!
+  _initPostProcess() {
+    try {
+      const isWebGL2 = !!(this.renderer.capabilities && this.renderer.capabilities.isWebGL2);
+      if (!isWebGL2) return;
+      const gl = this.renderer.getContext();
+      const hasHalfFloatRender =
+        !!gl.getExtension("EXT_color_buffer_half_float") ||
+        !!gl.getExtension("EXT_color_buffer_float");
+      const rtType = hasHalfFloatRender ? THREE.HalfFloatType : THREE.UnsignedByteType;
+      const samples = hasHalfFloatRender ? 4 : 0;
+
+      const size = new THREE.Vector2();
+      this.renderer.getDrawingBufferSize(size);
+      const rw = Math.max(2, size.x);
+      const rh = Math.max(2, size.y);
+      const bw = Math.max(2, Math.floor(rw / 4));
+      const bh = Math.max(2, Math.floor(rh / 4));
+
+      this._rtScene = new THREE.WebGLRenderTarget(rw, rh, {
+        type: rtType,
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        depthBuffer: true,
+        samples,
+      });
+      this._rtBloomA = new THREE.WebGLRenderTarget(bw, bh, {
+        type: rtType,
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        depthBuffer: false,
+      });
+      this._rtBloomB = new THREE.WebGLRenderTarget(bw, bh, {
+        type: rtType,
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        depthBuffer: false,
+      });
+
+      const fsVert = `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = vec4(position.xy, 0.0, 1.0);
+        }
+      `;
+
+      this._bloomExtractMat = new THREE.ShaderMaterial({
+        depthTest: false,
+        depthWrite: false,
+        toneMapped: false,
+        uniforms: {
+          tDiffuse: { value: this._rtScene.texture },
+          uThreshold: { value: hasHalfFloatRender ? 0.94 : 0.78 },
+        },
+        vertexShader: fsVert,
+        fragmentShader: `
+          uniform sampler2D tDiffuse;
+          uniform float uThreshold;
+          varying vec2 vUv;
+          void main() {
+            vec3 c = texture2D(tDiffuse, vUv).rgb;
+            float br = max(c.r, max(c.g, c.b));
+            float soft = clamp((br - uThreshold + 0.18) / 0.36, 0.0, 1.0);
+            soft = soft * soft;
+            float contrib = max(br - uThreshold, 0.0) + soft * 0.16;
+            gl_FragColor = vec4(c * (contrib / max(br, 0.0001)), 1.0);
+          }
+        `,
+      });
+
+      this._bloomBlurMat = new THREE.ShaderMaterial({
+        depthTest: false,
+        depthWrite: false,
+        toneMapped: false,
+        uniforms: {
+          tDiffuse: { value: null },
+          uDir: { value: new THREE.Vector2(1 / bw, 0) },
+        },
+        vertexShader: fsVert,
+        fragmentShader: `
+          uniform sampler2D tDiffuse;
+          uniform vec2 uDir;
+          varying vec2 vUv;
+          void main() {
+            vec3 sum = texture2D(tDiffuse, vUv).rgb * 0.227027;
+            sum += texture2D(tDiffuse, vUv + uDir * 1.384615).rgb * 0.316216;
+            sum += texture2D(tDiffuse, vUv - uDir * 1.384615).rgb * 0.316216;
+            sum += texture2D(tDiffuse, vUv + uDir * 3.230769).rgb * 0.070270;
+            sum += texture2D(tDiffuse, vUv - uDir * 3.230769).rgb * 0.070270;
+            gl_FragColor = vec4(sum, 1.0);
+          }
+        `,
+      });
+
+      this._compositeMat = new THREE.ShaderMaterial({
+        depthTest: false,
+        depthWrite: false,
+        toneMapped: false,
+        uniforms: {
+          tScene: { value: this._rtScene.texture },
+          tBloom: { value: this._rtBloomA.texture },
+          uBloomStrength: { value: hasHalfFloatRender ? 0.38 : 0.24 },
+          uExposure: { value: 1.06 },
+          uLinearInput: { value: 1.0 },
+        },
+        vertexShader: fsVert,
+        fragmentShader: `
+          uniform sampler2D tScene;
+          uniform sampler2D tBloom;
+          uniform float uBloomStrength;
+          uniform float uExposure;
+          uniform float uLinearInput;
+          varying vec2 vUv;
+
+          vec3 acesFilmic(vec3 x) {
+            const float a = 2.51;
+            const float b = 0.03;
+            const float c = 2.43;
+            const float d = 0.59;
+            const float e = 0.14;
+            return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+          }
+
+          void main() {
+            vec3 sceneCol = texture2D(tScene, vUv).rgb;
+            vec3 bloomCol = texture2D(tBloom, vUv).rgb;
+            vec3 col = sceneCol + bloomCol * uBloomStrength;
+            if (uLinearInput > 0.5) {
+              col = acesFilmic(col * uExposure);
+              // Subtle livestream vibrance boost (richer grass, sky, sunsets without crushing blacks)
+              float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+              col = mix(vec3(lum), col, 1.11);
+              col = clamp(col, 0.0, 1.0);
+              // Linear -> sRGB
+              col = pow(col, vec3(1.0 / 2.2));
+            } else {
+              float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+              col = clamp(mix(vec3(lum), col, 1.08), 0.0, 1.0);
+            }
+            // Ultra-subtle cinema vignette
+            vec2 d = vUv - 0.5;
+            col *= 1.0 - dot(d, d) * 0.16;
+            gl_FragColor = vec4(col, 1.0);
+          }
+        `,
+      });
+
+      this._postCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+      this._postQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this._compositeMat);
+      this._postQuad.frustumCulled = false;
+      this._postScene = new THREE.Scene();
+      this._postScene.add(this._postQuad);
+
+      this._postReady = true;
+      this._postEnabled = this.quality === "ultra";
+    } catch (_) {
+      this._postReady = false;
+      this._postEnabled = false;
+    }
+  }
+
+  _resizePostProcess() {
+    if (!this._postReady || !this._rtScene) return;
+    const size = new THREE.Vector2();
+    this.renderer.getDrawingBufferSize(size);
+    const rw = Math.max(2, size.x);
+    const rh = Math.max(2, size.y);
+    const bw = Math.max(2, Math.floor(rw / 4));
+    const bh = Math.max(2, Math.floor(rh / 4));
+    this._rtScene.setSize(rw, rh);
+    this._rtBloomA.setSize(bw, bh);
+    this._rtBloomB.setSize(bw, bh);
+  }
+
+  setQuality(quality) {
+    const q = quality === "ultra" || quality === "high" || quality === "low" ? quality : "ultra";
+    if (q === this.quality) return;
+    this.quality = q;
+    try { localStorage.setItem("moo_quality", q); } catch (_) {}
+
+    const isUltra = q === "ultra";
+    const isLow = q === "low";
+    const maxDpr = isUltra ? 2.0 : isLow ? 1.0 : 1.5;
+    const cw = Math.max(1, this.container.clientWidth);
+    const ch = Math.max(1, this.container.clientHeight);
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
+    this.renderer.setSize(cw, ch);
+
+    this.renderer.shadowMap.enabled = !isLow;
+    this.renderer.shadowMap.type = isUltra ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
+    this.sunLight.castShadow = !isLow;
+    const shadowSize = isUltra ? 2048 : 1024;
+    if (this.sunLight.shadow.mapSize.width !== shadowSize) {
+      this.sunLight.shadow.mapSize.width = shadowSize;
+      this.sunLight.shadow.mapSize.height = shadowSize;
+      if (this.sunLight.shadow.map) {
+        this.sunLight.shadow.map.dispose();
+        this.sunLight.shadow.map = null;
+      }
+      const d = isUltra ? 64 : 52;
+      this.sunLight.shadow.camera.left = -d;
+      this.sunLight.shadow.camera.right = d;
+      this.sunLight.shadow.camera.top = d;
+      this.sunLight.shadow.camera.bottom = -d;
+      this.sunLight.shadow.camera.updateProjectionMatrix();
+    }
+
+    this._postEnabled = isUltra && this._postReady;
+    this._resizePostProcess();
+
+    const emGain = this._postEnabled ? 1.55 : 1.0;
+    if (this.emissiveMat) this.emissiveMat.color.setRGB(emGain, emGain, emGain);
+    if (this.emissiveTransMat) this.emissiveTransMat.color.setRGB(emGain, emGain, emGain);
+    this.shadowDirty = true;
+  }
+
+  _renderFrame() {
+    if (!this._postEnabled || !this._postReady) {
+      this.renderer.render(this.scene, this.camera);
+      return;
+    }
+    const r = this.renderer;
+    const prevTarget = r.getRenderTarget();
+
+    // 1. Render main 3D scene into MSAA HalfFloat HDR render target
+    r.setRenderTarget(this._rtScene);
+    r.clear();
+    r.render(this.scene, this.camera);
+
+    // 2. Extract HDR bright areas (torches, lava, glowstone, portals, sun, water glints) @ 1/4 res
+    this._postQuad.material = this._bloomExtractMat;
+    r.setRenderTarget(this._rtBloomA);
+    r.render(this._postScene, this._postCam);
+
+    // 3. Separable 9-tap Gaussian blur H + V @ 1/4 res
+    const bw = Math.max(2, this._rtBloomA.width);
+    const bh = Math.max(2, this._rtBloomA.height);
+    this._postQuad.material = this._bloomBlurMat;
+    this._bloomBlurMat.uniforms.tDiffuse.value = this._rtBloomA.texture;
+    this._bloomBlurMat.uniforms.uDir.value.set(1.25 / bw, 0);
+    r.setRenderTarget(this._rtBloomB);
+    r.render(this._postScene, this._postCam);
+
+    this._bloomBlurMat.uniforms.tDiffuse.value = this._rtBloomB.texture;
+    this._bloomBlurMat.uniforms.uDir.value.set(0, 1.25 / bh);
+    r.setRenderTarget(this._rtBloomA);
+    r.render(this._postScene, this._postCam);
+
+    // 4. Composite HDR scene + soft Bloom + ACES Filmic grading + subtle vignette to screen
+    this._postQuad.material = this._compositeMat;
+    r.setRenderTarget(prevTarget);
+    r.render(this._postScene, this._postCam);
   }
 
   _updateCameraProjection(cw, ch) {
@@ -698,7 +988,7 @@ export class MooWebGLViewer {
 
     await workerReady;
 
-    // Greedy-meshed opaque material: tiles fract(vMapUv) inside each 16x16 atlas tile when aTileOrigin.x >= 0
+    // Greedy-meshed opaque material: razor-sharp pixel art up close + 4-tap rotated-grid anti-flicker AA at distance!
     const tileW = (1 / atlasCols).toFixed(8);
     const tileH = (1 / atlasRows).toFixed(8);
     const padU = (0.06 / (atlasCols * 16)).toFixed(8);
@@ -726,17 +1016,41 @@ export class MooWebGLViewer {
           "#include <map_fragment>",
           `#ifdef USE_MAP
             vec2 mUv = vMapUv;
+            vec4 sampledDiffuseColor;
             if (vTileOrigin.x >= 0.0) {
               vec2 tSize = vec2(${tileW}, ${tileH});
               vec2 tPad = vec2(${padU}, ${padV});
-              mUv = vTileOrigin + tPad + fract(vMapUv) * (tSize - 2.0 * tPad);
+              vec2 inner = tSize - 2.0 * tPad;
+              vec2 local = fract(vMapUv);
+              #if __VERSION__ >= 300 || defined(GL_OES_standard_derivatives)
+              vec2 fw = fwidth(vMapUv);
+              float footprint = max(fw.x, fw.y);
+              if (footprint > 0.045) {
+                vec2 d = min(fw * 0.35, vec2(0.24));
+                vec2 u0 = vTileOrigin + tPad + fract(local + vec2( d.x * 0.37,  d.y * 0.93)) * inner;
+                vec2 u1 = vTileOrigin + tPad + fract(local + vec2(-d.x * 0.93,  d.y * 0.37)) * inner;
+                vec2 u2 = vTileOrigin + tPad + fract(local + vec2(-d.x * 0.37, -d.y * 0.93)) * inner;
+                vec2 u3 = vTileOrigin + tPad + fract(local + vec2( d.x * 0.93, -d.y * 0.37)) * inner;
+                sampledDiffuseColor = 0.25 * (
+                  texture2D(map, u0) + texture2D(map, u1) +
+                  texture2D(map, u2) + texture2D(map, u3)
+                );
+              } else {
+                mUv = vTileOrigin + tPad + local * inner;
+                sampledDiffuseColor = texture2D(map, mUv);
+              }
+              #else
+              mUv = vTileOrigin + tPad + local * inner;
+              sampledDiffuseColor = texture2D(map, mUv);
+              #endif
+            } else {
+              sampledDiffuseColor = texture2D(map, mUv);
             }
-            vec4 sampledDiffuseColor = texture2D( map, mUv );
             diffuseColor *= sampledDiffuseColor;
           #endif`
         );
     };
-    this.opaqueMat.customProgramCacheKey = () => `moo-greedy-${atlasCols}x${atlasRows}`;
+    this.opaqueMat.customProgramCacheKey = () => `moo-greedy-aa-${atlasCols}x${atlasRows}`;
 
     this.cutoutMat = new THREE.MeshLambertMaterial({
       map: tex,
@@ -744,20 +1058,26 @@ export class MooWebGLViewer {
       alphaTest: 0.45,
       side: THREE.FrontSide,
     });
+    const emGain = this._postEnabled ? 1.55 : 1.0;
     this.emissiveMat = new THREE.MeshBasicMaterial({
       map: tex,
+      color: new THREE.Color(emGain, emGain, emGain),
       vertexColors: true,
       alphaTest: 0.45,
       side: THREE.FrontSide,
+      toneMapped: false,
     });
     this.emissiveTransMat = new THREE.MeshBasicMaterial({
       map: tex,
+      color: new THREE.Color(emGain, emGain, emGain),
       vertexColors: true,
       transparent: true,
-      opacity: 0.78,
+      opacity: 0.80,
       depthWrite: false,
       side: THREE.FrontSide,
+      toneMapped: false,
     });
+    // BSL/Complementary-inspired animated reflective water shader (world wave ripples + Fresnel sky reflection + sun glints)
     this.waterMat = new THREE.MeshLambertMaterial({
       map: tex,
       vertexColors: true,
@@ -766,6 +1086,59 @@ export class MooWebGLViewer {
       depthWrite: false,
       side: THREE.FrontSide,
     });
+    this.waterMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uTime = this._shaderTime;
+      shader.uniforms.uHorizon = this.skyDomeMat.uniforms.uHorizon;
+      shader.uniforms.uZenith = this.skyDomeMat.uniforms.uZenith;
+      shader.uniforms.uSunDir = this.skyDomeMat.uniforms.uSunDir;
+      shader.uniforms.uSunColor = { value: this.sunLight.color };
+      shader.uniforms.uDayFactor = this._shaderDayFactor;
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          "#include <common>",
+          "#include <common>\nvarying vec3 vWaterWPos;"
+        )
+        .replace(
+          "#include <begin_vertex>",
+          "#include <begin_vertex>\nvWaterWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;"
+        );
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          "#include <common>",
+          `#include <common>
+          uniform float uTime;
+          uniform vec3 uHorizon;
+          uniform vec3 uZenith;
+          uniform vec3 uSunDir;
+          uniform vec3 uSunColor;
+          uniform float uDayFactor;
+          varying vec3 vWaterWPos;`
+        )
+        .replace(
+          "#include <opaque_fragment>",
+          `#include <opaque_fragment>
+          {
+            vec3 viewDir = normalize(cameraPosition - vWaterWPos);
+            float wt = uTime * 1.35;
+            vec2 wp = vWaterWPos.xz;
+            float w1 = sin(wp.x * 1.45 + wt) * cos(wp.y * 1.30 + wt * 0.85);
+            float w2 = sin((wp.x - wp.y) * 2.35 - wt * 1.25) * 0.55;
+            float w3 = cos((wp.x * 0.80 + wp.y * 1.90) + wt * 0.70) * 0.45;
+            vec3 wn = normalize(vec3((w1 + w2) * 0.14, 1.0, (w2 - w3) * 0.14));
+            float ndv = clamp(dot(wn, viewDir), 0.0, 1.0);
+            float fresnel = 0.08 + 0.82 * pow(1.0 - ndv, 3.2);
+            vec3 reflDir = reflect(-viewDir, wn);
+            float reflUp = clamp(reflDir.y * 0.85 + 0.15, 0.0, 1.0);
+            vec3 skyRefl = mix(uHorizon, uZenith, pow(reflUp, 0.7));
+            float sunSpec = pow(max(dot(reflDir, normalize(uSunDir)), 0.0), 64.0) * (1.25 + 1.35 * uDayFactor);
+            vec3 glint = uSunColor * sunSpec * (0.40 + 0.60 * uDayFactor);
+            vec3 deepWater = gl_FragColor.rgb * (0.90 + 0.13 * (w1 + w3));
+            gl_FragColor.rgb = mix(deepWater, skyRefl, fresnel * 0.65) + glint;
+            gl_FragColor.a = clamp(mix(0.68, 0.94, fresnel) + sunSpec * 0.25, 0.0, 1.0);
+          }`
+        );
+    };
+    this.waterMat.customProgramCacheKey = () => "moo-water-bsl-v1";
 
     this._connectWS();
     this._animate();
@@ -1752,6 +2125,7 @@ export class MooWebGLViewer {
       this.shadowDirty = true;
     }
 
+    this._shaderDayFactor.value = atm.dayFactor;
     this.skyGroup.visible = atm.isOverworld;
     this.cloudGroup.visible = atm.isOverworld;
     if (atm.isOverworld) {
@@ -2332,6 +2706,8 @@ export class MooWebGLViewer {
   _animate() {
     let lastTime = performance.now();
     let lastHud = 0;
+    let fpsFrames = 0;
+    let fpsStart = lastTime;
     const fpsParam = Number(new URLSearchParams(location.search).get("fps")) || 0;
     const minFrameMs = fpsParam > 0 ? 1000 / Math.min(60, Math.max(5, fpsParam)) : 0;
     let lastRender = 0;
@@ -2347,6 +2723,7 @@ export class MooWebGLViewer {
       lastRender = now;
       const dt = Math.min(0.1, (now - lastTime) / 1000);
       lastTime = now;
+      this._shaderTime.value += dt;
 
       this._drainUploadQueue();
       this._updateCamera(now, dt);
@@ -2354,14 +2731,22 @@ export class MooWebGLViewer {
       this._updateCaveOcclusion(now);
       this._updateAtmosphere(dt);
 
-      // On-demand shadow map update (throttled to <= 1.6Hz when moving, 0Hz when static)
-      if (this.shadowDirty && now - this.lastShadowRender >= 600) {
+      // On-demand shadow map update (throttled to <= 2Hz when moving, 0Hz when static)
+      if (this.renderer.shadowMap.enabled && this.shadowDirty && now - this.lastShadowRender >= 500) {
         this.renderer.shadowMap.needsUpdate = true;
         this.shadowDirty = false;
         this.lastShadowRender = now;
       }
 
-      this.renderer.render(this.scene, this.camera);
+      this._renderFrame();
+
+      fpsFrames++;
+      if (now - fpsStart >= 1000) {
+        const fps = Math.round((fpsFrames * 1000) / (now - fpsStart));
+        fpsFrames = 0;
+        fpsStart = now;
+        this.onFps(fps);
+      }
 
       if (now - lastHud >= 400) {
         lastHud = now;

@@ -841,6 +841,23 @@
         font-size: 12px;
       }
     }
+    body.obs-clean .topbar,
+    body.obs-clean .mobile-subbar,
+    body.obs-clean .immersive-restore,
+    body.obs-clean .hud-bottom,
+    body.obs-clean .view-toast,
+    body.obs-clean .crosshair {
+      display: none !important;
+    }
+    body.obs-clean .mc-chat {
+      bottom: 22px;
+      left: 20px;
+    }
+    body.obs-clean.obs-no-hud .mc-hud,
+    body.obs-clean.obs-no-hud .effects-bar,
+    body.obs-clean.obs-no-hud .moo-minimap-wrap {
+      display: none !important;
+    }
   </style>
 </head>
 <body>
@@ -863,6 +880,9 @@
         <button id="tabView" class="tab-btn active" type="button">实时视角</button>
         <button id="tabLogs" class="tab-btn" type="button">运行日志</button>
       </div>
+      <button id="btnQuality" class="top-icon-btn" type="button" title="切换渲染画质（超清光影Bloom / 均衡 / 流畅）">
+        <span id="qualityIcon">✨</span><span class="btn-lbl" id="qualityLbl">超清</span>
+      </button>
       <button id="btnSound" class="top-icon-btn" type="button" title="开启/静音原版音效（默认静音以提速首屏）">
         <span id="soundIcon">🔇</span><span class="btn-lbl" id="soundLbl">静音</span>
       </button>
@@ -950,7 +970,7 @@
   </section>
 
   <script type="module">
-    import { MooWebGLViewer } from "/viewer.js?v=20261230k";
+    import { MooWebGLViewer } from "/viewer.js?v=20261230l";
 
     const $mcChat = document.getElementById("mcChat");
     const $brandTitle = document.getElementById("brandTitle");
@@ -1379,11 +1399,23 @@
       }
     }
 
+    let lastFps = 0;
+    let lastTpsVal = null;
+    function updatePerfBadge() {
+      const fpsPart = lastFps > 0 ? `${lastFps} FPS` : "";
+      const tpsPart = lastTpsVal != null ? `${Number(lastTpsVal).toFixed(1)} TPS` : "";
+      $tps.textContent = fpsPart && tpsPart ? `${fpsPart} · ${tpsPart}` : (fpsPart || tpsPart || "-- FPS");
+    }
+
     const viewer = new MooWebGLViewer($camStage, {
       onHud: renderHud,
       onChat: appendGameChat,
       onMeta: renderMeta,
       onLogs: renderLogsDelta,
+      onFps: (fps) => {
+        lastFps = fps;
+        updatePerfBadge();
+      },
       onDamage: () => {
         $damageFlash.classList.add("hit");
         setTimeout(() => $damageFlash.classList.remove("hit"), 260);
@@ -1392,6 +1424,30 @@
         $sleepOverlay.style.opacity = (alpha * 0.82).toFixed(3);
       },
     });
+
+    const QUALITY_ORDER = ["ultra", "high", "low"];
+    const QUALITY_META = {
+      ultra: { icon: "✨", lbl: "超清", toast: "超清直播画质：2× Retina + MSAA + 2048软阴影 + 反光水面 + 辉光Bloom" },
+      high:  { icon: "🌤", lbl: "均衡", toast: "均衡画质：1.5× 分辨率 + 1024阴影 + 反光水面" },
+      low:   { icon: "⚡", lbl: "流畅", toast: "极速流畅：1× 分辨率 + 关阴影（低配/省电）" },
+    };
+    const $btnQuality = document.getElementById("btnQuality");
+    const $qualityIcon = document.getElementById("qualityIcon");
+    const $qualityLbl = document.getElementById("qualityLbl");
+    function syncQualityUI(q) {
+      const m = QUALITY_META[q] || QUALITY_META.ultra;
+      if ($qualityIcon) $qualityIcon.textContent = m.icon;
+      if ($qualityLbl) $qualityLbl.textContent = m.lbl;
+    }
+    syncQualityUI(viewer.quality);
+    if ($btnQuality) {
+      $btnQuality.addEventListener("click", () => {
+        const next = QUALITY_ORDER[(QUALITY_ORDER.indexOf(viewer.quality) + 1) % QUALITY_ORDER.length];
+        viewer.setQuality(next);
+        syncQualityUI(next);
+        showToast(QUALITY_META[next].toast, 3600);
+      });
+    }
 
     const $btnSound = document.getElementById("btnSound");
     const $soundIcon = document.getElementById("soundIcon");
@@ -1529,8 +1585,23 @@
       const actText = "▶ " + (meta.action || (meta.online ? "运行中" : "连接中..."));
       $action.textContent = actText;
       $mobileAction.textContent = actText;
-      $tps.textContent = meta.tps != null ? Number(meta.tps).toFixed(1) + " TPS" : "-- TPS";
+      lastTpsVal = meta.tps;
+      updatePerfBadge();
     }
+
+    // OBS / Broadcast URL presets: ?clean=1&mode=follow&quality=ultra&hud=0
+    try {
+      const usp = new URLSearchParams(location.search);
+      const reqMode = (usp.get("mode") || "").toLowerCase();
+      if (reqMode === "pov" || reqMode === "third" || reqMode === "follow" || reqMode === "free") {
+        selectMode(reqMode);
+      }
+      if (usp.get("clean") === "1" || usp.get("obs") === "1" || usp.get("stream") === "1") {
+        document.body.classList.add("obs-clean");
+        if (usp.get("hud") === "0") document.body.classList.add("obs-no-hud");
+        if (!reqMode) selectMode("follow");
+      }
+    } catch (_) {}
 
     function renderLogsDelta(mode, entries) {
       if (!Array.isArray(entries)) return;
