@@ -351,11 +351,20 @@ func DBPath() string {
 	return l.dbPath
 }
 
-// SummarizeRecent queries telemetry.db (read-only WAL snapshot) over the last `window`
-// and returns a compact quantitative self-diagnosis block for the Strategic Slow Brain (Brain #3).
+// SummarizeRecent queries telemetry.db over the last `window` without dimension filtering.
 func SummarizeRecent(window time.Duration) string {
+	if window <= 0 {
+		return ""
+	}
+	return SummarizeSince(time.Now().Add(-window).UnixMilli(), "")
+}
+
+// SummarizeSince queries telemetry.db (read-only WAL snapshot) strictly AFTER `sinceMs`
+// (waterline) and scoped to `curDim` for dimension-sensitive failure signals (vitals/pathfinds/tools),
+// preventing stale cross-dimension or already-resolved incidents from polluting Slow Brain decisions.
+func SummarizeSince(sinceMs int64, curDim string) string {
 	dbPath := DBPath()
-	if dbPath == "" || window <= 0 {
+	if dbPath == "" || sinceMs <= 0 {
 		return ""
 	}
 	db, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro&_busy_timeout=2000")
@@ -364,8 +373,13 @@ func SummarizeRecent(window time.Duration) string {
 	}
 	defer db.Close()
 
-	since := time.Now().Add(-window).UnixMilli()
+	nowMs := time.Now().UnixMilli()
+	winSec := (nowMs - sinceMs) / 1000
+	if winSec < 1 {
+		winSec = 1
+	}
 	var parts []string
+	parts = append(parts, fmt.Sprintf("统计窗口：近%d秒（已过滤更早/切维历史）", winSec))
 
 	// 1. Brain efficiency & observe ratio
 	var turns, totalTok, cachedTok, avgMs, obsOnly int64
@@ -373,9 +387,9 @@ func SummarizeRecent(window time.Duration) string {
 		SELECT COUNT(*), COALESCE(SUM(total_tok),0), COALESCE(SUM(cached_tok),0),
 		       COALESCE(CAST(AVG(llm_ms) AS INTEGER),0),
 		       COALESCE(SUM(CASE WHEN tools='observe' THEN 1 ELSE 0 END),0)
-		FROM brain_turns WHERE ts_ms >= ?`, since).Scan(&turns, &totalTok, &cachedTok, &avgMs, &obsOnly)
+		FROM brain_turns WHERE ts_ms >= ?`, sinceMs).Scan(&turns, &totalTok, &cachedTok, &avgMs, &obsOnly)
 	var comps int64
-	_ = db.QueryRow(`SELECT COUNT(*) FROM compactions WHERE ts_ms >= ?`, since).Scan(&comps)
+	_ = db.QueryRow(`SELECT COUNT(*) FROM compactions WHERE ts_ms >= ?`, sinceMs).Scan(&comps)
 	if turns > 0 {
 		cachePct := 0.0
 		if totalTok > 0 {
@@ -386,61 +400,95 @@ func SummarizeRecent(window time.Duration) string {
 			turns, avgMs, cachePct, obsPct, comps))
 	}
 
-	// 2. Survival: deaths & damage count
-	var deaths, damages int64
-	_ = db.QueryRow(`SELECT COALESCE(SUM(CASE WHEN kind='death' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN kind='damage' THEN 1 ELSE 0 END),0) FROM vitals WHERE ts_ms >= ?`, since).Scan(&deaths, &damages)
+	// 2. Survival (scoped to current dimension when curDim != "", with recency age)
+	var deaths, damages, lastDeathMs int64
+	if curDim != "" {
+		_ = db.QueryRow(`
+			SELECT COALESCE(SUM(CASE WHEN kind='death' THEN 1 ELSE 0 END),0),
+			       COALESCE(SUM(CASE WHEN kind='damage' THEN 1 ELSE 0 END),0),
+			       COALESCE(MAX(CASE WHEN kind='death' THEN ts_ms ELSE 0 END),0)
+			FROM vitals WHERE ts_ms >= ? AND (dim = ? OR dim = '')`, sinceMs, curDim).Scan(&deaths, &damages, &lastDeathMs)
+	} else {
+		_ = db.QueryRow(`
+			SELECT COALESCE(SUM(CASE WHEN kind='death' THEN 1 ELSE 0 END),0),
+			       COALESCE(SUM(CASE WHEN kind='damage' THEN 1 ELSE 0 END),0),
+			       COALESCE(MAX(CASE WHEN kind='death' THEN ts_ms ELSE 0 END),0)
+			FROM vitals WHERE ts_ms >= ?`, sinceMs).Scan(&deaths, &damages, &lastDeathMs)
+	}
 	if deaths > 0 || damages > 0 {
 		var deathDetails []string
 		if deaths > 0 {
-			if rows, err := db.Query(`SELECT dim, reason, x, y, z FROM vitals WHERE ts_ms >= ? AND kind='death' ORDER BY ts_ms DESC LIMIT 3`, since); err == nil {
+			q := `SELECT dim, reason, x, y, z, ts_ms FROM vitals WHERE ts_ms >= ? AND kind='death'`
+			args := []any{sinceMs}
+			if curDim != "" {
+				q += ` AND (dim = ? OR dim = '')`
+				args = append(args, curDim)
+			}
+			q += ` ORDER BY ts_ms DESC LIMIT 3`
+			if rows, err := db.Query(q, args...); err == nil {
 				for rows.Next() {
 					var dim, reason string
-					var x, y, z int64
-					if rows.Scan(&dim, &reason, &x, &y, &z) == nil {
-						deathDetails = append(deathDetails, fmt.Sprintf("%s@%s[%d,%d,%d]", reason, dim, x, y, z))
+					var x, y, z, ts int64
+					if rows.Scan(&dim, &reason, &x, &y, &z, &ts) == nil {
+						ageSec := (nowMs - ts) / 1000
+						deathDetails = append(deathDetails, fmt.Sprintf("%s@%s[%d,%d,%d](%ds前)", reason, dim, x, y, z, ageSec))
 					}
 				}
 				rows.Close()
 			}
 		}
-		line := fmt.Sprintf("生存：死亡%d次 / 受伤%d次", deaths, damages)
+		line := fmt.Sprintf("当前维度生存：死亡%d次 / 受伤%d次", deaths, damages)
 		if len(deathDetails) > 0 {
-			line += "（死因：" + strings.Join(deathDetails, "; ") + "）"
+			line += "（" + strings.Join(deathDetails, "; ") + "）"
 		}
 		parts = append(parts, line)
 	}
 
-	// 3. Pathfinding health
+	// 3. Pathfinding health (scoped to curDim)
 	var pfTotal, pfOK, pfStuck, pfNoPath int64
-	_ = db.QueryRow(`
-		SELECT COUNT(*), COALESCE(SUM(ok),0),
-		       COALESCE(SUM(CASE WHEN reason='stuck' THEN 1 ELSE 0 END),0),
-		       COALESCE(SUM(CASE WHEN reason='no_path' THEN 1 ELSE 0 END),0)
-		FROM pathfinds WHERE ts_ms >= ?`, since).Scan(&pfTotal, &pfOK, &pfStuck, &pfNoPath)
+	if curDim != "" {
+		_ = db.QueryRow(`
+			SELECT COUNT(*), COALESCE(SUM(ok),0),
+			       COALESCE(SUM(CASE WHEN reason='stuck' THEN 1 ELSE 0 END),0),
+			       COALESCE(SUM(CASE WHEN reason='no_path' THEN 1 ELSE 0 END),0)
+			FROM pathfinds WHERE ts_ms >= ? AND (dim = ? OR dim = '')`, sinceMs, curDim).Scan(&pfTotal, &pfOK, &pfStuck, &pfNoPath)
+	} else {
+		_ = db.QueryRow(`
+			SELECT COUNT(*), COALESCE(SUM(ok),0),
+			       COALESCE(SUM(CASE WHEN reason='stuck' THEN 1 ELSE 0 END),0),
+			       COALESCE(SUM(CASE WHEN reason='no_path' THEN 1 ELSE 0 END),0)
+			FROM pathfinds WHERE ts_ms >= ?`, sinceMs).Scan(&pfTotal, &pfOK, &pfStuck, &pfNoPath)
+	}
 	if pfTotal > 0 {
-		parts = append(parts, fmt.Sprintf("寻路：%d次（成功%.0f%%, stuck=%d, no_path=%d）",
+		parts = append(parts, fmt.Sprintf("当前维度寻路：%d次（成功%.0f%%, stuck=%d, no_path=%d）",
 			pfTotal, float64(pfOK)*100.0/float64(pfTotal), pfStuck, pfNoPath))
 	}
 
-	// 4. Top failing tools
-	if rows, err := db.Query(`
-		SELECT tool, reason, COUNT(*) AS cnt
-		FROM tool_calls WHERE ts_ms >= ? AND ok = 0
-		GROUP BY tool, reason ORDER BY cnt DESC LIMIT 4`, since); err == nil {
-		var fails []string
-		for rows.Next() {
-			var tool, reason string
-			var cnt int64
-			if rows.Scan(&tool, &reason, &cnt) == nil {
-				if reason == "" {
-					reason = "fail"
-				}
-				fails = append(fails, fmt.Sprintf("%s(%s)×%d", tool, reason, cnt))
-			}
+	// 4. Top failing tools (scoped to curDim)
+	{
+		q := `SELECT tool, reason, COUNT(*) AS cnt FROM tool_calls WHERE ts_ms >= ? AND ok = 0`
+		args := []any{sinceMs}
+		if curDim != "" {
+			q += ` AND (dim = ? OR dim = '')`
+			args = append(args, curDim)
 		}
-		rows.Close()
-		if len(fails) > 0 {
-			parts = append(parts, "高频失败工具："+strings.Join(fails, ", "))
+		q += ` GROUP BY tool, reason ORDER BY cnt DESC LIMIT 4`
+		if rows, err := db.Query(q, args...); err == nil {
+			var fails []string
+			for rows.Next() {
+				var tool, reason string
+				var cnt int64
+				if rows.Scan(&tool, &reason, &cnt) == nil {
+					if reason == "" {
+						reason = "fail"
+					}
+					fails = append(fails, fmt.Sprintf("%s(%s)×%d", tool, reason, cnt))
+				}
+			}
+			rows.Close()
+			if len(fails) > 0 {
+				parts = append(parts, "高频失败工具："+strings.Join(fails, ", "))
+			}
 		}
 	}
 
@@ -449,7 +497,7 @@ func SummarizeRecent(window time.Duration) string {
 	_ = db.QueryRow(`
 		SELECT COALESCE(SUM(CASE WHEN source='auto' THEN 1 ELSE 0 END),0),
 		       COALESCE(SUM(CASE WHEN source='brain_expert' THEN 1 ELSE 0 END),0)
-		FROM rl_traces WHERE ts_ms >= ?`, since).Scan(&rlAuto, &rlExpert)
+		FROM rl_traces WHERE ts_ms >= ?`, sinceMs).Scan(&rlAuto, &rlExpert)
 	if rlAuto+rlExpert > 0 {
 		parts = append(parts, fmt.Sprintf("中脑采样：auto=%d条, brain_expert=%d条", rlAuto, rlExpert))
 	}

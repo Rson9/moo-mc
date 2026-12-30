@@ -49,7 +49,7 @@ func (a *MooAgent) renderWorldMemory() string {
 	return a.worldMem.RecallContextual(dim, px, py, pz, strings.Join(ctxParts, " "), invUsed, isNight, 8)
 }
 
-func (a *MooAgent) buildStrategicSnapshot(tb *tools.Toolbox) string {
+func (a *MooAgent) buildStrategicSnapshot(tb *tools.Toolbox, diagSinceMs int64) string {
 	if tb == nil || tb.World == nil {
 		return ""
 	}
@@ -111,8 +111,11 @@ func (a *MooAgent) buildStrategicSnapshot(tb *tools.Toolbox) string {
 	if td := strings.TrimSpace(a.todos.RenderForPrompt()); td != "" {
 		sb.WriteString("\n【当前待办】\n" + td + "\n")
 	}
-	if diag := strings.TrimSpace(telemetry.SummarizeRecent(15 * time.Minute)); diag != "" {
-		sb.WriteString("\n【近15分钟系统遥测自检（telemetry.db）】\n" + diag + "\n")
+	if diagSinceMs <= 0 {
+		diagSinceMs = time.Now().Add(-8 * time.Minute).UnixMilli()
+	}
+	if diag := strings.TrimSpace(telemetry.SummarizeSince(diagSinceMs, dim)); diag != "" {
+		sb.WriteString("\n【近期同维度遥测自检（telemetry.db）】\n" + diag + "\n")
 	}
 	a.mu.RLock()
 	if len(a.recentSummary) > 0 {
@@ -139,6 +142,10 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 
 	// First strategic pass 15s later (35s after connect), then every planner_interval_min (default 8m).
 	firstDelay := 15 * time.Second
+	var (
+		waterlineMs    int64
+		lastObservedDim string
+	)
 	for {
 		a.mu.RLock()
 		intervalMin := a.cfg.PlannerIntervalMin
@@ -161,6 +168,7 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 		paused := a.paused
 		apiKey := a.cfg.APIKey
 		plannerModel := a.cfg.PlannerModel
+		snapIMAt := a.lastIMAt
 		a.mu.RUnlock()
 		if paused || apiKey == "" || tb == nil || tb.World == nil {
 			continue
@@ -173,11 +181,29 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 		if a.worldMem != nil {
 			a.worldMem.ScanLoadedChunks(tb.World)
 		}
-		snap := a.buildStrategicSnapshot(tb)
+
+		// Capture world epoch fingerprint BEFORE Slow Brain LLM call for optimistic CAS commit.
+		snapDim := tb.World.DimName()
+		snapX, snapY, snapZ := tb.World.Pos()
+		snapTodoSig := a.todos.RenderForPrompt()
+		nowMs := time.Now().UnixMilli()
+		if lastObservedDim != "" && lastObservedDim != snapDim {
+			// Dimension switched since last check: advance waterline so old-dimension crises cannot pollute!
+			if nowMs-90_000 > waterlineMs {
+				waterlineMs = nowMs - 90_000
+			}
+		}
+		lastObservedDim = snapDim
+		diagSinceMs := nowMs - int64((8 * time.Minute).Milliseconds())
+		if waterlineMs > diagSinceMs {
+			diagSinceMs = waterlineMs
+		}
+
+		snap := a.buildStrategicSnapshot(tb, diagSinceMs)
 		if snap == "" {
 			continue
 		}
-		plan, err := a.brain.RunStrategicPlan(ctx, snap, plannerModel, "")
+		plan, err := a.brain.EvaluateStrategicPlan(ctx, snap, plannerModel, "")
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -185,9 +211,31 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 			a.Log("WARN", fmt.Sprintf("[PLANNER] 慢脑战略规划暂未更新: %v", err))
 			continue
 		}
+
+		// Optimistic CAS check: verify world/dimension/IM/todos did not drift while Slow Brain was thinking!
+		curDim := tb.World.DimName()
+		curX, curY, curZ := tb.World.Pos()
+		curTodoSig := a.todos.RenderForPrompt()
+		a.mu.RLock()
+		curIMAt := a.lastIMAt
+		a.mu.RUnlock()
+		driftDist := math.Sqrt((curX-snapX)*(curX-snapX) + (curY-snapY)*(curY-snapY) + (curZ-snapZ)*(curZ-snapZ))
+
+		if curDim != snapDim || curIMAt.After(snapIMAt) {
+			a.Log("SYS", fmt.Sprintf("[PLANNER] 慢脑规划期间维度或人工指令已变更(%s->%s)，丢弃过时策略避免干扰当前任务", snapDim, curDim))
+			continue
+		}
+		if curTodoSig != snapTodoSig || driftDist > 64 {
+			if plan.ResetTodos {
+				a.Log("SYS", fmt.Sprintf("[PLANNER] 慢脑规划期间任务已推进(位移%.0fm/待办已变更)，保留战略但忽略过时的 reset_todos", driftDist))
+				plan.ResetTodos = false
+			}
+		}
+
+		a.brain.SetStrategyPlan(plan)
 		a.Log("SYS", fmt.Sprintf("[PLANNER] 慢脑战略更新 (%s) -> 阶段「%s」: %s", plan.Model, plan.Stage, plan.Strategy))
 
-		// If the active todo list is empty or completely finished, seed it with the slow brain's steps.
+		// If the active todo list is empty/finished, OR slow brain confirmed a live loop reset, apply next_steps.
 		curTodos := a.todos.List()
 		hasActiveTodo := false
 		for _, it := range curTodos {
@@ -207,7 +255,9 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 			}
 			_ = a.todos.Replace(newItems)
 			if plan.ResetTodos {
-				a.Log("SYS", "[PLANNER] 慢脑检测到死循环/低效瓶颈，已重置待办队列强行纠偏")
+				// Advance telemetry waterline so already-corrected incidents never re-trigger a second reset!
+				waterlineMs = time.Now().UnixMilli()
+				a.Log("SYS", "[PLANNER] 慢脑检测到当前维度死循环/低效瓶颈，已重置待办队列并推进自检水位线")
 			}
 		}
 	}

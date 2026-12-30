@@ -117,9 +117,9 @@ func extractJSONObject(raw string) string {
 	return s
 }
 
-// RunStrategicPlan invokes a stronger/higher-effort reasoning pass asynchronously (without
-// blocking Brain.Step) to produce a fresh high-level StrategicPlan from the current world snapshot.
-func (b *Brain) RunStrategicPlan(ctx context.Context, snapshotText, plannerModel, plannerEffort string) (StrategicPlan, error) {
+// EvaluateStrategicPlan computes a StrategicPlan asynchronously WITHOUT mutating b.strategy,
+// so the caller can perform an optimistic CAS epoch check before committing and discard stale plans.
+func (b *Brain) EvaluateStrategicPlan(ctx context.Context, snapshotText, plannerModel, plannerEffort string) (StrategicPlan, error) {
 	b.mu.Lock()
 	model := strings.TrimSpace(plannerModel)
 	if model == "" {
@@ -140,8 +140,6 @@ func (b *Brain) RunStrategicPlan(ctx context.Context, snapshotText, plannerModel
 		{Role: "user", Content: snapshotText},
 	}
 
-	// DeepSeek reasoner counts reasoning_content toward max_tokens; allow generous budget (4096)
-	// so thinking completes cleanly before emitting the short JSON plan.
 	res, err := b.chatWithModel(ctx, model, effort, msgs, nil, "", 4096, 90*time.Second)
 	if err != nil {
 		return StrategicPlan{}, err
@@ -172,13 +170,21 @@ func (b *Brain) RunStrategicPlan(ctx context.Context, snapshotText, plannerModel
 	if parsed.Stage == "" && parsed.Strategy == "" {
 		return StrategicPlan{}, fmt.Errorf("planner returned empty strategy")
 	}
-	plan := StrategicPlan{
+	return StrategicPlan{
 		Stage:      truncateRunes(parsed.Stage, 24),
 		Strategy:   truncateRunes(parsed.Strategy, 120),
 		NextSteps:  steps,
 		ResetTodos: parsed.ResetTodos,
 		UpdatedAt:  time.Now().UTC().Format(time.RFC3339),
 		Model:      model,
+	}, nil
+}
+
+// RunStrategicPlan evaluates and immediately commits a fresh StrategicPlan.
+func (b *Brain) RunStrategicPlan(ctx context.Context, snapshotText, plannerModel, plannerEffort string) (StrategicPlan, error) {
+	plan, err := b.EvaluateStrategicPlan(ctx, snapshotText, plannerModel, plannerEffort)
+	if err != nil {
+		return StrategicPlan{}, err
 	}
 	b.SetStrategyPlan(plan)
 	return plan, nil
