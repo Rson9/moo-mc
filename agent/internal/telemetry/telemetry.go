@@ -25,7 +25,7 @@ const (
 )
 
 const (
-	ObsSchemaVer  = 2
+	ObsSchemaVer  = 3
 	ActionExecVer = 2
 )
 

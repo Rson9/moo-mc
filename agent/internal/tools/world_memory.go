@@ -21,7 +21,7 @@ import (
 type POI struct {
 	Key         string         `json:"key"`
 	Dim         string         `json:"dim"`
-	Kind        string         `json:"kind"` // chest | workstation | bed | portal | village | farm | ore
+	Kind        string         `json:"kind"` // chest | workstation | bed | portal | village | spawner | farm | ore
 	Block       string         `json:"block"`
 	Pos         [3]int         `json:"pos"`
 	Items       map[string]int `json:"items,omitempty"`
@@ -75,6 +75,11 @@ func NewWorldMemoryStore(filePath string) *WorldMemoryStore {
 				}
 				if p.Key == "" {
 					p.Key = poiKey(p.Dim, p.Pos)
+				}
+				// Migrate legacy mis-classified POIs (spawners were once stored as "village").
+				if k, _ := classifyPOIBlock(p.Block); k != "" && k != p.Kind && p.Kind == "village" {
+					p.Kind = k
+					wm.dirty = true
 				}
 				wm.pois[p.Key] = p
 			}
@@ -188,8 +193,10 @@ func classifyPOIBlock(name string) (kind string, perChunk bool) {
 		return "portal", false
 	case "dragon_egg":
 		return "milestone", false
-	case "bell", "spawner", "trial_spawner":
+	case "bell":
 		return "village", false
+	case "spawner", "trial_spawner":
+		return "spawner", false
 	case "farmland":
 		return "farm", true
 	case "iron_ore", "deepslate_iron_ore", "diamond_ore", "deepslate_diamond_ore", "ancient_debris":
@@ -215,6 +222,8 @@ func poiPriority(kind string) int {
 		return 85
 	case "village":
 		return 80
+	case "spawner":
+		return 70
 	case "farm":
 		return 60
 	case "ore":

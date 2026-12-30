@@ -360,7 +360,7 @@ def verify_key_scenarios(lib, goal_seq, inv_seq):
     assert max_err < 1e-4, f"Zig parity mismatch: {max_err}"
 
 
-OBS_SCHEMA_VER = 2
+OBS_SCHEMA_VER = 3
 ACTION_EXEC_VER = 2
 
 
@@ -379,6 +379,7 @@ def load_real_traces_sqlite(db_path):
             WHERE length(obs_blob) = 128
               AND obs_schema_ver = ?
               AND action_exec_ver = ?
+              AND chosen_by != 'explore'
             ORDER BY ts_ms ASC
             """,
             (OBS_SCHEMA_VER, ACTION_EXEC_VER),

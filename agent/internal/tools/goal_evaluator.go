@@ -491,7 +491,7 @@ func (tb *Toolbox) evalFoodOptions(wm SemanticWorldModel, dim string, px, py, pz
 		var bestPos [3]int
 		tb.WorldMem.mu.RLock()
 		for _, poi := range tb.WorldMem.pois {
-			if poi.Dim != dim || poi.Kind != "village" {
+			if poi.Dim != dim || poi.Kind != "village" || poi.Block != "bell" {
 				continue
 			}
 			d := dist3(px, py, pz, float64(poi.Pos[0])+0.5, float64(poi.Pos[1])+0.5, float64(poi.Pos[2])+0.5)

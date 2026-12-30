@@ -158,6 +158,9 @@ func expandBuildPositions(shape string, from, to [3]int) [][3]int {
 // and a diff-based retry pass so constructing walls/floors/shelters takes 1 tool call instead of 30+.
 func (tb *Toolbox) Build(ctx context.Context, args map[string]any) map[string]any {
 	shape := strings.ToLower(strArg(args, "shape"))
+	if shape == "house" {
+		return tb.buildHouse(ctx, args)
+	}
 	item := normalizeItemKeyword(strArg(args, "item"))
 	if shape == "" {
 		if _, hasBlocks := args["blocks"]; hasBlocks {
@@ -217,6 +220,7 @@ func (tb *Toolbox) Build(ctx context.Context, args map[string]any) map[string]an
 	placed := 0
 	cleared := 0
 	skipped := 0
+	var placedPositions [][3]int
 	stoppedReason := ""
 	startChat := tb.chatSeq()
 	deadline := time.Now().Add(maxBuildBudget)
@@ -335,7 +339,7 @@ func (tb *Toolbox) Build(ctx context.Context, args map[string]any) map[string]an
 				skipped++
 				continue
 			}
-			_, reason := tb.digBlockAt(ctx, p[0], p[1], p[2])
+			_, reason := tb.digBlockAt(withForceDig(ctx), p[0], p[1], p[2])
 			if reason == "" {
 				cleared++
 			} else if reason == "interrupted_by_damage" || reason == "interrupted_by_message" || reason == "cancelled" {
@@ -380,6 +384,7 @@ func (tb *Toolbox) Build(ctx context.Context, args map[string]any) map[string]an
 		res := tb.Place(ctx, placeArgs)
 		if ok, _ := res["ok"].(bool); ok {
 			placed++
+			placedPositions = append(placedPositions, p)
 		} else {
 			reason, _ := res["reason"].(string)
 			if reason == "no_item" || reason == "interrupted_by_damage" || reason == "interrupted_by_message" {
@@ -392,6 +397,13 @@ func (tb *Toolbox) Build(ctx context.Context, args map[string]any) map[string]an
 	}
 
 	finalFailed := append(deferred, pending...)
+	if len(placedPositions) > 0 {
+		dimName := tb.World.DimName()
+		if dimName == "" {
+			dimName = "overworld"
+		}
+		tb.markPlaced(dimName, placedPositions)
+	}
 	if placed > 0 || cleared > 0 {
 		tb.syncInventoryNow()
 	}

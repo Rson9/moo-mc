@@ -1223,6 +1223,15 @@ func (tb *Toolbox) runFollowTask(ctx context.Context, tr *TaskRunner, id, target
 	startDeath := tb.World.DeathSeq
 	tb.World.Mu.RUnlock()
 
+	// A follow task is a bounded rendezvous, not an endless leash: like a human teammate we walk over,
+	// stay in range for a short settle window, then hand control back so the brain can cooperate or move on.
+	const (
+		maxTotal      = 60 * time.Second // hard cap for one follow task
+		maxMissing    = 12 * time.Second // target not visible this long -> give up
+		settleInRange = 6 * time.Second  // continuously in range this long -> rendezvous done
+	)
+	startAt := time.Now()
+	var missingSince, inRangeSince time.Time
 	moves := 0
 	for {
 		if ctx.Err() != nil {
@@ -1230,6 +1239,9 @@ func (tb *Toolbox) runFollowTask(ctx context.Context, tr *TaskRunner, id, target
 		}
 		if abort, why := tb.taskDeathOrCrisis(startDeath); abort {
 			return "cancelled", why, nil
+		}
+		if time.Since(startAt) > maxTotal {
+			return "completed", fmt.Sprintf("跟随 %s 达到时长上限(%ds)，交回自主决策（共跟进 %d 次）", targetPlayer, int(maxTotal.Seconds()), moves), nil
 		}
 
 		var found bool
@@ -1246,6 +1258,13 @@ func (tb *Toolbox) runFollowTask(ctx context.Context, tr *TaskRunner, id, target
 		tb.World.Mu.RUnlock()
 
 		if !found {
+			inRangeSince = time.Time{}
+			if missingSince.IsZero() {
+				missingSince = time.Now()
+			}
+			if time.Since(missingSince) > maxMissing {
+				return "completed", fmt.Sprintf("%s 不在视野内(已等待 %ds)，放弃跟随（共跟进 %d 次）", targetPlayer, int(maxMissing.Seconds()), moves), nil
+			}
 			tr.updateProgress(id, moves, 0, fmt.Sprintf("等待 %s 进入视野", targetPlayer))
 			select {
 			case <-ctx.Done():
@@ -1254,21 +1273,30 @@ func (tb *Toolbox) runFollowTask(ctx context.Context, tr *TaskRunner, id, target
 			}
 			continue
 		}
+		missingSince = time.Time{}
+
 		d := dist3(px, py, pz, tx, ty, tz)
 		if d > keepDist+1.5 {
+			inRangeSince = time.Time{}
 			tr.updateProgress(id, moves, 0, fmt.Sprintf("跟随 %s (相距 %.0fm)", targetPlayer, d))
 			tb.runPhysicalStep(ctx, "go", map[string]any{
 				"x": math.Floor(tx), "y": math.Floor(ty), "z": math.Floor(tz),
 				"radius": keepDist,
 			})
 			moves++
-		} else {
-			tr.updateProgress(id, moves, 0, fmt.Sprintf("在 %s 身边待命 (%.1fm)", targetPlayer, d))
-			select {
-			case <-ctx.Done():
-				return "completed", fmt.Sprintf("跟随 %s 完成（共跟进 %d 次）", targetPlayer, moves), nil
-			case <-time.After(1500 * time.Millisecond):
-			}
+			continue
+		}
+		if inRangeSince.IsZero() {
+			inRangeSince = time.Now()
+		}
+		if time.Since(inRangeSince) >= settleInRange {
+			return "completed", fmt.Sprintf("已与 %s 会合(%.1fm)，交回自主决策（共跟进 %d 次）", targetPlayer, d, moves), nil
+		}
+		tr.updateProgress(id, moves, 0, fmt.Sprintf("在 %s 身边会合 (%.1fm)", targetPlayer, d))
+		select {
+		case <-ctx.Done():
+			return "completed", fmt.Sprintf("跟随 %s 完成（共跟进 %d 次）", targetPlayer, moves), nil
+		case <-time.After(1500 * time.Millisecond):
 		}
 	}
 }

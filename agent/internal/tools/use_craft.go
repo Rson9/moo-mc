@@ -269,7 +269,7 @@ func (tb *Toolbox) useCraft(ctx context.Context, args map[string]any) map[string
 		if tempTablePos != nil {
 			defer func() {
 				tb.closeActiveWindow()
-				_, _ = tb.digBlockAt(ctx, tempTablePos[0], tempTablePos[1], tempTablePos[2])
+				_, _ = tb.digBlockAt(withForceDig(ctx), tempTablePos[0], tempTablePos[1], tempTablePos[2])
 				select {
 				case <-ctx.Done():
 				case <-time.After(150 * time.Millisecond):

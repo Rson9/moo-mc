@@ -323,7 +323,7 @@ func (tb *Toolbox) ExecuteOptimalToolPath(ctx context.Context, plan OptimalGoalP
 		if tb.tempTablePos != nil {
 			p := *tb.tempTablePos
 			tb.tempTablePos = nil
-			_, _ = tb.digBlockAt(ctx, p[0], p[1], p[2])
+			_, _ = tb.digBlockAt(withForceDig(ctx), p[0], p[1], p[2])
 			select {
 			case <-ctx.Done():
 			case <-time.After(120 * time.Millisecond):

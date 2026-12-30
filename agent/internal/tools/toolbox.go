@@ -72,6 +72,8 @@ type Toolbox struct {
 	openWinID      int32
 	openWinPos     [3]int
 	tempTablePos   *[3]int
+	placed         placedRegistry
+	homeCache      homeAnchorCache
 }
 
 type reflexKillEntry struct {
@@ -648,6 +650,7 @@ func Definitions() []ToolDef {
 						"positions":   map[string]any{"type": "array", "items": map[string]any{"type": "array", "items": map[string]any{"type": "number"}}, "description": "可选：批量挖掘指定坐标序列 [[x,y,z], ...]（最多 16 格）"},
 						"block":       map[string]any{"type": "string", "description": "方块名关键词，如 oak_log / iron_ore / stone"},
 						"count":       map[string]any{"type": "number", "description": "采集数量 1~12"},
+						"force":       map[string]any{"type": "boolean", "description": "仅在明确要拆除/整地时传 true；默认不会挖人工建筑、农田，以及基地周边的草皮与承重/贴墙方块"},
 					},
 					"required": []string{"description"},
 				},
@@ -762,13 +765,19 @@ func Definitions() []ToolDef {
 					"type": "object",
 					"properties": map[string]any{
 						"description": desc,
-						"shape":       map[string]any{"type": "string", "enum": []string{"solid", "hollow", "walls", "clear", "blocks"}},
+						"shape":       map[string]any{"type": "string", "enum": []string{"solid", "hollow", "walls", "clear", "blocks", "house"}, "description": "house=一键设计房屋：from/to 为地基对角(y=地板层，5x5~13x13)，item=墙体材料；自动做地基填充/地板/开门洞/间隔窗户/悬挑屋顶/室内火把，只整理地基范围内的天然方块，不拆既有建筑，材料不足会先报缺口。可选 floor_item/roof_item/window_item/door_item/door_side/height"},
 						"item":        map[string]any{"type": "string", "description": "建筑方块名（shape=clear 时可省略）"},
 						"from":        map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "起始角坐标 [x1,y1,z1]"},
 						"to":          map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "对角坐标 [x2,y2,z2]"},
 						"blocks":      map[string]any{"type": "array", "items": map[string]any{"type": "array", "items": map[string]any{"type": "number"}}, "description": "shape=blocks 时的坐标列表 [[x,y,z], ...]"},
 						"facing":      map[string]any{"type": "string", "enum": []string{"north", "south", "east", "west", "up", "down"}, "description": "可选：统一六向朝向（适用于楼梯屋顶、漏斗流水线、活塞阵列等）"},
 						"half":        map[string]any{"type": "string", "enum": []string{"bottom", "top"}, "description": "可选：统一上下半格（bottom/top，适用于半砖屋檐、倒置楼梯、活板门）"},
+						"floor_item":  map[string]any{"type": "string", "description": "shape=house：地板材料（默认同 item）"},
+						"roof_item":   map[string]any{"type": "string", "description": "shape=house：屋顶材料（默认同 item；有对应 _slab 时自动用半砖）"},
+						"window_item": map[string]any{"type": "string", "description": "shape=house：窗户材料（默认背包里的 glass_pane/glass）"},
+						"door_item":   map[string]any{"type": "string", "description": "shape=house：门（默认背包里的木门）"},
+						"door_side":   map[string]any{"type": "string", "enum": []string{"north", "south", "east", "west"}},
+						"height":      map[string]any{"type": "number", "description": "shape=house：墙高 3~5（默认 3）"},
 					},
 					"required": []string{"description", "shape"},
 				},

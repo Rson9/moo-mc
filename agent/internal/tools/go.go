@@ -116,6 +116,10 @@ func (tb *Toolbox) BlockOps() *motion.BlockOps {
 			if blk == "" || world.IsPassable(blk) {
 				return 0
 			}
+			// Never tunnel through structures / base terrain when walking around is possible.
+			if tb.structureProtection(x, y, z, blk) != "" {
+				return protectedBreak
+			}
 			// Estimate ticks using best hotbar/held tool for this block.
 			toolName := tb.bestAvailableToolName(blk)
 			ms := world.DigTimeMs(blk, toolName, 0, 0, 0, true, false)

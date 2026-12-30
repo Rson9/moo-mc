@@ -89,10 +89,11 @@ inline fn logNorm(cnt: i32, scale: f32) f32 {
 fn canCraftBetterPick(e: *const EnvState) bool {
     const has_sticks_or_wood = e.wood_count >= 2;
     if (!has_sticks_or_wood) return false;
+    // 1:1 with Go ExtractGoalFeatures obs[31] (EvaluateToolForGoal.ShouldCraft): only crafting a first tool,
+    // replacing a worn one, or wood->stone is worth the time; stone->iron/diamond upgrades are NOT flagged.
     if (e.pick_tier == 0) return true;
     if (e.pick_dur < 0.15) return true;
     if (e.pick_tier < 2 and e.cobble_stacks >= 1) return true;
-    if (e.pick_tier < 3 and e.iron_ingot >= 3) return true;
     return false;
 }
 
@@ -141,16 +142,20 @@ fn resetEnv(e: *EnvState, seed: u64) void {
     const r_dim = randF32(&e.rng);
     e.dim = if (r_dim < 0.72) 0 else if (r_dim < 0.96) 1 else 2;
     e.underground = if (e.dim == 0 and randF32(&e.rng) < 0.30) 1 else 0;
-    e.y = if (e.underground != 0) 20.0 + randF32(&e.rng) * 34.0 else 64.0 + randF32(&e.rng) * 28.0;
+    // Real worlds spend lots of time in deepslate (Y in [-64, 19]); sample it, not just Y>=20.
+    e.y = if (e.underground != 0)
+        (if (randF32(&e.rng) < 0.45) -60.0 + randF32(&e.rng) * 79.0 else 20.0 + randF32(&e.rng) * 34.0)
+    else
+        64.0 + randF32(&e.rng) * 28.0;
     e.hp = 6.0 + randF32(&e.rng) * 14.0;
     e.food = 5.0 + randF32(&e.rng) * 15.0;
     e.saturation = randF32(&e.rng) * e.food * 0.5;
     e.is_night = if (e.dim == 0 and randF32(&e.rng) < 0.35) 1 else 0;
     e.wearing_gold = if (randF32(&e.rng) < 0.4) 1 else 0;
     e.has_gold_in_inv = if (randF32(&e.rng) < 0.35) 1 else 0;
-    e.pick_tier = randInt(&e.rng, 4);
+    e.pick_tier = randInt(&e.rng, 5); // 0..4 (late game is diamond/netherite)
     e.pick_dur = if (e.pick_tier == 0) 0.0 else 0.05 + randF32(&e.rng) * 0.95;
-    e.axe_tier = randInt(&e.rng, 4);
+    e.axe_tier = randInt(&e.rng, 5);
     e.cobble_stacks = randInt(&e.rng, 6);
     e.used_slots = 8 + e.cobble_stacks * 2 + randInt(&e.rng, 20);
     if (e.used_slots > 36) e.used_slots = 36;
@@ -209,6 +214,16 @@ pub export fn simStepBatch(
             e.hp = @min(20.0, e.hp + 1.0);
         }
 
+        // Hostile pressure: distance drifts every step; close mobs hurt, more so at night / underground.
+        e.hostile_dist = clampF(e.hostile_dist + (randF32(&e.rng) - 0.5) * 9.0, 2.0, 40.0);
+        if (e.hostile_dist < 6.0) {
+            const exposure: f32 = if (e.is_night != 0 or e.underground != 0) 0.55 else 0.25;
+            if (randF32(&e.rng) < exposure) {
+                e.hp = @max(0.0, e.hp - 2.0);
+                rew -= 0.6;
+            }
+        }
+
         // Execute selected survival action with realistic MC physics & utility rewards
         switch (act) {
             0 => { // eat
@@ -237,12 +252,7 @@ pub export fn simStepBatch(
             2 => { // craft_tool
                 if (canCraftBetterPick(e)) {
                     const need_urgent = (e.pick_tier == 0 or e.pick_dur < 0.15);
-                    if (e.iron_ingot >= 3 and e.pick_tier < 3) {
-                        e.iron_ingot -= 3;
-                        e.pick_tier = 3;
-                        e.pick_dur = 1.0;
-                        rew += if (need_urgent) 3.4 else 2.4;
-                    } else if (e.cobble_stacks >= 1 and (e.pick_tier < 2 or e.pick_dur < 0.15)) {
+                    if (e.cobble_stacks >= 1 and (e.pick_tier < 2 or e.pick_dur < 0.15)) {
                         e.pick_tier = 2;
                         e.pick_dur = 1.0;
                         rew += if (need_urgent) 3.1 else 2.0;
@@ -330,7 +340,12 @@ pub export fn simStepBatch(
                 }
             },
             10 => { // gather_ore
-                if (e.near_ore != 0 and e.used_slots < 35) {
+                // Ore "seen" through terrain on the surface is rarely reachable: real data shows ~93% failure there.
+                const surface = e.underground == 0 and e.y >= 58.0 and e.dim != 1;
+                const reachable = !surface or randF32(&e.rng) < 0.07;
+                if (e.near_ore != 0 and e.used_slots < 35 and !reachable) {
+                    rew -= 0.5;
+                } else if (e.near_ore != 0 and e.used_slots < 35) {
                     if (e.pick_tier == 0) {
                         rew -= 2.2; // bare-hand mining ore yields ZERO drops!
                     } else {
@@ -342,6 +357,10 @@ pub export fn simStepBatch(
                         } else {
                             e.raw_iron += if (e.pick_tier >= 2) 2 else 0;
                             e.coal += 2;
+                            if (e.y < 16.0 and e.pick_tier >= 3 and randF32(&e.rng) < 0.18) {
+                                e.diamonds += 1;
+                                rew += 1.0;
+                            }
                             e.cobble_stacks = @min(6, e.cobble_stacks + 1);
                             e.used_slots = @min(36, e.used_slots + 1);
                             if (e.cobble_stacks >= 3) e.lowest_slot_weight = 6.0;

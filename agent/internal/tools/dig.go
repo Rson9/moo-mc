@@ -478,6 +478,11 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 	if world.IsAir(blk) || world.IsLiquid(blk) {
 		return "", "air"
 	}
+	if !isForceDig(ctx) {
+		if why := tb.structureProtection(bx, by, bz, blk); why != "" {
+			return "", why
+		}
+	}
 	px, py, pz := tb.World.Pos()
 	if tb.isUnsafeUnderfootDig(px, py, pz, bx, by, bz) {
 		return "", "unsafe_underfoot_dig"
@@ -624,6 +629,11 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 	for i := 0; i < 6; i++ {
 		time.Sleep(50 * time.Millisecond)
 		if tb.World.GetBlockName(bx, by, bz) != blk {
+			dimName := tb.World.DimName()
+			if dimName == "" {
+				dimName = "overworld"
+			}
+			tb.unmarkPlaced(dimName, bx, by, bz)
 			return blk, ""
 		}
 	}
@@ -674,6 +684,9 @@ func sortBatchDigPositions(positions [][3]int, px, py, pz float64) {
 }
 
 func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any {
+	if force, _ := args["force"].(bool); force {
+		ctx = withForceDig(ctx)
+	}
 	if tb.isAdventure() {
 		return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式，无法破坏方块。"}
 	}
@@ -785,7 +798,9 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 			d := math.Round(dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py+1.62, pz)*10) / 10
 			hint := "未能破坏该方块。"
 			blockerVal := ""
-			if reason == "out_of_reach" {
+			if strings.HasPrefix(reason, "protected_") {
+				hint = protectionHint(reason)
+			} else if reason == "out_of_reach" {
 				hint = fmt.Sprintf("目标距离 %.1f 格（上限 4.5 格），请先走近或先挖脚下/表层方块。", d)
 			} else if strings.HasPrefix(reason, "blocked_by_los") {
 				blockerInfo := strings.TrimPrefix(reason, "blocked_by_los:")
