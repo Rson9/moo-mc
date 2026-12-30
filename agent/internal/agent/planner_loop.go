@@ -49,7 +49,7 @@ func (a *MooAgent) renderWorldMemory() string {
 	return a.worldMem.RecallContextual(dim, px, py, pz, strings.Join(ctxParts, " "), invUsed, isNight, 8)
 }
 
-func (a *MooAgent) buildStrategicSnapshot(tb *tools.Toolbox, diagSinceMs int64) string {
+func (a *MooAgent) buildStrategicSnapshot(tb *tools.Toolbox, diagSummary string) string {
 	if tb == nil || tb.World == nil {
 		return ""
 	}
@@ -111,11 +111,8 @@ func (a *MooAgent) buildStrategicSnapshot(tb *tools.Toolbox, diagSinceMs int64) 
 	if td := strings.TrimSpace(a.todos.RenderForPrompt()); td != "" {
 		sb.WriteString("\n【当前待办】\n" + td + "\n")
 	}
-	if diagSinceMs <= 0 {
-		diagSinceMs = time.Now().Add(-8 * time.Minute).UnixMilli()
-	}
-	if diag := strings.TrimSpace(telemetry.SummarizeSince(diagSinceMs, dim)); diag != "" {
-		sb.WriteString("\n【近期同维度遥测自检（telemetry.db）】\n" + diag + "\n")
+	if strings.TrimSpace(diagSummary) != "" {
+		sb.WriteString("\n【近期同维度遥测自检（telemetry.db）】\n" + strings.TrimSpace(diagSummary) + "\n")
 	}
 	a.mu.RLock()
 	if len(a.recentSummary) > 0 {
@@ -188,8 +185,10 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 	}()
 
 	firstDelay := 15 * time.Second
+	prevStrat := a.brain.GetStrategyPlan()
 	var (
-		waterlineMs     int64
+		waterlineMs     int64 = prevStrat.WaterlineMs
+		lastResetAtMs   int64 = prevStrat.LastResetAtMs
 		lastObservedDim string
 		lastRunAt       time.Time
 	)
@@ -263,7 +262,8 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 			diagSinceMs = waterlineMs
 		}
 
-		snap := a.buildStrategicSnapshot(tb, diagSinceMs)
+		diagStats := telemetry.QueryRecentStats(diagSinceMs, snapDim)
+		snap := a.buildStrategicSnapshot(tb, diagStats.Summary)
 		if snap == "" {
 			continue
 		}
@@ -311,10 +311,36 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 			continue
 		}
 
+		// Deterministic Go circuit-breaker gate for reset_todos:
+		// Requires BOTH 15-minute cooldown AND quantitative severe anomaly so minor tool errors
+		// never wipe active tactical todos.
+		const resetCooldownMs = int64((15 * time.Minute) / time.Millisecond)
+		commitNowMs := time.Now().UnixMilli()
+		if plan.ResetTodos {
+			severe, reason := diagStats.SevereAnomaly()
+			inCooldown := lastResetAtMs > 0 && (commitNowMs-lastResetAtMs) < resetCooldownMs
+			if !severe || inCooldown {
+				a.Log("SYS", fmt.Sprintf("[PLANNER] 慢脑请求重置待办但未达硬熔断阈值(severe=%v, cooldown=%v)，仅更新战略不清空当前待办", severe, inCooldown))
+				plan.ResetTodos = false
+			} else {
+				a.Log("SYS", fmt.Sprintf("[PLANNER] 硬熔断阈值触发(%s)，放行重置待办并推进持久化水位线", reason))
+			}
+		}
+
+		// Always advance & persist waterlineMs after each evaluated pass so restarts never replay old incidents.
+		if commitNowMs > waterlineMs {
+			waterlineMs = commitNowMs
+		}
+		if plan.ResetTodos {
+			lastResetAtMs = commitNowMs
+		}
+		plan.WaterlineMs = waterlineMs
+		plan.LastResetAtMs = lastResetAtMs
+
 		a.brain.SetStrategyPlan(plan)
 		a.Log("SYS", fmt.Sprintf("[PLANNER] 慢脑战略更新 (%s, trigger=%s) -> 阶段「%s」: %s", plan.Model, wakeReason, plan.Stage, plan.Strategy))
 
-		// Never clobber Fast Brain's healthy active tactical todos; only seed if empty/done or explicit live-loop ResetTodos.
+		// Never clobber Fast Brain's healthy active tactical todos; only seed if empty/done or gated ResetTodos.
 		curTodos := a.todos.List()
 		hasActiveTodo := false
 		for _, it := range curTodos {
@@ -333,10 +359,6 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 				newItems = append(newItems, tools.TodoItem{Text: st, Status: status})
 			}
 			_ = a.todos.Replace(newItems)
-			if plan.ResetTodos {
-				waterlineMs = time.Now().UnixMilli()
-				a.Log("SYS", "[PLANNER] 慢脑检测到同维度死循环/低效瓶颈，已重置待办队列并推进自检水位线")
-			}
 		}
 	}
 }

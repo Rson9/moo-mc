@@ -15,20 +15,22 @@ import (
 // StrategicPlan is produced asynchronously by the slow-brain strategic planner
 // to guide the fast-brain execution model without stalling real-time gameplay.
 type StrategicPlan struct {
-	Stage      string   `json:"stage"`
-	Strategy   string   `json:"strategy"`
-	NextSteps  []string `json:"next_steps"`
-	ResetTodos bool     `json:"reset_todos,omitempty"`
-	UpdatedAt  string   `json:"updated_at"`
-	Model      string   `json:"model,omitempty"`
+	Stage         string   `json:"stage"`
+	Strategy      string   `json:"strategy"`
+	NextSteps     []string `json:"next_steps"`
+	ResetTodos    bool     `json:"reset_todos,omitempty"`
+	WaterlineMs   int64    `json:"waterline_ms,omitempty"`
+	LastResetAtMs int64    `json:"last_reset_at_ms,omitempty"`
+	UpdatedAt     string   `json:"updated_at"`
+	Model         string   `json:"model,omitempty"`
 }
 
 const strategicPlannerPrompt = `你是 Minecraft 原版生存大师级战略反思脑（第 3 脑 / 慢脑）。
-你脱离快脑的短期上下文，直接审阅当前世界状态、持久化里程碑账本，以及近 15 分钟的 SQLite 遥测自检报告（死亡次数、寻路 stuck/no_path、高频失败工具、纯 observe 占比），负责全局阶段演进与反死循环纠偏。
+你脱离快脑的短期上下文，直接审阅当前世界状态、持久化里程碑账本，以及近期同维度的 SQLite 遥测自检报告，负责全局阶段演进与战略校准。
 
 诊断与规划原则：
-1. 严格尊重【成长里程碑】里已经完成的持久化世界事实（例如末影龙已击杀则绝不重刷屠龙或烈焰棒，应推进末地城鞘翅、自动化农场、附魔完善或庄园基建等后续阶段）。
-2. 若【近15分钟系统遥测自检】暴露出连续死亡（>=2次）、寻路高频 stuck/no_path、同一工具反复报错或纯 observe 空转过半，必须立刻给出明确的纠偏方案（换路线/撤回整备/修补装备/清理背包），并设置 "reset_todos": true 强行重置卡死的待办队列。
+1. 严格尊重【成长里程碑】里已经完成的持久化世界事实（例如末影龙已击杀则绝不重刷屠龙或烈焰棒，应推进末地城鞘翅、自动化农场、附魔完善、下界合金或建筑工程等后续玩法）。
+2. "reset_todos" 默认必须为 false！仅在出现严重死循环（如当前窗口连续死亡>=2次、寻路 stuck+no_path>=6次、纯 observe>=55%、单工具连续同错>=10次，或当前待办与已完成里程碑直接冲突）时才设为 true；零星 1 次死亡或 3~5 次普通工具报错属于正常游戏波动，绝不要重置正在推进的待办。
 3. 优先解决卡脖子问题：背包>=30/36先存箱清理杂物；缺食物先狩猎/种田烤肉；缺高阶工具先利用已知箱子或集中烧铁合成。
 4. 充分利用已知箱子与设施坐标，指导快脑与中脑使用后台 task(mine/farm/hunt/bridge/auto) 连贯推进。
 5. 严格输出纯 JSON，不要 markdown 代码块或额外解释，格式：
