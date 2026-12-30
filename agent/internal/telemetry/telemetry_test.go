@@ -76,12 +76,33 @@ func TestSQLiteWALTelemetryAndBinaryRLTrace(t *testing.T) {
 		"detail":      "iron_chestplate,shield",
 	})
 
-	var obs [32]float32
+	var obs, nextObs [32]float32
 	obs[0] = 0.75
 	obs[1] = 0.90
 	obs[13] = 0.50
 	obs[31] = 1.0
-	EmitRLTrace("brain_expert", "overworld", obs, "craft_tool", 1.5, true, 850)
+	nextObs[0] = 0.80
+	nextObs[13] = 0.45
+	EmitRLTraceFull(RLTraceRecord{
+		Source:      "auto",
+		Dim:         "overworld",
+		EpisodeID:   "ep-1",
+		ChosenBy:    "nn",
+		PolicyVer:   "moow-v1",
+		Model:       "hy4-flash",
+		ValidMask:   0x015,
+		Obs:         obs,
+		HasNextObs:  true,
+		NextObs:     nextObs,
+		Action:      "craft_tool",
+		Reward:      2.5,
+		DeltaInvVal: 18.5,
+		DeltaY:      2,
+		DeltaHP:     0.5,
+		Done:        false,
+		OK:          true,
+		DurMs:       850,
+	})
 	Close()
 
 	dbPath := filepath.Join(dir, "telemetry.db")
@@ -116,14 +137,16 @@ func TestSQLiteWALTelemetryAndBinaryRLTrace(t *testing.T) {
 		t.Fatalf("unexpected chosen_tool: %q", chosenTool)
 	}
 
-	var source, action string
-	var blob []byte
-	var reward float32
-	if err := db.QueryRow(`SELECT source, action, reward, obs_blob FROM rl_traces`).Scan(&source, &action, &reward, &blob); err != nil {
+	var source, chosenBy, action, epID string
+	var blob, nextBlob []byte
+	var reward, deltaInv float32
+	var obsVer, actVer, validMask int
+	if err := db.QueryRow(`SELECT source, chosen_by, action, episode_id, reward, delta_inv_val, obs_schema_ver, action_exec_ver, valid_mask, obs_blob, next_obs_blob FROM rl_traces`).
+		Scan(&source, &chosenBy, &action, &epID, &reward, &deltaInv, &obsVer, &actVer, &validMask, &blob, &nextBlob); err != nil {
 		t.Fatalf("query rl_traces: %v", err)
 	}
-	if source != "brain_expert" || action != "craft_tool" || reward != 1.5 || len(blob) != 128 {
-		t.Fatalf("unexpected rl_trace: src=%q act=%q rew=%v blobLen=%d", source, action, reward, len(blob))
+	if source != "auto" || chosenBy != "nn" || action != "craft_tool" || epID != "ep-1" || reward != 2.5 || deltaInv != 18.5 || obsVer != ObsSchemaVer || actVer != ActionExecVer || validMask != 0x015 || len(blob) != 128 || len(nextBlob) != 128 {
+		t.Fatalf("unexpected rl_trace: src=%q by=%q act=%q ep=%q rew=%v dInv=%v ver=%d/%d mask=%x lens=%d/%d", source, chosenBy, action, epID, reward, deltaInv, obsVer, actVer, validMask, len(blob), len(nextBlob))
 	}
 	got0 := math.Float32frombits(binary.LittleEndian.Uint32(blob[0:4]))
 	got31 := math.Float32frombits(binary.LittleEndian.Uint32(blob[31*4 : 32*4]))

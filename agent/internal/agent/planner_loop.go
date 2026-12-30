@@ -125,10 +125,32 @@ func (a *MooAgent) buildStrategicSnapshot(tb *tools.Toolbox, diagSinceMs int64) 
 	return sb.String()
 }
 
-// strategicPlannerLoop runs asynchronously in the background (slow brain) so high-level survival
-// strategy stays sharp and long-sighted while the fast brain keeps 280ms zero-stall reactivity.
+// TriggerSlowBrain increments the macro phaseEpoch, immediately cancels any stale in-flight
+// Slow Brain LLM call, and requests a fresh strategic pass on macro watermark events
+// (dimension change, death/respawn, milestone discovery, macro stall).
+func (a *MooAgent) TriggerSlowBrain(reason string) {
+	a.phaseEpoch.Add(1)
+	a.plannerMu.Lock()
+	cancel := a.plannerCancel
+	a.plannerMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if a.plannerWakeCh == nil {
+		return
+	}
+	select {
+	case a.plannerWakeCh <- reason:
+	default:
+	}
+}
+
+// strategicPlannerLoop runs asynchronously in the background (Brain #3 / Slow Brain):
+//   - Wakes on BOTH periodic interval (default 8m) AND macro watermark events (dimension switch,
+//     death/respawn, milestone discovery), preempting any stale in-flight LLM call immediately.
+//   - Uses Macro-Epoch CAS ONLY (phaseEpoch, dim, deathSeq, humanIMAt) — NEVER locks microscopic
+//     pos/hp/inv/chat so Slow Brain never starves while the character is moving.
 func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) {
-	// Wait briefly after login so initial chunks & inventory sync settle, then index POIs immediately.
 	select {
 	case <-ctx.Done():
 		return
@@ -140,11 +162,36 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 		}
 	}
 
-	// First strategic pass 15s later (35s after connect), then every planner_interval_min (default 8m).
+	// Lightweight 2s dimension-change watcher so nether/end portal transitions preempt stale Slow Brain immediately!
+	go func() {
+		tk := time.NewTicker(2 * time.Second)
+		defer tk.Stop()
+		prevDim := ""
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tk.C:
+				if tb == nil || tb.World == nil {
+					continue
+				}
+				cur := tb.World.DimName()
+				if cur == "" {
+					continue
+				}
+				if prevDim != "" && cur != prevDim {
+					a.TriggerSlowBrain("dim_change:" + prevDim + "->" + cur)
+				}
+				prevDim = cur
+			}
+		}
+	}()
+
 	firstDelay := 15 * time.Second
 	var (
-		waterlineMs    int64
+		waterlineMs     int64
 		lastObservedDim string
+		lastRunAt       time.Time
 	)
 	for {
 		a.mu.RLock()
@@ -158,10 +205,26 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 			wait = firstDelay
 			firstDelay = 0
 		}
+		timer := time.NewTimer(wait)
+		wakeReason := "periodic"
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(wait):
+		case <-timer.C:
+		case r := <-a.plannerWakeCh:
+			timer.Stop()
+			if r != "" {
+				wakeReason = r
+			}
+			// Coalesce rapid macro bursts (minimum 20s between event-triggered Slow Brain runs)
+			if since := time.Since(lastRunAt); !lastRunAt.IsZero() && since < 20*time.Second {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(20*time.Second - since):
+				}
+			}
 		}
 
 		a.mu.RLock()
@@ -173,7 +236,6 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 		if paused || apiKey == "" || tb == nil || tb.World == nil {
 			continue
 		}
-		// Skip when nobody is watching/playing and idle-throttle is sleeping to save API cost.
 		if a.idleThrottleEnabled() && !a.hasActivePresence(tb.World) {
 			continue
 		}
@@ -182,13 +244,15 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 			a.worldMem.ScanLoadedChunks(tb.World)
 		}
 
-		// Capture world epoch fingerprint BEFORE Slow Brain LLM call for optimistic CAS commit.
+		// Capture Macro-Epoch fingerprint ONLY (never lock pos/hp/inv/chat to avoid CAS starvation!)
+		snapEpoch := a.phaseEpoch.Load()
 		snapDim := tb.World.DimName()
-		snapX, snapY, snapZ := tb.World.Pos()
-		snapTodoSig := a.todos.RenderForPrompt()
+		tb.World.Mu.RLock()
+		snapDeathSeq := tb.World.DeathSeq
+		tb.World.Mu.RUnlock()
+
 		nowMs := time.Now().UnixMilli()
 		if lastObservedDim != "" && lastObservedDim != snapDim {
-			// Dimension switched since last check: advance waterline so old-dimension crises cannot pollute!
 			if nowMs-90_000 > waterlineMs {
 				waterlineMs = nowMs - 90_000
 			}
@@ -203,39 +267,53 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 		if snap == "" {
 			continue
 		}
-		plan, err := a.brain.EvaluateStrategicPlan(ctx, snap, plannerModel, "")
+		lastRunAt = time.Now()
+
+		// Cancellable per-pass context so macro events preempt stale in-flight Slow Brain calls immediately.
+		planCtx, cancelPlan := context.WithCancel(ctx)
+		a.plannerMu.Lock()
+		a.plannerCancel = cancelPlan
+		a.plannerMu.Unlock()
+
+		plan, err := a.brain.EvaluateStrategicPlan(planCtx, snap, plannerModel, "")
+
+		a.plannerMu.Lock()
+		a.plannerCancel = nil
+		a.plannerMu.Unlock()
+		cancelPlan()
+
 		if err != nil {
 			if ctx.Err() != nil {
 				return
+			}
+			if planCtx.Err() != nil {
+				a.Log("SYS", fmt.Sprintf("[PLANNER] 慢脑旧请求(%s)因宏观状态变化已抢占取消，立即使用新快照重算", wakeReason))
+				continue
 			}
 			a.Log("WARN", fmt.Sprintf("[PLANNER] 慢脑战略规划暂未更新: %v", err))
 			continue
 		}
 
-		// Optimistic CAS check: verify world/dimension/IM/todos did not drift while Slow Brain was thinking!
+		// Macro-Epoch CAS check ONLY: (phaseEpoch, dim, deathSeq, humanIMAt)
+		curEpoch := a.phaseEpoch.Load()
 		curDim := tb.World.DimName()
-		curX, curY, curZ := tb.World.Pos()
-		curTodoSig := a.todos.RenderForPrompt()
+		tb.World.Mu.RLock()
+		curDeathSeq := tb.World.DeathSeq
+		tb.World.Mu.RUnlock()
 		a.mu.RLock()
 		curIMAt := a.lastIMAt
 		a.mu.RUnlock()
-		driftDist := math.Sqrt((curX-snapX)*(curX-snapX) + (curY-snapY)*(curY-snapY) + (curZ-snapZ)*(curZ-snapZ))
 
-		if curDim != snapDim || curIMAt.After(snapIMAt) {
-			a.Log("SYS", fmt.Sprintf("[PLANNER] 慢脑规划期间维度或人工指令已变更(%s->%s)，丢弃过时策略避免干扰当前任务", snapDim, curDim))
+		if curEpoch != snapEpoch || curDim != snapDim || curDeathSeq != snapDeathSeq || curIMAt.After(snapIMAt) {
+			a.Log("SYS", fmt.Sprintf("[PLANNER] 慢脑思考期间宏观纪元变更(dim:%s->%s, death:%d->%d)，丢弃过时策略避免干扰当前任务",
+				snapDim, curDim, snapDeathSeq, curDeathSeq))
 			continue
-		}
-		if curTodoSig != snapTodoSig || driftDist > 64 {
-			if plan.ResetTodos {
-				a.Log("SYS", fmt.Sprintf("[PLANNER] 慢脑规划期间任务已推进(位移%.0fm/待办已变更)，保留战略但忽略过时的 reset_todos", driftDist))
-				plan.ResetTodos = false
-			}
 		}
 
 		a.brain.SetStrategyPlan(plan)
-		a.Log("SYS", fmt.Sprintf("[PLANNER] 慢脑战略更新 (%s) -> 阶段「%s」: %s", plan.Model, plan.Stage, plan.Strategy))
+		a.Log("SYS", fmt.Sprintf("[PLANNER] 慢脑战略更新 (%s, trigger=%s) -> 阶段「%s」: %s", plan.Model, wakeReason, plan.Stage, plan.Strategy))
 
-		// If the active todo list is empty/finished, OR slow brain confirmed a live loop reset, apply next_steps.
+		// Never clobber Fast Brain's healthy active tactical todos; only seed if empty/done or explicit live-loop ResetTodos.
 		curTodos := a.todos.List()
 		hasActiveTodo := false
 		for _, it := range curTodos {
@@ -255,9 +333,8 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 			}
 			_ = a.todos.Replace(newItems)
 			if plan.ResetTodos {
-				// Advance telemetry waterline so already-corrected incidents never re-trigger a second reset!
 				waterlineMs = time.Now().UnixMilli()
-				a.Log("SYS", "[PLANNER] 慢脑检测到当前维度死循环/低效瓶颈，已重置待办队列并推进自检水位线")
+				a.Log("SYS", "[PLANNER] 慢脑检测到同维度死循环/低效瓶颈，已重置待办队列并推进自检水位线")
 			}
 		}
 	}

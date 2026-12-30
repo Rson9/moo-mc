@@ -23,21 +23,42 @@ const (
 	retentionDays = 30
 )
 
+const (
+	ObsSchemaVer  = 2
+	ActionExecVer = 2
+)
+
+// RLTraceRecord is a full versioned MDP transition stored in telemetry.db (rl_traces)
+// with hard version isolation (ObsSchemaVer/ActionExecVer) and raw outcome deltas so
+// offline Colab trainers can dynamically recompute rewards without invalidating trajectories.
+type RLTraceRecord struct {
+	Source        string
+	Dim           string
+	EpisodeID     string
+	ChosenBy      string // "nn" | "goap" | "explore" | "brain_expert"
+	PolicyVer     string
+	Model         string
+	ValidMask     uint32
+	Obs           [32]float32
+	HasNextObs    bool
+	NextObs       [32]float32
+	Action        string
+	Reward        float32
+	DeltaInvVal   float32
+	DeltaY        int
+	DeltaHP       float32
+	Done          bool
+	OK            bool
+	DurMs         int64
+	ObsSchemaVer  int
+	ActionExecVer int
+}
+
 type rawEvent struct {
 	tsMs   int64
 	event  string
 	fields map[string]any
-	rl     *rlRecord
-}
-
-type rlRecord struct {
-	source string
-	dim    string
-	obs    [32]float32
-	action string
-	reward float32
-	ok     bool
-	durMs  int64
+	rl     *RLTraceRecord
 }
 
 type logger struct {
@@ -266,14 +287,27 @@ CREATE TABLE IF NOT EXISTS rl_traces (
 	ts_ms INTEGER NOT NULL,
 	source TEXT NOT NULL DEFAULT 'auto',
 	dim TEXT NOT NULL DEFAULT '',
+	obs_schema_ver INTEGER NOT NULL DEFAULT 2,
+	action_exec_ver INTEGER NOT NULL DEFAULT 2,
+	policy_ver TEXT NOT NULL DEFAULT 'moow-v1',
+	model TEXT NOT NULL DEFAULT '',
+	episode_id TEXT NOT NULL DEFAULT '',
+	chosen_by TEXT NOT NULL DEFAULT 'goap',
+	valid_mask INTEGER NOT NULL DEFAULT 0,
 	obs_blob BLOB NOT NULL,
+	next_obs_blob BLOB,
 	action TEXT NOT NULL,
 	reward REAL NOT NULL DEFAULT 0,
+	delta_inv_val REAL NOT NULL DEFAULT 0,
+	delta_y INTEGER NOT NULL DEFAULT 0,
+	delta_hp REAL NOT NULL DEFAULT 0,
+	done INTEGER NOT NULL DEFAULT 0,
 	ok INTEGER NOT NULL DEFAULT 1,
 	dur_ms INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_rl_traces_ts ON rl_traces(ts_ms);
 CREATE INDEX IF NOT EXISTS idx_rl_traces_src_act ON rl_traces(source, action);
+CREATE INDEX IF NOT EXISTS idx_rl_traces_ver ON rl_traces(obs_schema_ver, action_exec_ver);
 
 CREATE TABLE IF NOT EXISTS lifecycles (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -321,6 +355,7 @@ func Init(dir string) {
 		_ = db.Close()
 		return
 	}
+	migrateRLTracesColumns(db)
 
 	l := &logger{
 		dir:    dir,
@@ -537,30 +572,87 @@ func Emit(event string, fields map[string]any) {
 }
 
 // EmitRLTrace asynchronously records a binary float32[32] observation transition into rl_traces.
-// source should be "auto" (GOAP/NN cruise) or "brain_expert" (distilled from LLM brain actions).
 func EmitRLTrace(source, dim string, obs [32]float32, action string, reward float32, ok bool, durMs int64) {
+	EmitRLTraceFull(RLTraceRecord{
+		Source:   source,
+		Dim:      dim,
+		ChosenBy: source,
+		Obs:      obs,
+		Action:   action,
+		Reward:   reward,
+		OK:       ok,
+		DurMs:    durMs,
+	})
+}
+
+// EmitRLTraceFull asynchronously records a complete versioned MDP transition into rl_traces.
+func EmitRLTraceFull(rec RLTraceRecord) {
 	globalMu.RLock()
 	l := global
 	globalMu.RUnlock()
-	if l == nil || action == "" {
+	if l == nil || rec.Action == "" {
 		return
 	}
-	if source == "" {
-		source = "auto"
+	if rec.Source == "" {
+		rec.Source = "auto"
 	}
+	if rec.ChosenBy == "" {
+		rec.ChosenBy = rec.Source
+	}
+	if rec.PolicyVer == "" {
+		rec.PolicyVer = "moow-v1"
+	}
+	if rec.ObsSchemaVer == 0 {
+		rec.ObsSchemaVer = ObsSchemaVer
+	}
+	if rec.ActionExecVer == 0 {
+		rec.ActionExecVer = ActionExecVer
+	}
+	cp := rec
 	l.enqueue(rawEvent{
 		tsMs:  time.Now().UnixMilli(),
 		event: "rl_trace",
-		rl: &rlRecord{
-			source: source,
-			dim:    dim,
-			obs:    obs,
-			action: action,
-			reward: reward,
-			ok:     ok,
-			durMs:  durMs,
-		},
+		rl:    &cp,
 	})
+}
+
+func migrateRLTracesColumns(db *sql.DB) {
+	cols := []struct {
+		name string
+		def  string
+	}{
+		{"obs_schema_ver", "INTEGER NOT NULL DEFAULT 2"},
+		{"action_exec_ver", "INTEGER NOT NULL DEFAULT 2"},
+		{"policy_ver", "TEXT NOT NULL DEFAULT 'moow-v1'"},
+		{"model", "TEXT NOT NULL DEFAULT ''"},
+		{"episode_id", "TEXT NOT NULL DEFAULT ''"},
+		{"chosen_by", "TEXT NOT NULL DEFAULT 'goap'"},
+		{"valid_mask", "INTEGER NOT NULL DEFAULT 0"},
+		{"next_obs_blob", "BLOB"},
+		{"delta_inv_val", "REAL NOT NULL DEFAULT 0"},
+		{"delta_y", "INTEGER NOT NULL DEFAULT 0"},
+		{"delta_hp", "REAL NOT NULL DEFAULT 0"},
+		{"done", "INTEGER NOT NULL DEFAULT 0"},
+	}
+	existing := make(map[string]bool)
+	if rows, err := db.Query(`PRAGMA table_info(rl_traces)`); err == nil {
+		for rows.Next() {
+			var cid int
+			var name, typ string
+			var notnull, pk int
+			var dflt any
+			if rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk) == nil {
+				existing[name] = true
+			}
+		}
+		rows.Close()
+	}
+	for _, c := range cols {
+		if !existing[c.name] {
+			_, _ = db.Exec("ALTER TABLE rl_traces ADD COLUMN " + c.name + " " + c.def)
+		}
+	}
+	_, _ = db.Exec("CREATE INDEX IF NOT EXISTS idx_rl_traces_ver ON rl_traces(obs_schema_ver, action_exec_ver)")
 }
 
 func (l *logger) enqueue(ev rawEvent) {
@@ -673,9 +765,19 @@ func encodeObsBlob(obs [32]float32) []byte {
 func (l *logger) insertOne(tx *sql.Tx, ev *rawEvent) {
 	if ev.rl != nil {
 		r := ev.rl
+		var nextBlob any
+		if r.HasNextObs {
+			nextBlob = encodeObsBlob(r.NextObs)
+		}
 		_, _ = tx.Exec(
-			`INSERT INTO rl_traces(ts_ms,source,dim,obs_blob,action,reward,ok,dur_ms) VALUES(?,?,?,?,?,?,?,?)`,
-			ev.tsMs, r.source, r.dim, encodeObsBlob(r.obs), r.action, r.reward, boolToInt(r.ok), r.durMs,
+			`INSERT INTO rl_traces(
+				ts_ms,source,dim,obs_schema_ver,action_exec_ver,policy_ver,model,episode_id,
+				chosen_by,valid_mask,obs_blob,next_obs_blob,action,reward,
+				delta_inv_val,delta_y,delta_hp,done,ok,dur_ms
+			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			ev.tsMs, r.Source, r.Dim, r.ObsSchemaVer, r.ActionExecVer, r.PolicyVer, r.Model, r.EpisodeID,
+			r.ChosenBy, r.ValidMask, encodeObsBlob(r.Obs), nextBlob, r.Action, r.Reward,
+			r.DeltaInvVal, r.DeltaY, r.DeltaHP, boolToInt(r.Done), boolToInt(r.OK), r.DurMs,
 		)
 		return
 	}

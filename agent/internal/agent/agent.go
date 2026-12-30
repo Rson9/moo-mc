@@ -114,6 +114,10 @@ type MooAgent struct {
 	recentSummary []string
 	telemetry     rcon.Telemetry
 	triggerCh     chan struct{}
+	plannerWakeCh chan string
+	phaseEpoch    atomic.Uint64
+	plannerMu     sync.Mutex
+	plannerCancel context.CancelFunc
 	lastIMAt              time.Time
 	lastWebViewAt         time.Time
 	lastHurtEventAt       time.Time
@@ -399,6 +403,7 @@ func New(cfg Config) *MooAgent {
 		currentAction: "初始化中",
 		telemetry:     rcon.Telemetry{Production: []rcon.ProductionItem{}},
 		triggerCh:     make(chan struct{}, 4),
+		plannerWakeCh: make(chan string, 4),
 		adminGuard:    newAdminGuard(),
 	}
 	a.brain = brain.New(brain.Config{
@@ -596,6 +601,7 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 		deathLoop := len(recentDeaths) >= 2
 		authMu.Unlock()
 		a.Log("WARN", reason)
+		a.TriggerSlowBrain("death")
 		w.Mu.Lock()
 		w.DeathSeq++
 		deathX, deathY, deathZ := w.X, w.Y, w.Z
@@ -820,6 +826,7 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			if a.worldMem != nil {
 				a.worldMem.SetFact("ender_dragon_slain", "true", "已触发终末之诗/返回传送门，末影龙已击杀，无需重复刷珍珠找要塞")
 			}
+			a.TriggerSlowBrain("milestone_ender_dragon_slain")
 			if client != nil {
 				a.Log("SYS", "触发终末之诗（末地返回传送门），自动跳过字幕返回主世界...")
 				go func(c *proto.Client) {

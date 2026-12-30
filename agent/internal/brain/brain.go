@@ -683,7 +683,7 @@ func (b *Brain) compactIfNeeded(ctx context.Context, _ int) {
 	b.mu.Lock()
 	compactModel := b.cfg.Model
 	b.mu.Unlock()
-	res, err := b.chatWithModel(ctx, compactModel, "none", msgs, nil, "", 1400, 45*time.Second)
+	res, err := b.chatWithModel(ctx, compactModel, "none", msgs, nil, "", 900, 45*time.Second)
 	if err != nil {
 		if ctx.Err() != nil {
 			return

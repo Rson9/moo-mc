@@ -360,30 +360,56 @@ def verify_key_scenarios(lib, goal_seq, inv_seq):
     assert max_err < 1e-4, f"Zig parity mismatch: {max_err}"
 
 
+OBS_SCHEMA_VER = 2
+ACTION_EXEC_VER = 2
+
+
 def load_real_traces_sqlite(db_path):
-    """Zero-parse binary reader for rl_traces (128-byte float32 obs_blob) in telemetry.db."""
+    """Zero-parse binary reader for version-isolated rl_traces (128-byte float32 obs_blob) in telemetry.db.
+    Recomputes training weight from raw outcome deltas (delta_inv_val, delta_y, delta_hp) + recency decay."""
     if not db_path or not os.path.exists(db_path):
         return None
     action_to_idx = {name: i for i, name in enumerate(ACTION_NAMES)}
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
         rows = conn.execute(
-            "SELECT obs_blob, action, reward, source FROM rl_traces WHERE length(obs_blob)=128 AND ok=1 AND reward > 0"
+            """
+            SELECT ts_ms, obs_blob, action, reward, source, delta_inv_val, delta_y, delta_hp
+            FROM rl_traces
+            WHERE length(obs_blob) = 128
+              AND obs_schema_ver = ?
+              AND action_exec_ver = ?
+              AND ok = 1
+            ORDER BY ts_ms ASC
+            """,
+            (OBS_SCHEMA_VER, ACTION_EXEC_VER),
         ).fetchall()
     finally:
         conn.close()
+    if not rows:
+        return None
+    max_ts = max(r[0] for r in rows)
     obs_list, act_list, w_list = [], [], []
-    for blob, act, rew, src in rows:
+    for ts_ms, blob, act, rew, src, d_inv, d_y, d_hp in rows:
         idx = action_to_idx.get(act)
         if idx is None:
             continue
         vec = np.frombuffer(blob, dtype="<f4", count=OBS_DIM)
         if not np.all(np.isfinite(vec)):
             continue
+        # Dynamic reward recomputation using raw outcome deltas so valuation upgrades never stale old traces
+        dyn_rew = float(rew) + 0.02 * max(-20.0, min(50.0, float(d_inv or 0.0))) + 0.15 * float(d_hp or 0.0)
+        if act == "escape_surface" and (d_y or 0) > 0:
+            dyn_rew += min(1.5, 0.15 * float(d_y))
+        if dyn_rew <= 0:
+            continue
+        # Exponential recency decay (half-life = 7 days) so newer policy/gameplay dominates older traces
+        age_days = max(0.0, (max_ts - ts_ms) / 86_400_000.0)
+        recency = 0.5 ** (age_days / 7.0)
+        src_boost = 1.3 if src == "brain_expert" else 1.0
         obs_list.append(vec.copy())
         act_list.append(idx)
-        # Weight LLM expert demonstrations slightly higher than auto rules
-        w_list.append(min(3.0, max(0.5, float(rew))) * (1.3 if src == "brain_expert" else 1.0))
+        w_list.append(min(3.5, max(0.3, dyn_rew)) * recency * src_boost)
     if not obs_list:
         return None
     return (

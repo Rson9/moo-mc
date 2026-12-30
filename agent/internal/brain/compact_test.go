@@ -75,8 +75,8 @@ func TestCompactCapsMaxTokensAndPreservesHistoryOnEmptySummary(t *testing.T) {
 
 	// 1. Empty summary content must NOT wipe existing history, and max_tokens is bounded to prevent timeouts
 	b.compactIfNeeded(context.Background(), 12)
-	if sawMaxTokens != 1400 {
-		t.Fatalf("expected compactIfNeeded max_tokens=1400, got %v", sawMaxTokens)
+	if sawMaxTokens != 900 {
+		t.Fatalf("expected compactIfNeeded max_tokens=900, got %v", sawMaxTokens)
 	}
 	if len(b.history) != 6 {
 		t.Fatalf("expected history preserved on empty summary, got len=%d", len(b.history))

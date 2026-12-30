@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/rand"
 	"sort"
 	"strings"
 	"sync"
@@ -1374,8 +1375,9 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			FailedCounts:        failedGoals,
 		})
 		ruleGoalKind, ruleGoalWeight := goal.Kind, goal.Weight
+		chosenBy := "goap"
 		nnTopKind, nnTopProb := "", 0.0
-		// Build strict precondition Action Mask so GoalNet can NEVER select illegal/unmet actions.
+		// Build strict GOAP physical-precondition Action Mask so GoalNet can NEVER pick illegal actions.
 		_, _, canSmelt := CanSmeltIronForTool(invMap, hasNearbyFurnace)
 		validNNMask := map[string]bool{
 			"eat":            food <= 14 && tb.EdibleFoodCount() > 0,
@@ -1391,8 +1393,46 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			"gather_ore":     hasNearOre,
 			"explore":        true,
 		}
-		// Blend trained neural policy preference when no P0 survival/tool crisis is active.
-		if food > 14 && goal.Kind != "craft_tool" && goal.Kind != "compress_inv" && goal.Kind != "expand_storage" {
+		var validMaskBits uint32
+		validList := make([]string, 0, len(nnGoalActionKinds))
+		for i, k := range nnGoalActionKinds {
+			if validNNMask[k] {
+				validMaskBits |= 1 << uint(i)
+				if failedGoals[k] == 0 {
+					validList = append(validList, k)
+				}
+			}
+		}
+
+		// Hard survival invariants stay strictly under GOAP safety guard; all other decisions
+		// flow through Action-Masked GoalNet selection with 8% epsilon-exploration over valid actions!
+		lethalEmergency := hp < 10 || food <= 6 || (isOverworld && underground && bp.Y < 45)
+		applyActionChoice := func(kind, by string) {
+			chosenBy = by
+			switch kind {
+			case "craft_tool":
+				tgt := "stone"
+				if dim == "the_nether" {
+					tgt = "basalt"
+				}
+				goal = CruiseGoalCandidate{Kind: "craft_tool", Target: tgt, Weight: 86}
+			case "gather_wood":
+				tgt := "log"
+				if dim == "the_nether" {
+					tgt = "crimson_stem"
+				}
+				goal = CruiseGoalCandidate{Kind: "gather", Target: tgt, Weight: 74}
+			case "gather_ore":
+				tgt := "iron_ore"
+				if dim == "the_nether" {
+					tgt = "nether_quartz_ore"
+				}
+				goal = CruiseGoalCandidate{Kind: "gather", Target: tgt, Weight: 75}
+			default:
+				goal = CruiseGoalCandidate{Kind: kind, Weight: 80}
+			}
+		}
+		if !lethalEmergency && goal.Kind != "compress_inv" && goal.Kind != "expand_storage" {
 			if nnProbs := PredictNeuralGoalScoresMasked(obsVec, validNNMask); nnProbs != nil {
 				for k, p := range nnProbs {
 					if p > nnTopProb {
@@ -1400,42 +1440,82 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 						nnTopKind = k
 					}
 				}
-				bestNNKind := ""
-				if nnTopProb > 0.42 && failedGoals[nnTopKind] == 0 {
-					bestNNKind = nnTopKind
-				}
-				switch bestNNKind {
-				case "smelt_iron":
-					if canSmelt {
-						goal = CruiseGoalCandidate{Kind: "smelt_iron", Weight: 85}
-					}
-				case "craft_tool":
-					if obsVec[31] > 0.5 {
-						tgt := "stone"
-						if dim == "the_nether" {
-							tgt = "basalt"
-						}
-						goal = CruiseGoalCandidate{Kind: "craft_tool", Target: tgt, Weight: 86}
-					}
-				case "stash":
-					if validNNMask["stash"] {
-						goal = CruiseGoalCandidate{Kind: "stash", Weight: 84}
-					}
-				case "drop_clutter":
-					if validNNMask["drop_clutter"] {
-						goal = CruiseGoalCandidate{Kind: "drop_clutter", Weight: 80}
-					}
-				case "pickup_drop":
-					if validNNMask["pickup_drop"] {
-						goal = CruiseGoalCandidate{Kind: "pickup_drop", Weight: 76}
-					}
+				if len(validList) > 1 && rand.Float64() < 0.08 {
+					pick := validList[rand.Intn(len(validList))]
+					applyActionChoice(pick, "explore")
+				} else if nnTopKind != "" && nnTopProb >= 0.28 && failedGoals[nnTopKind] == 0 {
+					applyActionChoice(nnTopKind, "nn")
 				}
 			}
 		}
 
-		// Record trajectory transition for ongoing Colab offline RL fine-tuning & structured telemetry
+		beforeInvVal := 0.0
+		for _, su := range scoredInv {
+			beforeInvVal += su.AssetValue
+		}
+		beforeStepY := bp.Y
+		beforeStepHP := hp
+		epID := fmt.Sprintf("%s-%s", id, dim)
+
+		// Record complete versioned MDP transition (obs, next_obs, raw deltas) into telemetry.db
 		logTrace := func(act string, reward float32) {
-			AppendRLTrace(RLTraceEntry{TS: time.Now().Unix(), Dim: dim, Obs: obsVec, Action: act, Reward: reward})
+			var nextObs [32]float32
+			hasNext := false
+			var deltaInvVal float32
+			deltaY := 0
+			var deltaHP float32
+			if tb.World != nil {
+				nx, ny, nz := tb.World.Pos()
+				nbp := motion.BlockPos{X: int(math.Floor(nx)), Y: int(math.Floor(ny)), Z: int(math.Floor(nz))}
+				tb.World.Mu.RLock()
+				nhp := tb.World.Health
+				nfood := tb.World.Food
+				nsat := tb.World.Saturation
+				ninv := tb.World.Inv
+				nday := tb.World.DayTime
+				tb.World.Mu.RUnlock()
+				nscored := ScoreInventorySlots(ninv)
+				afterInvVal := 0.0
+				nlow := 100.0
+				for _, su := range nscored {
+					afterInvVal += su.AssetValue
+					if su.CarryUtility < nlow {
+						nlow = su.CarryUtility
+					}
+				}
+				deltaInvVal = float32(math.Round((afterInvVal-beforeInvVal)*10) / 10)
+				deltaY = nbp.Y - beforeStepY
+				deltaHP = float32(math.Round(float64(nhp-beforeStepHP)*10) / 10)
+				nunder, _ := motion.IsUnderground(tb.World, nbp)
+				nNight := isOverworld && ((nday%24000+24000)%24000) >= 12500 && ((nday%24000+24000)%24000) <= 23000
+				nextObs = ExtractGoalFeatures(
+					tb.World.DimName(), nhp, float32(nfood), nsat, nbp, nunder, nNight,
+					ninv, tb.World.InvSummary(), tb.InventoryUsedSlots(), nlow,
+					hasNearbyTable, hasNearbyFurnace, hasNearbyChest, hasNearbyDrop,
+					hasFoodAnimal, hasMatureCrop, hasNearOre, hasNearWood, nearestHostileDist,
+				)
+				hasNext = true
+			}
+			durMs := time.Since(stepStart).Milliseconds()
+			telemetry.EmitRLTraceFull(telemetry.RLTraceRecord{
+				Source:      "auto",
+				Dim:         dim,
+				EpisodeID:   epID,
+				ChosenBy:    chosenBy,
+				PolicyVer:   "moow-v1",
+				ValidMask:   validMaskBits,
+				Obs:         obsVec,
+				HasNextObs:  hasNext,
+				NextObs:     nextObs,
+				Action:      act,
+				Reward:      reward,
+				DeltaInvVal: deltaInvVal,
+				DeltaY:      deltaY,
+				DeltaHP:     deltaHP,
+				Done:        ctx.Err() != nil,
+				OK:          reward >= 0,
+				DurMs:       durMs,
+			})
 			telemetry.Emit("auto_step", map[string]any{
 				"cycle":       cycle,
 				"dim":         dim,
@@ -1452,7 +1532,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 				"chosen_goal": goal.Kind,
 				"action":      act,
 				"reward":      reward,
-				"dur_ms":      time.Since(stepStart).Milliseconds(),
+				"dur_ms":      durMs,
 			})
 		}
 
