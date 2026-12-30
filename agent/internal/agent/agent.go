@@ -545,7 +545,7 @@ func New(cfg Config) *MooAgent {
 	cfg.DataDir = dataDir
 	cfg.IdleThrottle = true
 	telemetry.Init(dataDir)
-	telemetry.Emit("lifecycle", map[string]any{"kind": "boot", "username": cfg.Username, "model": cfg.Model})
+	telemetry.Emit("lifecycle", map[string]any{"kind": "boot", "username": cfg.Username, "model": cfg.Model, "detail": "build=" + telemetry.BuildVersion()})
 	a := &MooAgent{
 		cfg:           cfg,
 		rcon:          rcon.NewFromEnv(),
@@ -1123,6 +1123,7 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 		}
 		return hint
 	}
+	go tb.RunTelemetrySampler(parentCtx)
 	ctrl.SetBlockOps(tb.BlockOps())
 	ctrl.SetTickReflex(a.newTickReflex(tb))
 

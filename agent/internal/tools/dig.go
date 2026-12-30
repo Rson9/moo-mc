@@ -474,6 +474,14 @@ func rayClearToPointLocked(w *world.World, x0, y0, z0, x1, y1, z1 float64, tx, t
 }
 
 func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, string) {
+	start := time.Now()
+	blkBefore := tb.World.GetBlockName(bx, by, bz)
+	dugName, reason := tb.digBlockAtInner(ctx, bx, by, bz)
+	tb.emitBlockOp("dig", blkBefore, [3]int{bx, by, bz}, reason == "", reason, "dig", time.Since(start))
+	return dugName, reason
+}
+
+func (tb *Toolbox) digBlockAtInner(ctx context.Context, bx, by, bz int) (string, string) {
 	blk := tb.World.GetBlockName(bx, by, bz)
 	if world.IsAir(blk) || world.IsLiquid(blk) {
 		return "", "air"

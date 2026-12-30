@@ -209,3 +209,41 @@ func TestMigrateLegacyRLTracesSchema(t *testing.T) {
 		t.Fatalf("expected 1 migrated row with obs_schema_ver=%d, got cnt=%d ver=%d", ObsSchemaVer, cnt, obsVer)
 	}
 }
+
+func TestMapAwareTelemetryTables(t *testing.T) {
+	dir := t.TempDir()
+	Init(dir)
+	Emit("block_op", map[string]any{"op": "dig", "dim": "overworld", "pos": [3]int{10, 64, -5}, "block": "dirt", "ok": false, "reason": "protected_home_terrain", "home": true, "structural": false, "ctx": "dig"})
+	Emit("progress", map[string]any{"build": BuildVersion(), "dim": "overworld", "pos": [3]int{1, 70, 2}, "hp": 20.0, "food": 18, "inv_value": 123.5, "farmland": 12, "crops_mature": 3, "structures": 1, "struct_total": 100, "struct_missing": 7, "chunks": 90, "pois": 40, "on_water": true})
+	Emit("struct_event", map[string]any{"kind": "repair", "sid": "house:0,64,0", "total": 1, "missing": 7, "done": 6, "remaining": 1})
+	Emit("auto_step", map[string]any{"cycle": 1, "dim": "overworld", "pos": [3]int{0, 64, 0}, "action": "farm", "focus": "farm"})
+	Emit("brain_turn", map[string]any{"wake_reason": "x", "effort": "medium"})
+	Close()
+
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "telemetry.db")+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var reason string
+	var home int
+	if err := db.QueryRow(`SELECT reason, home FROM block_ops WHERE op='dig'`).Scan(&reason, &home); err != nil || reason != "protected_home_terrain" || home != 1 {
+		t.Fatalf("block_ops row wrong: %v %q %d", err, reason, home)
+	}
+	var missing, onWater int
+	var invValue float64
+	if err := db.QueryRow(`SELECT struct_missing, inv_value, on_water FROM progress`).Scan(&missing, &invValue, &onWater); err != nil || missing != 7 || invValue != 123.5 || onWater != 1 {
+		t.Fatalf("progress row wrong: %v %d %v %d", err, missing, invValue, onWater)
+	}
+	var done int
+	if err := db.QueryRow(`SELECT done FROM struct_events WHERE kind='repair'`).Scan(&done); err != nil || done != 6 {
+		t.Fatalf("struct_events row wrong: %v %d", err, done)
+	}
+	var focus, effort string
+	if err := db.QueryRow(`SELECT focus FROM auto_steps`).Scan(&focus); err != nil || focus != "farm" {
+		t.Fatalf("auto_steps.focus: %v %q", err, focus)
+	}
+	if err := db.QueryRow(`SELECT effort FROM brain_turns WHERE wake_reason='x'`).Scan(&effort); err != nil || effort != "medium" {
+		t.Fatalf("brain_turns.effort: %v %q", err, effort)
+	}
+}

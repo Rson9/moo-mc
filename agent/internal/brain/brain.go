@@ -133,6 +133,7 @@ type Brain struct {
 	actionCounts      map[string]int
 	callHistory       []HistoryEntry
 	recentOutcomes    []toolOutcome
+	lastEffort        string
 	todoProvider        func() string
 	markProvider        func() string
 	milestoneProvider   func() string
@@ -361,8 +362,10 @@ func (b *Brain) chat(ctx context.Context, messages []Message, toolDefs []tools.T
 	for i := len(b.recentOutcomes) - 1; i >= 0 && !b.recentOutcomes[i].OK; i-- {
 		trailingFails++
 	}
+	eff := escalateEffort(effort, trailingFails)
+	b.lastEffort = eff
 	b.mu.Unlock()
-	return b.chatWithModel(ctx, model, escalateEffort(effort, trailingFails), messages, toolDefs, toolChoice, maxTokens, timeout)
+	return b.chatWithModel(ctx, model, eff, messages, toolDefs, toolChoice, maxTokens, timeout)
 }
 
 // escalateEffort implements adaptive thinking for the tactical (fast) brain: routine continuation turns run at the
@@ -1101,6 +1104,7 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 		"reminders":        reminderNames,
 		"history_len":      histLen,
 		"finish_reason":    res.FinishReason,
+		"effort":           b.effortUsed(),
 	})
 
 	var contentVal any = res.Content
@@ -1415,4 +1419,10 @@ func normalizedToolSig(name, rawArgs string) string {
 	delete(m, "description")
 	b, _ := json.Marshal(m)
 	return name + ":" + string(b)
+}
+
+func (b *Brain) effortUsed() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.lastEffort
 }

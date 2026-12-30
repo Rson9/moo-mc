@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -92,6 +93,7 @@ func (tb *Toolbox) registerStructure(rec StructureRecord) {
 	s := tb.structsLocked()
 	s.recs[rec.ID] = &rec
 	s.saveLocked()
+	telemetry.Emit("struct_event", map[string]any{"kind": "designed", "sid": rec.ID, "skind": rec.Kind, "total": len(rec.Blocks)})
 }
 
 func (tb *Toolbox) structureRecords(dim string) []*StructureRecord {
@@ -310,6 +312,7 @@ func (tb *Toolbox) RepairStructures(ctx context.Context, args map[string]any) ma
 		}
 	}
 	tb.syncInventoryNow()
+	telemetry.Emit("struct_event", map[string]any{"kind": "repair", "sid": onlyID, "total": len(jobs), "missing": totalMissing, "done": repaired, "remaining": stillMissing, "dur_ms": time.Since(deadline.Add(-maxBuildBudget)).Milliseconds(), "detail": stopped})
 	out := map[string]any{
 		"ok":        stopped == "" || stopped == "time_budget",
 		"shape":     "repair",

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 )
 
 // Dry footing: floating / treading water is the wrong place to do work. Mining while !onGround is 5x slower
@@ -123,7 +124,8 @@ func (tb *Toolbox) ensureDryFooting(ctx context.Context, name string, args map[s
 	if !ok {
 		return false, "在水面且 16 格内找不到干燥落脚点，无法先上岸；操作效率/成功率会很低，建议先走到有陆地的方向。"
 	}
+	t0 := time.Now()
 	res := tb.Ctrl.Goto(ctx, float64(target[0])+0.5, float64(target[1]), float64(target[2])+0.5, 1.2, 8*time.Second)
-	_ = res
+	telemetry.Emit("footing", map[string]any{"tool": name, "ok": res.OK, "reason": res.Reason, "dist": int(math.Hypot(float64(target[0]-bp[0]), float64(target[2]-bp[2]))), "dur_ms": time.Since(t0).Milliseconds()})
 	return true, ""
 }

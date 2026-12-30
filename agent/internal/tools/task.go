@@ -1776,6 +1776,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 				"action":      act,
 				"reward":      reward,
 				"dur_ms":      durMs,
+				"focus":       focus,
 			})
 		}
 

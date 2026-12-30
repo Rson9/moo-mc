@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -354,6 +355,74 @@ CREATE TABLE IF NOT EXISTS lessons (
 	hits INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_lessons_ts ON lessons(ts_ms);
+
+-- Spatial ledger of every block the bot breaks/places (map-aware analytics: mess index, heatmaps, protection).
+CREATE TABLE IF NOT EXISTS block_ops (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts_ms INTEGER NOT NULL,
+	op TEXT NOT NULL DEFAULT '',
+	dim TEXT NOT NULL DEFAULT '',
+	x INTEGER NOT NULL DEFAULT 0,
+	y INTEGER NOT NULL DEFAULT 0,
+	z INTEGER NOT NULL DEFAULT 0,
+	block TEXT NOT NULL DEFAULT '',
+	ok INTEGER NOT NULL DEFAULT 1,
+	reason TEXT NOT NULL DEFAULT '',
+	home INTEGER NOT NULL DEFAULT 0,
+	structural INTEGER NOT NULL DEFAULT 0,
+	ctx TEXT NOT NULL DEFAULT '',
+	dur_ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_block_ops_ts ON block_ops(ts_ms);
+CREATE INDEX IF NOT EXISTS idx_block_ops_xz ON block_ops(x, z);
+
+-- Periodic world/progress snapshot (KPIs + context) so every change can be correlated with outcomes.
+CREATE TABLE IF NOT EXISTS progress (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts_ms INTEGER NOT NULL,
+	build TEXT NOT NULL DEFAULT '',
+	dim TEXT NOT NULL DEFAULT '',
+	x INTEGER NOT NULL DEFAULT 0,
+	y INTEGER NOT NULL DEFAULT 0,
+	z INTEGER NOT NULL DEFAULT 0,
+	hp REAL NOT NULL DEFAULT 0,
+	food INTEGER NOT NULL DEFAULT 0,
+	inv_used INTEGER NOT NULL DEFAULT 0,
+	inv_value REAL NOT NULL DEFAULT 0,
+	pick_tier INTEGER NOT NULL DEFAULT 0,
+	edible INTEGER NOT NULL DEFAULT 0,
+	focus TEXT NOT NULL DEFAULT '',
+	stage TEXT NOT NULL DEFAULT '',
+	todo TEXT NOT NULL DEFAULT '',
+	task_kind TEXT NOT NULL DEFAULT '',
+	farmland INTEGER NOT NULL DEFAULT 0,
+	crops_mature INTEGER NOT NULL DEFAULT 0,
+	crops_growing INTEGER NOT NULL DEFAULT 0,
+	hydrated INTEGER NOT NULL DEFAULT 0,
+	structures INTEGER NOT NULL DEFAULT 0,
+	struct_total INTEGER NOT NULL DEFAULT 0,
+	struct_missing INTEGER NOT NULL DEFAULT 0,
+	chunks INTEGER NOT NULL DEFAULT 0,
+	pois INTEGER NOT NULL DEFAULT 0,
+	on_water INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_progress_ts ON progress(ts_ms);
+
+-- Design / build / repair outcomes and per-structure health samples.
+CREATE TABLE IF NOT EXISTS struct_events (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts_ms INTEGER NOT NULL,
+	kind TEXT NOT NULL DEFAULT '',
+	sid TEXT NOT NULL DEFAULT '',
+	skind TEXT NOT NULL DEFAULT '',
+	total INTEGER NOT NULL DEFAULT 0,
+	missing INTEGER NOT NULL DEFAULT 0,
+	done INTEGER NOT NULL DEFAULT 0,
+	remaining INTEGER NOT NULL DEFAULT 0,
+	dur_ms INTEGER NOT NULL DEFAULT 0,
+	detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_struct_events_ts ON struct_events(ts_ms);
 `
 
 // Init starts (or replaces) the process-wide non-blocking SQLite WAL telemetry writer
@@ -384,6 +453,8 @@ func Init(dir string) {
 		return
 	}
 	migrateRLTracesColumns(db)
+	addColumnIfMissing(db, "auto_steps", "focus", "TEXT NOT NULL DEFAULT ''")
+	addColumnIfMissing(db, "brain_turns", "effort", "TEXT NOT NULL DEFAULT ''")
 
 	l := &logger{
 		dir:    dir,
@@ -865,14 +936,14 @@ func (l *logger) insertOne(tx *sql.Tx, ev *rawEvent) {
 		toolsStr, toolsCnt := asJoinedStrings(f["tools"])
 		remStr, _ := asJoinedStrings(f["reminders"])
 		_, _ = tx.Exec(
-			`INSERT INTO brain_turns(ts_ms,wake_reason,model,tools,tool_count,reply_len,prompt_tok,cached_tok,comp_tok,total_tok,llm_ms,ttft_ms,stream_ms,turn_cooldown_ms,observe_masked,reminders,history_len,finish_reason)
-			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			`INSERT INTO brain_turns(ts_ms,wake_reason,model,tools,tool_count,reply_len,prompt_tok,cached_tok,comp_tok,total_tok,llm_ms,ttft_ms,stream_ms,turn_cooldown_ms,observe_masked,reminders,history_len,finish_reason,effort)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			ev.tsMs, asStr(f["wake_reason"]), asStr(f["model"]), toolsStr, toolsCnt,
 			asInt(f["reply_len"]), asInt(f["prompt_tok"]), asInt(f["cached_tok"]),
 			asInt(f["comp_tok"]), asInt(f["total_tok"]), asInt(f["llm_ms"]),
 			asInt(f["ttft_ms"]), asInt(f["stream_ms"]), asInt(f["turn_cooldown_ms"]),
 			boolToInt(asBool(f["observe_masked"])), remStr, asInt(f["history_len"]),
-			asStr(f["finish_reason"]),
+			asStr(f["finish_reason"]), asStr(f["effort"]),
 		)
 	case "tool_call":
 		x0, y0, z0 := asPos3(f["pos_before"])
@@ -962,13 +1033,39 @@ func (l *logger) insertOne(tx *sql.Tx, ev *rawEvent) {
 	case "auto_step":
 		x, y, z := asPos3(f["pos"])
 		_, _ = tx.Exec(
-			`INSERT INTO auto_steps(ts_ms,cycle,dim,x,y,z,hp,food,inv_used,underground,has_chest,rule_goal,rule_weight,nn_top_goal,nn_top_prob,chosen_goal,action,reward,dur_ms)
-			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			`INSERT INTO auto_steps(ts_ms,cycle,dim,x,y,z,hp,food,inv_used,underground,has_chest,rule_goal,rule_weight,nn_top_goal,nn_top_prob,chosen_goal,action,reward,dur_ms,focus)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			ev.tsMs, asInt(f["cycle"]), asStr(f["dim"]), x, y, z, asFloat(f["hp"]),
 			asInt(f["food"]), asInt(f["inv_used"]), boolToInt(asBool(f["underground"])),
 			boolToInt(asBool(f["has_chest"])), asStr(f["rule_goal"]), asFloat(f["rule_weight"]),
 			asStr(f["nn_top_goal"]), asFloat(f["nn_top_prob"]), asStr(f["chosen_goal"]),
-			asStr(f["action"]), asFloat(f["reward"]), asInt(f["dur_ms"]),
+			asStr(f["action"]), asFloat(f["reward"]), asInt(f["dur_ms"]), asStr(f["focus"]),
+		)
+	case "block_op":
+		x, y, z := asPos3(f["pos"])
+		_, _ = tx.Exec(
+			`INSERT INTO block_ops(ts_ms,op,dim,x,y,z,block,ok,reason,home,structural,ctx,dur_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			ev.tsMs, asStr(f["op"]), asStr(f["dim"]), x, y, z, asStr(f["block"]),
+			boolToInt(asBoolDefault(f["ok"], true)), asStr(f["reason"]), boolToInt(asBool(f["home"])),
+			boolToInt(asBool(f["structural"])), asStr(f["ctx"]), asInt(f["dur_ms"]),
+		)
+	case "progress":
+		x, y, z := asPos3(f["pos"])
+		_, _ = tx.Exec(
+			`INSERT INTO progress(ts_ms,build,dim,x,y,z,hp,food,inv_used,inv_value,pick_tier,edible,focus,stage,todo,task_kind,farmland,crops_mature,crops_growing,hydrated,structures,struct_total,struct_missing,chunks,pois,on_water)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			ev.tsMs, asStr(f["build"]), asStr(f["dim"]), x, y, z, asFloat(f["hp"]), asInt(f["food"]),
+			asInt(f["inv_used"]), asFloat(f["inv_value"]), asInt(f["pick_tier"]), asInt(f["edible"]),
+			asStr(f["focus"]), asStr(f["stage"]), asStr(f["todo"]), asStr(f["task_kind"]),
+			asInt(f["farmland"]), asInt(f["crops_mature"]), asInt(f["crops_growing"]), asInt(f["hydrated"]),
+			asInt(f["structures"]), asInt(f["struct_total"]), asInt(f["struct_missing"]),
+			asInt(f["chunks"]), asInt(f["pois"]), boolToInt(asBool(f["on_water"])),
+		)
+	case "struct_event":
+		_, _ = tx.Exec(
+			`INSERT INTO struct_events(ts_ms,kind,sid,skind,total,missing,done,remaining,dur_ms,detail) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+			ev.tsMs, asStr(f["kind"]), asStr(f["sid"]), asStr(f["skind"]), asInt(f["total"]), asInt(f["missing"]),
+			asInt(f["done"]), asInt(f["remaining"]), asInt(f["dur_ms"]), asStr(f["detail"]),
 		)
 	case "lifecycle":
 		_, _ = tx.Exec(
@@ -992,6 +1089,56 @@ func (l *logger) insertOne(tx *sql.Tx, ev *rawEvent) {
 		_, _ = tx.Exec(`INSERT INTO misc_events(ts_ms,event,payload) VALUES(?,?,?)`, ev.tsMs, ev.event, b)
 	}
 }
+
+func addColumnIfMissing(db *sql.DB, table, col, def string) {
+	rows, err := db.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return
+	}
+	has := false
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notnull, pk int
+		var dflt any
+		if rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk) == nil && name == col {
+			has = true
+		}
+	}
+	rows.Close()
+	if !has {
+		_, _ = db.Exec("ALTER TABLE " + table + " ADD COLUMN " + col + " " + def)
+	}
+}
+
+// BuildVersion identifies the running binary (vcs revision [+dirty]) so analytics can compare versions.
+func BuildVersion() string {
+	buildVerOnce.Do(func() {
+		buildVer = "dev"
+		if bi, ok := debug.ReadBuildInfo(); ok {
+			rev, dirty := "", ""
+			for _, kv := range bi.Settings {
+				switch kv.Key {
+				case "vcs.revision":
+					rev = kv.Value
+				case "vcs.modified":
+					if kv.Value == "true" {
+						dirty = "+dirty"
+					}
+				}
+			}
+			if len(rev) >= 8 {
+				buildVer = rev[:8] + dirty
+			}
+		}
+	})
+	return buildVer
+}
+
+var (
+	buildVerOnce sync.Once
+	buildVer     string
+)
 
 func boolToInt(v bool) int {
 	if v {

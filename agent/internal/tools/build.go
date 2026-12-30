@@ -408,6 +408,9 @@ func (tb *Toolbox) Build(ctx context.Context, args map[string]any) map[string]an
 			dimName = "overworld"
 		}
 		tb.markPlaced(dimName, placedPositions)
+		for _, pp := range placedPositions {
+			tb.emitBlockOp("place", tb.World.GetBlockName(pp[0], pp[1], pp[2]), pp, true, "", "build:"+shape, 0)
+		}
 	}
 	if placed > 0 || cleared > 0 {
 		tb.syncInventoryNow()

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -383,6 +384,7 @@ func (tb *Toolbox) buildHouse(ctx context.Context, args map[string]any) map[stri
 		}
 	}
 	tb.syncInventoryNow()
+	telemetry.Emit("struct_event", map[string]any{"kind": "house_build", "sid": plan.record(dim, opts).ID, "skind": "house", "total": len(plan.Floor) + len(plan.Walls) + len(plan.Windows) + len(plan.Roof), "done": totalPlaced, "remaining": totalRemaining, "detail": stopped, "dur_ms": time.Since(deadline.Add(-maxBuildBudget)).Milliseconds()})
 	out := map[string]any{
 		"ok":        stopped == "" || stopped == "time_budget",
 		"shape":     "house",
