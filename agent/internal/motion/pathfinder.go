@@ -2042,6 +2042,20 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 			spliceRequestedAnchor = BlockPos{X: math.MinInt32}
 			lastNodeTime = time.Now()
 			if len(path) == 0 {
+				// Already within waypoint tolerance of path tail: treat as arrived if close,
+				// otherwise backoff & cap retries so empty post-processed paths NEVER spin 9,500+ replans!
+				if (goalPos != nil && rangeDist > 0 && distToGoal <= rangeDist) || goal.IsEnd(floored) || distToGoal <= 1.5 {
+					return GotoResult{OK: true, Arrived: true, Moved: movedRounded, Pos: posInt}
+				}
+				stuckReplans++
+				if stuckReplans >= 3 {
+					return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "stuck"}
+				}
+				select {
+				case <-ctx.Done():
+					return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "cancelled"}
+				case <-time.After(150 * time.Millisecond):
+				}
 				continue
 			}
 		}

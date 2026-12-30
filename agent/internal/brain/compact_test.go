@@ -127,3 +127,18 @@ func TestFoldOldObserveAndHardObserveStreak(t *testing.T) {
 		t.Fatalf("expected 2 most recent observes to stay verbatim")
 	}
 }
+
+func TestCollectRealUserMessagesStrictAllowlist(t *testing.T) {
+	hist := []Message{
+		{Role: "user", Content: "状态\n收到消息：\n[同伴Bot] moo：贴身不散开"},
+		{Role: "user", Content: "状态\n收到消息：\n[紧急警报] 你刚才已死亡并重生于 overworld (0,64,0)"},
+		{Role: "user", Content: "状态\n收到消息：\n[定时提醒到点] 入夜找末影人"},
+		{Role: "user", Content: "状态\n收到消息：\n[游戏公屏] Bob：帮我盖个桥"},
+		{Role: "user", Content: "状态\n收到消息：\n[Discord频道 | Justin (user_id=1, chat_id=2)]：去探险吧"},
+		{Role: "user", Content: "状态\n收到消息：\n[抖音直播弹幕 | 观众 小明] 盖个灯塔"},
+	}
+	got := collectRealUserMessages(hist, 2000)
+	if len(got) != 3 {
+		t.Fatalf("expected strictly 3 human messages (excluding peer bot/alert/timer), got %d: %+v", len(got), got)
+	}
+}

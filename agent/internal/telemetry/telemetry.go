@@ -715,6 +715,8 @@ func (l *logger) loop() {
 
 	ticker := time.NewTicker(flushInterval)
 	defer ticker.Stop()
+	checkpointTicker := time.NewTicker(10 * time.Minute)
+	defer checkpointTicker.Stop()
 	pruneTicker := time.NewTicker(1 * time.Hour)
 	defer pruneTicker.Stop()
 
@@ -740,9 +742,13 @@ func (l *logger) loop() {
 			}
 		case <-ticker.C:
 			flush()
+		case <-checkpointTicker.C:
+			flush()
+			_, _ = l.db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
 		case <-pruneTicker.C:
 			flush()
 			l.pruneOld()
+			_, _ = l.db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
 		}
 	}
 }

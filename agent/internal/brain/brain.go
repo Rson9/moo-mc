@@ -499,8 +499,33 @@ func (b *Brain) recordUsage(u chatUsage, latencyMs int64, action, target string)
 	}
 }
 
-// collectRealUserMessages extracts recent real player/Discord messages (skipping
-// pure heartbeat pulses and prior compaction checkpoints) so user goals survive compaction verbatim.
+// isRealHumanInputLine strictly allowlists standardized human input channels
+// (in-game non-peer public chat, IM private/group channels, and livestream danmaku)
+// so internal system alerts ([紧急警报], [定时提醒到点], [同伴Bot], task notices)
+// NEVER pollute real_user_cnt or compaction checkpoints.
+func isRealHumanInputLine(tl string) bool {
+	if tl == "" {
+		return false
+	}
+	if strings.HasPrefix(tl, "[游戏公屏") {
+		return true
+	}
+	if strings.HasPrefix(tl, "[") {
+		if end := strings.IndexByte(tl, ']'); end > 1 {
+			hdr := tl[1:end]
+			if strings.Contains(hdr, "私聊 |") ||
+				strings.Contains(hdr, "群聊 |") ||
+				strings.Contains(hdr, "频道 |") ||
+				strings.Contains(hdr, "| 观众 ") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// collectRealUserMessages extracts recent real player/IM/livestream messages using strict
+// standardized-channel allowlisting so user goals survive compaction verbatim with zero noise.
 func collectRealUserMessages(history []Message, maxRunes int) []string {
 	var collected []string
 	used := 0
@@ -524,15 +549,12 @@ func collectRealUserMessages(history []Message, maxRunes int) []string {
 		if msgPart == "" {
 			continue
 		}
-		// Filter out peer-bot chatter ([同伴Bot]) so another AI's public chat is NEVER
-		// elevated to top-priority human player directives across compactions.
 		var humanLines []string
 		for _, line := range strings.Split(msgPart, "\n") {
 			tl := strings.TrimSpace(line)
-			if tl == "" || strings.HasPrefix(tl, "[同伴Bot]") {
-				continue
+			if isRealHumanInputLine(tl) {
+				humanLines = append(humanLines, tl)
 			}
-			humanLines = append(humanLines, tl)
 		}
 		if len(humanLines) == 0 {
 			continue
