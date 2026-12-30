@@ -126,9 +126,24 @@ func (tb *Toolbox) useChestProto(ctx context.Context, op string, bx, by, bz int,
 			copy(curSlots, tb.World.OpenSlots[:chestSize])
 			tb.World.Mu.RUnlock()
 
+			hasExact := false
+			for _, s := range curSlots {
+				if s.Count > 0 && normalizeItemKeyword(s.Name) == normalizeItemKeyword(req.Item) {
+					hasExact = true
+					break
+				}
+			}
+
 			for i := 0; i < len(curSlots) && rem > 0; i++ {
 				s := curSlots[i]
-				if s.Count <= 0 || !matchesItemKeyword(s.Name, req.Item) {
+				if s.Count <= 0 {
+					continue
+				}
+				if hasExact {
+					if normalizeItemKeyword(s.Name) != normalizeItemKeyword(req.Item) {
+						continue
+					}
+				} else if !matchesItemKeyword(s.Name, req.Item) {
 					continue
 				}
 				lastName = s.Name
@@ -188,10 +203,26 @@ func (tb *Toolbox) useChestProto(ctx context.Context, op string, bx, by, bz int,
 			pInv = tb.World.Inv
 			tb.World.Mu.RUnlock()
 
+			hasExact := false
+			for invIdx := 9; invIdx <= 44; invIdx++ {
+				s := pInv[invIdx]
+				if s.Count > 0 && normalizeItemKeyword(s.Name) == normalizeItemKeyword(req.Item) {
+					hasExact = true
+					break
+				}
+			}
+
 			// Player inventory slots 9..44 map to open-container slots [chestSize .. chestSize+35].
 			for invIdx := 9; invIdx <= 44 && rem > 0; invIdx++ {
 				s := pInv[invIdx]
-				if s.Count <= 0 || !matchesItemKeyword(s.Name, req.Item) {
+				if s.Count <= 0 {
+					continue
+				}
+				if hasExact {
+					if normalizeItemKeyword(s.Name) != normalizeItemKeyword(req.Item) {
+						continue
+					}
+				} else if !matchesItemKeyword(s.Name, req.Item) {
 					continue
 				}
 				lastName = s.Name

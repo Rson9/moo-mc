@@ -720,6 +720,12 @@ func (tb *Toolbox) Task(args map[string]any) map[string]any {
 
 		case "steps":
 			rawSteps, ok := args["steps"].([]any)
+			if !ok {
+				if s, isStr := args["steps"].(string); isStr && strings.TrimSpace(s) != "" {
+					_ = json.Unmarshal([]byte(s), &rawSteps)
+					ok = len(rawSteps) > 0
+				}
+			}
 			if !ok || len(rawSteps) == 0 {
 				return map[string]any{"ok": false, "reason": "missing_steps", "hint": "steps 任务需要提供非空步骤数组 steps: [{\"tool\":\"go\",\"args\":{...}}, ...]"}
 			}
@@ -1235,6 +1241,7 @@ func (tb *Toolbox) runFarmTask(ctx context.Context, tr *TaskRunner, id, crop str
 		if tb.World.InvSummary()[seedItem] > 0 {
 			hoe := tb.ensureHoeForFarming(ctx)
 			if hoe != "" {
+				consecFail := 0
 				for i, soil := range tillableHydrated {
 					if ctx.Err() != nil || tb.World.InvSummary()[seedItem] <= 0 {
 						break
@@ -1249,6 +1256,7 @@ func (tb *Toolbox) runFarmTask(ctx context.Context, tr *TaskRunner, id, crop str
 						"x":      float64(soil[0]), "y": float64(soil[1]), "z": float64(soil[2]),
 					})
 					if tok, _ := tillRes["ok"].(bool); tok && tb.World.GetBlockName(soil[0], soil[1], soil[2]) == "farmland" {
+						consecFail = 0
 						tilled++
 						placeRes := tb.runPhysicalStep(ctx, "place", map[string]any{
 							"item": seedItem,
@@ -1256,6 +1264,19 @@ func (tb *Toolbox) runFarmTask(ctx context.Context, tr *TaskRunner, id, crop str
 						})
 						if pok, _ := placeRes["ok"].(bool); pok {
 							replanted++
+						}
+					} else {
+						consecFail++
+						if tr != nil && tr.onLog != nil && consecFail <= 2 {
+							sx, sy, sz := tb.World.Pos()
+							tr.onLog("WARN", fmt.Sprintf("[FARM] till failed at %v (self=[%.1f,%.1f,%.1f] blk=%s above=%s held=%s slot=%d res=%v)",
+								soil, sx, sy, sz,
+								tb.World.GetBlockName(soil[0], soil[1], soil[2]),
+								tb.World.GetBlockName(soil[0], soil[1]+1, soil[2]),
+								tb.World.HeldItem().Name, tb.World.HeldSlot, tillRes["reason"]))
+						}
+						if consecFail >= 3 && tilled == 0 {
+							break
 						}
 					}
 				}

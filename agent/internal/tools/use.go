@@ -1844,7 +1844,8 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 	}
 
 	if hasBlock {
-		if mv := tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 3.0, 0); mv.Reason == "interrupted_by_damage" {
+		tb.closeActiveWindow()
+		if mv := tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by+1), float64(bz)+0.5, 2.4, 0); mv.Reason == "interrupted_by_damage" {
 			return map[string]any{"ok": false, "reason": "interrupted_by_damage", "pos": [3]int{bx, by, bz}, "hint": "走近方块途中受到攻击，已中止。"}
 		}
 		px, py, pz := tb.World.Pos()
@@ -1901,6 +1902,24 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 				return map[string]any{"ok": false, "reason": reason, "block": fresh, "pos": [3]int{bx, by, bz}, "item": equipped, "hint": hint}
 			}
 		}
+		// Lower reflex offhand shield if raised and mark main hand busy so 20Hz tick reflex never blocks UseItemOn
+		// (vanilla ServerGamePacketListenerImpl.handleUseItemOn ignores UseItemOn while player.isUsingItem() is true!)
+		// or steals rotation / HeldSlot mid-click.
+		tb.World.Mu.Lock()
+		wasShield := tb.World.ReflexShieldUp
+		tb.World.ReflexShieldUp = false
+		tb.World.UsingMainHand = true
+		tb.World.Mu.Unlock()
+		if wasShield && tb.Client != nil {
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(proto.PlayerActionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+			time.Sleep(55 * time.Millisecond)
+		}
+		defer func() {
+			tb.World.Mu.Lock()
+			tb.World.UsingMainHand = false
+			tb.World.Mu.Unlock()
+		}()
+
 		// Goto, prepareTillSpot (digBlockAt), or 20Hz Reflex can switch HeldSlot away from itemKw before packet send.
 		// Always re-assert the requested item in hotbar right before firing C2SPlayUseItemOn!
 		equipSlot := -1
@@ -1926,48 +1945,86 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 		aimY := float64(by) + 0.5
 		hitY := float32(0.5)
 		if !isBlockSwitch {
-			aimY = float64(by) + 0.95
+			aimY = float64(by) + 1.0
 			hitY = 1.0
 		}
-		tb.Ctrl.LookAt(float64(bx)+0.5, aimY, float64(bz)+0.5)
-		time.Sleep(45 * time.Millisecond)
-
-		stateBefore := tb.World.GetBlockState(bx, by, bz)
-		aboveBefore := tb.World.GetBlockState(bx, by+1, bz)
-		heldBefore := tb.World.HeldItem()
-		sendUseOn := func() {
+		syncAimAndSend := func(face int32, cx, cy, cz float32) {
+			hx := float64(bx) + float64(cx)
+			hy := float64(by) + float64(cy)
+			hz := float64(bz) + float64(cz)
+			yaw, pitch := tb.Ctrl.LookAtFast(hx, hy, hz)
 			if tb.Client == nil {
 				return
 			}
+			tb.World.Mu.RLock()
+			spx, spy, spz := tb.World.X, tb.World.Y, tb.World.Z
+			onGnd := tb.World.OnGround
+			tb.World.Mu.RUnlock()
+			var mflags byte
+			if onGnd {
+				mflags = 1
+			}
+			_ = tb.Client.WritePacket(pk.Marshal(
+				proto.C2SPlayMovePlayerPosRot,
+				pk.Double(spx), pk.Double(spy), pk.Double(spz),
+				pk.Float(yaw), pk.Float(pitch),
+				pk.Byte(mflags),
+			))
+			time.Sleep(25 * time.Millisecond)
 			_ = tb.Client.WritePacket(pk.Marshal(
 				proto.C2SPlayUseItemOn, pk.VarInt(0),
 				pk.Long(world.EncodeBlockPos(bx, by, bz)),
-				pk.VarInt(1), pk.Float(0.5), pk.Float(hitY), pk.Float(0.5),
+				pk.VarInt(face), pk.Float(cx), pk.Float(cy), pk.Float(cz),
 				pk.Boolean(false), pk.Boolean(false), pk.VarInt(tb.Ctrl.NextSeq()),
 			))
 			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
 			tb.World.RecordSwing()
 		}
-		sendUseOn()
-		time.Sleep(250 * time.Millisecond)
+		_ = aimY
+		stateBefore := tb.World.GetBlockState(bx, by, bz)
+		aboveBefore := tb.World.GetBlockState(bx, by+1, bz)
+		heldBefore := tb.World.HeldItem()
+		syncAimAndSend(1, 0.5, hitY, 0.5)
+		time.Sleep(220 * time.Millisecond)
 		if isHoe && isHoeTillable(fresh) {
 			for i := 0; i < 3 && tb.World.GetBlockState(bx, by, bz) == stateBefore; i++ {
-				time.Sleep(80 * time.Millisecond)
+				time.Sleep(70 * time.Millisecond)
 			}
-			// If a transient combat/reflex tick desynced the click, re-assert slot and retry once.
+			// Retry once via best exposed side face (or center cursor 0.5) if top-face click didn't register.
 			if tb.World.GetBlockState(bx, by, bz) == stateBefore && equipSlot >= 0 {
 				if tb.Client != nil {
+					_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(proto.PlayerActionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
 					_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlaySetCarriedItem, pk.Short(equipSlot)))
 				}
 				tb.World.Mu.Lock()
 				tb.World.HeldSlot = equipSlot
 				tb.World.Mu.Unlock()
 				time.Sleep(55 * time.Millisecond)
-				tb.Ctrl.LookAt(float64(bx)+0.5, float64(by)+0.95, float64(bz)+0.5)
-				time.Sleep(35 * time.Millisecond)
-				sendUseOn()
+				rFace, rcx, rcy, rcz := int32(1), float32(0.5), float32(0.5), float32(0.5)
+				epx, _, epz := tb.World.Pos()
+				type sideOpt struct {
+					face       int32
+					nx, nz     int
+					cx, cy, cz float32
+				}
+				bestD := math.MaxFloat64
+				for _, so := range []sideOpt{
+					{2, 0, -1, 0.5, 0.5, 0.0},
+					{3, 0, 1, 0.5, 0.5, 1.0},
+					{4, -1, 0, 0.0, 0.5, 0.5},
+					{5, 1, 0, 1.0, 0.5, 0.5},
+				} {
+					if world.IsPassable(tb.World.GetBlockName(bx+so.nx, by, bz+so.nz)) {
+						d := math.Hypot(float64(bx)+float64(so.cx)-epx, float64(bz)+float64(so.cz)-epz)
+						if d < bestD {
+							bestD = d
+							rFace, rcx, rcy, rcz = so.face, so.cx, so.cy, so.cz
+						}
+					}
+				}
+				syncAimAndSend(rFace, rcx, rcy, rcz)
 				for i := 0; i < 4 && tb.World.GetBlockState(bx, by, bz) == stateBefore; i++ {
-					time.Sleep(90 * time.Millisecond)
+					time.Sleep(80 * time.Millisecond)
 				}
 			}
 		}
