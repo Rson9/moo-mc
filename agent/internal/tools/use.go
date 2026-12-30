@@ -1891,6 +1891,13 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 				"hint":   "在主世界或末地使用充能的重生锚会直接爆炸！仅下界可安全使用重生锚。",
 			}
 		}
+		// Tilling needs AIR directly above the soil (vanilla HoeItem). Grass/flowers on top silently make the
+		// hoe do nothing, so clear replaceable plants first and report anything else that blocks it.
+		if strings.HasSuffix(held, "_hoe") && isHoeTillable(fresh) {
+			if reason, hint := tb.prepareTillSpot(ctx, bx, by, bz); reason != "" {
+				return map[string]any{"ok": false, "reason": reason, "block": fresh, "pos": [3]int{bx, by, bz}, "item": equipped, "hint": hint}
+			}
+		}
 		stateBefore := tb.World.GetBlockState(bx, by, bz)
 		aboveBefore := tb.World.GetBlockState(bx, by+1, bz)
 		heldBefore := tb.World.HeldItem()
@@ -1901,6 +1908,12 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 			pk.Boolean(false), pk.Boolean(false), pk.VarInt(tb.Ctrl.NextSeq()),
 		))
 		time.Sleep(250 * time.Millisecond)
+		if strings.HasSuffix(held, "_hoe") {
+			// Block updates can lag a few ticks behind the interaction ack; give tilling time to show up.
+			for i := 0; i < 6 && tb.World.GetBlockState(bx, by, bz) == stateBefore; i++ {
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
 		if text := strArg(args, "text"); text != "" && proto.BlockHasTag(fresh, proto.BlockTagSign) {
 			tb.writeSignLines(bx, by, bz, text)
 		}

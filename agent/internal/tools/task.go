@@ -1096,8 +1096,7 @@ func (tb *Toolbox) runFarmTask(ctx context.Context, tr *TaskRunner, id, crop str
 				} else if blk == "farmland" && world.IsAir(tb.World.GetBlockNameLocked(bx, by+1, bz)) {
 					emptyFarmland = append(emptyFarmland, [3]int{bx, by + 1, bz})
 				} else if (blk == "dirt" || blk == "grass_block") &&
-					world.IsAir(tb.World.GetBlockNameLocked(bx, by+1, bz)) &&
-					world.IsAir(tb.World.GetBlockNameLocked(bx, by+2, bz)) &&
+					tb.tillHeadroomLocked(bx, by, bz) &&
 					tb.hasHydratedWaterNearbyLocked(bx, by, bz) {
 					tillableHydrated = append(tillableHydrated, [3]int{bx, by, bz})
 				}
@@ -1120,7 +1119,7 @@ func (tb *Toolbox) runFarmTask(ctx context.Context, tr *TaskRunner, id, crop str
 	}
 	mature = sortNear(mature, 24)
 	emptyFarmland = sortNear(emptyFarmland, 16)
-	tillableHydrated = sortNear(tillableHydrated, 12)
+	tillableHydrated = sortNear(tillableHydrated, 24)
 
 	harvested := 0
 	replanted := 0
@@ -1171,7 +1170,7 @@ func (tb *Toolbox) runFarmTask(ctx context.Context, tr *TaskRunner, id, crop str
 	}
 
 	// Phase 3: Auto-repair / rebuild farmland near water when no mature/planted crops were tended!
-	if harvested == 0 && replanted == 0 && len(tillableHydrated) > 0 {
+	if len(tillableHydrated) > 0 {
 		// If we're out of wheat_seeds, cut nearby grass briefly to gather seeds first.
 		if seedItem == "wheat_seeds" && tb.World.InvSummary()[seedItem] == 0 {
 			if grassPos := tb.findGatherPositions("short_grass", 16, 6); len(grassPos) > 0 {
@@ -1208,6 +1207,14 @@ func (tb *Toolbox) runFarmTask(ctx context.Context, tr *TaskRunner, id, crop str
 				}
 			}
 		}
+	}
+
+	// Phase 4: speed up with bone meal (age +2..5 per use), then harvest + replant what became mature.
+	if n := tb.World.InvSummary()["bone_meal"]; n > 0 {
+		boneUsed, boneHarvested, boneReplanted := tb.boneMealAndHarvest(ctx, tr, id, cropBlock, seedItem, radius, startDeath)
+		_ = boneUsed
+		harvested += boneHarvested
+		replanted += boneReplanted
 	}
 
 	if harvested == 0 && replanted == 0 && tilled == 0 {

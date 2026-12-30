@@ -86,6 +86,15 @@ func TestStructureProtection(t *testing.T) {
 	if tb.structureProtection(2, 63, 2, "stone") != "protected_structure_support" {
 		t.Fatalf("stone hugging the planks next to the base must be protected")
 	}
+	// Crops growing on farmland inside the home zone must stay harvestable.
+	set(9, 64, 2, "wheat")
+	set(9, 63, 2, "farmland")
+	if got := tb.structureProtection(9, 64, 2, "wheat"); got != "" {
+		t.Fatalf("wheat on farmland near base must be harvestable, got %q", got)
+	}
+	if tb.structureProtection(9, 63, 2, "farmland") != "protected_farmland" {
+		t.Fatalf("farmland itself stays protected")
+	}
 	if !withForceDigOK(t) {
 		t.Fatalf("force flag broken")
 	}
@@ -99,12 +108,12 @@ func withForceDigOK(t *testing.T) bool {
 
 func TestPlanFocusCoherence(t *testing.T) {
 	cases := map[string]string{
-		"水边开垦并播种≥16格农田":           "farm",
+		"水边开垦并播种≥16格农田":          "farm",
 		"骨粉催熟收割并合成面包/烤食，非腐肉食物≥8": "farm",
-		"存冗余建材入近箱，背包压到≤24格":         "base",
-		"下矿找铁和钻石，掘进矿道":             "mine",
-		"砍原木16根":                   "wood",
-		"随便逛逛":                     "",
+		"存冗余建材入近箱，背包压到≤24格":      "base",
+		"下矿找铁和钻石，掘进矿道":           "mine",
+		"砍原木16根":                 "wood",
+		"随便逛逛":                   "",
 	}
 	for text, want := range cases {
 		if got := classifyPlanFocus(text); got != want {
@@ -148,5 +157,28 @@ func TestNearestDryStand(t *testing.T) {
 	}
 	if !isAquaticBlock("kelp_plant") || isAquaticBlock("stone") {
 		t.Fatalf("aquatic block classification wrong")
+	}
+}
+
+func TestTillHeadroom(t *testing.T) {
+	w := newTestChunkWorld()
+	ch := w.Chunks[world.ChunkKey{X: 0, Z: 0}]
+	set := func(x, y, z int, n string) { ch.SetBlockState(x, y, z, blockStateID(n)) }
+	set(1, 63, 1, "grass_block") // air above -> tillable
+	set(3, 63, 1, "grass_block")
+	set(3, 64, 1, "short_grass") // replaceable plant above -> tillable after clearing
+	set(5, 63, 1, "grass_block")
+	set(5, 64, 1, "oak_log") // solid above -> not tillable
+	tb := &Toolbox{World: w}
+	w.Mu.RLock()
+	defer w.Mu.RUnlock()
+	if !tb.tillHeadroomLocked(1, 63, 1) || !tb.tillHeadroomLocked(3, 63, 1) {
+		t.Fatalf("air / replaceable plant above must be tillable")
+	}
+	if tb.tillHeadroomLocked(5, 63, 1) {
+		t.Fatalf("log above must not be tillable")
+	}
+	if !isHoeTillable("grass_block") || isHoeTillable("stone") {
+		t.Fatalf("hoe tillable classification wrong")
 	}
 }

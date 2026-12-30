@@ -67,7 +67,7 @@ func isStructuralBlock(name string) bool {
 		"smithing_table", "brewing_stand", "grindstone", "stonecutter", "loom", "cartography_table",
 		"fletching_table", "composter", "cauldron", "bookshelf", "lectern", "bell", "barrel",
 		"glass", "glass_pane", "bricks", "iron_bars", "item_frame", "glow_item_frame", "painting",
-		"campfire", "soul_campfire", "farmland", "dirt_path", "hay_block", "lantern", "soul_lantern":
+		"campfire", "soul_campfire", "hay_block", "lantern", "soul_lantern":
 		return true
 	}
 	return false
@@ -269,6 +269,11 @@ func (tb *Toolbox) structureProtection(x, y, z int, blk string) string {
 	}
 	if isStructuralBlock(blk) || tb.isPlacedBlock(dim, x, y, z) {
 		return "protected_structure"
+	}
+	// Plants, crops, torches and other non-colliding blocks are never "structure": harvesting a wheat field
+	// next to the base must keep working.
+	if world.IsPassable(blk) {
+		return ""
 	}
 	if tb.WorldMem == nil || !tb.inHomeZone(dim, x, y, z) {
 		return ""
