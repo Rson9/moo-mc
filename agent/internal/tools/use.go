@@ -79,6 +79,12 @@ func (tb *Toolbox) Use(ctx context.Context, args map[string]any) map[string]any 
 		return tb.useGrind(ctx, args)
 	case "stonecut":
 		return tb.useStonecut(ctx, args)
+	case "bundle":
+		return tb.useBundle(args)
+	case "breed":
+		return tb.useBreed(ctx, args)
+	case "barter":
+		return tb.useBarter(ctx, args)
 	case "interact":
 		return tb.useInteract(ctx, args)
 	case "equip":
@@ -88,7 +94,7 @@ func (tb *Toolbox) Use(ctx context.Context, args map[string]any) map[string]any 
 	case "dismount":
 		return tb.useDismount()
 	default:
-		return map[string]any{"ok": false, "reason": "unknown_use:" + act, "hint": "支持的 action: eat, attack, sleep, chest, craft, smelt, trade, interact, equip, drop, dismount"}
+		return map[string]any{"ok": false, "reason": "unknown_use:" + act, "hint": "支持的 action: eat, attack, sleep, chest, craft, smelt, trade, enchant, anvil, smith, brew, grind, stonecut, bundle, breed, barter, interact, equip, drop, dismount"}
 	}
 }
 
@@ -1126,6 +1132,21 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		return map[string]any{"ok": false, "reason": "no_target", "hint": "附近 100 格内没有可攻击目标。"}
 	}
 
+	// MC 1.21.4+ Creaking is completely invincible to direct damage; staring at it freezes it while you
+	// locate and axe its creaking_heart block inside pale_oak logs!
+	if target.TypeName == "creaking" {
+		if tb.Ctrl != nil {
+			tb.Ctrl.LookAt(target.X, target.Y+1.6, target.Z)
+		}
+		return map[string]any{
+			"ok":     false,
+			"reason": "creaking_invincible",
+			"target": "creaking",
+			"pos":    [3]int{int(math.Floor(target.X)), int(math.Floor(target.Y)), int(math.Floor(target.Z))},
+			"hint":   "嘎枝 (creaking) 本体免疫一切伤害！请保持面向它（视线注视即可使其定身），不要背身逃跑，用 observe 寻找附近苍白橡木内的 creaking_heart（嘎枝之心）并用斧头挖除即可消灭它。",
+		}
+	}
+
 	if wantBow && target.TypeName == "enderman" {
 		return map[string]any{
 			"ok":     false,
@@ -1369,9 +1390,9 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 			}
 			// Shield-weave during cooldown when holding offhand shield (and not on 5s axe-disable cooldown):
 			// - For creepers within 3.8m (or cornered when !safeBack), face it and raise shield to block 100% blast dmg!
-			// - For other close melee/multi-mob threats (except 100% axe-disabling vindicators / piglin_brutes), weave shield block.
+			// - Skip axe-disabling vindicators/piglin_brutes AND witches (whose magic splash potions bypass shields!).
 			raisedShield := false
-			wantShieldWeave := hasOffhandShield && target.TypeName != "vindicator" && target.TypeName != "piglin_brute" && swingDelay >= 350*time.Millisecond &&
+			wantShieldWeave := hasOffhandShield && target.TypeName != "vindicator" && target.TypeName != "piglin_brute" && target.TypeName != "witch" && swingDelay >= 350*time.Millisecond &&
 				((target.TypeName == "creeper" && (d <= 3.8 || !safeBack)) ||
 					(target.TypeName != "creeper" && (d <= 2.8 || nearbyHostileCnt >= 2)))
 			if wantShieldWeave {
@@ -1527,6 +1548,26 @@ func (tb *Toolbox) useSleep(ctx context.Context, args map[string]any) map[string
 		pk.Boolean(false), pk.Boolean(false), pk.VarInt(tb.Ctrl.NextSeq()),
 	))
 	time.Sleep(450 * time.Millisecond)
+
+	// Single-player / multiplayer anti-phantom touch-bed mode (op="reset_insomnia"):
+	// Simply lying down on a bed for ~0.5s resets vanilla TIME_SINCE_REST (preventing Phantoms for 3 MC days)
+	// without needing all online players to sleep at once!
+	if strings.EqualFold(strArg(args, "op"), "reset_insomnia") {
+		time.Sleep(250 * time.Millisecond)
+		if tb.Ctrl != nil {
+			tb.Ctrl.WakeUp()
+		}
+		tb.World.Mu.Lock()
+		tb.World.Sleeping = false
+		tb.World.Mu.Unlock()
+		return map[string]any{
+			"ok":            true,
+			"insomniaReset": true,
+			"sleeping":      false,
+			"bed":           [3]int{bx, by, bz},
+			"hint":          "已单人摸床并起身，幻翼失眠计时 (TIME_SINCE_REST) 与重生点已重置。",
+		}
+	}
 
 	// Verify whether the server actually put Moo_Agent into bed (or sent an overlay rejection message).
 	tb.World.Mu.RLock()

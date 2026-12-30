@@ -799,7 +799,7 @@ func (a *MooAgent) runReflexTick(
 	isRangedCounter := closestThreat != nil && closestDist > engageRadius && closestDist <= 20.0 &&
 		hp >= rp.CounterMinHP && hasBow &&
 		(isRangedAimerType(closestThreat.TypeName) || closestThreat.TypeName == "ghast" || recentDmg)
-	if closestThreat != nil && !shouldRetreat && (closestDist <= engageRadius || isRangedCounter) && hp >= rp.CounterMinHP && armed && time.Since(*lastDefendAt) >= 2*time.Second {
+	if closestThreat != nil && closestThreat.TypeName != "creaking" && !shouldRetreat && (closestDist <= engageRadius || isRangedCounter) && hp >= rp.CounterMinHP && armed && time.Since(*lastDefendAt) >= 2*time.Second {
 		*lastDefendAt = time.Now()
 		beforeInv := w.InvSummary()
 		res := tb.Use(ctx, map[string]any{
@@ -1213,7 +1213,7 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 				cp := *e
 				nearCreeper = &cp
 			}
-			if !usingMainHand && w.IsHostileEntityLocked(e, now) && e.TypeName != "creeper" {
+			if !usingMainHand && w.IsHostileEntityLocked(e, now) && e.TypeName != "creeper" && e.TypeName != "creaking" {
 				hd := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
 				if hd < bestDriveByDist {
 					bestDriveByDist = hd

@@ -240,6 +240,18 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 	if dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py+1.62, pz) > 4.6 {
 		return map[string]any{"ok": false, "reason": "too_far", "hint": "走不到箱子旁。"}
 	}
+	// Vanilla Piglin aggro guard: opening ANY chest/barrel/shulker/ender_chest within a Piglin's LOS
+	// in the_nether instantly angers all nearby Piglins even when wearing gold armor!
+	if !boolArg(args, "force", false) {
+		if watching, pdist := tb.isPiglinWatching(bx, by, bz); watching {
+			return map[string]any{
+				"ok":     false,
+				"reason": "piglin_watching",
+				"pos":    [3]int{bx, by, bz},
+				"hint":   fmt.Sprintf("下界 %.1fm 内有猪灵正注视该容器！直接开箱会瞬间激怒全体猪灵（即使穿了金甲）。请先用方块隔断猪灵视线、用漏斗抽物、或清怪后再开箱（强开可传 force=true）。", pdist),
+			}
+		}
+	}
 	hasRCON := tb.RCON != nil && tb.RCON.Password != ""
 	if !hasRCON {
 		if tb.Client != nil {

@@ -491,6 +491,13 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 		}
 		return "", "blocked_by_los"
 	}
+	// Vanilla Piglin aggro guard: mining gold ore / gold blocks / gilded blackstone in front of a Piglin
+	// instantly angers all nearby Piglins even when wearing gold armor!
+	if isPiglinGuardedGoldBlock(blk) {
+		if watching, _ := tb.isPiglinWatching(bx, by, bz); watching {
+			return "", "piglin_watching"
+		}
+	}
 	tb.equipBestToolFor(blk)
 	// Silk Touch protection for high-value fragile blocks (e.g. ender_chest drops only 8 obsidian without Silk Touch!).
 	if blk == "ender_chest" {

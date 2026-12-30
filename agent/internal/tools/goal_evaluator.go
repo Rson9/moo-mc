@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -112,6 +113,40 @@ func (tb *Toolbox) EvaluateGoalOptions(wm SemanticWorldModel) []GoalOption {
 	}
 
 	// --- 3. STORAGE PRESSURE MULTI-PATH EVALUATOR ---
+	if wm.Storage.InvUsed >= 26 {
+		hasBundle := false
+		for name, cnt := range inv {
+			if cnt > 0 && isBundleItem(name) {
+				hasBundle = true
+				break
+			}
+		}
+		if hasBundle {
+			all = append(all, GoalOption{
+				Goal:     "storage",
+				Method:   "pack_bundle",
+				Label:    "用随身收纳袋 use(action=bundle, op=pack) 归拢零散杂物腾格",
+				Score:    scoreOptionROI(16.0, 3.0, 0.0, hp),
+				EstSec:   3,
+				Risk:     0,
+				Yield:    16,
+				Horizon:  "immediate",
+				Feasible: true,
+			})
+		} else if inv["string"] >= 1 && inv["leather"] >= 1 {
+			all = append(all, GoalOption{
+				Goal:     "storage",
+				Method:   "craft_bundle",
+				Label:    "用 1 线 + 1 皮革直接手搓收纳袋 (bundle) 根治碎片爆仓",
+				Score:    scoreOptionROI(19.0, 4.0, 0.0, hp),
+				EstSec:   4,
+				Risk:     0,
+				Yield:    19,
+				Horizon:  "sustainable",
+				Feasible: true,
+			})
+		}
+	}
 	if wm.Storage.InvUsed >= 28 {
 		if rawItem, blkItem, crafts := FindBestCompressibleItem(inv); crafts > 0 {
 			all = append(all, GoalOption{
@@ -153,10 +188,12 @@ func (tb *Toolbox) EvaluateGoalOptions(wm SemanticWorldModel) []GoalOption {
 		}
 	}
 
-	// --- 4. GEAR / ARMOR DEFICIT EVALUATOR ---
+	// --- 4. GEAR / ARMOR DEFICIT EVALUATOR (including 1.21.9+ Copper transition tier!) ---
 	if wm.Gear.ArmorPieces < 3 || wm.Gear.PickaxeTier == "none" || wm.Gear.PickaxeTier == "wood_or_gold" {
 		ironReady := inv["iron_ingot"]
 		rawIron := inv["raw_iron"]
+		copperReady := inv["copper_ingot"]
+		rawCopper := inv["raw_copper"]
 		if ironReady >= 3 {
 			all = append(all, GoalOption{
 				Goal:     "gear",
@@ -178,6 +215,30 @@ func (tb *Toolbox) EvaluateGoalOptions(wm SemanticWorldModel) []GoalOption {
 				EstSec:   35,
 				Risk:     0.05,
 				Yield:    20,
+				Horizon:  "immediate",
+				Feasible: true,
+			})
+		} else if copperReady >= 4 && wm.Gear.ArmorPieces < 3 {
+			all = append(all, GoalOption{
+				Goal:     "gear",
+				Method:   "craft_copper_gear",
+				Label:    fmt.Sprintf("缺铁过渡：用随身铜锭×%d 合成铜甲/铜工具(护甲与耐久优于皮/金)", copperReady),
+				Score:    scoreOptionROI(16.0, 6.0, 0.0, hp),
+				EstSec:   6,
+				Risk:     0,
+				Yield:    16,
+				Horizon:  "immediate",
+				Feasible: true,
+			})
+		} else if rawCopper >= 5 && wm.Gear.ArmorPieces < 2 {
+			all = append(all, GoalOption{
+				Goal:     "gear",
+				Method:   "smelt_raw_copper",
+				Label:    fmt.Sprintf("缺铁过渡：熔炼随身粗铜×%d 打造铜甲护身", rawCopper),
+				Score:    scoreOptionROI(14.0, 30.0, 0.05, hp),
+				EstSec:   30,
+				Risk:     0.05,
+				Yield:    14,
 				Horizon:  "immediate",
 				Feasible: true,
 			})
@@ -466,7 +527,8 @@ func (tb *Toolbox) evalFoodOptions(wm SemanticWorldModel, dim string, px, py, pz
 	return opts
 }
 
-// bestWeaponDPS estimates the player's effective combat DPS from carried melee/ranged weapons.
+// BestCombatWeaponDPS estimates effective combat DPS directly from MC 26.4.1 ItemRuntimeProps
+// (covering swords, axes, copper weapons, spears, tridents, maces, and bow+arrows with zero hardcoding).
 func BestCombatWeaponDPS(inv map[string]int) (dps float64, hasMelee bool, hasBow bool) {
 	bestMelee := 0.0
 	hasArrows := false
@@ -474,21 +536,22 @@ func BestCombatWeaponDPS(inv map[string]int) (dps float64, hasMelee bool, hasBow
 		if cnt <= 0 {
 			continue
 		}
-		switch name {
-		case "netherite_sword", "mace":
-			bestMelee = math.Max(bestMelee, 12.0)
-		case "diamond_sword", "netherite_axe", "trident":
-			bestMelee = math.Max(bestMelee, 10.5)
-		case "iron_sword", "diamond_axe":
-			bestMelee = math.Max(bestMelee, 9.0)
-		case "stone_sword", "iron_axe":
-			bestMelee = math.Max(bestMelee, 7.2)
-		case "wooden_sword", "golden_sword", "stone_axe":
-			bestMelee = math.Max(bestMelee, 5.5)
-		case "wooden_axe", "golden_axe":
-			bestMelee = math.Max(bestMelee, 4.5)
+		isMelee := proto.ItemHasTag(name, proto.ItemTagSword|proto.ItemTagAxe|proto.ItemTagSpear) ||
+			name == "trident" || name == "mace"
+		if isMelee {
+			if p, ok := proto.ItemProps(name); ok && p.AttackDamage > 0 {
+				dmg := 1.0 + float64(p.AttackDamage)
+				spd := 4.0 + float64(p.AttackSpeed)
+				if spd < 0.4 {
+					spd = 0.4
+				}
+				d := dmg * spd
+				if d > bestMelee {
+					bestMelee = d
+				}
+			}
 		}
-		if strings.HasSuffix(name, "_arrow") || name == "arrow" {
+		if proto.ItemHasTag(name, proto.ItemTagArrow) || strings.HasSuffix(name, "_arrow") || name == "arrow" {
 			hasArrows = true
 		}
 	}
@@ -501,31 +564,44 @@ func BestCombatWeaponDPS(inv map[string]int) (dps float64, hasMelee bool, hasBow
 	return dps, hasMelee, hasBow
 }
 
-// ArmorDamageReduction estimates vanilla damage reduction fraction (0..0.75) from equipped armor slots 5..8.
+// ArmorDamageReduction computes vanilla Java Edition damage reduction fraction (0..0.90)
+// directly from MC 26.4.1 ItemRuntimeProps (Armor + ArmorToughness) and Protection EPF
+// evaluated against a representative 8-HP hostile hit (automatically supporting Copper/Iron/Diamond/Netherite).
 func ArmorDamageReduction(inv [46]world.Slot) float64 {
-	pts := 0.0
+	var armor, toughness, epf float64
 	for _, idx := range []int{5, 6, 7, 8} {
-		n := inv[idx].Name
-		if inv[idx].Count <= 0 || n == "" {
+		sl := inv[idx]
+		if sl.Count <= 0 || sl.Name == "" {
 			continue
 		}
-		switch {
-		case strings.HasPrefix(n, "netherite_"), strings.HasPrefix(n, "diamond_"):
-			pts += 5.0
-		case strings.HasPrefix(n, "iron_"):
-			pts += 3.75
-		case strings.HasPrefix(n, "chainmail_"), strings.HasPrefix(n, "golden_"):
-			pts += 2.75
-		case strings.HasPrefix(n, "leather_"):
-			pts += 1.75
-		default:
-			pts += 2.0
+		if p, ok := proto.ItemProps(sl.Name); ok {
+			armor += float64(p.Armor)
+			toughness += float64(p.ArmorToughness)
+		}
+		if lvl := sl.Enchants["protection"]; lvl > 0 {
+			epf += float64(lvl)
 		}
 	}
-	// Vanilla formula approx: 4% per armor point, capped at 72%
-	red := pts * 0.04
-	if red > 0.72 {
-		red = 0.72
+	if armor <= 0 && epf <= 0 {
+		return 0
 	}
-	return red
+	// Vanilla armor formula: min(20, max(A/5, A - 4*D/(T+8))) / 25
+	const refDamage = 8.0
+	effArmor := math.Max(armor/5.0, armor-4.0*refDamage/(toughness+8.0))
+	if effArmor > 20.0 {
+		effArmor = 20.0
+	}
+	afterArmor := 1.0 - effArmor/25.0
+	// Protection EPF cap is 20 -> up to 80% additional reduction on remaining damage.
+	if epf > 20.0 {
+		epf = 20.0
+	}
+	afterEPF := afterArmor * (1.0 - epf*0.04)
+	red := 1.0 - afterEPF
+	if red < 0 {
+		red = 0
+	} else if red > 0.90 {
+		red = 0.90
+	}
+	return math.Round(red*1000) / 1000
 }

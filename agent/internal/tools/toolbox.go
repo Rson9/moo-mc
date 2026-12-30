@@ -565,13 +565,13 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "use",
-				Description: "全能交互：eat、attack、sleep、chest(inspect/take/put，支持 items 批量存取)、craft、smelt(inspect/put/take/clear_input，仅允许原版可烧物，腐肉等不可烧)、trade(list/buy)、enchant(附魔台 inspect/apply)、anvil(铁砧合成/修复穿戴或背包装备/重命名)、smith(锻造台升级)、brew(酿造台 inspect/put/take)、grind(砂轮拆附魔/修复)、stonecut(切石机)、interact(投末影之眼/喝药水/抛喷溅药水/瞄准珍珠/钓鱼/打水/喂动物/开关)、equip(支持 items 及 op=unequip)、drop(支持 items)、dismount。",
+				Description: "全能交互：eat、attack、sleep(支持 op=reset_insomnia 单人摸床清零幻翼失眠计时)、chest(inspect/take/put，支持 items 批量存取)、craft、smelt(inspect/put/take/clear_input，按炉灶严格校验原版配方与燃料)、trade(list/buy)、enchant(附魔台 inspect/apply)、anvil(铁砧合成/修复穿戴或背包装备/重命名)、smith(锻造台升级，自动保护最后1张下界合金模板)、brew(酿造台 inspect/put/take)、grind(砂轮拆附魔/修复)、stonecut(切石机)、bundle(收纳袋 op=pack/unpack 归拢零散物品防爆仓)、breed(喂养配对牛/羊/猪/鸡可持续繁殖)、barter(穿金甲丢金锭与猪灵易物)、interact(投末影之眼/喝药水/抛喷溅药水/瞄准珍珠/钓鱼/打水/喂动物/开关)、equip(支持 items 及 op=unequip)、drop(支持 items)、dismount。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"description": desc,
-						"action":      map[string]any{"type": "string", "enum": []string{"eat", "attack", "sleep", "chest", "craft", "smelt", "trade", "enchant", "anvil", "smith", "brew", "grind", "stonecut", "interact", "equip", "drop", "dismount"}},
-						"op":          map[string]any{"type": "string", "description": "inspect / take / put / clear_input / list / buy / apply / unequip"},
+						"action":      map[string]any{"type": "string", "enum": []string{"eat", "attack", "sleep", "chest", "craft", "smelt", "trade", "enchant", "anvil", "smith", "brew", "grind", "stonecut", "bundle", "breed", "barter", "interact", "equip", "drop", "dismount"}},
+						"op":          map[string]any{"type": "string", "description": "inspect / take / put / clear_input / list / buy / apply / unequip / pack / unpack / reset_insomnia"},
 						"chest_op":    map[string]any{"type": "string", "enum": []string{"inspect", "take", "put"}},
 						"target":      map[string]any{"type": "string"},
 						"block":       map[string]any{"type": "string"},

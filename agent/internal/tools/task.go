@@ -2079,15 +2079,33 @@ func (tb *Toolbox) findNearestFoodAnimal(radius float64) (string, [3]float64, bo
 	if tb.World == nil {
 		return "", [3]float64{}, false
 	}
+	edible := tb.EdibleFoodCount()
 	tb.World.Mu.RLock()
 	defer tb.World.Mu.RUnlock()
 	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+	starving := tb.World.Food <= 6 && edible == 0
+
+	// Sustainable livestock conservation: count nearby herds by species so we preserve
+	// at least 2 breeding-pair animals per species unless actively starving!
+	speciesCount := make(map[string]int)
+	for _, e := range tb.World.Entities {
+		if e == nil || e.ID == tb.World.EntityID || !isFoodAnimal(e.TypeName) {
+			continue
+		}
+		if dist3(px, py, pz, e.X, e.Y, e.Z) <= math.Max(radius, 32.0) {
+			speciesCount[e.TypeName]++
+		}
+	}
+
 	bestD := radius
 	bestName := ""
 	var bestPos [3]float64
 	found := false
 	for _, e := range tb.World.Entities {
 		if e == nil || e.ID == tb.World.EntityID || !isFoodAnimal(e.TypeName) {
+			continue
+		}
+		if !starving && speciesCount[e.TypeName] <= 2 {
 			continue
 		}
 		d := dist3(px, py, pz, e.X, e.Y, e.Z)

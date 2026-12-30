@@ -364,6 +364,22 @@ func (tb *Toolbox) useSmith(ctx context.Context, args map[string]any) map[string
 	if itemKw == "" || matKw == "" {
 		return map[string]any{"ok": false, "reason": "missing_args", "hint": "锻造台需要 item（基础装备）、second_item（升级材料如 netherite_ingot）和可选 template。"}
 	}
+	// Template preservation guardrail: NEVER consume the last netherite_upgrade_smithing_template without
+	// duplicating it first (7 diamonds + 1 netherrack + 1 template -> 2 templates on crafting_table)!
+	if !boolArg(args, "allow_last_template", false) {
+		tb.syncInventoryNow()
+		netheriteTemplates := tb.countInvItem("netherite_upgrade_smithing_template")
+		wantNetherite := strings.Contains(strings.ToLower(templateKw), "netherite") ||
+			strings.Contains(strings.ToLower(matKw), "netherite") ||
+			(templateKw == "smithing_template" && netheriteTemplates > 0)
+		if wantNetherite && netheriteTemplates == 1 {
+			return map[string]any{
+				"ok":     false,
+				"reason": "last_template_guard",
+				"hint":   "身上仅剩最后 1 张 netherite_upgrade_smithing_template！严禁直接消耗最后一张，请先在工作台用 7 钻石 + 1 下界岩 + 模板复制出第 2 张保种（或显式传 allow_last_template=true 强制使用）。",
+			}
+		}
+	}
 	winID, pos, _, errRes := tb.openWorkstation(ctx, []string{"smithing_table"}, args)
 	if errRes != nil {
 		return errRes
