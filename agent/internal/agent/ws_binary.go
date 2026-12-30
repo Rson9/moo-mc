@@ -480,7 +480,7 @@ func (a *MooAgent) handleWorldWS(ctx context.Context, rw http.ResponseWriter, r 
 		dto.TS = 0
 		core := encodeWorldStateBin(&dto)
 		if !force && !chunksChanged && !invChanged && len(dto.Dirty) == 0 && len(dto.Chat) == 0 && len(dto.Sounds) == 0 &&
-			bytes.Equal(core, lastWorldCore) && time.Since(lastWorldEmit) < 1200*time.Millisecond {
+			bytes.Equal(core, lastWorldCore) && time.Since(lastWorldEmit) < 250*time.Millisecond {
 			return true
 		}
 		lastWorldCore = core

@@ -950,7 +950,7 @@
   </section>
 
   <script type="module">
-    import { MooWebGLViewer } from "/viewer.js?v=20261230j";
+    import { MooWebGLViewer } from "/viewer.js?v=20261230k";
 
     const $mcChat = document.getElementById("mcChat");
     const $brandTitle = document.getElementById("brandTitle");
@@ -1291,7 +1291,7 @@
         }
       }
 
-      const invSig = JSON.stringify({ s: h.heldSlot, inv: h.inv, m: !!h.manifest });
+      const invSig = `${h.heldSlot || 0}:${h.invVer || 0}:${h.manifest ? 1 : 0}`;
       if (invSig !== lastHudInvSig) {
         lastHudInvSig = invSig;
         const hotbar = (h.inv && h.inv.hotbar) || Array(9).fill(null);

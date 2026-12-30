@@ -203,8 +203,22 @@ export class MooWebGLViewer {
       heldSlot: 0,
       heldItem: "",
       effects: [],
+      effectsSig: "",
       inv: null,
+      invVer: 0,
     };
+    this.interpDelayMs = 155;
+    this.lastWsMsgMs = 0;
+    this.lastShadowPlayerPos = { x: NaN, y: NaN, z: NaN };
+    this.lastOcclusionMs = 0;
+    this._occVisited = new Uint8Array(21 * 25 * 21);
+    this._occQueue = new Int32Array(21 * 25 * 21 * 5);
+    this._occStamp = 0;
+    this._emberFireMat = new THREE.MeshBasicMaterial({ color: 0xffaa22, transparent: true, opacity: 0.85 });
+    this._emberSmokeMat = new THREE.MeshBasicMaterial({ color: 0x555555, transparent: true, opacity: 0.5 });
+    this._breakMats = [0x8b7355, 0x7d7d7d, 0x6b8e23, 0xa08563, 0x5c5c5c].map(
+      (c) => new THREE.MeshLambertMaterial({ color: c })
+    );
     this.prevHp = 20;
     this.prevExpLvl = 0;
     this.damageFlashUntil = 0;
@@ -277,7 +291,7 @@ export class MooWebGLViewer {
     this.playerName = "moo";
 
     this.renderer = new THREE.WebGLRenderer({
-      antialias: true,
+      antialias: false,
       powerPreference: "high-performance",
     });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
@@ -286,9 +300,9 @@ export class MooWebGLViewer {
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.04;
 
-    // Shadows permanently ON, rendered on-demand (throttled) to save ~45% GPU time when idle/turning!
+    // Lightweight on-demand 1024x1024 PCF shadow map (throttled, solid terrain only -> eliminates 4Hz GPU frame spikes!)
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.shadowMap.autoUpdate = false;
     this.renderer.shadowMap.needsUpdate = true;
     this.container.appendChild(this.renderer.domElement);
@@ -301,9 +315,9 @@ export class MooWebGLViewer {
 
     this.sunLight = new THREE.DirectionalLight(0xfff8eb, 1.4);
     this.sunLight.castShadow = true;
-    this.sunLight.shadow.mapSize.width = 2048;
-    this.sunLight.shadow.mapSize.height = 2048;
-    const d = 64;
+    this.sunLight.shadow.mapSize.width = 1024;
+    this.sunLight.shadow.mapSize.height = 1024;
+    const d = 56;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
@@ -730,11 +744,6 @@ export class MooWebGLViewer {
       alphaTest: 0.45,
       side: THREE.FrontSide,
     });
-    this.cutoutDepthMat = new THREE.MeshDepthMaterial({
-      depthPacking: THREE.RGBADepthPacking,
-      map: tex,
-      alphaTest: 0.45,
-    });
     this.emissiveMat = new THREE.MeshBasicMaterial({
       map: tex,
       vertexColors: true,
@@ -749,13 +758,11 @@ export class MooWebGLViewer {
       depthWrite: false,
       side: THREE.FrontSide,
     });
-    this.waterMat = new THREE.MeshStandardMaterial({
+    this.waterMat = new THREE.MeshLambertMaterial({
       map: tex,
       vertexColors: true,
       transparent: true,
       opacity: 0.76,
-      roughness: 0.16,
-      metalness: 0.06,
       depthWrite: false,
       side: THREE.FrontSide,
     });
@@ -1269,13 +1276,24 @@ export class MooWebGLViewer {
   _onWorldState(s) {
     if (!s) return;
     const now = performance.now();
+    if (this.lastWsMsgMs > 0) {
+      const gap = now - this.lastWsMsgMs;
+      if (gap < 800) {
+        const targetDelay = Math.max(140, Math.min(250, gap + 65));
+        const rate = targetDelay > this.interpDelayMs ? 0.25 : 0.015;
+        this.interpDelayMs += (targetDelay - this.interpDelayMs) * rate;
+      }
+    }
+    this.lastWsMsgMs = now;
     const serverTs = s.ts || Date.now();
     const sampleOffset = now - serverTs;
     if (this.clockOffset === null) {
       this.clockOffset = sampleOffset;
+    } else if (sampleOffset < this.clockOffset) {
+      // Fast-track downward (lower latency = closer to true clock offset), slow-track upward to ignore spikes
+      this.clockOffset += (sampleOffset - this.clockOffset) * 0.2;
     } else {
-      // Gently track clock drift while filtering out single-packet network spikes
-      this.clockOffset += (sampleOffset - this.clockOffset) * 0.08;
+      this.clockOffset += (sampleOffset - this.clockOffset) * 0.03;
     }
 
     this.worldMeta.dim = s.dim || "overworld";
@@ -1338,14 +1356,18 @@ export class MooWebGLViewer {
     }
     if (s.inv) {
       this.worldMeta.inv = s.inv;
+      this.worldMeta.invVer++;
       updatePlayerArmor(this.mooAvatar, s.inv.armor);
       hudChanged = true;
     }
-    if (Array.isArray(s.effects)) {
-      this.worldMeta.effects = s.effects;
-      hudChanged = true;
-    } else if (this.worldMeta.effects.length > 0) {
-      this.worldMeta.effects = [];
+    const nextEffs = Array.isArray(s.effects) ? s.effects : [];
+    let nextEffSig = "";
+    for (let i = 0; i < nextEffs.length; i++) {
+      nextEffSig += (i ? "," : "") + nextEffs[i].n + ":" + nextEffs[i].l;
+    }
+    if (nextEffSig !== this.worldMeta.effectsSig) {
+      this.worldMeta.effects = nextEffs;
+      this.worldMeta.effectsSig = nextEffSig;
       hudChanged = true;
     }
     if (typeof s.swingSeq === "number" && s.swingSeq !== this.lastSwingSeq) {
@@ -1514,12 +1536,12 @@ export class MooWebGLViewer {
     }
   }
 
-  // Dynamic upload budget: drain up to 14 sections/frame during initial burst load, 6/frame steady-state!
+  // Smooth 60fps-safe upload budget: cap main-thread GPU buffer upload to 3.5ms per frame!
   _drainUploadQueue() {
     const startMs = performance.now();
-    let budget = this.uploadQueue.length > 32 ? 6 : 4;
+    let budget = this.uploadQueue.length > 32 ? 5 : 3;
     while (budget > 0 && this.uploadQueue.length > 0) {
-      if (budget < 4 && performance.now() - startMs > 5.5) break;
+      if (budget < 3 && performance.now() - startMs > 3.5) break;
       const msg = this.uploadQueue.shift();
       const key = `${msg.cx},${msg.sy},${msg.cz}`;
       if (msg.type === "sectionRemove") {
@@ -1541,7 +1563,7 @@ export class MooWebGLViewer {
       const cz0 = msg.cz * 16;
       const sphere = new THREE.Sphere(new THREE.Vector3(cx0 + 8, cy0 + 8, cz0 + 8), 14.0);
 
-      const mount = (b, mat, castShadow, receiveShadow, customDepthMat = null) => {
+      const mount = (b, mat, castShadow, receiveShadow) => {
         if (!b) return null;
         const geo = new THREE.BufferGeometry();
         geo.setAttribute("position", new THREE.BufferAttribute(b.pos, 3));
@@ -1556,13 +1578,13 @@ export class MooWebGLViewer {
         const mesh = new THREE.Mesh(geo, mat);
         mesh.castShadow = castShadow;
         mesh.receiveShadow = receiveShadow;
-        if (customDepthMat) mesh.customDepthMaterial = customDepthMat;
         mesh.frustumCulled = true;
         return mesh;
       };
 
       const mOpaque = mount(msg.opaque, this.opaqueMat, true, true);
-      const mCutout = mount(msg.cutout, this.cutoutMat, true, false, this.cutoutDepthMat);
+      // Foliage/grass cutouts skip shadow casting to avoid expensive alpha-discard depth passes on GPU
+      const mCutout = mount(msg.cutout, this.cutoutMat, false, false);
       const mEmissive = mount(msg.emissive, this.emissiveMat, false, false);
       const mEmissiveTrans = mount(msg.emissiveTrans, this.emissiveTransMat, false, false);
       const mWater = mount(msg.water, this.waterMat, false, true);
@@ -1588,61 +1610,83 @@ export class MooWebGLViewer {
     }
   }
 
-  // Classic Minecraft ChunkOcclusionGraph BFS: hides sealed underground cave sections unreachable from camera!
-  _updateCaveOcclusion() {
+  // Classic Minecraft ChunkOcclusionGraph BFS using zero-allocation typed arrays (no GC spikes!)
+  _updateCaveOcclusion(now) {
     const camCX = Math.floor(this.camera.position.x) >> 4;
     const camSY = Math.floor(this.camera.position.y) >> 4;
     const camCZ = Math.floor(this.camera.position.z) >> 4;
     const camKey = `${camCX},${camSY},${camCZ}`;
-    if (!this.occlusionDirty && camKey === this.lastCamSecKey) return;
+    const camMoved = camKey !== this.lastCamSecKey;
+    if (!this.occlusionDirty && !camMoved) return;
+    if (!camMoved && now - this.lastOcclusionMs < 160) return;
     this.occlusionDirty = false;
     this.lastCamSecKey = camKey;
+    this.lastOcclusionMs = now;
 
     if (this.sectionMeshes.size === 0) return;
 
-    // BFS over loaded 16x16x16 grid seeded from BOTH camera section and Moo's own section
-    // so a third-person camera near a cave ceiling/wall never occludes Moo's surrounding world!
-    const reachable = new Set([camKey]);
-    const queue = [{ cx: camCX, sy: camSY, cz: camCZ, fromFace: -1, dirsUsed: 0 }];
+    const vis = this._occVisited;
+    const q = this._occQueue;
+    this._occStamp = (this._occStamp + 1) & 0xff;
+    if (this._occStamp === 0) {
+      vis.fill(0);
+      this._occStamp = 1;
+    }
+    const stamp = this._occStamp;
+    const idxOf = (cx, sy, cz) => {
+      const dx = cx - camCX + 10;
+      const dy = sy + 4;
+      const dz = cz - camCZ + 10;
+      if (dx < 0 || dx > 20 || dy < 0 || dy > 24 || dz < 0 || dz > 20) return -1;
+      return (dy * 21 + dz) * 21 + dx;
+    };
+
+    let qHead = 0;
+    let qTail = 0;
+    const pushNode = (cx, sy, cz, fromFace, dirsUsed) => {
+      const id = idxOf(cx, sy, cz);
+      if (id < 0 || vis[id] === stamp) return;
+      vis[id] = stamp;
+      q[qTail++] = cx;
+      q[qTail++] = sy;
+      q[qTail++] = cz;
+      q[qTail++] = fromFace;
+      q[qTail++] = dirsUsed;
+    };
+
+    pushNode(camCX, camSY, camCZ, -1, 0);
     if (this.curPose.ready) {
       const pCX = Math.floor(this.curPose.x) >> 4;
       const pSY = Math.floor(this.curPose.y + 1.0) >> 4;
       const pCZ = Math.floor(this.curPose.z) >> 4;
-      const pKey = `${pCX},${pSY},${pCZ}`;
-      if (!reachable.has(pKey)) {
-        reachable.add(pKey);
-        queue.push({ cx: pCX, sy: pSY, cz: pCZ, fromFace: -1, dirsUsed: 0 });
-      }
+      pushNode(pCX, pSY, pCZ, -1, 0);
     }
-    let qHead = 0;
 
-    while (qHead < queue.length) {
-      const node = queue[qHead++];
-      const nk = `${node.cx},${node.sy},${node.cz}`;
-      // Empty sky/air section (not in sectionVis) is completely transparent (0x7fff)
-      const vis = this.sectionVis.has(nk) ? this.sectionVis.get(nk) : 0x7fff;
+    while (qHead < qTail) {
+      const ncx0 = q[qHead++];
+      const nsy0 = q[qHead++];
+      const ncz0 = q[qHead++];
+      const fromFace = q[qHead++];
+      const dirsUsed = q[qHead++];
+      const nk = `${ncx0},${nsy0},${ncz0}`;
+      const mask = this.sectionVis.has(nk) ? this.sectionVis.get(nk) : 0x7fff;
 
       for (let d = 0; d < 6; d++) {
-        // Disallow backtracking along any axis opposite to already-taken travel direction
         const opp = BFS_DIRS[d][3];
-        if ((node.dirsUsed & (1 << opp)) !== 0) continue;
-        // Check 15-bit connectivity between entry face and exit face d
-        if (node.fromFace >= 0 && (vis & (1 << PAIR_BIT[node.fromFace * 6 + d])) === 0) continue;
-
-        const ncx = node.cx + BFS_DIRS[d][0];
-        const nsy = node.sy + BFS_DIRS[d][1];
-        const ncz = node.cz + BFS_DIRS[d][2];
-        if (Math.abs(ncx - camCX) > 10 || Math.abs(ncz - camCZ) > 10 || nsy < -4 || nsy > 20) continue;
-
-        const nextKey = `${ncx},${nsy},${ncz}`;
-        if (reachable.has(nextKey)) continue;
-        reachable.add(nextKey);
-        queue.push({ cx: ncx, sy: nsy, cz: ncz, fromFace: opp, dirsUsed: node.dirsUsed | (1 << d) });
+        if ((dirsUsed & (1 << opp)) !== 0) continue;
+        if (fromFace >= 0 && (mask & (1 << PAIR_BIT[fromFace * 6 + d])) === 0) continue;
+        pushNode(ncx0 + BFS_DIRS[d][0], nsy0 + BFS_DIRS[d][1], ncz0 + BFS_DIRS[d][2], opp, dirsUsed | (1 << d));
       }
     }
 
     for (const [key, group] of this.sectionMeshes.entries()) {
-      group.visible = reachable.has(key);
+      const p1 = key.indexOf(",");
+      const p2 = key.indexOf(",", p1 + 1);
+      const cx = +key.slice(0, p1);
+      const sy = +key.slice(p1 + 1, p2);
+      const cz = +key.slice(p2 + 1);
+      const id = idxOf(cx, sy, cz);
+      group.visible = id >= 0 && vis[id] === stamp;
     }
   }
 
@@ -1743,19 +1787,27 @@ export class MooWebGLViewer {
     const buf = this.poseBuffer;
     if (buf.length === 0 || this.clockOffset === null) return 0;
 
-    // Playhead lags server clock by 110ms to absorb public network jitter smoothly!
-    const renderTs = now - this.clockOffset - 110;
+    // Adaptive playhead delay (140..250ms) absorbs public internet jitter without starving the buffer
+    const renderTs = now - this.clockOffset - this.interpDelayMs;
 
-    // Trim old snapshots older than needed
+    // Keep at least 2 snapshots so we can extrapolate briefly on sudden network hiccups
     while (buf.length > 2 && buf[1].ts <= renderTs) {
       buf.shift();
     }
 
     let a = buf[0];
     let b = buf.length > 1 ? buf[1] : buf[0];
+    const span = b.ts - a.ts;
     let t = 0;
-    if (b.ts > a.ts) {
-      t = Math.max(0, Math.min(1, (renderTs - a.ts) / (b.ts - a.ts)));
+    if (span > 0) {
+      const rawT = (renderTs - a.ts) / span;
+      if (rawT <= 1) {
+        t = Math.max(0, rawT);
+      } else {
+        // Gentle damped extrapolation (up to +80ms) if a packet arrives late so motion never hard-freezes!
+        const overMs = Math.min(80, renderTs - b.ts);
+        t = 1 + (overMs / Math.max(50, span)) * 0.65;
+      }
     }
 
     const prevX = this.curPose.x;
@@ -1772,13 +1824,21 @@ export class MooWebGLViewer {
       this.curPose.x = a.x + (b.x - a.x) * t;
       this.curPose.y = a.y + (b.y - a.y) * t;
       this.curPose.z = a.z + (b.z - a.z) * t;
-      this.curPose.yaw = lerpAngleDeg(a.yaw, b.yaw, t);
-      this.curPose.pitch = a.pitch + (b.pitch - a.pitch) * t;
+      this.curPose.yaw = lerpAngleDeg(a.yaw, b.yaw, Math.min(1, t));
+      this.curPose.pitch = a.pitch + (b.pitch - a.pitch) * Math.min(1, t);
     }
 
     const moved = Math.hypot(this.curPose.x - prevX, this.curPose.z - prevZ);
     const mooSpeed = moved / Math.max(0.008, dt);
-    if (moved > 0.004) this.shadowDirty = true;
+    const sdx = this.curPose.x - this.lastShadowPlayerPos.x;
+    const sdy = this.curPose.y - this.lastShadowPlayerPos.y;
+    const sdz = this.curPose.z - this.lastShadowPlayerPos.z;
+    if (!Number.isFinite(sdx) || sdx * sdx + sdy * sdy + sdz * sdz > 0.16) {
+      this.lastShadowPlayerPos.x = this.curPose.x;
+      this.lastShadowPlayerPos.y = this.curPose.y;
+      this.lastShadowPlayerPos.z = this.curPose.z;
+      this.shadowDirty = true;
+    }
 
     // Smoothly damp all entities at 60fps to bridge MC's 3-tick (150ms) mob packet cadence
     const safeDt = Math.min(0.1, Math.max(0.001, dt));
@@ -1810,7 +1870,6 @@ export class MooWebGLViewer {
         const instSpeed = Math.hypot(sm.x - oldX, sm.z - oldZ) / safeDt;
         sm.speed += (instSpeed - sm.speed) * spdAlpha;
       }
-      if (sm.speed > 0.25) this.shadowDirty = true;
       group.position.set(sm.x, sm.y, sm.z);
       group.rotation.y = (-sm.yaw * Math.PI) / 180;
       if (group.userData.isItemFrame) {
@@ -1823,14 +1882,8 @@ export class MooWebGLViewer {
   }
 
   _spawnBreakParticles(bx, by, bz) {
-    const palette = [0x8b7355, 0x7d7d7d, 0x6b8e23, 0xa08563, 0x5c5c5c];
-    for (let i = 0; i < 14; i++) {
-      const mat = new THREE.MeshLambertMaterial({
-        color: palette[i % palette.length],
-        transparent: true,
-        opacity: 1,
-      });
-      const m = new THREE.Mesh(this.particleGeo, mat);
+    for (let i = 0; i < 12; i++) {
+      const m = new THREE.Mesh(this.particleGeo, this._breakMats[i % this._breakMats.length]);
       m.position.set(
         bx + 0.2 + Math.random() * 0.6,
         by + 0.2 + Math.random() * 0.6,
@@ -1844,13 +1897,14 @@ export class MooWebGLViewer {
         vz: (Math.random() - 0.5) * 3.4,
         life: 0.45 + Math.random() * 0.25,
         maxLife: 0.65,
+        baseScale: 1.0,
       });
     }
   }
 
   _updateParticles(now, dt) {
-    // Gently spawn rising flame/smoke embers above nearby torches/campfires/furnaces (strictly capped at 36 total)
-    if (now - this.lastEmberSpawn > 260 && this.breakParticles.length < 28 && this.sectionEmitters.size > 0) {
+    // Gently spawn rising flame/smoke embers using shared cached materials (zero GPU material allocations!)
+    if (now - this.lastEmberSpawn > 320 && this.breakParticles.length < 24 && this.sectionEmitters.size > 0) {
       this.lastEmberSpawn = now;
       const px = this.curPose.x, py = this.curPose.y, pz = this.curPose.z;
       let spawned = 0;
@@ -1858,14 +1912,9 @@ export class MooWebGLViewer {
         for (let i = 0; i < arr.length; i += 3) {
           const ex = arr[i], ey = arr[i + 1], ez = arr[i + 2];
           const d2 = (ex - px) * (ex - px) + (ey - py) * (ey - py) + (ez - pz) * (ez - pz);
-          if (d2 < 24 * 24 && Math.random() < 0.28) {
+          if (d2 < 24 * 24 && Math.random() < 0.25) {
             const isSmoke = Math.random() < 0.35;
-            const mat = new THREE.MeshBasicMaterial({
-              color: isSmoke ? 0x555555 : 0xffaa22,
-              transparent: true,
-              opacity: isSmoke ? 0.55 : 0.9,
-            });
-            const m = new THREE.Mesh(this.particleGeo, mat);
+            const m = new THREE.Mesh(this.particleGeo, isSmoke ? this._emberSmokeMat : this._emberFireMat);
             m.scale.set(0.55, 0.55, 0.55);
             m.position.set(ex + (Math.random() - 0.5) * 0.16, ey, ez + (Math.random() - 0.5) * 0.16);
             this.scene.add(m);
@@ -1877,6 +1926,7 @@ export class MooWebGLViewer {
               grav: 0,
               life: 0.55 + Math.random() * 0.3,
               maxLife: 0.85,
+              baseScale: 0.55,
             });
             if (++spawned >= 2) break;
           }
@@ -1890,7 +1940,6 @@ export class MooWebGLViewer {
       p.life -= dt;
       if (p.life <= 0) {
         this.scene.remove(p.mesh);
-        p.mesh.material.dispose();
         this.breakParticles.splice(i, 1);
         continue;
       }
@@ -1900,7 +1949,8 @@ export class MooWebGLViewer {
       p.mesh.position.z += p.vz * dt;
       p.mesh.rotation.x += dt * 7;
       p.mesh.rotation.y += dt * 6;
-      p.mesh.material.opacity = Math.max(0, p.life / p.maxLife);
+      const sc = Math.max(0.05, (p.life / p.maxLife) * (p.baseScale || 1));
+      p.mesh.scale.setScalar(sc);
     }
   }
 
@@ -1925,6 +1975,7 @@ export class MooWebGLViewer {
       heldSlot: this.worldMeta.heldSlot,
       heldItem: this.worldMeta.heldItem,
       inv: this.worldMeta.inv,
+      invVer: this.worldMeta.invVer,
       effects: this.worldMeta.effects,
       manifest: this.itemManifest,
     });
@@ -1936,11 +1987,13 @@ export class MooWebGLViewer {
       this.animLastTickMs = now;
       return;
     }
+    // Throttle animated atlas canvas->GPU texImage2D upload to 10Hz (every 100ms, advancing 2 MC ticks)
+    // instead of 20Hz to halve WebGL texture upload stalls while keeping water/fire/lava smooth!
     const elapsed = now - this.animLastTickMs;
-    if (elapsed < 50) return;
+    if (elapsed < 100) return;
     const ticks = Math.min(4, Math.floor(elapsed / 50));
     this.animLastTickMs += ticks * 50;
-    if (now - this.animLastTickMs > 250) this.animLastTickMs = now;
+    if (now - this.animLastTickMs > 300) this.animLastTickMs = now;
 
     const ctx = this.atlasCtx;
     const src = this.animAtlasImg;
@@ -1958,32 +2011,19 @@ export class MooWebGLViewer {
           sp.subTick = 0;
           sp.seqIdx = (sp.seqIdx + 1) % frames.length;
           changed = true;
-        } else if (sp.interp && curDur > 1) {
-          changed = true;
         }
       }
       if (!changed) continue;
       dirty = true;
-      const curPair = frames[sp.seqIdx];
-      const curFrame = curPair[0];
-      const curDur = curPair[1] || 1;
+      const curFrame = frames[sp.seqIdx][0];
       const sy = sp.row * 16;
       const sx = curFrame * 16;
-      const doInterp = sp.interp && curDur > 1 && sp.subTick > 0;
-      const nextFrame = doInterp ? frames[(sp.seqIdx + 1) % frames.length][0] : 0;
-      const alpha = doInterp ? sp.subTick / curDur : 0;
 
       for (let j = 0; j < sp.targets.length; j++) {
         const dx = sp.targets[j][0];
         const dy = sp.targets[j][1];
         ctx.clearRect(dx, dy, 16, 16);
-        ctx.globalAlpha = 1;
         ctx.drawImage(src, sx, sy, 16, 16, dx, dy, 16, 16);
-        if (doInterp) {
-          ctx.globalAlpha = alpha;
-          ctx.drawImage(src, nextFrame * 16, sy, 16, 16, dx, dy, 16, 16);
-          ctx.globalAlpha = 1;
-        }
       }
     }
     if (dirty && this.atlasTex) {
@@ -2311,11 +2351,11 @@ export class MooWebGLViewer {
       this._drainUploadQueue();
       this._updateCamera(now, dt);
       this._updateParticles(now, dt);
-      this._updateCaveOcclusion();
+      this._updateCaveOcclusion(now);
       this._updateAtmosphere(dt);
 
-      // On-demand shadow map update (throttled to <= 4Hz when moving, 0Hz when static -> huge GPU savings!)
-      if (this.shadowDirty && now - this.lastShadowRender >= 250) {
+      // On-demand shadow map update (throttled to <= 1.6Hz when moving, 0Hz when static)
+      if (this.shadowDirty && now - this.lastShadowRender >= 600) {
         this.renderer.shadowMap.needsUpdate = true;
         this.shadowDirty = false;
         this.lastShadowRender = now;
