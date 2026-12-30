@@ -40,75 +40,38 @@ function getSectionSlot(cx, sy, cz) {
   return s ? s.slot : -1;
 }
 
-async function init(modelsUrl, wasmUrl, preloadedBundle, preloadedWasmMod, preloadedWasmBytes) {
+async function init(modelsUrl, wasmUrl, preloadedBin, preloadedWasmMod, preloadedWasmBytes) {
   try {
-    let bundle = preloadedBundle;
+    let binBytes = preloadedBin ? new Uint8Array(preloadedBin) : null;
     let instance;
-    if (bundle && preloadedWasmMod) {
+    if (binBytes && preloadedWasmMod) {
       instance = await WebAssembly.instantiate(preloadedWasmMod, {});
-    } else if (bundle && preloadedWasmBytes) {
+    } else if (binBytes && preloadedWasmBytes) {
       ({ instance } = await WebAssembly.instantiate(preloadedWasmBytes, {}));
     } else {
       const [res, wasmRes] = await Promise.all([
-        fetch(modelsUrl, { credentials: "same-origin" }),
-        fetch(wasmUrl || "/mesher_core.wasm?v=20261230c", { credentials: "same-origin" }),
+        fetch(modelsUrl || "/mc/vanilla_models.bin?v=20261230g", { credentials: "same-origin" }),
+        fetch(wasmUrl || "/mesher_core.wasm?v=20261230g", { credentials: "same-origin" }),
       ]);
       if (!res.ok) throw new Error(`models HTTP ${res.status}`);
       if (!wasmRes.ok) throw new Error(`wasm HTTP ${wasmRes.status}`);
-      const [b, wasmBytes] = await Promise.all([res.json(), wasmRes.arrayBuffer()]);
-      bundle = b;
+      const [binBuf, wasmBytes] = await Promise.all([res.arrayBuffer(), wasmRes.arrayBuffer()]);
+      binBytes = new Uint8Array(binBuf);
       ({ instance } = await WebAssembly.instantiate(wasmBytes, {}));
     }
     wasm = instance.exports;
 
-    const stateModel = bundle.stateModel;
-    const models = bundle.models;
-    const faces = bundle.faces;
-    let totalModelFaces = 0;
-    for (let i = 1; i < models.length; i++) {
-      const m = models[i];
-      if (m && m.f) totalModelFaces += m.f.length;
+    // Zero-parse direct binary copy into Zig WASM linear memory (MOMB v1)
+    const ptr = wasm.allocBinBuf(binBytes.byteLength) >>> 0;
+    if (!ptr) throw new Error("wasm allocBinBuf OOM");
+    new Uint8Array(wasm.memory.buffer, ptr, binBytes.byteLength).set(binBytes);
+    if (!wasm.loadModelsBin(binBytes.byteLength, 3072)) {
+      throw new Error("wasm loadModelsBin failed");
     }
 
-    const ok = wasm.initMesher(
-      bundle.atlasCols,
-      bundle.atlasRows,
-      bundle.whiteTile,
-      stateModel.length,
-      models.length,
-      faces.length,
-      totalModelFaces,
-      3072
-    );
-    if (!ok) throw new Error("wasm initMesher OOM");
-
-    // Upload static vanilla model & face tables once into Zig WASM linear memory
-    const stView = new Uint16Array(wasm.memory.buffer, wasm.getStateModelPtr(), stateModel.length);
-    for (let i = 0; i < stateModel.length; i++) stView[i] = stateModel[i] || 0;
-
-    const faceScratch = new Float64Array(wasm.memory.buffer, wasm.getFaceScratchPtr(), 26);
-    for (let fid = 0; fid < faces.length; fid++) {
-      const fd = faces[fid];
-      for (let j = 0; j < 26; j++) faceScratch[j] = fd[j];
-      wasm.uploadFaceFromScratch(fid);
-    }
-
-    const mfView = new Uint16Array(wasm.memory.buffer, wasm.getModelFacesFlatPtr(), totalModelFaces);
-    let mfCursor = 0;
-    for (let mIdx = 1; mIdx < models.length; mIdx++) {
-      const m = models[mIdx];
-      if (!m) continue;
-      const fids = m.f || [];
-      const start = mfCursor;
-      for (let i = 0; i < fids.length; i++) mfView[mfCursor++] = fids[i];
-      wasm.setModelMeta(mIdx, m.k || 0, m.a || 0, m.fl || 0, m.e || 0, m.ao ? 1 : 0, start, fids.length);
-    }
-    wasm.finalizeTables();
-
-    const atlasCols = bundle.atlasCols;
-    const atlasRows = bundle.atlasRows;
+    const atlasCols = wasm.getAtlasCols() >>> 0;
+    const atlasRows = wasm.getAtlasRows() >>> 0;
     ready = true;
-    // Allow V8 to GC the ~35MB JSON bundle immediately — everything now lives in Zig WASM!
     self.postMessage({ type: "ready", workerId, atlasCols, atlasRows });
     schedulePump();
   } catch (err) {
@@ -419,7 +382,7 @@ self.onmessage = (ev) => {
   if (msg.type === "init") {
     workerId = msg.workerId || 0;
     workerCount = msg.workerCount || 1;
-    init(msg.modelsUrl, msg.wasmUrl, msg.bundle, msg.wasmModule, msg.wasmBytes);
+    init(msg.modelsUrl, msg.wasmUrl, msg.modelsBin, msg.wasmModule, msg.wasmBytes);
   } else if (msg.type === "peerPort") {
     const port = ev.ports && ev.ports[0];
     if (port) {

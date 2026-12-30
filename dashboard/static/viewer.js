@@ -531,7 +531,7 @@ export class MooWebGLViewer {
 
     const workerReady = new Promise((resolve, reject) => {
       for (let i = 0; i < workerCount; i++) {
-        const w = new Worker("/mesher.worker.js?v=20261230f");
+        const w = new Worker("/mesher.worker.js?v=20261230g");
         w.onmessage = (ev) => {
           const msg = ev.data;
           if (!msg) return;
@@ -550,14 +550,14 @@ export class MooWebGLViewer {
       }
     });
 
-    // Fetch vanilla_models.json (5.6MB raw), mesher_core.wasm, and vanilla_atlas.png ONCE in parallel
-    // and share the parsed bundle + compiled WebAssembly.Module with all workers (eliminates N× downloads & parses!).
-    const [modelsBundle, wasmBytes, atlasBlob] = await Promise.all([
-      fetch("/mc/vanilla_models.json?v=20261228a", { credentials: "same-origin" }).then((r) => {
+    // Fetch compact binary MOMB v1 (vanilla_models.bin, 173KB zstd), mesher_core.wasm, and vanilla_atlas.png
+    // ONCE in parallel and share the ArrayBuffer + compiled WebAssembly.Module with all workers (zero JSON.parse!).
+    const [modelsBin, wasmBytes, atlasBlob] = await Promise.all([
+      fetch("/mc/vanilla_models.bin?v=20261230g", { credentials: "same-origin" }).then((r) => {
         if (!r.ok) throw new Error(`models HTTP ${r.status}`);
-        return r.json();
+        return r.arrayBuffer();
       }),
-      fetch("/mesher_core.wasm?v=20261230c", { credentials: "same-origin" }).then((r) => {
+      fetch("/mesher_core.wasm?v=20261230g", { credentials: "same-origin" }).then((r) => {
         if (!r.ok) throw new Error(`wasm HTTP ${r.status}`);
         return r.arrayBuffer();
       }),
@@ -577,9 +577,9 @@ export class MooWebGLViewer {
         type: "init",
         workerId: i,
         workerCount,
-        modelsUrl: "/mc/vanilla_models.json?v=20261228a",
-        wasmUrl: "/mesher_core.wasm?v=20261230c",
-        bundle: modelsBundle,
+        modelsUrl: "/mc/vanilla_models.bin?v=20261230g",
+        wasmUrl: "/mesher_core.wasm?v=20261230g",
+        modelsBin,
         wasmModule,
         wasmBytes: wasmModule ? null : wasmBytes,
       });

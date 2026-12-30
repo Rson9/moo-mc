@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -1177,7 +1178,7 @@ func main() {
 	}
 
 	if *blocksPath == "" || *assets == "" || *outAtlas == "" || *outModels == "" {
-		fmt.Fprintln(os.Stderr, "usage: bakeassets -blocks blocks.json -assets ./assets -out-atlas vanilla_atlas.png -out-models vanilla_models.json")
+		fmt.Fprintln(os.Stderr, "usage: bakeassets -blocks blocks.json -assets ./assets -out-atlas vanilla_atlas.png -out-models vanilla_models.bin")
 		os.Exit(1)
 	}
 	assetsDir = *assets
@@ -1280,23 +1281,9 @@ func main() {
 	}
 	_ = af.Close()
 
-	bundle := outputBundle{
-		AtlasCols:  cols,
-		AtlasRows:  rows,
-		WhiteTile:  whiteTileIdx,
-		StateModel: stateModel,
-		Faces:      faceTable,
-		Models:     models,
-	}
-	mf, err := os.Create(*outModels)
-	if err != nil {
+	if err := writeModelsBin(*outModels, cols, rows, whiteTileIdx, stateModel, models, faceTable); err != nil {
 		panic(err)
 	}
-	enc := json.NewEncoder(mf)
-	if err := enc.Encode(bundle); err != nil {
-		panic(err)
-	}
-	_ = mf.Close()
 
 	if *outTiles != "" {
 		if tf, err := os.Create(*outTiles); err == nil {
@@ -1305,6 +1292,140 @@ func main() {
 		}
 	}
 
-	fmt.Printf("Baked %d states -> %d unique models, %d textures (%dx%d atlas)\n",
+	fmt.Printf("Baked %d states -> %d unique models, %d textures (%dx%d atlas) [MOMB v1 bin]\n",
 		maxStateID+1, len(models), len(texImages), cols*16, rows*16)
+}
+
+// writeModelsBin emits the zero-parse MOMB v1 SoA binary format consumed directly by Zig WASM.
+func writeModelsBin(path string, atlasCols, atlasRows, whiteTile int, stateModel []int, models []*bakedModel, faces [][]float64) error {
+	var pal []float32
+	palMap := make(map[uint32]uint16, 512)
+	palIdx := func(v float64) uint16 {
+		f := float32(v)
+		bits := math.Float32bits(f)
+		if idx, ok := palMap[bits]; ok {
+			return idx
+		}
+		idx := uint16(len(pal))
+		palMap[bits] = idx
+		pal = append(pal, f)
+		return idx
+	}
+
+	var vertCh [20][]uint16
+	for ch := 0; ch < 20; ch++ {
+		vertCh[ch] = make([]uint16, len(faces))
+	}
+	for fi, f := range faces {
+		for ch := 0; ch < 20; ch++ {
+			vertCh[ch][fi] = palIdx(f[6+ch])
+		}
+	}
+
+	var mff []uint16
+	ks := make([]byte, len(models))
+	als := make([]byte, len(models))
+	fls := make([]byte, len(models))
+	ems := make([]byte, len(models))
+	aos := make([]byte, len(models))
+	flens := make([]uint16, len(models))
+	for i, m := range models {
+		if m == nil {
+			continue
+		}
+		ks[i] = byte(m.Kind)
+		als[i] = byte(m.Alpha)
+		fls[i] = byte(m.Fluid)
+		ems[i] = byte(m.Emissive)
+		if m.AO {
+			aos[i] = 1
+		}
+		flens[i] = uint16(len(m.FaceIDs))
+		if i > 0 {
+			for _, fid := range m.FaceIDs {
+				mff = append(mff, uint16(fid))
+			}
+		}
+	}
+
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	if _, err := f.Write([]byte("MOMB")); err != nil {
+		return err
+	}
+	hdr := [9]uint32{
+		1,
+		uint32(atlasCols),
+		uint32(atlasRows),
+		uint32(int32(whiteTile)),
+		uint32(len(stateModel)),
+		uint32(len(models)),
+		uint32(len(faces)),
+		uint32(len(mff)),
+		uint32(len(pal)),
+	}
+	if err := binary.Write(f, binary.LittleEndian, hdr); err != nil {
+		return err
+	}
+	stU16 := make([]uint16, len(stateModel))
+	for i, v := range stateModel {
+		stU16[i] = uint16(v)
+	}
+	if err := binary.Write(f, binary.LittleEndian, stU16); err != nil {
+		return err
+	}
+	for _, sl := range [][]byte{ks, als, fls, ems, aos} {
+		if _, err := f.Write(sl); err != nil {
+			return err
+		}
+	}
+	if err := binary.Write(f, binary.LittleEndian, flens); err != nil {
+		return err
+	}
+	if err := binary.Write(f, binary.LittleEndian, mff); err != nil {
+		return err
+	}
+	tiles := make([]uint16, len(faces))
+	tints := make([]int32, len(faces))
+	culls := make([]int8, len(faces))
+	norms := make([]int8, len(faces)*3)
+	for i, fc := range faces {
+		tiles[i] = uint16(fc[0])
+		tints[i] = int32(fc[1])
+		culls[i] = int8(fc[2])
+		for c := 0; c < 3; c++ {
+			v := math.Round(fc[3+c] * 127.0)
+			if v > 127 {
+				v = 127
+			} else if v < -127 {
+				v = -127
+			}
+			norms[i*3+c] = int8(v)
+		}
+	}
+	if err := binary.Write(f, binary.LittleEndian, tiles); err != nil {
+		return err
+	}
+	if err := binary.Write(f, binary.LittleEndian, tints); err != nil {
+		return err
+	}
+	if err := binary.Write(f, binary.LittleEndian, culls); err != nil {
+		return err
+	}
+	if err := binary.Write(f, binary.LittleEndian, norms); err != nil {
+		return err
+	}
+	if err := binary.Write(f, binary.LittleEndian, pal); err != nil {
+		return err
+	}
+	for ch := 0; ch < 20; ch++ {
+		if err := binary.Write(f, binary.LittleEndian, vertCh[ch]); err != nil {
+			return err
+		}
+	}
+	return nil
 }

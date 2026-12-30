@@ -141,10 +141,10 @@ var section_free_stack: []u16 = &.{};
 var section_free_top: usize = 0;
 
 // Scratch transfer buffers between JS and WASM
-var face_scratch: [26]f64 = undefined;
 var rle_states_buf: [4096]u16 = undefined;
 var rle_pairs_buf: [8192]u16 = undefined;
 var neighbor_slots: [27]i32 = undefined;
+var bin_upload_buf: []u8 = &.{};
 
 // Hot per-section working arrays
 var pad_state: [PAD_LEN]u16 = undefined;
@@ -261,54 +261,184 @@ export fn initMesher(
     return 1;
 }
 
-export fn getStateModelPtr() [*]u16 {
-    return &state_model;
+fn readU16LE(b: []const u8, off: usize) u16 {
+    return @as(u16, b[off]) | (@as(u16, b[off + 1]) << 8);
 }
 
-export fn getModelFacesFlatPtr() [*]u16 {
-    return model_faces_flat.ptr;
+fn readU32LE(b: []const u8, off: usize) u32 {
+    return @as(u32, b[off]) |
+        (@as(u32, b[off + 1]) << 8) |
+        (@as(u32, b[off + 2]) << 16) |
+        (@as(u32, b[off + 3]) << 24);
 }
 
-export fn getFaceScratchPtr() [*]f64 {
-    return &face_scratch;
+fn readI32LE(b: []const u8, off: usize) i32 {
+    return @bitCast(readU32LE(b, off));
 }
 
-export fn uploadFaceFromScratch(fid: u32) void {
-    const idx: usize = @as(usize, fid);
-    if (idx >= num_faces_loaded) return;
-    const nx = face_scratch[3];
-    const ny = face_scratch[4];
-    const nz = face_scratch[5];
-    var verts: [20]f64 = undefined;
-    var i: usize = 0;
-    while (i < 20) : (i += 1) {
-        verts[i] = face_scratch[6 + i];
+fn readF32LE(b: []const u8, off: usize) f32 {
+    return @bitCast(readU32LE(b, off));
+}
+
+export fn allocBinBuf(len: u32) ?[*]u8 {
+    if (bin_upload_buf.len > 0) {
+        alloc.free(bin_upload_buf);
+        bin_upload_buf = &.{};
     }
-    face_table[idx] = .{
-        .tile = @intFromFloat(face_scratch[0]),
-        .tint = @intFromFloat(face_scratch[1]),
-        .cull_dir = @intFromFloat(face_scratch[2]),
-        .norm_i8 = .{ jsRoundI8(nx * 127.0), jsRoundI8(ny * 127.0), jsRoundI8(nz * 127.0) },
-        .shade = faceDirShade(nx, ny, nz),
-        .verts = verts,
-        .unrotated_uv = isStandardUnrotatedUV(&verts),
-    };
+    const n: usize = @as(usize, len);
+    if (n == 0) return null;
+    bin_upload_buf = alloc.alloc(u8, n) catch return null;
+    return bin_upload_buf.ptr;
 }
 
-export fn setModelMeta(m_idx: u32, k: u8, alpha: u8, fluid: u8, emit: u8, ao: u8, face_start: u32, face_len: u16) void {
-    const idx: usize = @as(usize, m_idx);
-    if (idx >= num_models_loaded) return;
-    var fl: u8 = 0;
-    if (ao != 0) fl |= MF_AO;
-    if (emit > 0) fl |= MF_EMISSIVE;
-    if (k == 1) fl |= MF_OPAQUE_OCC;
-    if (k == 1 and alpha == 0 and emit == 0) fl |= MF_FULL_GREEDY;
-    model_flags[idx] = fl;
-    model_alpha[idx] = alpha;
-    model_fluid[idx] = fluid;
-    model_emit[idx] = emit;
-    model_face_start[idx] = face_start;
-    model_face_len[idx] = face_len;
+export fn getAtlasCols() u32 {
+    return atlas_cols;
+}
+
+export fn getAtlasRows() u32 {
+    return atlas_rows;
+}
+
+// Zero-parse binary loader for MOMB v1 (vanilla_models.bin):
+// Parses header, stateModel, model metadata, model_faces_flat, and palette-indexed SoA faces
+// directly inside Zig WASM linear memory, finalizes occupancy/emissive/greedy tables, and frees the upload buffer.
+export fn loadModelsBin(len: u32, max_secs: u32) u32 {
+    const n: usize = @as(usize, len);
+    if (bin_upload_buf.len < n or n < 40) return 0;
+    defer {
+        if (bin_upload_buf.len > 0) {
+            alloc.free(bin_upload_buf);
+            bin_upload_buf = &.{};
+        }
+    }
+    const b = bin_upload_buf[0..n];
+    if (b[0] != 'M' or b[1] != 'O' or b[2] != 'M' or b[3] != 'B') return 0;
+    const ver = readU32LE(b, 4);
+    if (ver != 1) return 0;
+
+    const a_cols = readU32LE(b, 8);
+    const a_rows = readU32LE(b, 12);
+    const w_tile = readI32LE(b, 16);
+    const n_states = readU32LE(b, 20);
+    const n_models = readU32LE(b, 24);
+    const n_faces = readU32LE(b, 28);
+    const total_mfaces = readU32LE(b, 32);
+    const n_pal = readU32LE(b, 36);
+
+    if (initMesher(a_cols, a_rows, w_tile, n_states, n_models, n_faces, total_mfaces, max_secs) == 0) {
+        return 0;
+    }
+
+    var off: usize = 40;
+    const st_bytes = @as(usize, n_states) * 2;
+    const m_u8 = @as(usize, n_models);
+    const m_u16 = m_u8 * 2;
+    const mff_bytes = @as(usize, total_mfaces) * 2;
+    const nf = @as(usize, n_faces);
+    const np = @as(usize, n_pal);
+    const need = 40 + st_bytes + m_u8 * 5 + m_u16 + mff_bytes + nf * (2 + 4 + 1 + 3) + np * 4 + nf * 20 * 2;
+    if (need > n) return 0;
+
+    // 1. stateModel[n_states]
+    var si: usize = 0;
+    while (si < num_states_loaded) : (si += 1) {
+        state_model[si] = readU16LE(b, off + si * 2);
+    }
+    off += st_bytes;
+
+    // 2. model meta SoA (k, alpha, fluid, emit, ao, face_len)
+    const ks = b[off .. off + m_u8];
+    off += m_u8;
+    const als = b[off .. off + m_u8];
+    off += m_u8;
+    const fls = b[off .. off + m_u8];
+    off += m_u8;
+    const ems = b[off .. off + m_u8];
+    off += m_u8;
+    const aos = b[off .. off + m_u8];
+    off += m_u8;
+    const flens_off = off;
+    off += m_u16;
+
+    var mf_cursor: u32 = 0;
+    var mi: usize = 1;
+    while (mi < num_models_loaded) : (mi += 1) {
+        const k = ks[mi];
+        const alpha = als[mi];
+        const fluid = fls[mi];
+        const emit = ems[mi];
+        const ao = aos[mi];
+        const flen = readU16LE(b, flens_off + mi * 2);
+        var fl: u8 = 0;
+        if (ao != 0) fl |= MF_AO;
+        if (emit > 0) fl |= MF_EMISSIVE;
+        if (k == 1) fl |= MF_OPAQUE_OCC;
+        if (k == 1 and alpha == 0 and emit == 0) fl |= MF_FULL_GREEDY;
+        model_flags[mi] = fl;
+        model_alpha[mi] = alpha;
+        model_fluid[mi] = fluid;
+        model_emit[mi] = emit;
+        model_face_start[mi] = mf_cursor;
+        model_face_len[mi] = flen;
+        mf_cursor += @as(u32, flen);
+    }
+
+    // 3. model_faces_flat[total_mfaces]
+    var mfi: usize = 0;
+    while (mfi < @as(usize, total_mfaces)) : (mfi += 1) {
+        model_faces_flat[mfi] = readU16LE(b, off + mfi * 2);
+    }
+    off += mff_bytes;
+
+    // 4. faces SoA (tile u16, tint i32, cull i8, norm 3*i8)
+    const tiles_off = off;
+    off += nf * 2;
+    const tints_off = off;
+    off += nf * 4;
+    const culls_off = off;
+    off += nf;
+    const norms_off = off;
+    off += nf * 3;
+
+    // 5. vertex f32 palette + 20 transposed u16 channels
+    const pal_off = off;
+    off += np * 4;
+    const ch_base_off = off;
+    const ch_stride = nf * 2;
+
+    var fi: usize = 0;
+    while (fi < nf) : (fi += 1) {
+        const tile: i32 = @intCast(readU16LE(b, tiles_off + fi * 2));
+        const tint: i32 = readI32LE(b, tints_off + fi * 4);
+        const cull: i8 = @bitCast(b[culls_off + fi]);
+        const nx_i8: i8 = @bitCast(b[norms_off + fi * 3]);
+        const ny_i8: i8 = @bitCast(b[norms_off + fi * 3 + 1]);
+        const nz_i8: i8 = @bitCast(b[norms_off + fi * 3 + 2]);
+        const nx_f = @as(f64, @floatFromInt(nx_i8)) / 127.0;
+        const ny_f = @as(f64, @floatFromInt(ny_i8)) / 127.0;
+        const nz_f = @as(f64, @floatFromInt(nz_i8)) / 127.0;
+
+        var verts: [20]f64 = undefined;
+        var ch: usize = 0;
+        while (ch < 20) : (ch += 1) {
+            const p_idx: usize = @intCast(readU16LE(b, ch_base_off + ch * ch_stride + fi * 2));
+            const v_f32: f32 = if (p_idx < np) readF32LE(b, pal_off + p_idx * 4) else 0.0;
+            verts[ch] = @floatCast(v_f32);
+        }
+
+        face_table[fi] = .{
+            .tile = tile,
+            .tint = tint,
+            .cull_dir = cull,
+            .norm_i8 = .{ nx_i8, ny_i8, nz_i8 },
+            .shade = faceDirShade(nx_f, ny_f, nz_f),
+            .verts = verts,
+            .unrotated_uv = isStandardUnrotatedUV(&verts),
+        };
+    }
+
+    finalizeTables();
+    return 1;
 }
 
 export fn finalizeTables() void {
