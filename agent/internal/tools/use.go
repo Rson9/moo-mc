@@ -1981,10 +1981,34 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 			tb.World.RecordSwing()
 		}
 		_ = aimY
+		preDrops := tb.snapshotItemDropIDs()
 		stateBefore := tb.World.GetBlockState(bx, by, bz)
 		aboveBefore := tb.World.GetBlockState(bx, by+1, bz)
 		heldBefore := tb.World.HeldItem()
-		syncAimAndSend(1, 0.5, hitY, 0.5)
+		initFace, initCX, initCY, initCZ := int32(1), float32(0.5), hitY, float32(0.5)
+		if !world.IsPassable(tb.World.GetBlockName(bx, by+1, bz)) {
+			epx, _, epz := tb.World.Pos()
+			bestD := math.MaxFloat64
+			for _, so := range []struct {
+				face       int32
+				nx, nz     int
+				cx, cy, cz float32
+			}{
+				{2, 0, -1, 0.5, 0.5, 0.0},
+				{3, 0, 1, 0.5, 0.5, 1.0},
+				{4, -1, 0, 0.0, 0.5, 0.5},
+				{5, 1, 0, 1.0, 0.5, 0.5},
+			} {
+				if world.IsPassable(tb.World.GetBlockName(bx+so.nx, by, bz+so.nz)) {
+					d := math.Hypot(float64(bx)+float64(so.cx)-epx, float64(bz)+float64(so.cz)-epz)
+					if d < bestD {
+						bestD = d
+						initFace, initCX, initCY, initCZ = so.face, so.cx, so.cy, so.cz
+					}
+				}
+			}
+		}
+		syncAimAndSend(initFace, initCX, initCY, initCZ)
 		time.Sleep(220 * time.Millisecond)
 		if isHoe && isHoeTillable(fresh) {
 			for i := 0; i < 3 && tb.World.GetBlockState(bx, by, bz) == stateBefore; i++ {
@@ -2036,6 +2060,9 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 		heldAfter := tb.World.HeldItem()
 		blockChanged := stateAfter != stateBefore || aboveAfter != aboveBefore
 		itemChanged := heldAfter.Name != heldBefore.Name || heldAfter.Count != heldBefore.Count || heldAfter.Damage != heldBefore.Damage || heldAfter.HasComps != heldBefore.HasComps
+		if fresh == "composter" && blockChanged && !itemChanged && tb.Ctrl != nil {
+			_ = tb.collectNearbyDrops(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 5.5, 2, preDrops)
+		}
 		if equipped != "" && !blockChanged && !itemChanged && equipped != "compass" {
 			return map[string]any{
 				"ok":        false,

@@ -1232,32 +1232,47 @@ func (tb *Toolbox) runFarmTask(ctx context.Context, tr *TaskRunner, id, crop str
 
 	// Phase 3: Restore trampled farm plot tiles (strictly scoped to the farm bed / border frame).
 	if len(tillableHydrated) > 0 {
+		if tb.World.InvSummary()[seedItem] == 0 && tb.WorldMem != nil {
+			fpx, fpy, fpz := tb.World.Pos()
+			if chestPOI, cnt, ok := tb.WorldMem.FindChestWithItem(tb.World.DimName(), fpx, fpy, fpz, seedItem); ok && cnt > 0 {
+				if dist3(fpx, fpy, fpz, float64(chestPOI.Pos[0])+0.5, float64(chestPOI.Pos[1])+0.5, float64(chestPOI.Pos[2])+0.5) <= 38.0 {
+					takeCnt := min(cnt, 32)
+					tr.updateProgress(id, 0, 1, fmt.Sprintf("从附近箱子取 %s×%d", seedItem, takeCnt))
+					_ = tb.runPhysicalStep(ctx, "use", map[string]any{
+						"action":   "chest",
+						"chest_op": "take",
+						"x":        float64(chestPOI.Pos[0]), "y": float64(chestPOI.Pos[1]), "z": float64(chestPOI.Pos[2]),
+						"items":    []any{map[string]any{"item": seedItem, "count": float64(takeCnt)}},
+					})
+				}
+			}
+		}
 		if seedItem == "wheat_seeds" && tb.World.InvSummary()[seedItem] == 0 {
 			if grassPos := tb.findGatherPositions("short_grass", 16, 6); len(grassPos) > 0 {
 				tr.updateProgress(id, 0, len(grassPos), "割草收集小麦种子以重建农田")
 				_ = tb.runPhysicalStep(ctx, "dig", map[string]any{"positions": positionsToAny(grassPos)})
 			}
 		}
-		if tb.World.InvSummary()[seedItem] > 0 {
-			hoe := tb.ensureHoeForFarming(ctx)
-			if hoe != "" {
-				consecFail := 0
-				for i, soil := range tillableHydrated {
-					if ctx.Err() != nil || tb.World.InvSummary()[seedItem] <= 0 {
-						break
-					}
-					if abort, why := tb.taskDeathOrCrisis(startDeath); abort {
-						return "cancelled", fmt.Sprintf("%s（已开垦 %d、种植 %d）", why, tilled, replanted), tb.diffInvSafe(beforeInv)
-					}
-					tr.updateProgress(id, i, len(tillableHydrated), fmt.Sprintf("修复重耕农田地块 (%d/%d)", i+1, len(tillableHydrated)))
-					tillRes := tb.runPhysicalStep(ctx, "use", map[string]any{
-						"action": "interact",
-						"item":   hoe,
-						"x":      float64(soil[0]), "y": float64(soil[1]), "z": float64(soil[2]),
-					})
-					if tok, _ := tillRes["ok"].(bool); tok && tb.World.GetBlockName(soil[0], soil[1], soil[2]) == "farmland" {
-						consecFail = 0
-						tilled++
+		hoe := tb.ensureHoeForFarming(ctx)
+		if hoe != "" {
+			consecFail := 0
+			for i, soil := range tillableHydrated {
+				if ctx.Err() != nil {
+					break
+				}
+				if abort, why := tb.taskDeathOrCrisis(startDeath); abort {
+					return "cancelled", fmt.Sprintf("%s（已开垦 %d、种植 %d）", why, tilled, replanted), tb.diffInvSafe(beforeInv)
+				}
+				tr.updateProgress(id, i, len(tillableHydrated), fmt.Sprintf("修复重耕农田地块 (%d/%d)", i+1, len(tillableHydrated)))
+				tillRes := tb.runPhysicalStep(ctx, "use", map[string]any{
+					"action": "interact",
+					"item":   hoe,
+					"x":      float64(soil[0]), "y": float64(soil[1]), "z": float64(soil[2]),
+				})
+				if tok, _ := tillRes["ok"].(bool); tok && tb.World.GetBlockName(soil[0], soil[1], soil[2]) == "farmland" {
+					consecFail = 0
+					tilled++
+					if tb.World.InvSummary()[seedItem] > 0 {
 						placeRes := tb.runPhysicalStep(ctx, "place", map[string]any{
 							"item": seedItem,
 							"x":    float64(soil[0]), "y": float64(soil[1] + 1), "z": float64(soil[2]),
@@ -1265,19 +1280,19 @@ func (tb *Toolbox) runFarmTask(ctx context.Context, tr *TaskRunner, id, crop str
 						if pok, _ := placeRes["ok"].(bool); pok {
 							replanted++
 						}
-					} else {
-						consecFail++
-						if tr != nil && tr.onLog != nil && consecFail <= 2 {
-							sx, sy, sz := tb.World.Pos()
-							tr.onLog("WARN", fmt.Sprintf("[FARM] till failed at %v (self=[%.1f,%.1f,%.1f] blk=%s above=%s held=%s slot=%d res=%v)",
-								soil, sx, sy, sz,
-								tb.World.GetBlockName(soil[0], soil[1], soil[2]),
-								tb.World.GetBlockName(soil[0], soil[1]+1, soil[2]),
-								tb.World.HeldItem().Name, tb.World.HeldSlot, tillRes["reason"]))
-						}
-						if consecFail >= 3 && tilled == 0 {
-							break
-						}
+					}
+				} else {
+					consecFail++
+					if tr != nil && tr.onLog != nil && consecFail <= 2 {
+						sx, sy, sz := tb.World.Pos()
+						tr.onLog("WARN", fmt.Sprintf("[FARM] till failed at %v (self=[%.1f,%.1f,%.1f] blk=%s above=%s held=%s slot=%d res=%v)",
+							soil, sx, sy, sz,
+							tb.World.GetBlockName(soil[0], soil[1], soil[2]),
+							tb.World.GetBlockName(soil[0], soil[1]+1, soil[2]),
+							tb.World.HeldItem().Name, tb.World.HeldSlot, tillRes["reason"]))
+					}
+					if consecFail >= 3 && tilled == 0 {
+						break
 					}
 				}
 			}
