@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -111,13 +112,23 @@ func (ms *MarkStore) RenderForPrompt() string {
 	if len(ms.items) == 0 {
 		return ""
 	}
-	out := ""
-	for _, m := range ms.items {
-		line := fmt.Sprintf("- %s: [%d, %d, %d]", m.Name, m.Pos[0], m.Pos[1], m.Pos[2])
-		if m.Note != "" {
-			line += " (" + m.Note + ")"
-		}
-		out += line + "\n"
+	const maxMarksPrompt = 16
+	start := 0
+	if len(ms.items) > maxMarksPrompt {
+		start = len(ms.items) - maxMarksPrompt
 	}
-	return out
+	var sb strings.Builder
+	for _, m := range ms.items[start:] {
+		fmt.Fprintf(&sb, "- %s: [%d, %d, %d]", m.Name, m.Pos[0], m.Pos[1], m.Pos[2])
+		if m.Note != "" {
+			sb.WriteString(" (")
+			sb.WriteString(m.Note)
+			sb.WriteByte(')')
+		}
+		sb.WriteByte('\n')
+	}
+	if start > 0 {
+		fmt.Fprintf(&sb, "...（共 %d 个书签，仅展示最新 %d 个，其余可用 mark list 查询）\n", len(ms.items), maxMarksPrompt)
+	}
+	return sb.String()
 }

@@ -140,7 +140,7 @@ func (b *Brain) EvaluateStrategicPlan(ctx context.Context, snapshotText, planner
 		{Role: "user", Content: snapshotText},
 	}
 
-	res, err := b.chatWithModel(ctx, model, effort, msgs, nil, "", 8192, 90*time.Second)
+	res, err := b.chatWithModel(ctx, model, effort, msgs, nil, "", 16384, 90*time.Second)
 	if err != nil {
 		telemetry.Emit("planner_run", map[string]any{
 			"model": model, "effort": effort, "ok": false, "err": telemetry.TruncateRunes(err.Error(), 240),
@@ -171,7 +171,7 @@ func (b *Brain) EvaluateStrategicPlan(ctx context.Context, snapshotText, planner
 	var steps []string
 	for _, st := range parsed.NextSteps {
 		if t := strings.TrimSpace(st); t != "" {
-			steps = append(steps, truncateRunes(t, 60))
+			steps = append(steps, truncateRunes(t, 100))
 			if len(steps) >= 5 {
 				break
 			}

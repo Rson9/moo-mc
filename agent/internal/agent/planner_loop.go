@@ -122,7 +122,7 @@ func (a *MooAgent) buildStrategicSnapshot(tb *tools.Toolbox, diagSinceMs int64) 
 		sb.WriteString("\n【最近行动小结】\n" + strings.Join(a.recentSummary, "\n") + "\n")
 	}
 	a.mu.RUnlock()
-	return sb.String()
+	return telemetry.TruncateRunes(sb.String(), 6000)
 }
 
 // TriggerSlowBrain increments the macro phaseEpoch, immediately cancels any stale in-flight

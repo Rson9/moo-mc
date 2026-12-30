@@ -132,6 +132,7 @@ type Brain struct {
 	strategy            StrategicPlan
 	nextWakeReason      string
 	lastTurnCooldownMs  int64
+	lastFoldHistLen     int
 }
 
 // SetNextWakeReason tags the upcoming Step() with the scheduler wake source for structured telemetry.
@@ -562,30 +563,36 @@ func buildCompactedMessage(realUserMsgs []string, activeTodos string, savedMarks
 	sb.WriteString("\n（以下为系统自动交接的历史背景与未完成目标，不是刚收到的新消息，已回复过的内容无需重复回复。）")
 	if len(realUserMsgs) > 0 {
 		sb.WriteString("\n\n【近期玩家/Discord 原始指示（按时间顺序）】\n")
+		used := 0
 		for _, m := range realUserMsgs {
+			line := truncateRunes(strings.TrimSpace(m), 260)
+			if used+len([]rune(line)) > 1200 && used > 0 {
+				break
+			}
 			sb.WriteString("- ")
-			sb.WriteString(m)
+			sb.WriteString(line)
 			sb.WriteByte('\n')
+			used += len([]rune(line))
 		}
 	}
-	if strings.TrimSpace(milestones) != "" {
+	if s := strings.TrimSpace(milestones); s != "" {
 		sb.WriteString("\n【当前成长进度】\n")
-		sb.WriteString(strings.TrimSpace(milestones))
+		sb.WriteString(truncateRunes(s, 600))
 		sb.WriteByte('\n')
 	}
-	if strings.TrimSpace(savedMarks) != "" {
+	if s := strings.TrimSpace(savedMarks); s != "" {
 		sb.WriteString("\n【已保存地点书签与世界记忆】\n")
-		sb.WriteString(strings.TrimSpace(savedMarks))
+		sb.WriteString(truncateRunes(s, 1200))
 		sb.WriteByte('\n')
 	}
-	if strings.TrimSpace(activeTodos) != "" {
+	if s := strings.TrimSpace(activeTodos); s != "" {
 		sb.WriteString("\n【当前待办清单】\n")
-		sb.WriteString(strings.TrimSpace(activeTodos))
+		sb.WriteString(truncateRunes(s, 600))
 		sb.WriteByte('\n')
 	}
-	if strings.TrimSpace(summary) != "" {
+	if s := strings.TrimSpace(summary); s != "" {
 		sb.WriteString("\n【任务交接摘要】\n")
-		sb.WriteString(strings.TrimSpace(summary))
+		sb.WriteString(truncateRunes(s, 1000))
 	}
 	return Message{Role: "user", Content: sb.String()}
 }
@@ -665,14 +672,16 @@ func (b *Brain) compactIfNeeded(ctx context.Context, _ int) {
 	}
 	b.mu.Lock()
 	threshold := int(math.Round(float64(b.cfg.MaxContextTokens) * 0.8))
-	if b.lastPromptTokens < threshold || len(b.history) < 6 {
+	overTokens := b.lastPromptTokens >= threshold && len(b.history) >= 6
+	overMsgs := len(b.history) >= 140
+	if !overTokens && !overMsgs {
 		b.mu.Unlock()
 		return
 	}
 	snapshot := append([]Message(nil), b.history...)
 	b.mu.Unlock()
 
-	realUserMsgs := collectRealUserMessages(snapshot, 2400)
+	realUserMsgs := collectRealUserMessages(snapshot, 1200)
 	transcript := flattenMessagesForSummary(snapshot, 14000)
 
 	msgs := []Message{
@@ -683,7 +692,7 @@ func (b *Brain) compactIfNeeded(ctx context.Context, _ int) {
 	b.mu.Lock()
 	compactModel := b.cfg.Model
 	b.mu.Unlock()
-	res, err := b.chatWithModel(ctx, compactModel, "none", msgs, nil, "", 900, 45*time.Second)
+	res, err := b.chatWithModel(ctx, compactModel, "none", msgs, nil, "", 1200, 45*time.Second)
 	if err != nil {
 		if ctx.Err() != nil {
 			return
@@ -730,6 +739,7 @@ func (b *Brain) compactIfNeeded(ctx context.Context, _ int) {
 	b.mu.Lock()
 	beforeMsgs := len(snapshot)
 	b.lastPromptTokens = 0
+	b.lastFoldHistLen = 0
 	b.history = []Message{checkpoint}
 	b.mu.Unlock()
 	telemetry.Emit("compaction", map[string]any{
@@ -786,52 +796,86 @@ func countTrailingObserveOnlyTurns(history []Message) int {
 	return streak
 }
 
-// foldOldObserveOutputsLocked collapses raw voxel JSON from older observe tool outputs,
-// keeping only the 2 most recent observe outputs verbatim to curb context bloat & compaction churn.
+// foldOldObserveOutputsLocked collapses oversized historical tool outputs (raw observe voxel
+// slices plus stale >450-byte non-observe tool JSONs) in periodic batches rather than every turn,
+// preserving 90%+ LLM prefix cache hits across turns while preventing long-run context bloat.
 func (b *Brain) foldOldObserveOutputsLocked() {
-	kept := 0
+	keptObs := 0
+	keptOther := 0
 	for i := len(b.history) - 1; i >= 0; i-- {
 		m := &b.history[i]
-		if m.Role != "tool" || m.Name != "observe" {
+		if m.Role != "tool" {
 			continue
 		}
 		s, ok := m.Content.(string)
-		if !ok || len(s) <= 220 || strings.Contains(s, `"folded_observe":true`) {
-			kept++
+		if !ok || strings.Contains(s, `"folded_observe":true`) || strings.Contains(s, `"folded_tool":true`) {
 			continue
 		}
-		if kept < 2 {
-			kept++
+		if m.Name == "observe" {
+			if len(s) <= 220 {
+				keptObs++
+				continue
+			}
+			if keptObs < 2 {
+				keptObs++
+				continue
+			}
+			var meta struct {
+				OK   *bool  `json:"ok"`
+				Mode string `json:"mode"`
+				Env  *struct {
+					Pos any    `json:"pos"`
+					Dim string `json:"dim"`
+				} `json:"env"`
+			}
+			_ = json.Unmarshal([]byte(s), &meta)
+			summary := map[string]any{
+				"folded_observe": true,
+				"orig_chars":     len(s),
+				"note":           "历史观察体素已折叠以节省上下文",
+			}
+			if meta.Mode != "" {
+				summary["mode"] = meta.Mode
+			}
+			if meta.Env != nil {
+				if meta.Env.Pos != nil {
+					summary["pos"] = meta.Env.Pos
+				}
+				if meta.Env.Dim != "" {
+					summary["dim"] = meta.Env.Dim
+				}
+			}
+			if raw, err := json.Marshal(summary); err == nil {
+				m.Content = string(raw)
+			}
 			continue
 		}
-		// Extract minimal metadata (mode / pos / dim / ok) for a compact 1-line summary.
-		var meta struct {
-			OK   *bool  `json:"ok"`
-			Mode string `json:"mode"`
-			Env  *struct {
-				Pos any    `json:"pos"`
-				Dim string `json:"dim"`
-			} `json:"env"`
+		if keptOther < 8 {
+			keptOther++
+			continue
 		}
-		_ = json.Unmarshal([]byte(s), &meta)
-		summary := map[string]any{
-			"folded_observe": true,
-			"orig_chars":     len(s),
-			"note":           "历史观察体素已折叠以节省上下文",
-		}
-		if meta.Mode != "" {
-			summary["mode"] = meta.Mode
-		}
-		if meta.Env != nil {
-			if meta.Env.Pos != nil {
-				summary["pos"] = meta.Env.Pos
+		if len(s) > 450 {
+			var meta struct {
+				OK     *bool  `json:"ok"`
+				Reason string `json:"reason"`
 			}
-			if meta.Env.Dim != "" {
-				summary["dim"] = meta.Env.Dim
+			_ = json.Unmarshal([]byte(s), &meta)
+			okVal := true
+			if meta.OK != nil {
+				okVal = *meta.OK
 			}
-		}
-		if raw, err := json.Marshal(summary); err == nil {
-			m.Content = string(raw)
+			folded := map[string]any{
+				"folded_tool": true,
+				"tool":        m.Name,
+				"ok":          okVal,
+				"orig_chars":  len(s),
+			}
+			if meta.Reason != "" {
+				folded["reason"] = meta.Reason
+			}
+			if raw, err := json.Marshal(folded); err == nil {
+				m.Content = string(raw)
+			}
 		}
 	}
 }
@@ -1249,7 +1293,12 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 
 	b.mu.Lock()
 	b.history = append(b.history, stepMsgs...)
-	b.foldOldObserveOutputsLocked()
+	// Batch-fold old tool outputs every 16 new messages (instead of every turn!) so LLM prefix
+	// cache stays intact across consecutive turns while preventing unbounded context growth.
+	if len(b.history)-b.lastFoldHistLen >= 16 {
+		b.foldOldObserveOutputsLocked()
+		b.lastFoldHistLen = len(b.history)
+	}
 	b.saveMemoryLocked()
 	b.mu.Unlock()
 	b.compactIfNeeded(ctx, 12)
