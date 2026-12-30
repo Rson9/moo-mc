@@ -1103,6 +1103,8 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 		bestProjDist := 12.0
 		var nearAimer *world.Entity
 		bestAimerDist := 18.0
+		var nearCreeper *world.Entity
+		bestCreeperDist := 4.2
 		var driveByHostile *world.Entity
 		bestDriveByDist := 3.2
 		var nearbyEndermen []world.Entity
@@ -1155,6 +1157,13 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 				bestAimerDist = d
 				cp := *e
 				nearAimer = &cp
+			}
+			// Raise offhand shield facing any close creeper (<=4.2m) so even an unavoidable detonation
+			// deals 0 HP damage (vanilla shield blocks 100% of frontal explosion damage after 250ms warmup!).
+			if hasOffhandShield && e.TypeName == "creeper" && d < bestCreeperDist {
+				bestCreeperDist = d
+				cp := *e
+				nearCreeper = &cp
 			}
 			if !usingMainHand && w.IsHostileEntityLocked(e, now) && e.TypeName != "creeper" {
 				hd := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
@@ -1295,6 +1304,11 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 		shieldTarget := nearProj
 		shieldDist := bestProjDist
 		shieldReason := "来袭"
+		if shieldTarget == nil && nearCreeper != nil {
+			shieldTarget = nearCreeper
+			shieldDist = bestCreeperDist
+			shieldReason = "近身引爆威胁"
+		}
 		if shieldTarget == nil && nearAimer != nil {
 			shieldTarget = nearAimer
 			shieldDist = bestAimerDist
@@ -1310,7 +1324,14 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 			tPitch := float32(-math.Atan2(dy, horiz) * 180.0 / math.Pi)
 			w.Mu.Lock()
 			w.Yaw, w.Pitch = tYaw, tPitch
+			onGndShield := w.OnGround
 			w.Mu.Unlock()
+			// Always sync facing rotation to the server! Vanilla shield ONLY blocks frontal ±90° attacks/blasts.
+			var rotFlags byte
+			if onGndShield {
+				rotFlags = 1
+			}
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayMovePlayerRot, pk.Float(tYaw), pk.Float(tPitch), pk.Byte(rotFlags)))
 			if !shieldRaised {
 				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(1), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(tYaw), pk.Float(tPitch)))
 				w.Mu.Lock()

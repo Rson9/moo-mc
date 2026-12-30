@@ -1543,6 +1543,17 @@ func (ctl *Controller) step() {
 		forward *= sneakMul
 	}
 
+	// Vanilla LocalPlayer.aiStep: raising a shield, eating, or drawing a bow forbids sprinting
+	// and scales horizontal movement input to 0.2x so the server never rubberbands or cancels blocking!
+	ctl.world.Mu.RLock()
+	usingItem := ctl.world.ReflexShieldUp || ctl.world.UsingMainHand
+	ctl.world.Mu.RUnlock()
+	if usingItem {
+		ctrl.sprint = false
+		strafe *= 0.2
+		forward *= 0.2
+	}
+
 	// Sync sprinting state with server via MC 26.4.1 C2SPlayPlayerCommand (1=START_SPRINTING, 2=STOP_SPRINTING).
 	if ctl.client != nil && ctrl.sprint != ctl.lastSprintSent {
 		ctl.world.Mu.RLock()

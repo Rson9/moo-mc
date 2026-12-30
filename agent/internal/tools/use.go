@@ -1282,6 +1282,16 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		lastMoveBlocked = false
 		tb.Ctrl.LookAt(ex, ey+1.0, ez)
 
+		// Release any active offhand shield cleanly BEFORE swinging (vanilla suppresses attacks while blocking!).
+		tb.World.Mu.Lock()
+		wasShield := tb.World.ReflexShieldUp
+		tb.World.ReflexShieldUp = false
+		tb.World.Mu.Unlock()
+		if wasShield {
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(proto.PlayerActionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+			time.Sleep(40 * time.Millisecond)
+		}
+
 		// Pro melee technique selection:
 		// - Creepers, multi-mob crowds, low HP (<12), or too-close enemies (d<=2.4m):
 		//   W-Tap sprint-reset knockback pushes threats cleanly out of bite/blast range.
@@ -1356,20 +1366,28 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 				back := motion.Vec3{X: bx, Y: py, Z: bz}
 				tb.Ctrl.SetTarget(&back)
 			}
-			// Shield-weave during cooldown when holding offhand shield and mobs are close (not creeper sprint-retreat).
+			// Shield-weave during cooldown when holding offhand shield:
+			// - For creepers within 3.8m (or cornered when !safeBack), face it and raise shield to block 100% blast dmg!
+			// - For other close melee/multi-mob threats (except axe-disabling vindicators), weave shield block during cooldown.
 			raisedShield := false
-			if hasOffhandShield && target.TypeName != "creeper" && (d <= 2.8 || nearbyHostileCnt >= 2) && swingDelay >= 350*time.Millisecond {
-				tb.World.Mu.RLock()
+			wantShieldWeave := hasOffhandShield && target.TypeName != "vindicator" && swingDelay >= 350*time.Millisecond &&
+				((target.TypeName == "creeper" && (d <= 3.8 || !safeBack)) ||
+					(target.TypeName != "creeper" && (d <= 2.8 || nearbyHostileCnt >= 2)))
+			if wantShieldWeave {
+				tb.Ctrl.LookAt(ex, ey+1.0, ez)
+				tb.World.Mu.Lock()
 				syaw, spitch := tb.World.Yaw, tb.World.Pitch
-				tb.World.Mu.RUnlock()
+				tb.World.ReflexShieldUp = true
+				tb.World.Mu.Unlock()
 				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(1), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(syaw), pk.Float(spitch)))
 				raisedShield = true
 			}
 			waitDur := swingDelay
 			if raisedShield {
 				waitDur = swingDelay - 100*time.Millisecond
-				if waitDur < 150*time.Millisecond {
-					waitDur = 150 * time.Millisecond
+				if waitDur < 260*time.Millisecond {
+					// Vanilla shield needs 5 ticks (250ms) warmup before it actually blocks damage!
+					waitDur = 260 * time.Millisecond
 				}
 			}
 			select {
@@ -1380,7 +1398,10 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 			}
 			if raisedShield {
 				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(proto.PlayerActionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
-				time.Sleep(80 * time.Millisecond)
+				tb.World.Mu.Lock()
+				tb.World.ReflexShieldUp = false
+				tb.World.Mu.Unlock()
+				time.Sleep(50 * time.Millisecond)
 			}
 		} else {
 			select {
