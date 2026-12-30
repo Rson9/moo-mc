@@ -107,25 +107,25 @@ func TestGOAPToolCraftingChainFromRawMaterials(t *testing.T) {
 
 func TestSelectBestCruiseGoalWeights(t *testing.T) {
 	// Hungry overrides everything
-	g1 := SelectBestCruiseGoal("overworld", "survival", 10, motion.BlockPos{0, 40, 0}, true, 35, 6, true, true, true, true, 8, map[string]int{}, false)
+	g1 := SelectBestCruiseGoal("overworld", "survival", 10, motion.BlockPos{X: 0, Y: 40, Z: 0}, true, 35, 6, true, true, true, true, 8, map[string]int{}, false)
 	if g1.Kind != "eat" {
 		t.Fatalf("expected eat when hungry, got %+v", g1)
 	}
 
 	// Underground Overworld escapes to surface before gathering
-	g2 := SelectBestCruiseGoal("overworld", "survival", 20, motion.BlockPos{0, 40, 0}, true, 12, 50, false, false, false, false, 16, map[string]int{"iron_pickaxe": 1}, false)
+	g2 := SelectBestCruiseGoal("overworld", "survival", 20, motion.BlockPos{X: 0, Y: 40, Z: 0}, true, 12, 50, false, false, false, false, 16, map[string]int{"iron_pickaxe": 1}, false)
 	if g2.Kind != "escape_surface" {
 		t.Fatalf("expected escape_surface when underground, got %+v", g2)
 	}
 
 	// Missing pickaxe with raw logs+cobble triggers proactive craft_tool
-	g3 := SelectBestCruiseGoal("overworld", "survival", 20, motion.BlockPos{0, 68, 0}, false, 12, 50, false, false, false, false, 16, map[string]int{"oak_log": 3, "cobblestone": 6}, false)
+	g3 := SelectBestCruiseGoal("overworld", "survival", 20, motion.BlockPos{X: 0, Y: 68, Z: 0}, false, 12, 50, false, false, false, false, 16, map[string]int{"oak_log": 3, "cobblestone": 6}, false)
 	if g3.Kind != "craft_tool" {
 		t.Fatalf("expected craft_tool when pickaxe missing but craftable, got %+v", g3)
 	}
 
 	// Full inventory with 3rd+ stone stack (weight 6) and no chest triggers drop_clutter
-	g4 := SelectBestCruiseGoal("the_nether", "survival", 20, motion.BlockPos{0, 80, 0}, false, 35, 6, false, false, false, false, 16, map[string]int{"iron_pickaxe": 1}, false)
+	g4 := SelectBestCruiseGoal("the_nether", "survival", 20, motion.BlockPos{X: 0, Y: 80, Z: 0}, false, 35, 6, false, false, false, false, 16, map[string]int{"iron_pickaxe": 1}, false)
 	if g4.Kind != "drop_clutter" {
 		t.Fatalf("expected drop_clutter when inventory full with low-weight stone, got %+v", g4)
 	}

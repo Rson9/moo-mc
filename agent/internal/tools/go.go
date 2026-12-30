@@ -17,10 +17,9 @@ import (
 )
 
 var disposableScaffoldBlocks = []string{
-	"cobblestone", "cobbled_deepslate", "netherrack", "dirt",
-	"blackstone", "basalt", "stone", "deepslate",
-	"andesite", "diorite", "granite", "tuff",
-	"sandstone", "nether_bricks", "end_stone",
+	"cobblestone", "cobbled_deepslate", "blackstone", "basalt",
+	"stone", "deepslate", "andesite", "diorite", "granite", "tuff",
+	"nether_bricks", "end_stone", "sandstone", "dirt", "netherrack",
 }
 
 func abs32(v int32) int32 {

@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -262,22 +263,91 @@ func (tb *Toolbox) findPotionSlotByEffect(itemName, effectKeyword string) int {
 	return -1
 }
 
+// pickSafeUtilityHotbarSlotLocked picks an empty or non-weapon/non-tool hotbar slot (0..8)
+// so moving emergency potions into the hotbar never overwrites the player's primary sword/pickaxe.
+func (tb *Toolbox) pickSafeUtilityHotbarSlotLocked() int {
+	for i := 8; i >= 0; i-- {
+		if tb.World.Inv[36+i].Count == 0 {
+			return i
+		}
+	}
+	for i := 8; i >= 0; i-- {
+		n := tb.World.Inv[36+i].Name
+		if !proto.ItemHasTag(n, proto.ItemTagSword|proto.ItemTagPickaxe|proto.ItemTagAxe|proto.ItemTagSpear) && n != "bow" && n != "mace" && n != "trident" {
+			return i
+		}
+	}
+	return 8
+}
+
+// QuickSwapTotemOffhandNonBlocking performs an instant, lock-safe, zero-RCON, zero-sleep packet
+// swap of totem_of_undying into offhand (slot 45) for the 20Hz physics tick reflex!
+func (tb *Toolbox) QuickSwapTotemOffhandNonBlocking() bool {
+	if tb == nil || tb.World == nil || tb.Client == nil {
+		return false
+	}
+	tb.World.Mu.Lock()
+	if tb.World.OpenWindowID != 0 {
+		tb.World.Mu.Unlock()
+		return false
+	}
+	if tb.World.Inv[45].Count > 0 && tb.World.Inv[45].Name == "totem_of_undying" {
+		tb.World.Mu.Unlock()
+		return true
+	}
+	src := -1
+	for i := 9; i <= 44; i++ {
+		if tb.World.Inv[i].Count > 0 && tb.World.Inv[i].Name == "totem_of_undying" {
+			src = i
+			break
+		}
+	}
+	if src < 0 {
+		tb.World.Mu.Unlock()
+		return false
+	}
+	stateID := tb.World.PlayerWindowStateID
+	tb.World.Inv[src], tb.World.Inv[45] = tb.World.Inv[45], tb.World.Inv[src]
+	tb.World.Mu.Unlock()
+
+	// Vanilla ClickModeSwap (mode=2, button=40 = swap slot with offhand) in ONE single non-blocking packet!
+	var buf bytes.Buffer
+	_, _ = pk.VarInt(0).WriteTo(&buf)       // window_id = 0 (player inv)
+	_, _ = pk.VarInt(stateID).WriteTo(&buf) // state_id
+	_, _ = pk.Short(src).WriteTo(&buf)      // slot
+	_, _ = pk.Byte(40).WriteTo(&buf)        // button 40 = offhand swap
+	_, _ = pk.VarInt(2).WriteTo(&buf)       // mode 2 = SWAP
+	_, _ = pk.VarInt(0).WriteTo(&buf)       // changed_slots len = 0
+	_, _ = pk.Boolean(false).WriteTo(&buf)  // carried_item = empty
+	_ = tb.Client.WritePacket(pk.Packet{ID: proto.C2SPlayContainerClick, Data: buf.Bytes()})
+	return true
+}
+
 // DrinkPotionForReflex drinks a carried potion matching effectKeyword (e.g. "fire_resistance")
-// without re-locking ActionMu.
+// without re-locking ActionMu or overwriting the active weapon slot.
 func (tb *Toolbox) DrinkPotionForReflex(ctx context.Context, effectKeyword string) bool {
 	idx := tb.findPotionSlotByEffect("potion", effectKeyword)
 	if idx < 0 {
 		return false
 	}
+	tb.World.Mu.RLock()
+	prevSlot := tb.World.HeldSlot
+	safeHb := tb.pickSafeUtilityHotbarSlotLocked()
+	tb.World.Mu.RUnlock()
+
 	hotbarSlot := idx - 36
 	if idx < 36 {
-		target := 36 + tb.World.HeldSlot
-		if !tb.movePlayerSlot(idx, target) {
+		if !tb.movePlayerSlot(idx, 36+safeHb) {
 			return false
 		}
-		hotbarSlot = tb.World.HeldSlot
+		hotbarSlot = safeHb
 	}
 	tb.selectHotbar(hotbarSlot)
+	defer func() {
+		if prevSlot >= 0 && prevSlot < 9 && prevSlot != hotbarSlot {
+			tb.selectHotbar(prevSlot)
+		}
+	}()
 	dur := drinkDuration("potion")
 	if dur <= 0 {
 		dur = 1750 * time.Millisecond
@@ -297,15 +367,24 @@ func (tb *Toolbox) ThrowSplashPotionForReflex(ctx context.Context, effectKeyword
 	if idx < 0 {
 		return false
 	}
+	tb.World.Mu.RLock()
+	prevSlot := tb.World.HeldSlot
+	safeHb := tb.pickSafeUtilityHotbarSlotLocked()
+	tb.World.Mu.RUnlock()
+
 	hotbarSlot := idx - 36
 	if idx < 36 {
-		target := 36 + tb.World.HeldSlot
-		if !tb.movePlayerSlot(idx, target) {
+		if !tb.movePlayerSlot(idx, 36+safeHb) {
 			return false
 		}
-		hotbarSlot = tb.World.HeldSlot
+		hotbarSlot = safeHb
 	}
 	tb.selectHotbar(hotbarSlot)
+	defer func() {
+		if prevSlot >= 0 && prevSlot < 9 && prevSlot != hotbarSlot {
+			tb.selectHotbar(prevSlot)
+		}
+	}()
 	tb.Ctrl.Stop()
 	tb.World.Mu.Lock()
 	wasShield := tb.World.ReflexShieldUp

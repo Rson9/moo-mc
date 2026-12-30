@@ -72,7 +72,7 @@ func RecallLessons(query string, limit int) []Lesson {
 	if limit <= 0 {
 		limit = 5
 	}
-	db, err := sql.Open("sqlite", dbPath+"?mode=ro&_pragma=busy_timeout(2000)")
+	db, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro&_pragma=busy_timeout(2000)")
 	if err != nil {
 		return nil
 	}
@@ -110,17 +110,18 @@ func RecallLessons(query string, limit int) []Lesson {
 	var sc []scored
 	for i, l := range all {
 		hay := strings.ToLower(l.Topic + " " + l.Lesson + " " + l.Tags)
-		s := 0.0
+		matchScore := 0.0
 		for _, tok := range tokens {
 			if strings.Contains(hay, tok) {
-				s += 3.0
+				matchScore += 3.0
 			}
 		}
-		// Small recency + reuse tiebreaker
-		s += float64(len(all)-i)*0.01 + float64(l.Hits)*0.25
-		if s > 0 {
-			sc = append(sc, scored{l: l, score: s})
+		// Require at least 1 lexical token match when a non-empty query was provided!
+		if matchScore <= 0 {
+			continue
 		}
+		s := matchScore + float64(len(all)-i)*0.01 + float64(l.Hits)*0.25
+		sc = append(sc, scored{l: l, score: s})
 	}
 	sort.Slice(sc, func(i, j int) bool { return sc[i].score > sc[j].score })
 	if len(sc) > limit {

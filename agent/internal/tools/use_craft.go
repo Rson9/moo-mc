@@ -300,6 +300,9 @@ func (tb *Toolbox) useCraft(ctx context.Context, args map[string]any) map[string
 	}
 
 	if !hasRCON {
+		if openWinID == 0 {
+			tb.closeActiveWindow()
+		}
 		return tb.useCraftProto(ctx, *chosen, consume, times, openWinID)
 	}
 

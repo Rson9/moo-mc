@@ -212,9 +212,6 @@ func (b *Brain) EvaluateStrategicPlan(ctx context.Context, snapshotText, planner
 		UpdatedAt:    time.Now().UTC().Format(time.RFC3339),
 		Model:        model,
 	}
-	if plan.Lesson != "" {
-		telemetry.SaveLesson(plan.Stage, plan.Lesson, plan.Stage, "planner")
-	}
 	telemetry.Emit("planner_run", map[string]any{
 		"model": model, "effort": effort, "ok": true,
 		"finish_reason": res.FinishReason, "latency_ms": res.LatencyMs,
@@ -229,6 +226,9 @@ func (b *Brain) RunStrategicPlan(ctx context.Context, snapshotText, plannerModel
 	plan, err := b.EvaluateStrategicPlan(ctx, snapshotText, plannerModel, plannerEffort)
 	if err != nil {
 		return StrategicPlan{}, err
+	}
+	if plan.Lesson != "" {
+		telemetry.SaveLesson(plan.Stage, plan.Lesson, plan.Stage, "planner")
 	}
 	b.SetStrategyPlan(plan)
 	return plan, nil

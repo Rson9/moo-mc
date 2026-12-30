@@ -135,10 +135,11 @@ func scaffoldBlockRank(name string) int {
 
 func isIrreplaceableRareItem(name string) bool {
 	switch name {
-	case "diamond", "netherite_ingot", "netherite_scrap", "ancient_debris",
-		"emerald", "totem_of_undying", "enchanted_golden_apple", "golden_apple",
+	case "diamond", "diamond_block", "netherite_ingot", "netherite_block", "netherite_scrap", "ancient_debris",
+		"emerald", "emerald_block", "totem_of_undying", "enchanted_golden_apple", "golden_apple",
 		"ender_pearl", "ender_eye", "blaze_rod", "blaze_powder", "nether_star",
-		"elytra", "trident", "mace", "heavy_core", "heart_of_the_sea", "ghast_tear":
+		"elytra", "trident", "mace", "heavy_core", "heart_of_the_sea", "ghast_tear",
+		"netherite_upgrade_smithing_template":
 		return true
 	}
 	return strings.HasPrefix(name, "diamond_") || strings.HasPrefix(name, "netherite_") ||
@@ -161,8 +162,12 @@ func isWoodMaterial(name string) bool {
 
 func isValuableOreOrIngot(name string) bool {
 	switch name {
-	case "iron_ingot", "raw_iron", "gold_ingot", "raw_gold", "coal", "charcoal",
-		"lapis_lazuli", "redstone", "quartz", "gold_nugget", "iron_nugget", "amethyst_shard":
+	case "iron_ingot", "iron_block", "raw_iron", "raw_iron_block",
+		"gold_ingot", "gold_block", "raw_gold", "raw_gold_block",
+		"copper_ingot", "copper_block", "raw_copper", "raw_copper_block", "copper_nugget",
+		"coal", "coal_block", "charcoal",
+		"lapis_lazuli", "lapis_block", "redstone", "redstone_block",
+		"quartz", "gold_nugget", "iron_nugget", "amethyst_shard":
 		return true
 	}
 	return strings.HasSuffix(name, "_ore")

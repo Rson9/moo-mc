@@ -1819,10 +1819,19 @@ func (ctl *Controller) planTwoStage(startBlock BlockPos, goal Goal, goalHint *Bl
 		tm := newDefaultMovements(ctl.world)
 		tm.Avoidance = avoid
 		tm.PreferSurface = preferSurf
+		tm.RetreatSafe = retreatSafe
 		tm.VisitedPenalty = visited
-		tm.CanDig = ops.BreakBlock != nil
-		tm.CanPlace = hasScaf
-		tm.Allow1By1Towers = hasScaf
+		if retreatSafe {
+			tm.MaxDropDown = 2
+			// Never stop to dig/tower while fleeing lethal hostiles!
+			tm.CanDig = false
+			tm.CanPlace = false
+			tm.Allow1By1Towers = false
+		} else {
+			tm.CanDig = ops.BreakBlock != nil
+			tm.CanPlace = hasScaf
+			tm.Allow1By1Towers = hasScaf
+		}
 		tm.ScaffoldCount = scafCount
 		tm.BreakCostFn = ops.BreakCostTicks
 		if tm.CanDig || tm.CanPlace {

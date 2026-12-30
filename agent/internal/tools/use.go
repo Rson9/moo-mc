@@ -109,7 +109,7 @@ func (tb *Toolbox) Use(ctx context.Context, args map[string]any) map[string]any 
 // combat healing while STRICTLY rejecting items with HasHarmfulEffect (pufferfish, spider_eye,
 // poisonous_potato, rotten_flesh, raw chicken) or TeleportOnConsume (chorus_fruit).
 func foodPriority(name string) int {
-	if p, ok := proto.ItemProps(name); ok && p.FoodNutrition > 0 {
+	if p, ok := proto.ItemProps(name); ok && p.FoodNutrition > 0 && p.ConsumeSeconds > 0 {
 		if p.HasHarmfulEffect || p.TeleportOnConsume {
 			return 0
 		}

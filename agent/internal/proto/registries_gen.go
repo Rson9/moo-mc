@@ -26313,6 +26313,57 @@ var EntityTypeNames = []string{
 	"fishing_bobber",
 }
 
+var PotionNames = []string{
+	"water",
+	"mundane",
+	"thick",
+	"awkward",
+	"night_vision",
+	"long_night_vision",
+	"invisibility",
+	"long_invisibility",
+	"leaping",
+	"long_leaping",
+	"strong_leaping",
+	"fire_resistance",
+	"long_fire_resistance",
+	"swiftness",
+	"long_swiftness",
+	"strong_swiftness",
+	"slowness",
+	"long_slowness",
+	"strong_slowness",
+	"turtle_master",
+	"long_turtle_master",
+	"strong_turtle_master",
+	"water_breathing",
+	"long_water_breathing",
+	"healing",
+	"strong_healing",
+	"harming",
+	"strong_harming",
+	"poison",
+	"long_poison",
+	"strong_poison",
+	"regeneration",
+	"long_regeneration",
+	"strong_regeneration",
+	"strength",
+	"long_strength",
+	"strong_strength",
+	"weakness",
+	"long_weakness",
+	"luck",
+	"slow_falling",
+	"long_slow_falling",
+	"wind_charged",
+	"weaving",
+	"oozing",
+	"infested",
+	"freezing",
+	"long_freezing",
+}
+
 func ItemNameByID(id int32) string {
 	if id < 0 || int(id) >= len(ItemNames) {
 		return "unknown"
@@ -26325,4 +26376,11 @@ func EntityTypeNameByID(id int32) string {
 		return "unknown"
 	}
 	return EntityTypeNames[id]
+}
+
+func PotionNameByID(id int32) string {
+	if id < 0 || int(id) >= len(PotionNames) {
+		return ""
+	}
+	return PotionNames[id]
 }

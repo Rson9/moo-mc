@@ -127,12 +127,7 @@ func (tb *Toolbox) ComputeSemanticWorldModel() SemanticWorldModel {
 					farmland++
 				case "wheat", "carrots", "potatoes", "beetroots":
 					st := tb.World.GetBlockStateLocked(bx, by, bz)
-					props := proto.StatePropsMap(st)
-					maxAge := "7"
-					if blk == "beetroots" {
-						maxAge = "3"
-					}
-					if props["age"] == maxAge {
+					if _, isMature, ok := proto.LookupCropAge(st); ok && isMature {
 						mature++
 					} else {
 						growing++

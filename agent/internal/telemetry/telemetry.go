@@ -827,7 +827,9 @@ func (l *logger) writeBatch(batch []rawEvent) {
 	for i := range batch {
 		l.insertOne(tx, &batch[i])
 	}
-	_ = tx.Commit()
+	if err := tx.Commit(); err != nil {
+		_ = tx.Rollback()
+	}
 }
 
 func encodeObsBlob(obs [32]float32) []byte {

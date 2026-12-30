@@ -186,6 +186,7 @@ function ingestChunksBin(arrayBuf, singleSectionMode = false) {
     const targetSecs = singleSectionMode && prevSecs ? prevSecs : new Map();
     const changedSYs = [];
 
+    let poolSkipped = false;
     for (let s = 0; s < nSecs; s++) {
       if (off + 4 > arrayBuf.byteLength) break;
       const sy = dv.getInt16(off, true);
@@ -197,7 +198,10 @@ function ingestChunksBin(arrayBuf, singleSectionMode = false) {
 
       const rLen = Math.min(8192, rleLen);
       const slot = wasm.allocSectionSlot();
-      if (slot < 0) continue;
+      if (slot < 0) {
+        poolSkipped = true;
+        continue;
+      }
 
       const buf = wasm.memory.buffer;
       new Uint16Array(buf, wasm.getRleStatesPtr(), sLen).set(statesView);
@@ -225,7 +229,9 @@ function ingestChunksBin(arrayBuf, singleSectionMode = false) {
     }
 
     chunks.set(ikey, { cx, cz, rev, sections: targetSecs });
-    returnedKeys.push(`${cx},${cz}`);
+    if (!poolSkipped) {
+      returnedKeys.push(`${cx},${cz}`);
+    }
 
     const markDirtyIfOwned = (mcx, msy, mcz) => {
       if (ownsSection(mcx, msy, mcz)) dirtySections.add(`${mcx},${msy},${mcz}`);

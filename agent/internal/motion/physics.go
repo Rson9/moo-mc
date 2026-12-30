@@ -179,6 +179,7 @@ type Controller struct {
 	tempPaused     bool
 	inGotoWalk     bool
 	frozen         bool
+	sinkToFloor    bool
 	lastSent     Vec3
 	lastYaw      float32
 	lastPit      float32
@@ -196,6 +197,17 @@ func NewController(c *proto.Client, w *world.World) *Controller {
 		client: c,
 		world:  w,
 	}
+}
+
+// SetSinkToFloor disables automatic idle water-treading so underwater mining can settle onto the
+// seabed (onGround=true) and eliminate vanilla's 5x floating mining penalty.
+func (ctl *Controller) SetSinkToFloor(sink bool) {
+	if ctl == nil {
+		return
+	}
+	ctl.mu.Lock()
+	ctl.sinkToFloor = sink
+	ctl.mu.Unlock()
 }
 
 func (ctl *Controller) NextSeq() int32 {
@@ -1498,8 +1510,13 @@ func (ctl *Controller) step() {
 			ctl.world.Mu.RLock()
 			airLeft := ctl.world.Air
 			ctl.world.Mu.RUnlock()
-			wantDive := !inLava && tgt.Y < pos.Y-0.5 && airLeft >= 60
-			if !wantDive && (tgt.Y > pos.Y+0.1 || isWaterLike(ctl.world.GetBlockName(int(math.Floor(pos.X)), int(math.Floor(pos.Y+0.8)), int(math.Floor(pos.Z))))) {
+			ctl.mu.Lock()
+			sinkNow := ctl.sinkToFloor
+			ctl.mu.Unlock()
+			ix, iy, iz := int(math.Floor(pos.X)), int(math.Floor(pos.Y)), int(math.Floor(pos.Z))
+			overheadCapped := world.IsSolid(ctl.world.GetBlockName(ix, iy+1, iz)) || world.IsSolid(ctl.world.GetBlockName(ix, iy+2, iz))
+			wantDive := !inLava && (sinkNow || (tgt.Y < pos.Y-0.5 && airLeft >= 60) || (overheadCapped && dist > 0.4))
+			if !wantDive && (tgt.Y > pos.Y+0.1 || isWaterLike(ctl.world.GetBlockName(ix, int(math.Floor(pos.Y+0.8)), iz))) {
 				ctrl.jump = true
 			}
 		} else if onClimb {
@@ -1535,8 +1552,11 @@ func (ctl *Controller) step() {
 			}
 		}
 	} else {
-		// Idle safety: tread water so we never drown, and hold position on ladders so we never slide down.
-		if inWater || inLava {
+		// Idle safety: tread water unless explicitly sinking to seabed to dig, and hold position on ladders.
+		ctl.mu.Lock()
+		sinkNow := ctl.sinkToFloor
+		ctl.mu.Unlock()
+		if (inWater && !sinkNow) || inLava {
 			ctrl.jump = true
 		} else if onClimb {
 			ctrl.sneak = true
@@ -1661,18 +1681,14 @@ func (ctl *Controller) step() {
 			liqGrav = WaterGravity
 		}
 		applyHeading(&vel, yaw, strafe, forward, liqAccel)
-		// Vanilla bubble_column vertical buoyancy/drag.
-		if feetBlk := ctl.world.GetBlockName(int(math.Floor(pos.X)), int(math.Floor(pos.Y)), int(math.Floor(pos.Z))); feetBlk == "bubble_column" {
-			// Check block below column to distinguish soul_sand (upward) vs magma_block (downward).
+		// Vanilla bubble_column vertical buoyancy/drag: read exact `drag` block-state property directly
+		// (works at ANY ocean depth, including >16m deep ocean ravines!).
+		bcX, bcY, bcZ := int(math.Floor(pos.X)), int(math.Floor(pos.Y)), int(math.Floor(pos.Z))
+		if bcSt := ctl.world.GetBlockState(bcX, bcY, bcZ); proto.BlockNameByState(bcSt) == "bubble_column" {
 			dragDown := false
-			for dy := 1; dy <= 16; dy++ {
-				b := ctl.world.GetBlockName(int(math.Floor(pos.X)), int(math.Floor(pos.Y))-dy, int(math.Floor(pos.Z)))
-				if b == "magma_block" {
-					dragDown = true
-					break
-				}
-				if b != "bubble_column" {
-					break
+			if props := proto.StatePropsMap(bcSt); props != nil {
+				if d, ok := props["drag"].(bool); ok {
+					dragDown = d
 				}
 			}
 			if dragDown {

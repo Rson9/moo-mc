@@ -244,9 +244,11 @@ func classifyPendingInput(line string) (channel string, cleaned string) {
 			if strings.Contains(hdr, "私聊 |") ||
 				strings.Contains(hdr, "群聊 |") ||
 				strings.Contains(hdr, "频道 |") ||
-				strings.Contains(hdr, "| 观众 ") ||
 				strings.Contains(hdr, "主人指令") {
 				return "operator", tl
+			}
+			if strings.Contains(hdr, "| 观众 ") {
+				return "ambient", tl
 			}
 		}
 	}
@@ -1654,9 +1656,16 @@ func (a *MooAgent) runAutonomousWindow(ctx context.Context, tb *tools.Toolbox, d
 		case <-ticker.C:
 			a.mu.RLock()
 			paused := a.paused
-			hasInput := len(a.pendingInputs) > 0
+			hasUrgentInput := false
+			for _, line := range a.pendingInputs {
+				ch, cleaned := classifyPendingInput(line)
+				if ch == "operator" || ch == "system" || strings.HasPrefix(cleaned, "[紧急]") {
+					hasUrgentInput = true
+					break
+				}
+			}
 			a.mu.RUnlock()
-			if paused || hasInput {
+			if paused || hasUrgentInput {
 				return
 			}
 		}

@@ -1838,6 +1838,22 @@ export class MooWebGLViewer {
     for (const [id, group] of this.entityMeshes.entries()) {
       if (!seenIds.has(id)) {
         this.scene.remove(group);
+        group.traverse((child) => {
+          if (child.geometry && typeof child.geometry.dispose === "function") {
+            child.geometry.dispose();
+          }
+          if (child.material) {
+            const mats = Array.isArray(child.material) ? child.material : [child.material];
+            for (const m of mats) {
+              if (m && typeof m.dispose === "function") {
+                if (m.map && typeof m.map.dispose === "function" && m.map.isCanvasTexture) {
+                  m.map.dispose();
+                }
+                m.dispose();
+              }
+            }
+          }
+        });
         this.entityMeshes.delete(id);
         this.shadowDirty = true;
       }

@@ -97,12 +97,16 @@ func (tb *Toolbox) moveItemToContainerSlot(winID int32, containerSlotCount int, 
 	tb.clickContainerSlot(winID, src, 0, clickModePickup)
 	tb.clickContainerSlot(winID, targetSlot, 0, clickModePickup)
 	tb.clickContainerSlot(winID, src, 0, clickModePickup)
-	// Clear moved playerSlot in cached World.Inv so subsequent multi-slot loads (useBrew, useAnvil, useGrind)
-	// pick the NEXT matching slot instead of clicking the already-emptied slot!
-	tb.World.Mu.Lock()
-	tb.World.Inv[playerSlot] = world.Slot{}
-	tb.World.Mu.Unlock()
 	time.Sleep(100 * time.Millisecond)
+	// Sync cached playerSlot from the live open container slot (so partial moves like 1 book out of a stack
+	// preserve the remaining stack count instead of wiping the whole slot!).
+	tb.World.Mu.Lock()
+	if int(src) < len(tb.World.OpenSlots) {
+		tb.World.Inv[playerSlot] = tb.World.OpenSlots[src]
+	} else {
+		tb.World.Inv[playerSlot] = world.Slot{}
+	}
+	tb.World.Mu.Unlock()
 	return name, true
 }
 
@@ -339,7 +343,10 @@ func (tb *Toolbox) useAnvil(ctx context.Context, args map[string]any) map[string
 	if strings.EqualFold(strArg(args, "op"), "inspect") {
 		return map[string]any{"ok": true, "action": "anvil_inspect", "pos": pos, "item": placed1, "secondItem": placed2, "xpCost": cost, "expLevel": expLvl}
 	}
-	if cost > 0 && expLvl < cost {
+	if cost <= 0 {
+		return map[string]any{"ok": false, "reason": "invalid_anvil_recipe", "item": placed1, "secondItem": placed2, "xpCost": cost, "hint": "铁砧无法合并/修复这两件物品（配方不匹配、已满耐久或超过 39 级上限 Too Expensive）。"}
+	}
+	if expLvl < cost {
 		return map[string]any{"ok": false, "reason": "insufficient_xp", "xpCost": cost, "expLevel": expLvl, "hint": fmt.Sprintf("铁砧合成需要 %d 级经验（当前 %d 级）。", cost, expLvl)}
 	}
 	tb.takeContainerSlot(winID, 2)
@@ -404,9 +411,18 @@ func (tb *Toolbox) useSmith(ctx context.Context, args map[string]any) map[string
 	if !ok2 {
 		return map[string]any{"ok": false, "reason": "no_material", "hint": fmt.Sprintf("背包里没有材料 %s。", matKw)}
 	}
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(180 * time.Millisecond)
+	tb.World.Mu.RLock()
+	var outSlot world.Slot
+	if len(tb.World.OpenSlots) > 3 {
+		outSlot = tb.World.OpenSlots[3]
+	}
+	tb.World.Mu.RUnlock()
+	if outSlot.Count <= 0 || outSlot.Name == "" {
+		return map[string]any{"ok": false, "reason": "invalid_smith_recipe", "pos": pos, "template": tName, "item": bName, "material": mName, "hint": "锻造台无有效产物，请检查模板、基础装备与材料是否匹配（如升级下界合金需钻石装+下界合金锭+下界合金升级模板）。"}
+	}
 	tb.takeContainerSlot(winID, 3)
-	return map[string]any{"ok": true, "action": "smith", "pos": pos, "template": tName, "item": bName, "material": mName}
+	return map[string]any{"ok": true, "action": "smith", "pos": pos, "template": tName, "item": bName, "material": mName, "output": outSlot.Name}
 }
 
 // useBrew operates a brewing_stand (inspect / put fuel, ingredient & bottles / take finished potions).

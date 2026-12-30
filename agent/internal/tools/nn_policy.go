@@ -1,6 +1,7 @@
 package tools
 
 import (
+	_ "embed"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -133,12 +134,11 @@ func readNetBin(data []byte, off *int) (*mlpNet, error) {
 	return &mlpNet{Layers: layers}, nil
 }
 
-// LoadNeuralPolicyFile parses a compact binary MOOW v1 weights file produced by ml/train_colab.py.
-func LoadNeuralPolicyFile(path string) (*NeuralPolicyBundle, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
+//go:embed default_policy_weights.bin
+var embeddedPolicyWeights []byte
+
+// ParseNeuralPolicyBytes parses a compact binary MOOW v1 weights buffer produced by ml/train_colab.py.
+func ParseNeuralPolicyBytes(data []byte, path string, mt time.Time) (*NeuralPolicyBundle, error) {
 	if len(data) < 12 || string(data[0:4]) != nnMagic {
 		return nil, errors.New("invalid MOOW magic header")
 	}
@@ -161,10 +161,6 @@ func LoadNeuralPolicyFile(path string) (*NeuralPolicyBundle, error) {
 	if invNet.Layers[0].InDim != nnInvFeatDim || invNet.Layers[len(invNet.Layers)-1].OutDim != 1 {
 		return nil, errors.New("invNet shape mismatch")
 	}
-	var mt time.Time
-	if st, err := os.Stat(path); err == nil {
-		mt = st.ModTime()
-	}
 	return &NeuralPolicyBundle{
 		GoalNet: goalNet,
 		InvNet:  invNet,
@@ -172,6 +168,19 @@ func LoadNeuralPolicyFile(path string) (*NeuralPolicyBundle, error) {
 		Path:    path,
 		ModTime: mt,
 	}, nil
+}
+
+// LoadNeuralPolicyFile parses a compact binary MOOW v1 weights file produced by ml/train_colab.py.
+func LoadNeuralPolicyFile(path string) (*NeuralPolicyBundle, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var mt time.Time
+	if st, err := os.Stat(path); err == nil {
+		mt = st.ModTime()
+	}
+	return ParseNeuralPolicyBytes(data, path, mt)
 }
 
 func defaultWeightsPath() string {
@@ -201,6 +210,13 @@ func GetNeuralPolicy() *NeuralPolicyBundle {
 	p := defaultWeightsPath()
 	st, err := os.Stat(p)
 	if err != nil {
+		// Fall back seamlessly to the binary-embedded default policy weights so Docker/bare-metal
+		// deployments always have active GoalNet + InvNet even before disk weights are synced!
+		if nnPolicyGlobal == nil && len(embeddedPolicyWeights) > 0 {
+			if bundle, bErr := ParseNeuralPolicyBytes(embeddedPolicyWeights, "embedded://default_policy_weights.bin", time.Time{}); bErr == nil {
+				nnPolicyGlobal = bundle
+			}
+		}
 		return nnPolicyGlobal
 	}
 	if nnPolicyGlobal != nil && nnPolicyGlobal.Path == p && nnPolicyGlobal.ModTime.Equal(st.ModTime()) {
@@ -213,10 +229,15 @@ func GetNeuralPolicy() *NeuralPolicyBundle {
 }
 
 // SetNeuralPolicyForTest installs a neural policy bundle in memory (used by unit tests).
+// Passing nil clears the cached bundle and resets the refresh timestamp so GetNeuralPolicy reloads cleanly.
 func SetNeuralPolicyForTest(b *NeuralPolicyBundle) {
 	nnPolicyMu.Lock()
 	nnPolicyGlobal = b
-	nnLastCheckAt = time.Now()
+	if b == nil {
+		nnLastCheckAt = time.Time{}
+	} else {
+		nnLastCheckAt = time.Now()
+	}
 	nnPolicyMu.Unlock()
 }
 
@@ -351,7 +372,9 @@ func ExtractGoalFeatures(
 	if dim == "the_nether" {
 		probeBlk = "basalt"
 	}
-	if dec := EvaluateToolForGoal(invMap, probeBlk, 8, hasNearbyTable); dec.ShouldCraft {
+	if dec := EvaluateToolForGoal(invMap, probeBlk, 8, hasNearbyTable); dec.ShouldCraft ||
+		(pickTier < 3 && invMap["iron_ingot"] >= 3) ||
+		(pickTier < 4 && invMap["diamond"] >= 3) {
 		f[31] = 1
 	}
 	return f
@@ -499,11 +522,12 @@ func AppendRLTrace(entry RLTraceEntry) {
 	telemetry.EmitRLTrace("auto", entry.Dim, entry.Obs, entry.Action, entry.Reward, entry.Reward >= 0, 0)
 }
 
-// RecordBrainExpertTrace distills high-value LLM brain tool calls into GoalNet (obs_blob, action, reward)
-// training samples (source="brain_expert") for Colab imitation learning & offline RL fine-tuning.
-func (tb *Toolbox) RecordBrainExpertTrace(toolName, rawArgs string, ok bool, durMs int64) {
+// SnapshotBrainExpertObs captures the PRE-action observation vector s_t before tool execution
+// so expert imitation traces pair (s_t, a_t) causally instead of leaking post-action state s_{t+1}.
+func (tb *Toolbox) SnapshotBrainExpertObs(toolName, rawArgs string) ([nnGoalObsDim]float32, string, string, bool) {
+	var zero [nnGoalObsDim]float32
 	if tb == nil || tb.World == nil {
-		return
+		return zero, "", "", false
 	}
 	var args map[string]any
 	_ = json.Unmarshal([]byte(rawArgs), &args)
@@ -544,13 +568,10 @@ func (tb *Toolbox) RecordBrainExpertTrace(toolName, rawArgs string, ok bool, dur
 			mapped = "hunt"
 		}
 	case "dig":
-		if tb.World != nil {
-			// Check target block or nearest ore/wood keyword in args
-			if strings.Contains(rawArgs, "ore") || strings.Contains(rawArgs, "debris") || strings.Contains(rawArgs, "quartz") {
-				mapped = "gather_ore"
-			} else if strings.Contains(rawArgs, "log") || strings.Contains(rawArgs, "stem") {
-				mapped = "gather_wood"
-			}
+		if strings.Contains(rawArgs, "ore") || strings.Contains(rawArgs, "debris") || strings.Contains(rawArgs, "quartz") {
+			mapped = "gather_ore"
+		} else if strings.Contains(rawArgs, "log") || strings.Contains(rawArgs, "stem") {
+			mapped = "gather_wood"
 		}
 	case "task":
 		switch strArg("kind") {
@@ -565,7 +586,7 @@ func (tb *Toolbox) RecordBrainExpertTrace(toolName, rawArgs string, ok bool, dur
 		}
 	}
 	if mapped == "" {
-		return
+		return zero, "", "", false
 	}
 
 	px, py, pz := tb.World.Pos()
@@ -621,9 +642,24 @@ func (tb *Toolbox) RecordBrainExpertTrace(toolName, rawArgs string, ok bool, dur
 		hasCrop, supply.NearIronDist > 0 || supply.NearCoalDist > 0, supply.NearWoodDist > 0,
 		hostileDist,
 	)
+	return obs, mapped, dim, true
+}
+
+// EmitBrainExpertTrace writes a previously snapshotted pre-action expert transition into telemetry.db.
+func (tb *Toolbox) EmitBrainExpertTrace(dim string, preObs [nnGoalObsDim]float32, mappedAction string, ok bool, durMs int64) {
+	if mappedAction == "" {
+		return
+	}
 	var reward float32 = 1.5
 	if !ok {
 		reward = -0.8
 	}
-	telemetry.EmitRLTrace("brain_expert", dim, obs, mapped, reward, ok, durMs)
+	telemetry.EmitRLTrace("brain_expert", dim, preObs, mappedAction, reward, ok, durMs)
+}
+
+// RecordBrainExpertTrace preserves backwards-compatibility for callers without pre-action snapshots.
+func (tb *Toolbox) RecordBrainExpertTrace(toolName, rawArgs string, ok bool, durMs int64) {
+	if obs, act, dim, valid := tb.SnapshotBrainExpertObs(toolName, rawArgs); valid {
+		tb.EmitBrainExpertTrace(dim, obs, act, ok, durMs)
+	}
 }

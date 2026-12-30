@@ -21,10 +21,12 @@ func init() {
 		}
 	}
 	for name, ip := range proto.AllItemRuntimeProps() {
-		if ip.FoodNutrition > 0 {
+		// Require ConsumeSeconds > 0 so pet-feed buckets (e.g. pufferfish_bucket, cod_bucket)
+		// which have FoodNutrition > 0 but ConsumeSeconds == 0 are NEVER treated as player food!
+		if ip.FoodNutrition > 0 && ip.ConsumeSeconds > 0 {
 			FoodNames[name] = true
 		}
-		if ip.IsFuel {
+		if ip.IsFuel || ip.FuelBurnTicks > 0 {
 			FuelNames[name] = true
 		}
 	}
@@ -59,7 +61,7 @@ func IsDamageHazard(name string) bool {
 // IsMovementTrap is the single source of truth for blocks that immobilize or trigger severe hazards.
 func IsMovementTrap(name string) bool {
 	switch name {
-	case "powder_snow", "cobweb", "sculk_shrieker":
+	case "powder_snow", "cobweb", "sculk_shrieker", "brittle_ice":
 		return true
 	}
 	return false

@@ -1243,6 +1243,9 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 			beforeHP = tb.World.Health
 			tb.World.Mu.RUnlock()
 		}
+		// Snapshot PRE-action observation BEFORE executing the tool so expert imitation traces
+		// pair (s_t, a_t) causally instead of leaking post-action state s_{t+1}!
+		preExpertObs, preExpertAct, preExpertDim, hasPreExpert := tb.SnapshotBrainExpertObs(fn, raw)
 		execStart := time.Now()
 		var out string
 		if dup {
@@ -1323,7 +1326,9 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 			"inv_used":   tb.InventoryUsedSlots(),
 			"out":        telemetry.TruncateRunes(out, 600),
 		})
-		tb.RecordBrainExpertTrace(fn, raw, recOK, execDurMs)
+		if hasPreExpert {
+			tb.EmitBrainExpertTrace(preExpertDim, preExpertObs, preExpertAct, recOK, execDurMs)
+		}
 		shortOut := truncateRunes(out, 140)
 		if meta.Description != "" {
 			b.log("ACT", fmt.Sprintf("%s (%s) -> %s", meta.Description, fn, shortOut))

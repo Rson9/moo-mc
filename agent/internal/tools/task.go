@@ -1051,7 +1051,7 @@ func (tb *Toolbox) runFarmTask(ctx context.Context, tr *TaskRunner, id, crop str
 	if tb.World == nil {
 		return "failed", "world_not_ready", nil
 	}
-	cropBlock, maxAge, seedItem := cropSeedItem(crop)
+	cropBlock, _, seedItem := cropSeedItem(crop)
 	tb.World.Mu.RLock()
 	startDeath := tb.World.DeathSeq
 	px, py, pz := int(math.Floor(tb.World.X)), int(math.Floor(tb.World.Y)), int(math.Floor(tb.World.Z))
@@ -1065,8 +1065,7 @@ func (tb *Toolbox) runFarmTask(ctx context.Context, tr *TaskRunner, id, crop str
 				blk := tb.World.GetBlockNameLocked(bx, by, bz)
 				if blk == cropBlock {
 					st := tb.World.GetBlockStateLocked(bx, by, bz)
-					props := proto.StatePropsMap(st)
-					if props["age"] == maxAge {
+					if _, isMature, ok := proto.LookupCropAge(st); ok && isMature {
 						mature = append(mature, [3]int{bx, by, bz})
 					}
 				} else if blk == "farmland" && world.IsAir(tb.World.GetBlockNameLocked(bx, by+1, bz)) {
@@ -1781,7 +1780,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 				if craftFurnace {
 					_ = tb.runPhysicalStep(ctx, "use", map[string]any{"action": "craft", "item": "furnace", "count": float64(1)})
 				}
-				res := tb.runPhysicalStep(ctx, "use", map[string]any{"action": "smelt", "item": "raw_iron", "fuel": fuel, "count": float64(3)})
+				res := tb.runPhysicalStep(ctx, "use", map[string]any{"action": "smelt", "op": "put", "item": "raw_iron", "fuel": fuel, "count": float64(3)})
 				if okv, _ := res["ok"].(bool); okv {
 					logTrace("smelt_iron", 2.5)
 					failedGoals["smelt_iron"] = 0
@@ -1994,10 +1993,10 @@ func (tb *Toolbox) hasNearbyMatureCrop(bp motion.BlockPos, radius int) bool {
 			for dy := -4; dy <= 4; dy++ {
 				bx, by, bz := bp.X+dx, bp.Y+dy, bp.Z+dz
 				b := tb.World.GetBlockNameLocked(bx, by, bz)
-				if b != "wheat" && b != "carrots" && b != "potatoes" {
+				if b != "wheat" && b != "carrots" && b != "potatoes" && b != "beetroots" {
 					continue
 				}
-				if props := proto.StatePropsMap(tb.World.GetBlockStateLocked(bx, by, bz)); props["age"] == "7" {
+				if _, isMature, ok := proto.LookupCropAge(tb.World.GetBlockStateLocked(bx, by, bz)); ok && isMature {
 					return true
 				}
 			}
@@ -2161,7 +2160,7 @@ func (tb *Toolbox) runHuntTask(ctx context.Context, tr *TaskRunner, id string, c
 			})
 		}
 		res := tb.runPhysicalStep(ctx, "use", map[string]any{"action": "attack", "target": name})
-		if okv, _ := res["ok"].(bool); okv {
+		if defeated, _ := res["defeated"].(bool); defeated {
 			hunted++
 			// Walk over the drop spot briefly to collect meat.
 			_ = tb.runPhysicalStep(ctx, "go", map[string]any{
@@ -2169,6 +2168,9 @@ func (tb *Toolbox) runHuntTask(ctx context.Context, tr *TaskRunner, id string, c
 				"radius": 1.2,
 			})
 		}
+	}
+	if hunted == 0 {
+		return "failed", fmt.Sprintf("狩猎未能成功击杀任何食用动物（尝试 0/%d 只）", count), tb.diffInvSafe(beforeInv)
 	}
 	return "completed", fmt.Sprintf("狩猎完成（共猎获 %d/%d 只）", hunted, count), tb.diffInvSafe(beforeInv)
 }
@@ -2197,6 +2199,9 @@ func (tb *Toolbox) runExploreTask(ctx context.Context, tr *TaskRunner, id, dir s
 		if okv, _ := res["ok"].(bool); okv {
 			done++
 		}
+	}
+	if done == 0 {
+		return "failed", fmt.Sprintf("周边探索未能推进任何路段（0/%d 段）", hops), nil
 	}
 	return "completed", fmt.Sprintf("周边探索完成（推进 %d/%d 段）", done, hops), nil
 }

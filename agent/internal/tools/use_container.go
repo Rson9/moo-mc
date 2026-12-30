@@ -581,6 +581,7 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 			}
 		}
 		if put == 0 {
+			tb.MarkChestFull([3]int{bx, by, bz})
 			return map[string]any{"ok": false, "op": "put", "reason": "chest_full", "pos": [3]int{bx, by, bz}, "hint": "箱子已满，换一个有空位的箱子。"}
 		}
 		if _, err := tb.RCON.ExecBatch(batch); err != nil {

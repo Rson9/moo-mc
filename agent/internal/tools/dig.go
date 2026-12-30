@@ -539,6 +539,8 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 	if inWater && !curOnGround && tb.Ctrl != nil {
 		ix, iy, iz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
 		if world.IsSolid(tb.World.GetBlockName(ix, iy-1, iz)) || world.IsSolid(tb.World.GetBlockName(ix, iy-2, iz)) {
+			tb.Ctrl.SetSinkToFloor(true)
+			defer tb.Ctrl.SetSinkToFloor(false)
 			tb.Ctrl.Stop()
 			settleDeadline := time.Now().Add(450 * time.Millisecond)
 			for time.Now().Before(settleDeadline) && ctx.Err() == nil {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/minorcell/moo-mc/agent/internal/world"
@@ -55,9 +56,15 @@ func estimateGatherSec(dist float64, blockName string, count int, toolName strin
 }
 
 func pickBestFuel(inv map[string]int) string {
-	for _, f := range []string{"coal", "charcoal", "oak_planks", "spruce_planks", "birch_planks", "crimson_planks", "warped_planks"} {
-		if inv[f] > 0 {
+	// Strictly pick verified MC 26.4.1 flammable fuels (FuelBurnTicks > 0), never crimson/warped wood!
+	for _, f := range []string{"coal", "charcoal", "dried_kelp_block", "oak_planks", "spruce_planks", "birch_planks", "jungle_planks", "acacia_planks", "dark_oak_planks", "mangrove_planks", "cherry_planks", "bamboo_planks", "pale_oak_planks"} {
+		if inv[f] > 0 && fuelBurnTicks(f) > 0 {
 			return f
+		}
+	}
+	for name, cnt := range inv {
+		if cnt > 0 && name != "lava_bucket" && fuelBurnTicks(name) > 0 {
+			return name
 		}
 	}
 	return ""
@@ -302,12 +309,30 @@ func (tb *Toolbox) ExecuteOptimalToolPath(ctx context.Context, plan OptimalGoalP
 				return "", false
 			}
 		case "craft":
-			res := tb.useCraft(ctx, map[string]any{"item": st.Item, "count": float64(st.Count), "_keep_table": true})
+			itemToCraft := st.Item
+			// If a virtual plan assumed "oak_planks" after gathering non-oak logs (birch/spruce/cherry/etc.),
+			// dynamically resolve to the plank matching whatever log is actually in our inventory!
+			if strings.HasSuffix(itemToCraft, "_planks") && tb.World != nil {
+				curInv := tb.World.InvSummary()
+				wantLog := strings.TrimSuffix(itemToCraft, "_planks") + "_log"
+				if curInv[wantLog] == 0 {
+					for name, cnt := range curInv {
+						if cnt > 0 && (strings.HasSuffix(name, "_log") || strings.HasSuffix(name, "_stem")) {
+							base := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSuffix(name, "_log"), "_stem"), "stripped_")
+							if base != "" {
+								itemToCraft = base + "_planks"
+								break
+							}
+						}
+					}
+				}
+			}
+			res := tb.useCraft(ctx, map[string]any{"item": itemToCraft, "count": float64(st.Count), "_keep_table": true})
 			if okv, _ := res["ok"].(bool); !okv {
 				return "", false
 			}
 		case "smelt":
-			res := tb.useSmelt(ctx, map[string]any{"item": st.Item, "fuel": st.Fuel, "count": float64(st.Count)})
+			res := tb.useSmelt(ctx, map[string]any{"op": "put", "item": st.Item, "fuel": st.Fuel, "count": float64(st.Count)})
 			if okv, _ := res["ok"].(bool); !okv {
 				return "", false
 			}

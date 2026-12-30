@@ -76,12 +76,22 @@ func readRconPassword(propPath string) string {
 	if err != nil {
 		return ""
 	}
+	enabled := false
+	hasEnabledFlag := false
+	pass := ""
 	for _, line := range strings.Split(string(raw), "\n") {
-		if strings.HasPrefix(line, "rcon.password=") {
-			return strings.TrimSpace(strings.TrimPrefix(line, "rcon.password="))
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "enable-rcon=") {
+			hasEnabledFlag = true
+			enabled = strings.EqualFold(strings.TrimSpace(strings.TrimPrefix(line, "enable-rcon=")), "true")
+		} else if strings.HasPrefix(line, "rcon.password=") {
+			pass = strings.TrimSpace(strings.TrimPrefix(line, "rcon.password="))
 		}
 	}
-	return ""
+	if hasEnabledFlag && !enabled {
+		return ""
+	}
+	return pass
 }
 
 func NewFromEnv() *Client {

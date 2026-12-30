@@ -247,7 +247,8 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 		if paused || apiKey == "" || tb == nil || tb.World == nil {
 			continue
 		}
-		if a.idleThrottleEnabled() && !a.hasActivePresence(tb.World) {
+		// Never drop critical macro-event wakeups (death / dim_change / milestone) under idle throttle!
+		if wakeReason == "timer" && a.idleThrottleEnabled() && !a.hasActivePresence(tb.World) {
 			continue
 		}
 
@@ -325,31 +326,40 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 		}
 
 		// Deterministic Go circuit-breaker gate for reset_todos:
-		// Requires BOTH configurable cooldown AND quantitative severe anomaly so minor tool errors
-		// never wipe active tactical todos.
+		// Allow reset when severe anomaly triggers (outside cooldown) OR when a macro milestone changed
+		// (e.g. dragon_egg / ender_dragon completion) so stale old-phase todos can be cleared cleanly!
 		resetCooldownMs := int64((time.Duration(policy.Get().Planner.ResetCooldownMin) * time.Minute) / time.Millisecond)
 		commitNowMs := time.Now().UnixMilli()
+		milestoneOverride := wakeReason == "milestone" || strings.HasPrefix(wakeReason, "milestone:")
 		if plan.ResetTodos {
 			severe, reason := diagStats.SevereAnomaly()
 			inCooldown := lastResetAtMs > 0 && (commitNowMs-lastResetAtMs) < resetCooldownMs
-			if !severe || inCooldown {
+			if !milestoneOverride && (!severe || inCooldown) {
 				a.Log("SYS", fmt.Sprintf("[PLANNER] 慢脑请求重置待办但未达硬熔断阈值(severe=%v, cooldown=%v)，仅更新战略不清空当前待办", severe, inCooldown))
 				plan.ResetTodos = false
 			} else {
-				a.Log("SYS", fmt.Sprintf("[PLANNER] 硬熔断阈值触发(%s)，放行重置待办并推进持久化水位线", reason))
+				if milestoneOverride && !severe {
+					reason = "macro_milestone_shift"
+				}
+				a.Log("SYS", fmt.Sprintf("[PLANNER] 放行重置待办(%s)并推进持久化水位线", reason))
 			}
 		}
 
-		// Always advance & persist waterlineMs after each evaluated pass so restarts never replay old incidents.
-		if commitNowMs > waterlineMs {
-			waterlineMs = commitNowMs
-		}
+		// ONLY advance waterlineMs when a reset actually commits (otherwise a 1st death advances
+		// waterlineMs and erases itself before a 2nd death can ever trip SevereAnomaly!).
 		if plan.ResetTodos {
+			if commitNowMs > waterlineMs {
+				waterlineMs = commitNowMs
+			}
 			lastResetAtMs = commitNowMs
 		}
 		plan.WaterlineMs = waterlineMs
 		plan.LastResetAtMs = lastResetAtMs
 
+		// Save persistent lesson ONLY after optimistic CAS check succeeds (never from discarded stale plans!).
+		if plan.Lesson != "" {
+			telemetry.SaveLesson(plan.Stage, plan.Lesson, plan.Stage, "planner")
+		}
 		a.brain.SetStrategyPlan(plan)
 		a.Log("SYS", fmt.Sprintf("[PLANNER] 慢脑战略更新 (%s, trigger=%s) -> 阶段「%s」: %s", plan.Model, wakeReason, plan.Stage, plan.Strategy))
 

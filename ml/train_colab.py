@@ -374,12 +374,11 @@ def load_real_traces_sqlite(db_path):
     try:
         rows = conn.execute(
             """
-            SELECT ts_ms, obs_blob, action, reward, source, delta_inv_val, delta_y, delta_hp
+            SELECT ts_ms, obs_blob, action, reward, source, delta_inv_val, delta_y, delta_hp, ok, valid_mask
             FROM rl_traces
             WHERE length(obs_blob) = 128
               AND obs_schema_ver = ?
               AND action_exec_ver = ?
-              AND ok = 1
             ORDER BY ts_ms ASC
             """,
             (OBS_SCHEMA_VER, ACTION_EXEC_VER),
@@ -389,33 +388,52 @@ def load_real_traces_sqlite(db_path):
     if not rows:
         return None
     max_ts = max(r[0] for r in rows)
-    obs_list, act_list, w_list = [], [], []
-    for ts_ms, blob, act, rew, src, d_inv, d_y, d_hp in rows:
+    obs_list, act_list, w_list, mask_list, sign_list = [], [], [], [], []
+    for ts_ms, blob, act, rew, src, d_inv, d_y, d_hp, ok_flag, vmask in rows:
         idx = action_to_idx.get(act)
         if idx is None:
             continue
         vec = np.frombuffer(blob, dtype="<f4", count=OBS_DIM)
         if not np.all(np.isfinite(vec)):
             continue
-        # Dynamic reward recomputation using raw outcome deltas so valuation upgrades never stale old traces
-        dyn_rew = float(rew) + 0.02 * max(-20.0, min(50.0, float(d_inv or 0.0))) + 0.15 * float(d_hp or 0.0)
-        if act == "escape_surface" and (d_y or 0) > 0:
-            dyn_rew += min(1.5, 0.15 * float(d_y))
-        if dyn_rew <= 0:
-            continue
-        # Exponential recency decay (half-life = 7 days) so newer policy/gameplay dominates older traces
         age_days = max(0.0, (max_ts - ts_ms) / 86_400_000.0)
         recency = 0.5 ** (age_days / 7.0)
         src_boost = 1.3 if src == "brain_expert" else 1.0
-        obs_list.append(vec.copy())
-        act_list.append(idx)
-        w_list.append(min(3.5, max(0.3, dyn_rew)) * recency * src_boost)
+        # Build binary valid action mask (fallback to all-1 when legacy row has valid_mask==0)
+        m = np.ones(len(ACTION_NAMES), dtype=np.float32)
+        if vmask and int(vmask) > 0:
+            for bit in range(len(ACTION_NAMES)):
+                if (int(vmask) & (1 << bit)) == 0:
+                    m[bit] = 0.0
+            m[idx] = 1.0
+        if ok_flag == 1:
+            # Do NOT penalize stash/drop_clutter when delta_inv_val < 0 (freeing inventory slots is the goal!).
+            inv_bonus = 0.0 if act in ("stash", "drop_clutter") else 0.02 * max(-20.0, min(50.0, float(d_inv or 0.0)))
+            dyn_rew = float(rew) + inv_bonus + 0.15 * float(d_hp or 0.0)
+            if act == "escape_surface" and float(rew) > 0 and (d_y or 0) > 0:
+                dyn_rew += min(1.5, 0.15 * float(d_y))
+            if dyn_rew <= 0:
+                continue
+            obs_list.append(vec.copy())
+            act_list.append(idx)
+            w_list.append(min(3.5, max(0.3, dyn_rew)) * recency * src_boost)
+            mask_list.append(m)
+            sign_list.append(1.0)
+        else:
+            # Keep failed transitions as negative-feedback margins so GoalNet actively avoids failing actions!
+            obs_list.append(vec.copy())
+            act_list.append(idx)
+            w_list.append(0.6 * recency * src_boost)
+            mask_list.append(m)
+            sign_list.append(-1.0)
     if not obs_list:
         return None
     return (
         np.stack(obs_list, axis=0),
         np.array(act_list, dtype=np.int64),
         np.array(w_list, dtype=np.float32),
+        np.stack(mask_list, axis=0),
+        np.array(sign_list, dtype=np.float32),
     )
 
 
@@ -423,7 +441,7 @@ def finetune_goal_from_sqlite(goal_seq, db_path, device, epochs=12, lr=3e-4):
     data = load_real_traces_sqlite(db_path)
     if data is None:
         return goal_seq
-    obs_np, act_np, w_np = data
+    obs_np, act_np, w_np, mask_np, sign_np = data
     print(f"[bc-finetune] Loaded {len(obs_np)} real binary traces from {db_path}")
     goal_seq = goal_seq.to(device)
     goal_seq.train()
@@ -431,14 +449,24 @@ def finetune_goal_from_sqlite(goal_seq, db_path, device, epochs=12, lr=3e-4):
     x = torch.from_numpy(obs_np).to(device)
     y = torch.from_numpy(act_np).to(device)
     w = torch.from_numpy(w_np).to(device)
+    mask = torch.from_numpy(mask_np).to(device)
+    sign = torch.from_numpy(sign_np).to(device)
     for ep in range(epochs):
-        logits = goal_seq(x)
-        loss = (F.cross_entropy(logits, y, reduction="none") * w).mean()
+        logits = goal_seq(x).masked_fill(mask < 0.5, -1e9)
+        pos_mask = sign > 0
+        neg_mask = sign < 0
+        loss = torch.tensor(0.0, device=device)
+        if pos_mask.any():
+            loss = loss + (F.cross_entropy(logits[pos_mask], y[pos_mask], reduction="none") * w[pos_mask]).mean()
+        if neg_mask.any():
+            probs = F.softmax(logits[neg_mask], dim=-1)
+            bad_p = probs.gather(1, y[neg_mask].unsqueeze(1)).squeeze(1).clamp(max=0.999)
+            loss = loss + (-torch.log(1.0 - bad_p) * w[neg_mask] * 0.5).mean()
         opt.zero_grad()
         loss.backward()
         opt.step()
     goal_seq.eval()
-    print(f"[bc-finetune] Final weighted CE loss = {loss.item():.4f}")
+    print(f"[bc-finetune] Final masked pos+neg loss = {loss.item():.4f}")
     return goal_seq.cpu()
 
 

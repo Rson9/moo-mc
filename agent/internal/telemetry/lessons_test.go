@@ -21,14 +21,15 @@ func TestSaveAndRecallLessons(t *testing.T) {
 		t.Fatal("expected dedup SaveLesson to succeed")
 	}
 
+	all := RecallLessons("", 3)
+	if len(all) != 2 {
+		t.Fatalf("expected 2 deduplicated lessons for empty query, got %d", len(all))
+	}
 	got := RecallLessons("农田 锄头", 3)
-	if len(got) != 2 {
-		t.Fatalf("expected 2 deduplicated lessons, got %d", len(got))
+	if len(got) != 1 || got[0].Topic != "农田经营" {
+		t.Fatalf("expected only matching 农田经营 lesson for farm query, got %+v", got)
 	}
-	if got[0].Topic != "农田经营" {
-		t.Fatalf("expected 农田经营 ranked first for farm query, got %+v", got[0])
-	}
-	rendered := FormatLessons(got)
+	rendered := FormatLessons(all)
 	if !strings.Contains(rendered, "[农田经营]") || !strings.Contains(rendered, "[漏斗流水线]") {
 		t.Fatalf("unexpected FormatLessons output: %s", rendered)
 	}
