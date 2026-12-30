@@ -208,6 +208,40 @@ func (tb *Toolbox) ReflexEat(ctx context.Context) bool {
 	return ok && !alreadyFull
 }
 
+// PrepareHotbarItemForReflex locates itemName across hotbar (36..44) or main inventory (9..35),
+// moving it to a safe non-weapon hotbar slot if needed, and returns hotbar index 0..8 or -1.
+func (tb *Toolbox) PrepareHotbarItemForReflex(itemName string) int {
+	if tb == nil || tb.World == nil {
+		return -1
+	}
+	tb.World.Mu.RLock()
+	for i := 0; i < 9; i++ {
+		if tb.World.Inv[36+i].Count > 0 && tb.World.Inv[36+i].Name == itemName {
+			tb.World.Mu.RUnlock()
+			return i
+		}
+	}
+	src := -1
+	for i := 9; i <= 35; i++ {
+		if tb.World.Inv[i].Count > 0 && tb.World.Inv[i].Name == itemName {
+			src = i
+			break
+		}
+	}
+	var dstHotbar int
+	if src >= 0 {
+		dstHotbar = tb.pickSafeUtilityHotbarSlotLocked()
+	}
+	tb.World.Mu.RUnlock()
+	if src < 0 {
+		return -1
+	}
+	if tb.movePlayerSlot(src, 36+dstHotbar) {
+		return dstHotbar
+	}
+	return -1
+}
+
 // EquipOffhandForReflex swaps a named item (e.g. totem_of_undying) into offhand without re-locking ActionMu.
 func (tb *Toolbox) EquipOffhandForReflex(itemName string) bool {
 	res := tb.useEquipSingle(map[string]any{"item": itemName, "slot": "off-hand"})

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -247,6 +248,28 @@ func (tb *Toolbox) useTrade(ctx context.Context, args map[string]any) map[string
 	op := strings.ToLower(strArg(args, "op"))
 	if op == "" {
 		op = "list"
+	}
+	if op == "catalog" {
+		prof := strings.ToLower(strings.TrimSpace(strArg(args, "profession")))
+		if prof == "" {
+			prof = strings.ToLower(strings.TrimSpace(strArg(args, "item")))
+		}
+		entries := proto.VillagerTradesByProfession(prof)
+		if len(entries) == 0 {
+			return map[string]any{
+				"ok":     false,
+				"op":     "catalog",
+				"reason": "unknown_profession",
+				"hint":   "请提供有效村民职业名 profession（如 librarian / armorer / toolsmith / weaponsmith / farmer / cleric / fletcher / cartographer / mason / butcher / shepherd / fisherman / leatherworker / wandering_trader）。",
+			}
+		}
+		return map[string]any{
+			"ok":         true,
+			"op":         "catalog",
+			"profession": prof,
+			"count":      len(entries),
+			"trades":     entries,
+		}
 	}
 	hasRCON := tb.RCON != nil && tb.RCON.Password != ""
 	if !hasRCON && tb.Client == nil {

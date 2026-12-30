@@ -186,10 +186,11 @@ type Controller struct {
 	lastOnGround bool
 	lastSeenTP   time.Time
 
-	// Internal physics state (1:1 with prismarine-physics entity state)
-	isInWeb   bool
-	jumpTicks int
-	jumpUntil time.Time
+	// Internal physics state (guarded by ctl.mu for race-free OnServerPosition / step access)
+	isInWeb          bool
+	jumpTicks        int
+	jumpUntil        time.Time
+	rocketBoostTicks int
 }
 
 func NewController(c *proto.Client, w *world.World) *Controller {
@@ -1122,12 +1123,17 @@ func (ctl *Controller) maybeBackOffFromEdge(playerBB AABB, dx, dz float64) (floa
 // moveEntity is a 1:1 translation of prismarine-physics moveEntity with Y -> X -> Z swept AABB
 // collision resolution, vanilla sneak cliff-edge clamping, and stepHeight = 0.6 auto-stepping.
 func (ctl *Controller) moveEntity(pos, vel *Vec3, dx, dy, dz float64, onGround *bool, sneak bool) (horizColl, vertColl bool) {
-	if ctl.isInWeb {
+	ctl.mu.Lock()
+	inWeb := ctl.isInWeb
+	if inWeb {
+		ctl.isInWeb = false
+	}
+	ctl.mu.Unlock()
+	if inWeb {
 		dx *= 0.25
 		dy *= 0.05
 		dz *= 0.25
 		vel.X, vel.Y, vel.Z = 0, 0, 0
-		ctl.isInWeb = false
 	}
 
 	playerBB := getPlayerBB(*pos)
@@ -1267,14 +1273,20 @@ func (ctl *Controller) moveEntity(pos, vel *Vec3, dx, dy, dz float64, onGround *
 	maxY := int(math.Floor(innerBB.MaxY))
 	minZ := int(math.Floor(innerBB.MinZ))
 	maxZ := int(math.Floor(innerBB.MaxZ))
+	foundWeb := false
 	for by := minY; by <= maxY; by++ {
 		for bz := minZ; bz <= maxZ; bz++ {
 			for bx := minX; bx <= maxX; bx++ {
 				if ctl.world.GetBlockName(bx, by, bz) == "cobweb" {
-					ctl.isInWeb = true
+					foundWeb = true
 				}
 			}
 		}
+	}
+	if foundWeb {
+		ctl.mu.Lock()
+		ctl.isInWeb = true
+		ctl.mu.Unlock()
 	}
 
 	// MC 1.15+ velocityBlocksOnTop (driven by MC 26.4.1 BlockRuntimeProps.SpeedFactor)
@@ -1330,9 +1342,10 @@ func (ctl *Controller) step() {
 	// Detect server teleport updates written directly to World.
 	if !lastTP.Equal(lastSeenTP) {
 		vel.X, vel.Z = 0, 0
+		ctl.mu.Lock()
 		ctl.isInWeb = false
 		ctl.jumpTicks = 0
-		ctl.mu.Lock()
+		ctl.rocketBoostTicks = 0
 		ctl.lastSeenTP = lastTP
 		ctl.lastSent = pos
 		ctl.lastYaw = yaw
@@ -1432,6 +1445,25 @@ func (ctl *Controller) step() {
 					desiredPitch = 15.0
 				}
 				pitch = stepAngleDeg(pitch, desiredPitch, 8.0)
+			}
+			ctl.mu.Lock()
+			boosting := ctl.rocketBoostTicks > 0
+			if boosting {
+				ctl.rocketBoostTicks--
+			}
+			ctl.mu.Unlock()
+			if boosting {
+				// Vanilla FireworkRocketEntity.tick() Elytra thrust:
+				// vel += look*0.1 + (look*1.5 - vel)*0.5 (client-side prediction, since server sends no SetEntityMotion).
+				yawRad := float64(yaw) * math.Pi / 180.0
+				pitchRad := float64(pitch) * math.Pi / 180.0
+				cosP := math.Cos(pitchRad)
+				lx := -math.Sin(yawRad) * cosP
+				ly := -math.Sin(pitchRad)
+				lz := math.Cos(yawRad) * cosP
+				vel.X += lx*0.1 + (lx*1.5-vel.X)*0.5
+				vel.Y += ly*0.1 + (ly*1.5-vel.Y)*0.5
+				vel.Z += lz*0.1 + (lz*1.5-vel.Z)*0.5
 			}
 			vel = StepElytraVelocity(vel, yaw, pitch, slowFalling)
 			hColl, _ := ctl.moveEntity(&pos, &vel, vel.X, vel.Y, vel.Z, &onGround, false)
@@ -1564,13 +1596,16 @@ func (ctl *Controller) step() {
 	}
 
 	// Handle jump / swim-up input (1:1 prismarine-physics simulatePlayer)
+	ctl.mu.Lock()
+	jumpTicks := ctl.jumpTicks
+	ctl.mu.Unlock()
 	if ctrl.jump {
-		if ctl.jumpTicks > 0 {
-			ctl.jumpTicks--
+		if jumpTicks > 0 {
+			jumpTicks--
 		}
 		if inWater || inLava {
 			vel.Y += 0.04
-		} else if onGround && ctl.jumpTicks == 0 {
+		} else if onGround && jumpTicks == 0 {
 			blockBelow := ctl.world.GetBlockName(
 				int(math.Floor(pos.X)),
 				int(math.Floor(math.Floor(pos.Y)-0.5)),
@@ -1589,11 +1624,14 @@ func (ctl *Controller) step() {
 				vel.X -= math.Sin(yawRad) * 0.2
 				vel.Z += math.Cos(yawRad) * 0.2
 			}
-			ctl.jumpTicks = AutoJumpCooldown
+			jumpTicks = AutoJumpCooldown
 		}
 	} else {
-		ctl.jumpTicks = 0
+		jumpTicks = 0
 	}
+	ctl.mu.Lock()
+	ctl.jumpTicks = jumpTicks
+	ctl.mu.Unlock()
 
 	// Evaluate forceSneak & cliff/lava edgeSneakGuard BEFORE sprint/sneak speed scaling and START_SPRINTING!
 	// Only engage edgeSneakGuard when idle (tgt == nil) so it protects against path-reset falloffs
@@ -1685,13 +1723,7 @@ func (ctl *Controller) step() {
 		// (works at ANY ocean depth, including >16m deep ocean ravines!).
 		bcX, bcY, bcZ := int(math.Floor(pos.X)), int(math.Floor(pos.Y)), int(math.Floor(pos.Z))
 		if bcSt := ctl.world.GetBlockState(bcX, bcY, bcZ); proto.BlockNameByState(bcSt) == "bubble_column" {
-			dragDown := false
-			if props := proto.StatePropsMap(bcSt); props != nil {
-				if d, ok := props["drag"].(bool); ok {
-					dragDown = d
-				}
-			}
-			if dragDown {
+			if proto.IsStateBubbleDrag(bcSt) {
 				vel.Y = math.Max(-0.3, vel.Y-0.03)
 			} else {
 				vel.Y = math.Min(0.7, vel.Y+0.06)
@@ -1850,9 +1882,16 @@ func (ctl *Controller) step() {
 		ctl.world.Mu.RUnlock()
 	}
 
-	moved := math.Abs(pos.X-ctl.lastSent.X) > 1e-4 || math.Abs(pos.Y-ctl.lastSent.Y) > 1e-4 || math.Abs(pos.Z-ctl.lastSent.Z) > 1e-4
-	rotated := math.Abs(float64(yaw-ctl.lastYaw)) > 0.5 || math.Abs(float64(pitch-ctl.lastPit)) > 0.5
-	groundChanged := onGround != ctl.lastOnGround
+	ctl.mu.Lock()
+	prevSent := ctl.lastSent
+	prevYaw := ctl.lastYaw
+	prevPit := ctl.lastPit
+	prevOnGround := ctl.lastOnGround
+	ctl.mu.Unlock()
+
+	moved := math.Abs(pos.X-prevSent.X) > 1e-4 || math.Abs(pos.Y-prevSent.Y) > 1e-4 || math.Abs(pos.Z-prevSent.Z) > 1e-4
+	rotated := math.Abs(float64(yaw-prevYaw)) > 0.5 || math.Abs(float64(pitch-prevPit)) > 0.5
+	groundChanged := onGround != prevOnGround
 	var flags byte
 	if onGround {
 		flags |= 1
@@ -1867,16 +1906,20 @@ func (ctl *Controller) step() {
 			pk.Float(yaw), pk.Float(pitch),
 			pk.Byte(flags),
 		))
+		ctl.mu.Lock()
 		ctl.lastSent = pos
 		ctl.lastYaw = yaw
 		ctl.lastPit = pitch
 		ctl.lastOnGround = onGround
+		ctl.mu.Unlock()
 	} else if groundChanged {
 		_ = ctl.client.WritePacket(pk.Marshal(
 			proto.C2SPlayMovePlayerStatusOnly,
 			pk.Byte(flags),
 		))
+		ctl.mu.Lock()
 		ctl.lastOnGround = onGround
+		ctl.mu.Unlock()
 	}
 
 	// MC 26.4.1 resets receivedPositionThisTick ONLY on client_tick_end (0x0D).
@@ -1945,11 +1988,24 @@ func (ctl *Controller) StartElytraGlide() bool {
 	return true
 }
 
+// ApplyElytraRocketBoost enables vanilla FireworkRocketEntity thrust in the 20Hz Elytra physics loop.
+func (ctl *Controller) ApplyElytraRocketBoost(durationTicks int) {
+	if ctl == nil || durationTicks <= 0 {
+		return
+	}
+	ctl.mu.Lock()
+	ctl.rocketBoostTicks = durationTicks
+	ctl.mu.Unlock()
+}
+
 // StopElytraGlide exits aerodynamic gliding mode cleanly.
 func (ctl *Controller) StopElytraGlide() {
 	if ctl == nil || ctl.world == nil {
 		return
 	}
+	ctl.mu.Lock()
+	ctl.rocketBoostTicks = 0
+	ctl.mu.Unlock()
 	ctl.world.Mu.Lock()
 	ctl.world.FallFlying = false
 	ctl.world.Mu.Unlock()

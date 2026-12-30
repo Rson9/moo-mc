@@ -248,7 +248,7 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 			continue
 		}
 		// Never drop critical macro-event wakeups (death / dim_change / milestone) under idle throttle!
-		if wakeReason == "timer" && a.idleThrottleEnabled() && !a.hasActivePresence(tb.World) {
+		if wakeReason == "periodic" && a.idleThrottleEnabled() && !a.hasActivePresence(tb.World) {
 			continue
 		}
 
@@ -330,7 +330,9 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 		// (e.g. dragon_egg / ender_dragon completion) so stale old-phase todos can be cleared cleanly!
 		resetCooldownMs := int64((time.Duration(policy.Get().Planner.ResetCooldownMin) * time.Minute) / time.Millisecond)
 		commitNowMs := time.Now().UnixMilli()
-		milestoneOverride := wakeReason == "milestone" || strings.HasPrefix(wakeReason, "milestone:")
+		milestoneOverride := wakeReason == "milestone" ||
+			strings.HasPrefix(wakeReason, "milestone_") ||
+			strings.HasPrefix(wakeReason, "milestone:")
 		if plan.ResetTodos {
 			severe, reason := diagStats.SevereAnomaly()
 			inCooldown := lastResetAtMs > 0 && (commitNowMs-lastResetAtMs) < resetCooldownMs

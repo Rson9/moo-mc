@@ -257,20 +257,8 @@ func (m *Movements) envPenalty(pos BlockPos) float64 {
 		// Avoid trampling players' farmland crops when a nearby path exists.
 		pen += 2.2
 	}
-	feet := m.w.GetBlockName(pos.X, pos.Y, pos.Z)
-	if feet == "powder_snow" || below == "powder_snow" {
-		// Leather boots allow walking safely on powder snow without sinking or freezing!
-		m.w.Mu.RLock()
-		hasLeatherBoots := m.w.Inv[8].Count > 0 && m.w.Inv[8].Name == "leather_boots"
-		m.w.Mu.RUnlock()
-		if !hasLeatherBoots {
-			if m.RetreatSafe {
-				pen += 1000.0
-			} else {
-				pen += 60.0
-			}
-		}
-	}
+	feetSt := m.w.GetBlockState(pos.X, pos.Y, pos.Z)
+	feet := proto.BlockNameByState(feetSt)
 	if feet == "pointed_dripstone" || feet == "icicle" || feet == "sulfur_spike" {
 		if m.RetreatSafe {
 			pen += 1000.0
@@ -278,21 +266,12 @@ func (m *Movements) envPenalty(pos BlockPos) float64 {
 			pen += 80.0
 		}
 	}
-	if feet == "bubble_column" {
-		// Distinguish lethal downward magma-block whirlpools from helpful upward soul-sand elevators!
-		for dy := 1; dy <= 16; dy++ {
-			b := m.w.GetBlockName(pos.X, pos.Y-dy, pos.Z)
-			if b == "bubble_column" || b == "water" {
-				continue
-			}
-			if b == "magma_block" {
-				if m.RetreatSafe {
-					pen += 500.0
-				} else {
-					pen += 50.0
-				}
-			}
-			break
+	if feet == "bubble_column" && proto.IsStateBubbleDrag(feetSt) {
+		// Lethal downward magma-block whirlpool (exact `drag=true` block state at ANY ocean depth!).
+		if m.RetreatSafe {
+			pen += 500.0
+		} else {
+			pen += 50.0
 		}
 	}
 
@@ -1772,6 +1751,13 @@ func shouldPreferSurface(w *world.World, start BlockPos, goal Goal, goalHint *Bl
 }
 
 func (ctl *Controller) planTwoStage(startBlock BlockPos, goal Goal, goalHint *BlockPos, visited map[BlockPos]int, forceTerrain bool) (astarResult, bool) {
+	return ctl.planTwoStageWithTimeout(startBlock, goal, goalHint, visited, forceTerrain, defaultThinkTimeout)
+}
+
+func (ctl *Controller) planTwoStageWithTimeout(startBlock BlockPos, goal Goal, goalHint *BlockPos, visited map[BlockPos]int, forceTerrain bool, thinkTimeout time.Duration) (astarResult, bool) {
+	if thinkTimeout <= 0 {
+		thinkTimeout = defaultThinkTimeout
+	}
 	startH := goal.Heuristic(startBlock)
 	avoid := buildHostileAvoidance(ctl.world, goalHint)
 	preferSurf := shouldPreferSurface(ctl.world, startBlock, goal, goalHint)
@@ -1794,7 +1780,7 @@ func (ctl *Controller) planTwoStage(startBlock BlockPos, goal Goal, goalHint *Bl
 		if retreatSafe {
 			movements.MaxDropDown = 2
 		}
-		res = newAStar(Move{pos: startBlock}, movements, goal, defaultThinkTimeout, 6000).compute()
+		res = newAStar(Move{pos: startBlock}, movements, goal, thinkTimeout, 6000).compute()
 		if len(res.path) > 0 {
 			endH1 = goal.Heuristic(res.path[len(res.path)-1].pos)
 		}
@@ -1835,7 +1821,7 @@ func (ctl *Controller) planTwoStage(startBlock BlockPos, goal Goal, goalHint *Bl
 		tm.ScaffoldCount = scafCount
 		tm.BreakCostFn = ops.BreakCostTicks
 		if tm.CanDig || tm.CanPlace {
-			res2 := newAStar(Move{pos: startBlock}, tm, goal, defaultThinkTimeout, 6000).compute()
+			res2 := newAStar(Move{pos: startBlock}, tm, goal, thinkTimeout, 6000).compute()
 			if len(res2.path) > 0 {
 				endH2 := goal.Heuristic(res2.path[len(res2.path)-1].pos)
 				usable2 := res2.status == "success" || endH2 < startH-1.5

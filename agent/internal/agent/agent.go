@@ -333,6 +333,18 @@ func (a *MooAgent) enqueueOrReplacePending(dedupPrefix, text string, wake bool) 
 	}
 }
 
+func (a *MooAgent) isBoundOperator(sender string) bool {
+	if a.contacts == nil || strings.TrimSpace(sender) == "" {
+		return false
+	}
+	for _, c := range a.contacts.List() {
+		if c.Name != "" && strings.EqualFold(strings.TrimSpace(c.Name), strings.TrimSpace(sender)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *MooAgent) enqueuePlayerChat(sender, body string) {
 	s := strings.TrimSpace(sender)
 	if s == "" ||
@@ -379,6 +391,17 @@ func (a *MooAgent) enqueuePlayerChat(sender, body string) {
 		a.mu.Unlock()
 		wake := shouldWake && (tb == nil || !tb.HasActiveTask())
 		a.enqueueOrReplacePending(fmt.Sprintf("[同伴Bot] %s：", s), fmt.Sprintf("[同伴Bot] %s：%s", s, body), wake)
+		return
+	}
+
+	// Bound external IM/admin operators (explicitly registered via contacts, zero hardcoded names!)
+	// keep operator-channel priority and real_user_cnt compaction protection even when speaking in-game.
+	if a.isBoundOperator(s) {
+		a.mu.Lock()
+		a.lastIMAt = now
+		a.mu.Unlock()
+		a.bumpChatSeq()
+		a.enqueueOrReplacePending(fmt.Sprintf("[主人指令] %s：", s), fmt.Sprintf("[主人指令] %s：%s", s, body), true)
 		return
 	}
 
@@ -553,6 +576,9 @@ func New(cfg Config) *MooAgent {
 	a.brain.SetTodoProvider(a.todos.RenderForPrompt)
 	a.brain.SetMarkProvider(a.marks.RenderForPrompt)
 	a.brain.SetMilestoneProvider(a.renderMilestones)
+	a.worldMem.OnMilestone = func(key string) {
+		a.TriggerSlowBrain("milestone_" + key)
+	}
 	a.brain.SetWorldMemoryProvider(a.renderWorldMemory)
 	a.ensureAndLoadRuntimeConfig()
 	cooldown := time.Duration(cfg.AlertCooldownMin) * time.Minute
@@ -1627,6 +1653,18 @@ func (a *MooAgent) runAutonomousWindow(ctx context.Context, tb *tools.Toolbox, d
 		}
 	}()
 
+	hasUrgentPending := func() bool {
+		a.mu.RLock()
+		defer a.mu.RUnlock()
+		for _, line := range a.pendingInputs {
+			ch, cleaned := classifyPendingInput(line)
+			if ch == "operator" || ch == "system" || strings.HasPrefix(cleaned, "[紧急]") {
+				return true
+			}
+		}
+		return false
+	}
+
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -1638,11 +1676,9 @@ func (a *MooAgent) runAutonomousWindow(ctx context.Context, tb *tools.Toolbox, d
 		case <-ctx.Done():
 			return
 		case <-a.triggerCh:
-			// Wake LLM immediately on real inbound chat/IM/timer or emergency crisis (never on routine auto steps).
-			a.mu.RLock()
-			hasInput := len(a.pendingInputs) > 0
-			a.mu.RUnlock()
-			if hasInput {
+			// Wake LLM immediately ONLY on urgent/operator/system inbound events or emergency crisis
+			// (non-urgent peer/public chat stays queued without interrupting the active auto task!).
+			if hasUrgentPending() {
 				return
 			}
 			if tb != nil && tb.World != nil {
@@ -1656,16 +1692,8 @@ func (a *MooAgent) runAutonomousWindow(ctx context.Context, tb *tools.Toolbox, d
 		case <-ticker.C:
 			a.mu.RLock()
 			paused := a.paused
-			hasUrgentInput := false
-			for _, line := range a.pendingInputs {
-				ch, cleaned := classifyPendingInput(line)
-				if ch == "operator" || ch == "system" || strings.HasPrefix(cleaned, "[紧急]") {
-					hasUrgentInput = true
-					break
-				}
-			}
 			a.mu.RUnlock()
-			if paused || hasUrgentInput {
+			if paused || hasUrgentPending() {
 				return
 			}
 		}

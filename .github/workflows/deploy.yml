@@ -25,6 +25,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag != 'latest' && inputs.tag || github.ref }}
 
       - name: Sync docker-compose.yml & roll out agent + dashboard
         env:
@@ -49,7 +51,10 @@ jobs:
           scp -i ~/.ssh/id_deploy docker-compose.yml "${VM_USER}@${VM_HOST}:${VM_DEPLOY_DIR}/docker-compose.yml"
           if [ -f ml/policy_weights.bin ]; then
             ssh -i ~/.ssh/id_deploy "${VM_USER}@${VM_HOST}" "mkdir -p '${VM_DEPLOY_DIR}/agent-data'"
-            scp -i ~/.ssh/id_deploy ml/policy_weights.bin "${VM_USER}@${VM_HOST}:${VM_DEPLOY_DIR}/agent-data/policy_weights.bin"
+            # Seed initial weights ONLY when absent on remote VM so deploys/rollbacks never clobber online Colab-trained weights.
+            if ssh -i ~/.ssh/id_deploy "${VM_USER}@${VM_HOST}" "[ ! -f '${VM_DEPLOY_DIR}/agent-data/policy_weights.bin' ]"; then
+              scp -i ~/.ssh/id_deploy ml/policy_weights.bin "${VM_USER}@${VM_HOST}:${VM_DEPLOY_DIR}/agent-data/policy_weights.bin"
+            fi
           fi
 
           ssh -i ~/.ssh/id_deploy "${VM_USER}@${VM_HOST}" \

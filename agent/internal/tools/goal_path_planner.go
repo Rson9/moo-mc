@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -56,21 +57,29 @@ func estimateGatherSec(dist float64, blockName string, count int, toolName strin
 }
 
 func pickBestFuel(inv map[string]int) string {
-	// Single deterministic truth from MC 26.4.1 ItemRuntimeProps.FuelBurnTicks:
-	// pick highest burn-tick regular fuel (excluding bulk lava_bucket & progression blaze_rod).
+	// Single deterministic truth from MC 26.4.1 ItemTagRawFuel (#coals, #planks, #logs_that_burn,
+	// #saplings, stick, bamboo, dried_kelp_block) + ItemRuntimeProps.FuelBurnTicks > 0:
+	// NEVER burns tools/bows/chests/crafting_tables/coal_blocks/lava_buckets/blaze_rods!
+	// Prefers standard batch fuels (<= 2400t, e.g. coal/charcoal 1600t > planks/logs 300t > sticks 100t)
+	// before bulk dried_kelp_block (4000t).
 	best := ""
 	var bestTicks int32
+	bestStandard := false
 	for name, cnt := range inv {
-		if cnt <= 0 || name == "lava_bucket" || name == "blaze_rod" {
+		if cnt <= 0 || !proto.ItemHasTag(name, proto.ItemTagRawFuel) {
 			continue
 		}
 		bt := fuelBurnTicks(name)
 		if bt <= 0 {
 			continue
 		}
-		if bt > bestTicks || (bt == bestTicks && (best == "" || name < best)) {
-			bestTicks = bt
+		isStd := bt <= 2400
+		if best == "" ||
+			(isStd && !bestStandard) ||
+			(isStd == bestStandard && (bt > bestTicks || (bt == bestTicks && name < best))) {
 			best = name
+			bestTicks = bt
+			bestStandard = isStd
 		}
 	}
 	return best
@@ -242,8 +251,31 @@ func PlanOptimalToolPath(inv map[string]int, supply WorldSupply, blockName strin
 		return candidates[i].TotalCostSec < candidates[j].TotalCostSec
 	})
 	best := candidates[0]
-	// Only prefer a crafting/gathering chain over existing tool when existing tool can't harvest OR saves >= 15% and >= 2s.
-	if len(best.Steps) > 0 && !cannotHarvest {
+	// Also check if a pure direct-craft pickaxe tier upgrade (e.g. stone->iron or iron->diamond) is available,
+	// keeping PlanOptimalToolPath 100% aligned with EvaluateToolForGoal & obs[31].
+	isPureCraftTierUpgrade := func(p OptimalGoalPlan) bool {
+		if len(p.Steps) == 0 {
+			return false
+		}
+		for _, st := range p.Steps {
+			if st.Kind != "craft" {
+				return false
+			}
+		}
+		_, candTier, _ := world.ParseToolInfo(p.TargetTool)
+		return unlocksHigherOreTier(spec.Tool, curTier, candTier)
+	}
+	if !cannotHarvest && len(best.Steps) == 0 {
+		for _, c := range candidates[1:] {
+			if isPureCraftTierUpgrade(c) {
+				best = c
+				break
+			}
+		}
+	}
+	// Only prefer a crafting/gathering chain over existing tool when existing tool can't harvest,
+	// unlocks a higher pickaxe harvest tier directly from carried items, OR saves >= 15% and >= 2s.
+	if len(best.Steps) > 0 && !cannotHarvest && !isPureCraftTierUpgrade(best) {
 		if !(best.TotalCostSec < directSec*0.85 && directSec-best.TotalCostSec >= 2.0) {
 			return OptimalGoalPlan{
 				Reachable:     true,

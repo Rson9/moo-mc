@@ -61,6 +61,16 @@ func isDisposableScaffold(name string) bool {
 	return false
 }
 
+func (tb *Toolbox) scaffoldBlockAllowed(name string) bool {
+	if tb.World != nil && tb.World.DimName() == "the_nether" {
+		// In the_nether, A* scaffolding strictly requires Ghast-fireball-proof blocks (BlastResistance >= 4.2,
+		// matching pickBridgeBlock) so netherrack/dirt are NEVER placed over lava oceans!
+		p, ok := proto.BlockProps(name)
+		return ok && p.BlastResistance >= 4.2
+	}
+	return true
+}
+
 func (tb *Toolbox) scaffoldTotalCount() int {
 	if tb.World == nil {
 		return 0
@@ -68,7 +78,9 @@ func (tb *Toolbox) scaffoldTotalCount() int {
 	inv := tb.World.InvSummary()
 	total := 0
 	for _, name := range disposableScaffoldBlocks {
-		total += inv[name]
+		if tb.scaffoldBlockAllowed(name) {
+			total += inv[name]
+		}
 	}
 	return total
 }
@@ -79,7 +91,7 @@ func (tb *Toolbox) findScaffoldItem() string {
 	}
 	inv := tb.World.InvSummary()
 	for _, name := range disposableScaffoldBlocks {
-		if inv[name] > 0 {
+		if inv[name] > 0 && tb.scaffoldBlockAllowed(name) {
 			return name
 		}
 	}

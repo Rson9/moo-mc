@@ -47,11 +47,12 @@ type worldMemoryFile struct {
 
 // WorldMemoryStore persists automatically discovered POIs, chest contents, and durable world facts across sessions.
 type WorldMemoryStore struct {
-	mu       sync.RWMutex
-	filePath string
-	pois     map[string]POI
-	facts    map[string]WorldFact
-	dirty    bool
+	mu          sync.RWMutex
+	filePath    string
+	pois        map[string]POI
+	facts       map[string]WorldFact
+	dirty       bool
+	OnMilestone func(key string)
 }
 
 func NewWorldMemoryStore(filePath string) *WorldMemoryStore {
@@ -442,6 +443,7 @@ func (wm *WorldMemoryStore) ScanLoadedChunks(w *world.World) int {
 
 	now := time.Now().Unix()
 	added := 0
+	var newMilestones []string
 	wm.mu.Lock()
 	for _, sk := range staleKeys {
 		delete(wm.pois, sk)
@@ -451,6 +453,7 @@ func (wm *WorldMemoryStore) ScanLoadedChunks(w *world.World) int {
 		// Automatically record high-signal world milestones on the persistent blackboard.
 		switch d.block {
 		case "dragon_egg":
+			_, seenBefore := wm.facts["ender_dragon_slain"]
 			wm.facts["dragon_egg_seen"] = WorldFact{
 				Key: "dragon_egg_seen", Value: "true",
 				Detail:    fmt.Sprintf("%s@[%d,%d,%d]", dim, d.pos[0], d.pos[1], d.pos[2]),
@@ -462,13 +465,20 @@ func (wm *WorldMemoryStore) ScanLoadedChunks(w *world.World) int {
 				UpdatedAt: now,
 			}
 			wm.dirty = true
+			if !seenBefore {
+				newMilestones = append(newMilestones, "ender_dragon_slain")
+			}
 		case "end_portal":
+			_, seenBefore := wm.facts["end_portal_active"]
 			wm.facts["end_portal_active"] = WorldFact{
 				Key: "end_portal_active", Value: "true",
 				Detail:    fmt.Sprintf("%s@[%d,%d,%d]", dim, d.pos[0], d.pos[1], d.pos[2]),
 				UpdatedAt: now,
 			}
 			wm.dirty = true
+			if !seenBefore {
+				newMilestones = append(newMilestones, "end_portal_active")
+			}
 		}
 		k := poiKey(dim, d.pos)
 		if existing, ok := wm.pois[k]; ok {
@@ -530,12 +540,24 @@ func (wm *WorldMemoryStore) ScanLoadedChunks(w *world.World) int {
 	}
 	wm.pruneLocked()
 	wm.persistLocked()
+	cb := wm.OnMilestone
 	wm.mu.Unlock()
+	if cb != nil {
+		for _, mk := range newMilestones {
+			cb(mk)
+		}
+	}
 	return added
 }
 
 // FindNearest returns the closest remembered POI matching kind and optional block substring.
 func (wm *WorldMemoryStore) FindNearest(dim string, px, py, pz float64, kind, blockSubstr string, maxDist float64) (POI, bool) {
+	return wm.FindNearestFiltered(dim, px, py, pz, kind, blockSubstr, maxDist, nil)
+}
+
+// FindNearestFiltered returns the closest remembered POI matching kind, optional blockSubstr,
+// and optional predicate allow (e.g. skipping recently-full chests!).
+func (wm *WorldMemoryStore) FindNearestFiltered(dim string, px, py, pz float64, kind, blockSubstr string, maxDist float64, allow func(POI) bool) (POI, bool) {
 	if wm == nil {
 		return POI{}, false
 	}
@@ -555,6 +577,9 @@ func (wm *WorldMemoryStore) FindNearest(dim string, px, py, pz float64, kind, bl
 			continue
 		}
 		if blockSubstr != "" && !strings.Contains(strings.ToLower(p.Block), blockSubstr) {
+			continue
+		}
+		if allow != nil && !allow(p) {
 			continue
 		}
 		dist := dist3(px, py, pz, float64(p.Pos[0])+0.5, float64(p.Pos[1])+0.5, float64(p.Pos[2])+0.5)

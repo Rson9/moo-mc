@@ -223,7 +223,11 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 	}
 	if !found && tb.WorldMem != nil {
 		px, py, pz := tb.World.Pos()
-		if poi, ok := tb.WorldMem.FindNearest(tb.World.DimName(), px, py, pz, "chest", "", 40); ok {
+		var allow func(POI) bool
+		if op == "put" {
+			allow = func(p POI) bool { return !tb.IsChestFullRecently(p.Pos) }
+		}
+		if poi, ok := tb.WorldMem.FindNearestFiltered(tb.World.DimName(), px, py, pz, "chest", "", 40, allow); ok {
 			bx, by, bz = poi.Pos[0], poi.Pos[1], poi.Pos[2]
 			if mv := tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 2.5, 0); mv.Reason == "interrupted_by_damage" {
 				return map[string]any{"ok": false, "reason": "interrupted_by_damage", "pos": [3]int{bx, by, bz}, "hint": "走近记忆中的箱子途中受到攻击，已中止。"}
@@ -252,8 +256,10 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 			}
 		}
 	}
+	blkName := tb.World.GetBlockName(bx, by, bz)
 	hasRCON := tb.RCON != nil && tb.RCON.Password != ""
-	if !hasRCON {
+	// Ender chests store items on player NBT (not block entity `Items`), so ALWAYS use pure protocol window clicks!
+	if !hasRCON || blkName == "ender_chest" {
 		if tb.Client != nil {
 			return tb.useChestProto(ctx, op, bx, by, bz, args)
 		}
@@ -470,9 +476,20 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 		for i := range slots {
 			usedMap[chestKey{slots[i].Pos, slots[i].Slot}] = &slots[i]
 		}
+		containerSlotCap := func(name string) int {
+			switch name {
+			case "hopper":
+				return 5
+			case "dispenser", "dropper", "crafter":
+				return 9
+			default:
+				return 27
+			}
+		}
 		nextChestEmpty := func() ([3]int, int, bool) {
 			for _, p := range chestPosList {
-				for i := 0; i < 27; i++ {
+				capN := containerSlotCap(tb.World.GetBlockName(p[0], p[1], p[2]))
+				for i := 0; i < capN; i++ {
 					k := chestKey{p, i}
 					if _, ok := usedMap[k]; !ok {
 						usedMap[k] = &containerSlot{Pos: p, Slot: i}
@@ -637,6 +654,9 @@ func (tb *Toolbox) useSmelt(ctx context.Context, args map[string]any) map[string
 		batch := parseBatchItems(args)
 		if len(batch) == 0 {
 			inItem := strings.TrimPrefix(strings.ToLower(strArg(args, "input")), "minecraft:")
+			if inItem == "" {
+				inItem = strings.TrimPrefix(strings.ToLower(strArg(args, "item")), "minecraft:")
+			}
 			fuelItem := strings.TrimPrefix(strings.ToLower(strArg(args, "fuel")), "minecraft:")
 			if inItem != "" && fuelItem != "" {
 				batch = []batchItemSpec{

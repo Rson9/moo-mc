@@ -197,9 +197,12 @@ function ingestChunksBin(arrayBuf, singleSectionMode = false) {
       if (off > arrayBuf.byteLength) break;
 
       const rLen = Math.min(8192, rleLen);
+      const oldSec = prevSecs ? prevSecs.get(sy) : null;
       const slot = wasm.allocSectionSlot();
       if (slot < 0) {
-        poolSkipped = true;
+        // Pool exhausted: preserve any previously allocated section for this sy so existing
+        // terrain never flickers or disappears, and never drop this chunk from returnedKeys.
+        if (oldSec) targetSecs.set(sy, oldSec);
         continue;
       }
 
@@ -208,7 +211,6 @@ function ingestChunksBin(arrayBuf, singleSectionMode = false) {
       new Uint16Array(buf, wasm.getRlePairsPtr(), rLen).set(new Uint16Array(arrayBuf, rleOff, rLen));
 
       const h = wasm.decodeRleIntoSlot(slot, sLen, rLen) >>> 0;
-      const oldSec = prevSecs ? prevSecs.get(sy) : null;
       if (oldSec && oldSec.hash === h) {
         wasm.freeSectionSlot(slot);
         targetSecs.set(sy, oldSec);
@@ -229,9 +231,7 @@ function ingestChunksBin(arrayBuf, singleSectionMode = false) {
     }
 
     chunks.set(ikey, { cx, cz, rev, sections: targetSecs });
-    if (!poolSkipped) {
-      returnedKeys.push(`${cx},${cz}`);
-    }
+    returnedKeys.push(`${cx},${cz}`);
 
     const markDirtyIfOwned = (mcx, msy, mcz) => {
       if (ownsSection(mcx, msy, mcz)) dirtySections.add(`${mcx},${msy},${mcz}`);

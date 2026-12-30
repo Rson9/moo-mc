@@ -404,12 +404,20 @@ func genStateProps(reportsDir, outDir string) error {
 		slabTypeShift         = 18
 		chestTypeShift        = 20
 		hingeShift            = 22
+		hasDrag        uint32 = 1 << 24
+		dragVal        uint32 = 1 << 25
 	)
 
 	stateProps := make([]uint32, maxStateID+1)
 	for _, b := range blocks {
 		for _, s := range b.States {
 			var bits uint32
+			if v, ok := s.Properties["drag"]; ok {
+				bits |= hasDrag
+				if v == "true" {
+					bits |= dragVal
+				}
+			}
 			if v, ok := s.Properties["open"]; ok {
 				bits |= hasOpen
 				if v == "true" {
@@ -535,6 +543,8 @@ func genStateProps(reportsDir, outDir string) error {
 	statePropChestTypeMask  = 0x3
 	statePropHingeShift     = 22
 	statePropHingeMask      = 0x3
+	statePropHasDrag        uint32 = 1 << 24
+	statePropDrag           uint32 = 1 << 25
 )
 
 var (
@@ -596,6 +606,10 @@ func IsStateOccupied(stateID int32) bool {
 	return statePropBits(stateID)&statePropOccupied != 0
 }
 
+func IsStateBubbleDrag(stateID int32) bool {
+	return statePropBits(stateID)&statePropDrag != 0
+}
+
 func IsStateDoubleSlab(stateID int32) bool {
 	return (statePropBits(stateID)>>statePropSlabTypeShift)&statePropSlabTypeMask == statePropSlabDouble
 }
@@ -645,6 +659,9 @@ func StatePropsMap(stateID int32) map[string]any {
 	}
 	if bits&statePropHasOccupied != 0 {
 		props["occupied"] = bits&statePropOccupied != 0
+	}
+	if bits&statePropHasDrag != 0 {
+		props["drag"] = bits&statePropDrag != 0
 	}
 	if f := statePropFacingNames[(bits>>statePropFacingShift)&statePropFacingMask]; f != "" {
 		props["facing"] = f
@@ -852,6 +869,9 @@ func genTags(jarPath, outDir string) error {
 		{"ItemTagArrow", []string{"arrows"}, nil, nil},
 		{"ItemTagSkull", []string{"skulls"}, nil, nil},
 		{"ItemTagBoat", []string{"boats", "chest_boats"}, nil, nil},
+		{"ItemTagRawFuel", []string{"coals", "planks", "logs_that_burn", "saplings"}, []string{"non_flammable_wood"}, []string{
+			"stick", "bamboo", "dried_kelp_block",
+		}},
 		{"ItemTagFurnaceFuel", []string{
 			"logs_that_burn", "planks", "wooden_slabs", "wooden_stairs", "wooden_fences",
 			"fence_gates", "wooden_doors", "wooden_trapdoors", "wooden_buttons",
@@ -1085,6 +1105,14 @@ func loadItemComponents(reportsDir, jarPath string) map[string]itemComponentExtr
 		}
 		if _, ok := doc.Components["minecraft:death_protection"]; ok {
 			ex.DeathProtection = true
+		}
+		// Items carrying minecraft:suspicious_stew_effects (random hidden debuffs like Wither/Poison/Blindness)
+		// or minecraft:ominous_bottle_amplifier (applies Bad Omen / triggers Raids) must never be auto-consumed!
+		if _, ok := doc.Components["minecraft:suspicious_stew_effects"]; ok {
+			ex.HasHarmfulEffect = true
+		}
+		if _, ok := doc.Components["minecraft:ominous_bottle_amplifier"]; ok {
+			ex.HasHarmfulEffect = true
 		}
 		if consRaw, ok := doc.Components["minecraft:consumable"]; ok {
 			var cons struct {
@@ -1509,16 +1537,60 @@ func genLootAndTrades(jarPath, outDir string) error {
 	var barter []barterEntry
 	totalBarterWeight := 0
 
-	type tradeEntry struct {
-		Prof       string
-		Level      int
-		WantsItem  string
-		WantsCount int
-		GivesItem  string
-		GivesCount int
-		MaxUses    int
+	type tradeDef struct {
+		WantsItem       string
+		WantsMin        int
+		WantsMax        int
+		ExtraWantsItem  string
+		ExtraWantsCount int
+		GivesItem       string
+		GivesCount      int
+		MaxUses         int
 	}
-	var trades []tradeEntry
+	type tradeEntry struct {
+		Prof            string
+		Level           int
+		WantsItem       string
+		WantsMin        int
+		WantsMax        int
+		ExtraWantsItem  string
+		ExtraWantsCount int
+		GivesItem       string
+		GivesCount      int
+		MaxUses         int
+	}
+	tradeDefs := make(map[string]tradeDef)
+	rawTradeTags := make(map[string][]string)
+	type tradeSetRef struct {
+		Prof  string
+		Level int
+		Tag   string
+	}
+	var tradeSets []tradeSetRef
+	var wanderingTradeIDs []string
+
+	parseCountRange := func(v any) (int, int) {
+		switch x := v.(type) {
+		case float64:
+			n := int(x)
+			if n < 0 {
+				n = 0
+			}
+			return n, n
+		case map[string]any:
+			mn, mx := 1, 1
+			if lo, ok := x["min"].(float64); ok && int(lo) >= 0 {
+				mn = int(lo)
+			}
+			if hi, ok := x["max"].(float64); ok && int(hi) >= mn {
+				mx = int(hi)
+			} else {
+				mx = mn
+			}
+			return mn, mx
+		}
+		return 1, 1
+	}
 
 	for _, f := range r.File {
 		switch {
@@ -1610,14 +1682,7 @@ func genLootAndTrades(jarPath, outDir string) error {
 			}
 
 		case strings.HasPrefix(f.Name, "data/minecraft/villager_trade/") && strings.HasSuffix(f.Name, ".json"):
-			rel := strings.TrimPrefix(f.Name, "data/minecraft/villager_trade/")
-			parts := strings.Split(rel, "/")
-			if len(parts) < 3 {
-				continue
-			}
-			prof := parts[0]
-			lvl := 1
-			_, _ = fmt.Sscanf(parts[1], "%d", &lvl)
+			id := strings.TrimSuffix(strings.TrimPrefix(f.Name, "data/minecraft/villager_trade/"), ".json")
 			rc, err := f.Open()
 			if err != nil {
 				continue
@@ -1629,6 +1694,10 @@ func genLootAndTrades(jarPath, outDir string) error {
 					ID    string `json:"id"`
 					Count any    `json:"count"`
 				} `json:"wants"`
+				AdditionalWants *struct {
+					ID    string `json:"id"`
+					Count any    `json:"count"`
+				} `json:"additional_wants"`
 				Gives struct {
 					ID    string `json:"id"`
 					Count any    `json:"count"`
@@ -1643,29 +1712,145 @@ func genLootAndTrades(jarPath, outDir string) error {
 			if wID == "" || gID == "" {
 				continue
 			}
-			parseCnt := func(v any) int {
-				switch x := v.(type) {
-				case float64:
-					if int(x) > 0 {
-						return int(x)
+			wMin, wMax := parseCountRange(tr.Wants.Count)
+			_, gCnt := parseCountRange(tr.Gives.Count)
+			if gCnt <= 0 {
+				gCnt = 1
+			}
+			extraItem := ""
+			extraCnt := 0
+			if tr.AdditionalWants != nil {
+				extraItem = strings.TrimPrefix(tr.AdditionalWants.ID, "minecraft:")
+				if extraItem != "" {
+					_, extraCnt = parseCountRange(tr.AdditionalWants.Count)
+					if extraCnt <= 0 {
+						extraCnt = 1
 					}
 				}
-				return 1
 			}
 			mu := tr.MaxUses
 			if mu <= 0 {
 				mu = 12
 			}
+			tradeDefs[id] = tradeDef{
+				WantsItem:       wID,
+				WantsMin:        wMin,
+				WantsMax:        wMax,
+				ExtraWantsItem:  extraItem,
+				ExtraWantsCount: extraCnt,
+				GivesItem:       gID,
+				GivesCount:      gCnt,
+				MaxUses:         mu,
+			}
+			if strings.HasPrefix(id, "wandering_trader/") {
+				wanderingTradeIDs = append(wanderingTradeIDs, id)
+			}
+
+		case strings.HasPrefix(f.Name, "data/minecraft/tags/villager_trade/") && strings.HasSuffix(f.Name, ".json"):
+			tagID := strings.TrimSuffix(strings.TrimPrefix(f.Name, "data/minecraft/tags/villager_trade/"), ".json")
+			rc, err := f.Open()
+			if err != nil {
+				continue
+			}
+			raw, _ := io.ReadAll(rc)
+			_ = rc.Close()
+			var tf tagFile
+			if json.Unmarshal(raw, &tf) != nil {
+				continue
+			}
+			for _, elem := range tf.Values {
+				var s string
+				if json.Unmarshal(elem, &s) == nil && s != "" {
+					rawTradeTags[tagID] = append(rawTradeTags[tagID], s)
+				}
+			}
+
+		case strings.HasPrefix(f.Name, "data/minecraft/trade_set/") && strings.HasSuffix(f.Name, ".json"):
+			rel := strings.TrimSuffix(strings.TrimPrefix(f.Name, "data/minecraft/trade_set/"), ".json")
+			parts := strings.Split(rel, "/")
+			if len(parts) != 2 || !strings.HasPrefix(parts[1], "level_") {
+				continue
+			}
+			lvl := 1
+			_, _ = fmt.Sscanf(strings.TrimPrefix(parts[1], "level_"), "%d", &lvl)
+			rc, err := f.Open()
+			if err != nil {
+				continue
+			}
+			raw, _ := io.ReadAll(rc)
+			_ = rc.Close()
+			var ts struct {
+				Trades string `json:"trades"`
+			}
+			if json.Unmarshal(raw, &ts) == nil && strings.HasPrefix(ts.Trades, "#") {
+				tradeSets = append(tradeSets, tradeSetRef{
+					Prof:  parts[0],
+					Level: lvl,
+					Tag:   strings.TrimPrefix(strings.TrimPrefix(ts.Trades, "#"), "minecraft:"),
+				})
+			}
+		}
+	}
+
+	var resolveTradeTag func(tag string, seen map[string]bool) []string
+	resolveTradeTag = func(tag string, seen map[string]bool) []string {
+		if seen[tag] {
+			return nil
+		}
+		seen[tag] = true
+		var out []string
+		for _, v := range rawTradeTags[tag] {
+			if strings.HasPrefix(v, "#") {
+				sub := strings.TrimPrefix(strings.TrimPrefix(v, "#"), "minecraft:")
+				out = append(out, resolveTradeTag(sub, seen)...)
+			} else {
+				out = append(out, strings.TrimPrefix(v, "minecraft:"))
+			}
+		}
+		return out
+	}
+
+	var trades []tradeEntry
+	seenProfTrade := make(map[string]bool)
+	for _, ts := range tradeSets {
+		for _, tid := range resolveTradeTag(ts.Tag, map[string]bool{}) {
+			def, ok := tradeDefs[tid]
+			if !ok {
+				continue
+			}
+			dedupKey := fmt.Sprintf("%s/%d/%s", ts.Prof, ts.Level, tid)
+			if seenProfTrade[dedupKey] {
+				continue
+			}
+			seenProfTrade[dedupKey] = true
 			trades = append(trades, tradeEntry{
-				Prof:       prof,
-				Level:      lvl,
-				WantsItem:  wID,
-				WantsCount: parseCnt(tr.Wants.Count),
-				GivesItem:  gID,
-				GivesCount: parseCnt(tr.Gives.Count),
-				MaxUses:    mu,
+				Prof:            ts.Prof,
+				Level:           ts.Level,
+				WantsItem:       def.WantsItem,
+				WantsMin:        def.WantsMin,
+				WantsMax:        def.WantsMax,
+				ExtraWantsItem:  def.ExtraWantsItem,
+				ExtraWantsCount: def.ExtraWantsCount,
+				GivesItem:       def.GivesItem,
+				GivesCount:      def.GivesCount,
+				MaxUses:         def.MaxUses,
 			})
 		}
+	}
+	for _, tid := range wanderingTradeIDs {
+		def := tradeDefs[tid]
+		trades = append(trades, tradeEntry{
+			Prof:            "wandering_trader",
+			Level:           1,
+			WantsItem:       def.WantsItem,
+			WantsMin:        def.WantsMin,
+			WantsMax:        def.WantsMax,
+			ExtraWantsItem:  def.ExtraWantsItem,
+			ExtraWantsCount: def.ExtraWantsCount,
+			GivesItem:       def.GivesItem,
+			GivesCount:      def.GivesCount,
+			MaxUses:         def.MaxUses,
+		})
 	}
 
 	sort.Slice(trades, func(i, j int) bool {
@@ -1678,7 +1863,13 @@ func genLootAndTrades(jarPath, outDir string) error {
 		if trades[i].WantsItem != trades[j].WantsItem {
 			return trades[i].WantsItem < trades[j].WantsItem
 		}
-		return trades[i].GivesItem < trades[j].GivesItem
+		if trades[i].GivesItem != trades[j].GivesItem {
+			return trades[i].GivesItem < trades[j].GivesItem
+		}
+		if trades[i].WantsMin != trades[j].WantsMin {
+			return trades[i].WantsMin < trades[j].WantsMin
+		}
+		return trades[i].ExtraWantsItem < trades[j].ExtraWantsItem
 	})
 
 	var buf bytes.Buffer
@@ -1693,13 +1884,16 @@ type PiglinBarterEntry struct {
 }
 
 type VillagerTradeEntry struct {
-	Profession string
-	Level      uint8
-	WantsItem  string
-	WantsCount uint8
-	GivesItem  string
-	GivesCount uint8
-	MaxUses    uint8
+	Profession      string
+	Level           uint8
+	WantsItem       string
+	WantsMin        uint8
+	WantsMax        uint8
+	ExtraWantsItem  string
+	ExtraWantsCount uint8
+	GivesItem       string
+	GivesCount      uint8
+	MaxUses         uint8
 }
 
 // blockSilkTouchFallback maps non-ore blocks that require Silk Touch to recover intact
@@ -1724,8 +1918,8 @@ var blockSilkTouchFallback = map[string]string{
 	}
 	buf.WriteString("}\n\nvar VillagerTradeTable = []VillagerTradeEntry{\n")
 	for _, t := range trades {
-		fmt.Fprintf(&buf, "\t{%q, %d, %q, %d, %q, %d, %d},\n",
-			t.Prof, t.Level, t.WantsItem, t.WantsCount, t.GivesItem, t.GivesCount, t.MaxUses)
+		fmt.Fprintf(&buf, "\t{%q, %d, %q, %d, %d, %q, %d, %q, %d, %d},\n",
+			t.Prof, t.Level, t.WantsItem, t.WantsMin, t.WantsMax, t.ExtraWantsItem, t.ExtraWantsCount, t.GivesItem, t.GivesCount, t.MaxUses)
 	}
 	buf.WriteString(`}
 

@@ -20,15 +20,16 @@ import (
 )
 
 type Slot struct {
-	ItemID          int32
-	Name            string
-	Count           int32
-	Damage          int32
-	Enchanted       bool
-	HasComps        bool
-	Enchants        map[string]int
-	Potion          string
-	HasFireworkStar bool // true if minecraft:fireworks contains any explosion (lethal if used for Elytra boost!)
+	ItemID            int32
+	Name              string
+	Count             int32
+	Damage            int32
+	Enchanted         bool
+	HasComps          bool
+	Enchants          map[string]int
+	Potion            string
+	HasFireworkStar   bool // true if minecraft:fireworks contains any explosion (lethal if used for Elytra boost!)
+	ChargedProjectile bool // true if minecraft:charged_projectiles contains >= 1 loaded arrow/firework
 }
 
 type Entity struct {
@@ -1945,8 +1946,44 @@ func skipMC2641DataComponent(r *bytes.Reader, compID int32, slot *Slot) bool {
 		if _, err := cnt.ReadFrom(r); err != nil || cnt < 0 || cnt > 64 {
 			return false
 		}
+		if compID == 52 && cnt > 0 {
+			slot.ChargedProjectile = true
+		}
 		for i := 0; i < int(cnt); i++ {
 			if _, exact, ok := readPlainNetworkSlot(r); !ok || !exact {
+				return false
+			}
+		}
+		return true
+
+	case 59: // minecraft:trim (ArmorTrim: Holder<TrimMaterial> + Holder<TrimPattern>)
+		var matID pk.VarInt
+		if _, err := matID.ReadFrom(r); err != nil || matID < 0 {
+			return false
+		}
+		if matID == 0 {
+			var id pk.String
+			if _, err := id.ReadFrom(r); err != nil {
+				return false
+			}
+			if err := readNetworkNBT(r); err != nil {
+				return false
+			}
+		}
+		var patID pk.VarInt
+		if _, err := patID.ReadFrom(r); err != nil || patID < 0 {
+			return false
+		}
+		if patID == 0 {
+			var id pk.String
+			if _, err := id.ReadFrom(r); err != nil {
+				return false
+			}
+			if err := readNetworkNBT(r); err != nil {
+				return false
+			}
+			var decal pk.Boolean
+			if _, err := decal.ReadFrom(r); err != nil {
 				return false
 			}
 		}
@@ -2954,7 +2991,11 @@ func stripNestedCompounds(obj string) string {
 	return b.String()
 }
 
-var reSNBTDamage = regexp.MustCompile(`"minecraft:damage"\s*:\s*(\d+)`)
+var (
+	reSNBTDamage             = regexp.MustCompile(`"minecraft:damage"\s*:\s*(\d+)`)
+	reSNBTFireworkExplosions = regexp.MustCompile(`explosions\s*:\s*\[\s*\{`)
+	reSNBTChargedProjectiles = regexp.MustCompile(`"minecraft:charged_projectiles"\s*:\s*\[\s*\{`)
+)
 
 func parseSNBTDamage(obj string) int32 {
 	if m := reSNBTDamage.FindStringSubmatch(obj); len(m) >= 2 {
@@ -3023,14 +3064,15 @@ func (w *World) SyncInventoryFromSNBT(snbt string) {
 		comps := extractOwnSNBTComponents(obj)
 		ench := parseSNBTEnchants(comps)
 		next[winSlot] = Slot{
-			Name:            name,
-			Count:           int32(cnt),
-			Damage:          parseSNBTDamage(comps),
-			Enchanted:       len(ench) > 0 || strings.Contains(comps, `"minecraft:enchantments"`),
-			HasComps:        comps != "" || strings.Contains(top, "components:"),
-			Enchants:        ench,
-			Potion:          parseSNBTPotion(comps),
-			HasFireworkStar: strings.Contains(comps, `"minecraft:fireworks"`) && strings.Contains(comps, "explosions:[{") ,
+			Name:              name,
+			Count:             int32(cnt),
+			Damage:            parseSNBTDamage(comps),
+			Enchanted:         len(ench) > 0 || strings.Contains(comps, `"minecraft:enchantments"`),
+			HasComps:          comps != "" || strings.Contains(top, "components:"),
+			Enchants:          ench,
+			Potion:            parseSNBTPotion(comps),
+			HasFireworkStar:   strings.Contains(comps, `"minecraft:fireworks"`) && reSNBTFireworkExplosions.MatchString(comps),
+			ChargedProjectile: reSNBTChargedProjectiles.MatchString(top),
 		}
 	}
 	w.Inv = next

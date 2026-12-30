@@ -148,18 +148,27 @@ func (tb *Toolbox) EvaluateGoalOptions(wm SemanticWorldModel) []GoalOption {
 		}
 	}
 	if wm.Storage.InvUsed >= 28 {
-		if rawItem, blkItem, crafts := FindBestCompressibleItem(inv); crafts > 0 {
-			all = append(all, GoalOption{
-				Goal:     "storage",
-				Method:   "compress_blocks",
-				Label:    fmt.Sprintf("9合1无损压缩 %s->%s×%d", rawItem, blkItem, crafts),
-				Score:    scoreOptionROI(18.0, 4.0, 0.0, hp),
-				EstSec:   4,
-				Risk:     0,
-				Yield:    18,
-				Horizon:  "immediate",
-				Feasible: true,
-			})
+		hasTable := inv["crafting_table"] > 0
+		for _, ws := range wm.Infrastructure.Workstations {
+			if ws == "crafting_table" {
+				hasTable = true
+				break
+			}
+		}
+		if hasTable {
+			if rawItem, blkItem, crafts := FindBestCompressibleItem(inv); crafts > 0 {
+				all = append(all, GoalOption{
+					Goal:     "storage",
+					Method:   "compress_blocks",
+					Label:    fmt.Sprintf("9合1无损压缩 %s->%s×%d", rawItem, blkItem, crafts),
+					Score:    scoreOptionROI(18.0, 4.0, 0.0, hp),
+					EstSec:   4,
+					Risk:     0,
+					Yield:    18,
+					Horizon:  "immediate",
+					Feasible: true,
+				})
+			}
 		}
 		if wm.Infrastructure.ChestCount > 0 {
 			all = append(all, GoalOption{

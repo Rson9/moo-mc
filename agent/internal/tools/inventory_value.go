@@ -71,14 +71,19 @@ func CountPlankEquivalents(inv map[string]int) int {
 	return planks
 }
 
-// FindBestCompressibleItem returns an item with >= 18 units (saves at least 1 full slot or significant bulk)
-// that can be compressed 9-to-1 into a storage block to free backpack space without discarding anything!
+// FindBestCompressibleItem returns an item with enough units (at least 36 or CompressMinCount,
+// leaving a working reserve so compression genuinely frees >= 1 full inventory slot!)
+// that can be compressed 9-to-1 into a storage block.
 func FindBestCompressibleItem(inv map[string]int) (rawItem string, blockItem string, crafts int) {
 	ip := policy.Get().Inventory
+	minCnt := ip.CompressMinCount
+	if minCnt < 36 {
+		minCnt = 36
+	}
 	bestCrafts := 0
 	for item, blk := range compressibleBlockRecipes {
 		cnt := inv[item]
-		if cnt < ip.CompressMinCount {
+		if cnt < minCnt {
 			continue
 		}
 		// Keep a small working reserve of coal/iron_ingot/wheat so crafting/torches stay instant.
@@ -87,6 +92,15 @@ func FindBestCompressibleItem(inv map[string]int) (rawItem string, blockItem str
 			reserve = ip.CompressReserveCount
 		}
 		c := (cnt - reserve) / 9
+		// Require compressing at least 3 blocks (27 raw) AND ensuring slots actually decrease (e.g.
+		// 27 ingots -> 3 blocks + 0 remainder saves 0 slots if remainder == 0 vs 1 block slot, whereas
+		// >= 2 slots of raw OR full stack into 1 block slot saves real inventory space!).
+		rem := cnt - c*9
+		slotsBefore := (cnt + 63) / 64
+		slotsAfter := (rem+63)/64 + (c+63)/64
+		if c <= 0 || slotsAfter >= slotsBefore {
+			continue
+		}
 		if c > bestCrafts {
 			bestCrafts = c
 			rawItem = item
@@ -147,6 +161,9 @@ func isIrreplaceableRareItem(name string) bool {
 }
 
 func isEssentialUtilityItem(name string) bool {
+	if isBundleItem(name) {
+		return true
+	}
 	switch name {
 	case "crafting_table", "furnace", "water_bucket", "bucket", "flint_and_steel",
 		"shield", "bow", "crossbow", "compass", "clock", "spyglass", "shears", "saddle":

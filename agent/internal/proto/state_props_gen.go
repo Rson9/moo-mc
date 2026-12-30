@@ -14,19 +14,21 @@ const (
 	statePropHasOccupied    uint32 = 1 << 8
 	statePropOccupied       uint32 = 1 << 9
 
-	statePropFacingShift    = 10
-	statePropFacingMask     = 0x7
-	statePropHalfShift      = 13
-	statePropHalfMask       = 0x7
-	statePropPartShift      = 16
-	statePropPartMask       = 0x3
-	statePropSlabTypeShift  = 18
-	statePropSlabTypeMask   = 0x3
-	statePropSlabDouble     = 3
-	statePropChestTypeShift = 20
-	statePropChestTypeMask  = 0x3
-	statePropHingeShift     = 22
-	statePropHingeMask      = 0x3
+	statePropFacingShift           = 10
+	statePropFacingMask            = 0x7
+	statePropHalfShift             = 13
+	statePropHalfMask              = 0x7
+	statePropPartShift             = 16
+	statePropPartMask              = 0x3
+	statePropSlabTypeShift         = 18
+	statePropSlabTypeMask          = 0x3
+	statePropSlabDouble            = 3
+	statePropChestTypeShift        = 20
+	statePropChestTypeMask         = 0x3
+	statePropHingeShift            = 22
+	statePropHingeMask             = 0x3
+	statePropHasDrag        uint32 = 1 << 24
+	statePropDrag           uint32 = 1 << 25
 )
 
 var (
@@ -14025,7 +14027,9 @@ var blockStatePropsRLE = [][2]uint32{
 	{0x0, 1},
 	{0xc0, 1},
 	{0x40, 1},
-	{0x0, 18},
+	{0x0, 16},
+	{0x3000000, 1},
+	{0x1000000, 1},
 	{0x24c0, 1},
 	{0x2440, 1},
 	{0x24c0, 1},
@@ -24806,6 +24810,10 @@ func IsStateOccupied(stateID int32) bool {
 	return statePropBits(stateID)&statePropOccupied != 0
 }
 
+func IsStateBubbleDrag(stateID int32) bool {
+	return statePropBits(stateID)&statePropDrag != 0
+}
+
 func IsStateDoubleSlab(stateID int32) bool {
 	return (statePropBits(stateID)>>statePropSlabTypeShift)&statePropSlabTypeMask == statePropSlabDouble
 }
@@ -24855,6 +24863,9 @@ func StatePropsMap(stateID int32) map[string]any {
 	}
 	if bits&statePropHasOccupied != 0 {
 		props["occupied"] = bits&statePropOccupied != 0
+	}
+	if bits&statePropHasDrag != 0 {
+		props["drag"] = bits&statePropDrag != 0
 	}
 	if f := statePropFacingNames[(bits>>statePropFacingShift)&statePropFacingMask]; f != "" {
 		props["facing"] = f

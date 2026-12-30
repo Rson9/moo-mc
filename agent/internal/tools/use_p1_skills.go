@@ -109,12 +109,14 @@ func (tb *Toolbox) useBundle(args map[string]any) map[string]any {
 				}
 				continue
 			}
-			// Auto-pack mode: pick small partial stacks (<= 16 items, stackable >= 16, non-weapon/tool/essential)
+			// Auto-pack mode: ONLY pack small partial low-value clutter stacks (<= 16, stackable >= 16)
+			// so arrows, ender pearls, fireworks, smithing templates, ingots, ores, tools, and food
+			// are NEVER hidden inside a bundle where bows/crafting/inventory checks can't see them!
 			maxStk := maxStackSize(s.Name)
 			if maxStk < 16 || int(s.Count) > 16 {
 				continue
 			}
-			if isEssentialUtilityItem(s.Name) || foodPriority(s.Name) >= 40 {
+			if !isLowValueClutter(s.Name) {
 				continue
 			}
 			candSlots = append(candSlots, i)
@@ -315,17 +317,22 @@ func (tb *Toolbox) useBreed(ctx context.Context, args map[string]any) map[string
 }
 
 // isPiglinWatching reports whether any adult piglin in the_nether is within 16m with clear LOS
-// to (x, y, z), in which case opening containers or mining gold blocks triggers mass Piglin aggro!
+// to the player (vanilla PiglinAi checks BehaviorUtils.canSee(piglin, player)) or the target block,
+// in which case opening containers or mining gold blocks triggers mass Piglin aggro!
 func (tb *Toolbox) isPiglinWatching(x, y, z int) (bool, float64) {
 	if tb == nil || tb.World == nil || tb.World.DimName() != "the_nether" {
 		return false, 0
 	}
+	px, py, pz := tb.World.Pos()
+	pix, piy, piz := int(math.Floor(px)), int(math.Floor(py+1.0)), int(math.Floor(pz))
 	tx, ty, tz := float64(x)+0.5, float64(y)+0.5, float64(z)+0.5
 	var piglins []world.Entity
 	tb.World.Mu.RLock()
 	for _, e := range tb.World.Entities {
 		if e != nil && e.TypeName == "piglin" {
-			if d := dist3(e.X, e.Y+1.5, e.Z, tx, ty, tz); d <= 16.0 {
+			dp := dist3(e.X, e.Y+1.5, e.Z, px, py+1.0, pz)
+			db := dist3(e.X, e.Y+1.5, e.Z, tx, ty, tz)
+			if dp <= 16.0 || db <= 16.0 {
 				piglins = append(piglins, *e)
 			}
 		}
@@ -337,8 +344,11 @@ func (tb *Toolbox) isPiglinWatching(x, y, z int) (bool, float64) {
 	eng := tb.spatialEngine()
 	closest := 99.0
 	for _, p := range piglins {
-		if los := eng.RaycastLOS(p.X, p.Y+1.5, p.Z, x, y, z); los.Clear {
-			d := dist3(p.X, p.Y, p.Z, tx, ty, tz)
+		dp := dist3(p.X, p.Y+1.5, p.Z, px, py+1.0, pz)
+		db := dist3(p.X, p.Y+1.5, p.Z, tx, ty, tz)
+		if (dp <= 16.0 && eng.RaycastLOS(p.X, p.Y+1.5, p.Z, pix, piy, piz).Clear) ||
+			(db <= 16.0 && eng.RaycastLOS(p.X, p.Y+1.5, p.Z, x, y, z).Clear) {
+			d := math.Min(dp, db)
 			if d < closest {
 				closest = d
 			}
@@ -421,36 +431,59 @@ func (tb *Toolbox) useBarter(ctx context.Context, args map[string]any) map[strin
 	}
 	tb.selectHotbar(slot)
 
-	// Refresh live Piglin position and aim directly toward it before tossing gold ingots.
 	tb.World.Mu.RLock()
-	if live, ok := tb.World.Entities[target.ID]; ok {
-		target = &world.Entity{ID: live.ID, X: live.X, Y: live.Y, Z: live.Z}
-	}
+	startDmg := tb.World.DamageSeq
+	startDeath := tb.World.DeathSeq
 	tb.World.Mu.RUnlock()
-	tb.Ctrl.LookAt(target.X, target.Y+1.0, target.Z)
-	time.Sleep(60 * time.Millisecond)
 
+	tossed := 0
+	abortedReason := ""
 	for i := 0; i < want; i++ {
+		if ctx.Err() != nil {
+			abortedReason = "cancelled"
+			break
+		}
+		// Refresh live Piglin position and toss 1 gold ingot at a time (vanilla Piglin rejects extra
+		// ingots during its 120-tick / 6s inspection window, and tossing all at once lets us re-pickup!).
+		tb.World.Mu.RLock()
+		if live, ok := tb.World.Entities[target.ID]; ok {
+			target = &world.Entity{ID: live.ID, X: live.X, Y: live.Y, Z: live.Z}
+		}
+		tb.World.Mu.RUnlock()
+		tb.Ctrl.LookAt(target.X, target.Y+1.0, target.Z)
+		time.Sleep(60 * time.Millisecond)
+
 		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionDropItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
-		time.Sleep(150 * time.Millisecond)
-	}
-	tb.markDropped("gold_ingot")
+		tb.markDropped("gold_ingot")
+		tossed++
 
-	// Vanilla Piglin inspection takes 120 ticks (6.0s) per gold ingot.
-	waitSec := 6*want + 1
-	if waitSec > 14 {
-		waitSec = 14
-	}
-	select {
-	case <-ctx.Done():
-	case <-time.After(time.Duration(waitSec) * time.Second):
+		// Interruptible 6.4s wait (in 200ms slices) watching for combat damage, death, or cancellation.
+		waitEnd := time.Now().Add(6400 * time.Millisecond)
+		for time.Now().Before(waitEnd) {
+			if ctx.Err() != nil {
+				abortedReason = "cancelled"
+				break
+			}
+			tb.World.Mu.RLock()
+			dmgNow, deathNow := tb.World.DamageSeq, tb.World.DeathSeq
+			tb.World.Mu.RUnlock()
+			if deathNow > startDeath {
+				abortedReason = "died"
+				break
+			}
+			if dmgNow > startDmg {
+				abortedReason = "interrupted_by_damage"
+				break
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		if abortedReason != "" {
+			break
+		}
+		_ = tb.collectNearbyDrops(ctx, target.X, target.Y, target.Z, 7.0, 4, preDrops)
 	}
 
-	cpx, cpy, cpz := tb.World.Pos()
 	remDrops := tb.collectNearbyDrops(ctx, target.X, target.Y, target.Z, 7.0, 6, preDrops)
-	_ = cpx
-	_ = cpy
-	_ = cpz
 	tb.syncInventoryNow()
 	postInv := tb.World.InvSummary()
 	gained := map[string]int{}
@@ -462,11 +495,16 @@ func (tb *Toolbox) useBarter(ctx context.Context, args map[string]any) map[strin
 			gained[k] = diff
 		}
 	}
-	return map[string]any{
-		"ok":       true,
-		"action":   "barter",
-		"goldUsed": want,
-		"gained":   gained,
-		"drops":    remDrops,
+	res := map[string]any{
+		"ok":          abortedReason == "" && tossed > 0,
+		"action":      "barter",
+		"goldUsed":    tossed,
+		"gained":      gained,
+		"drops":       remDrops,
+		"tableSize":   len(proto.PiglinBarterTable),
 	}
+	if abortedReason != "" {
+		res["reason"] = abortedReason
+	}
+	return res
 }

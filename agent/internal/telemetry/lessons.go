@@ -34,24 +34,18 @@ func SaveLesson(topic, lessonText, tags, source string) bool {
 	if dbPath == "" || lessonText == "" {
 		return false
 	}
-	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(3000)")
+	db, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(3000)")
 	if err != nil {
 		return false
 	}
 	defer db.Close()
 
 	nowMs := time.Now().UnixMilli()
-	// Deduplicate exact lesson text or update same non-empty topic if nearly identical.
+	// Deduplicate strictly by exact lesson text so distinct lessons sharing a stage/topic are preserved.
 	var existingID int64
 	if err := db.QueryRow(`SELECT id FROM lessons WHERE lesson = ? LIMIT 1`, lessonText).Scan(&existingID); err == nil && existingID > 0 {
 		_, _ = db.Exec(`UPDATE lessons SET ts_ms = ?, hits = hits + 1 WHERE id = ?`, nowMs, existingID)
 		return true
-	}
-	if topic != "" {
-		if err := db.QueryRow(`SELECT id FROM lessons WHERE topic = ? AND source = ? LIMIT 1`, topic, source).Scan(&existingID); err == nil && existingID > 0 {
-			_, _ = db.Exec(`UPDATE lessons SET ts_ms = ?, lesson = ?, tags = ?, hits = hits + 1 WHERE id = ?`, nowMs, lessonText, tags, existingID)
-			return true
-		}
 	}
 	_, err = db.Exec(`INSERT INTO lessons (ts_ms, topic, lesson, tags, source, hits) VALUES (?, ?, ?, ?, ?, 0)`,
 		nowMs, topic, lessonText, tags, source)

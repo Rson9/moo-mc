@@ -1357,17 +1357,27 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 				tb.Ctrl.Jump(160 * time.Millisecond)
 				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(tb.World.Yaw), pk.Float(88.0)))
 				tb.selectHotbar(origSlot)
-				tb.Ctrl.LookAt(ex, ey+1.0, ez)
-				smashDeadline := time.Now().Add(700 * time.Millisecond)
+				// Wait through the apex and descend into melee reach (<=3.6m and <=ey+2.2m) so Mace Smash
+				// actually hits near landing instead of whiffing at the 8m apex!
+				smashDeadline := time.Now().Add(1400 * time.Millisecond)
 				for time.Now().Before(smashDeadline) && ctx.Err() == nil {
 					tb.World.Mu.RLock()
+					if live, ok := tb.World.Entities[target.ID]; ok {
+						ex, ey, ez = live.X, live.Y, live.Z
+					}
+					cpx, cpy, cpz := tb.World.X, tb.World.Y, tb.World.Z
 					falling := !tb.World.OnGround && tb.World.VY < -0.15
+					landed := tb.World.OnGround
 					tb.World.Mu.RUnlock()
-					if falling {
+					if landed {
 						break
 					}
-					time.Sleep(35 * time.Millisecond)
+					if falling && dist3(ex, ey, ez, cpx, cpy, cpz) <= 3.6 && cpy <= ey+2.2 {
+						break
+					}
+					time.Sleep(30 * time.Millisecond)
 				}
+				tb.Ctrl.LookAt(ex, ey+1.0, ez)
 				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(target.ID)))
 				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
 			} else {

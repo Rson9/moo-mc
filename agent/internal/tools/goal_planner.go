@@ -219,6 +219,12 @@ func bestCarriedToolForSpec(inv map[string]int, kind uint8) (string, uint8) {
 	return bestName, bestTier
 }
 
+// unlocksHigherOreTier reports whether upgrading a pickaxe from curTier to candTier
+// unlocks higher vanilla harvest tiers (wood->stone, stone->iron, iron->diamond).
+func unlocksHigherOreTier(toolKind, curTier, candTier uint8) bool {
+	return toolKind == world.ToolPickaxe && candTier > curTier && candTier <= 4
+}
+
 // EvaluateToolForGoal computes the Goal-Weight cost/benefit decision:
 // compares mining expectedBlocks of blockName with currently carried tools vs recursively crafting
 // a better tool (including auto-crafting planks, sticks, and a portable crafting_table if needed).
@@ -278,8 +284,11 @@ func EvaluateToolForGoal(inv map[string]int, blockName string, expectedBlocks in
 		newMs := world.DigTimeMs(blockName, cand, 0, 0, 0, true, false)
 		plannedSec := overheadSec + float64(expectedBlocks*newMs)/1000.0
 
-		// Craft whenever current tool cannot harvest drops at all, OR crafting saves >= 15% and >= 2.0s total time.
-		worthIt := cannotHarvest || (plannedSec < directCostSec*0.85 && directCostSec-plannedSec >= 2.0)
+		// Craft whenever current tool cannot harvest drops at all, unlocks a higher pickaxe harvest tier
+		// directly from carried materials, OR saves >= 15% and >= 2.0s total time.
+		worthIt := cannotHarvest ||
+			unlocksHigherOreTier(spec.Tool, curTier, candTier) ||
+			(plannedSec < directCostSec*0.85 && directCostSec-plannedSec >= 2.0)
 		if worthIt && (!best.ShouldCraft || plannedSec < best.PlannedCostSec) {
 			best = ToolGoalDecision{
 				ShouldCraft:    true,
@@ -457,6 +466,9 @@ func SelectBestCruiseGoal(
 	hasNearbyTable bool,
 ) CruiseGoalCandidate {
 	_, _, compCrafts := FindBestCompressibleItem(inv)
+	if !hasNearbyTable && inv["crafting_table"] == 0 {
+		compCrafts = 0
+	}
 	trashSlots := 0
 	if lowestSlotWeight <= 12 {
 		trashSlots = 1

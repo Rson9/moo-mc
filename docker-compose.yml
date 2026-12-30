@@ -66,4 +66,6 @@ services:
       - agent
     ports:
       - "${DASHBOARD_BIND:-127.0.0.1:18080}:80"
+    volumes:
+      - "./sounds:/usr/share/nginx/sounds:ro"
     mem_limit: 64m

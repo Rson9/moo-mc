@@ -87,7 +87,7 @@ func (tb *Toolbox) useFly(ctx context.Context, args map[string]any) map[string]a
 	}
 
 	// 3. Jump + activate START_FALL_FLYING(6) + optional plain firework boost!
-	px, _, pz := tb.World.Pos()
+	px, py, pz := tb.World.Pos()
 	dx, dz := tx-px, tz-pz
 	initYaw := float32(-math.Atan2(dx, dz) * 180.0 / math.Pi)
 	tb.Ctrl.LookAngles(initYaw, -18.0)
@@ -106,6 +106,20 @@ func (tb *Toolbox) useFly(ctx context.Context, args map[string]any) map[string]a
 
 	boosts := 0
 	lastBoostAt := time.Time{}
+	// Fire an initial plain rocket right after entering FallFlying so ground-level takeoff gains instant thrust!
+	if rocketHotbar >= 0 {
+		tb.World.Mu.RLock()
+		rSlot := tb.World.Inv[36+rocketHotbar]
+		curYaw, curPitch := tb.World.Yaw, tb.World.Pitch
+		tb.World.Mu.RUnlock()
+		if rSlot.Count > 0 && rSlot.Name == "firework_rocket" && !rSlot.HasFireworkStar {
+			tb.selectHotbar(rocketHotbar)
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(curYaw), pk.Float(curPitch)))
+			tb.Ctrl.ApplyElytraRocketBoost(25)
+			boosts++
+			lastBoostAt = time.Now()
+		}
+	}
 	maxDur := time.Duration(intArg(args, "max_sec", 25)) * time.Second
 	if maxDur > 60*time.Second {
 		maxDur = 60 * time.Second
@@ -139,6 +153,7 @@ func (tb *Toolbox) useFly(ctx context.Context, args map[string]any) map[string]a
 			if rSlot.Count > 0 && rSlot.Name == "firework_rocket" && !rSlot.HasFireworkStar {
 				tb.selectHotbar(rocketHotbar)
 				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(curYaw), pk.Float(curPitch)))
+				tb.Ctrl.ApplyElytraRocketBoost(25)
 				boosts++
 				lastBoostAt = time.Now()
 			}
@@ -146,13 +161,22 @@ func (tb *Toolbox) useFly(ctx context.Context, args map[string]any) map[string]a
 		time.Sleep(120 * time.Millisecond)
 	}
 	fx, fy, fz := tb.World.Pos()
-	return map[string]any{
-		"ok":     true,
+	moved := dist3(px, py, pz, fx, fy, fz)
+	remDist := math.Hypot(tx-fx, tz-fz)
+	flewOK := moved >= 6.0 || remDist <= 6.0
+	res := map[string]any{
+		"ok":     flewOK,
 		"action": "fly",
 		"boosts": boosts,
+		"moved":  math.Round(moved*10) / 10,
 		"pos":    [3]int{int(math.Floor(fx)), int(math.Floor(fy)), int(math.Floor(fz))},
-		"dist":   math.Round(math.Hypot(tx-fx, tz-fz)*10) / 10,
+		"dist":   math.Round(remDist*10) / 10,
 	}
+	if !flewOK {
+		res["reason"] = "stalled_on_takeoff"
+		res["hint"] = "起飞滑翔位移不足（平地起飞建议携带无星烟花火箭或从高处跃下）。"
+	}
+	return res
 }
 
 // useBoatTrap places a carried boat directly at a target mob's feet to immobilize
@@ -262,6 +286,42 @@ func (tb *Toolbox) useCanopy(ctx context.Context, args map[string]any) map[strin
 	if len(needed) == 0 {
 		return map[string]any{"ok": true, "action": "canopy", "placed": 0, "hint": "头顶 2 格高防高怪顶棚已完整，可在棚下安全修脚输出凋灵骷髅/末影人。"}
 	}
+	// Open-field support check: y+2 roof blocks cannot float in mid-air without a neighboring solid block!
+	// If none of the target roof blocks currently touches an existing solid block, build a 2-high corner
+	// pillar first (at [cx+dx, cy, cz+dz] and [cx+dx, cy+1, cz+dz]) so PlaceBurst attaches cleanly.
+	hasRoofSupport := false
+	dirs6 := [6][3]int{{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}}
+	for _, p := range needed {
+		for _, d := range dirs6 {
+			if world.IsSolid(tb.World.GetBlockName(p[0]+d[0], p[1]+d[1], p[2]+d[2])) {
+				hasRoofSupport = true
+				break
+			}
+		}
+		if hasRoofSupport {
+			break
+		}
+	}
+	if !hasRoofSupport {
+		pillarCands := [][2]int{{1, 1}, {-1, 1}, {1, -1}, {-1, -1}}
+		if !wide {
+			pillarCands = [][2]int{{1, 0}, {-1, 0}}
+		}
+		for _, c := range pillarCands {
+			px0, pz0 := cx+c[0], cz+c[1]
+			if world.IsSolid(tb.World.GetBlockName(px0, cy-1, pz0)) {
+				var pillar [][3]int
+				if !world.IsSolid(tb.World.GetBlockName(px0, cy, pz0)) {
+					pillar = append(pillar, [3]int{px0, cy, pz0})
+				}
+				if !world.IsSolid(tb.World.GetBlockName(px0, cy+1, pz0)) {
+					pillar = append(pillar, [3]int{px0, cy + 1, pz0})
+				}
+				needed = append(pillar, needed...)
+				break
+			}
+		}
+	}
 	placed, missed := tb.PlaceBurst(ctx, mat, needed)
 	return map[string]any{
 		"ok":     len(placed) > 0,
@@ -325,18 +385,22 @@ func (tb *Toolbox) useCrossbowAttack(ctx context.Context, target *world.Entity, 
 			flags = 1
 		}
 		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayMovePlayerRot, pk.Float(yaw), pk.Float(pitch), pk.Byte(flags)))
-		// Step 1: Load crossbow (~1.35s vanilla base charge time).
-		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(yaw), pk.Float(pitch)))
-		select {
-		case <-ctx.Done():
+		// Step 1: Load crossbow (~1.35s vanilla base charge time) ONLY if not already charged!
+		alreadyCharged := tb.World.HeldItem().ChargedProjectile
+		if !alreadyCharged {
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(yaw), pk.Float(pitch)))
+			select {
+			case <-ctx.Done():
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+				break
+			case <-time.After(1380 * time.Millisecond):
+			}
 			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
-			break
-		case <-time.After(1380 * time.Millisecond):
+			time.Sleep(80 * time.Millisecond)
 		}
-		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
-		time.Sleep(80 * time.Millisecond)
 
-		// Step 2: Re-aim at live target position and fire loaded crossbow!
+		// Step 2: Re-aim at live target position, fire loaded crossbow, and release right-click
+		// immediately so server never leaves the player stuck in 0.2x slow-draw state!
 		tb.World.Mu.RLock()
 		if live, ok := tb.World.Entities[target.ID]; ok {
 			ex, ey, ez = live.X, live.Y, live.Z
@@ -347,6 +411,7 @@ func (tb *Toolbox) useCrossbowAttack(ctx context.Context, target *world.Entity, 
 		tb.Ctrl.LookAngles(yaw, pitch)
 		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayMovePlayerRot, pk.Float(yaw), pk.Float(pitch), pk.Byte(flags)))
 		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(yaw), pk.Float(pitch)))
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
 		fired++
 		time.Sleep(220 * time.Millisecond)
 	}

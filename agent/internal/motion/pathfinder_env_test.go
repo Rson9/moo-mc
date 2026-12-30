@@ -123,7 +123,7 @@ func TestPlanTwoStageActivatesDiggingPastPartialDeadEndWall(t *testing.T) {
 	ctl.SetBlockOps(&BlockOps{
 		BreakBlock: func(_ context.Context, _, _, _ int) bool { return true },
 	})
-	res, usable := ctl.planTwoStage(BlockPos{3, 64, 8}, newGoalNear(11, 64, 8, 1.0), nil, nil, false)
+	res, usable := ctl.planTwoStageWithTimeout(BlockPos{3, 64, 8}, newGoalNear(11, 64, 8, 1.0), nil, nil, false, testThinkTimeout)
 	if !usable || res.status != "success" {
 		t.Fatalf("expected Stage 2 digging to solve past dead-end wall, got status=%s usable=%v len=%d", res.status, usable, len(res.path))
 	}

@@ -290,6 +290,7 @@ func (a *MooAgent) runReflexTick(
 	food := w.Food
 	air := w.Air
 	sleeping := w.Sleeping
+	onGround := w.OnGround
 	px, py, pz := w.X, w.Y, w.Z
 	recentDmg := !w.LastDamageAt.IsZero() && time.Since(w.LastDamageAt) < 4*time.Second
 	now := time.Now()
@@ -514,39 +515,37 @@ func (a *MooAgent) runReflexTick(
 			tb.RecordReflexEvent("着火时已使用喷溅水瓶灭火")
 			return
 		}
-		// Powder Snow Bucket (SolidBucketItem): MUST use C2SPlayUseItemOn targeting the top face of floor (ix, iy-1, iz)!
-		if psSlot := findHotbarSlotByName(w, "powder_snow_bucket"); psSlot >= 0 && feetBlk != "powder_snow" && world.IsSolid(w.GetBlockName(ix, iy-1, iz)) {
-			*lastHazardLogAt = time.Now()
-			a.Log("SYS", "[REFLEX] 着火，脚下放置细雪桶灭火并回收")
-			tb.RecordReflexEvent("着火时已使用细雪桶灭火")
-			tb.Ctrl.Stop()
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlaySetCarriedItem, pk.Short(psSlot)))
-			w.Mu.Lock()
-			w.HeldSlot = psSlot
-			w.UsingMainHand = true
-			curYaw := w.Yaw
-			w.Mu.Unlock()
-			tb.Ctrl.LookAngles(curYaw, 88.0)
-			time.Sleep(50 * time.Millisecond)
-			_ = tb.Client.WritePacket(pk.Marshal(
-				proto.C2SPlayUseItemOn, pk.VarInt(0),
-				pk.Long(world.EncodeBlockPos(ix, iy-1, iz)),
-				pk.VarInt(1), pk.Float(0.5), pk.Float(1.0), pk.Float(0.5),
-				pk.Boolean(false), pk.Boolean(false), pk.VarInt(tb.Ctrl.NextSeq()),
-			))
-			time.Sleep(250 * time.Millisecond)
-			// Scoop powder snow back with empty bucket targeting the placed powder_snow block at (ix, iy, iz).
-			_ = tb.Client.WritePacket(pk.Marshal(
-				proto.C2SPlayUseItemOn, pk.VarInt(0),
-				pk.Long(world.EncodeBlockPos(ix, iy, iz)),
-				pk.VarInt(1), pk.Float(0.5), pk.Float(0.5), pk.Float(0.5),
-				pk.Boolean(false), pk.Boolean(false), pk.VarInt(tb.Ctrl.NextSeq()),
-			))
-			time.Sleep(80 * time.Millisecond)
-			w.Mu.Lock()
-			w.UsingMainHand = false
-			w.Mu.Unlock()
-			return
+		// Powder Snow Bucket: placing is SolidBucketItem (C2SPlayUseItemOn top face of floor),
+		// scooping back with the resulting empty bucket is BucketItem.use() (C2SPlayUseItem)!
+		if feetBlk != "powder_snow" && world.IsSolid(w.GetBlockName(ix, iy-1, iz)) {
+			if psSlot := tb.PrepareHotbarItemForReflex("powder_snow_bucket"); psSlot >= 0 {
+				*lastHazardLogAt = time.Now()
+				a.Log("SYS", "[REFLEX] 着火，脚下放置细雪桶灭火并回收")
+				tb.RecordReflexEvent("着火时已使用细雪桶灭火")
+				tb.Ctrl.Stop()
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlaySetCarriedItem, pk.Short(psSlot)))
+				w.Mu.Lock()
+				w.HeldSlot = psSlot
+				w.UsingMainHand = true
+				curYaw := w.Yaw
+				w.Mu.Unlock()
+				tb.Ctrl.LookAngles(curYaw, 88.0)
+				time.Sleep(50 * time.Millisecond)
+				_ = tb.Client.WritePacket(pk.Marshal(
+					proto.C2SPlayUseItemOn, pk.VarInt(0),
+					pk.Long(world.EncodeBlockPos(ix, iy-1, iz)),
+					pk.VarInt(1), pk.Float(0.5), pk.Float(1.0), pk.Float(0.5),
+					pk.Boolean(false), pk.Boolean(false), pk.VarInt(tb.Ctrl.NextSeq()),
+				))
+				time.Sleep(250 * time.Millisecond)
+				// Empty bucket scoops powder snow back via C2SPlayUseItem (BucketItem.use).
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(curYaw), pk.Float(88.0)))
+				time.Sleep(80 * time.Millisecond)
+				w.Mu.Lock()
+				w.UsingMainHand = false
+				w.Mu.Unlock()
+				return
+			}
 		}
 	}
 	// Active afterburn or Wither DoT survival hold: force-eat safe high-saturation food to keep food >= 18
@@ -630,7 +629,7 @@ func (a *MooAgent) runReflexTick(
 
 	// 0d. Auto-equip best shield to offhand when facing a visible threat — NEVER overwrite offhand
 	// Totem of Undying when HP <= 12 or airborne!
-	if closestThreat != nil && (!hasOffhandTotem || hp > 12) && (hp > 8 || !hasTotemInInv) {
+	if closestThreat != nil && (!hasOffhandTotem || (hp > 12 && onGround)) && (hp > 8 || !hasTotemInInv) {
 		w.Mu.RLock()
 		offSlot := w.Inv[45]
 		curShieldScore := -1
@@ -1258,6 +1257,7 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 		}
 
 		// 0. Complete pending MLG water/powder-snow scoop once safely landed.
+		// Both water and powder_snow are scooped back by empty BucketItem.use() -> C2SPlayUseItem!
 		if clutchScoopPending && now.After(clutchScoopAt) {
 			feetBlk := w.GetBlockName(int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz)))
 			if onGround || feetBlk == "water" || feetBlk == "powder_snow" || now.After(clutchScoopAt.Add(1200*time.Millisecond)) {
@@ -1267,17 +1267,7 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 					w.Pitch = 90.0
 					w.Mu.Unlock()
 					_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayMovePlayerRot, pk.Float(curYaw), pk.Float(90.0), pk.Byte(1)))
-					if feetBlk == "powder_snow" {
-						ix, iy, iz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
-						_ = tb.Client.WritePacket(pk.Marshal(
-							proto.C2SPlayUseItemOn, pk.VarInt(0),
-							pk.Long(world.EncodeBlockPos(ix, iy, iz)),
-							pk.VarInt(1), pk.Float(0.5), pk.Float(0.5), pk.Float(0.5),
-							pk.Boolean(false), pk.Boolean(false), pk.VarInt(tb.Ctrl.NextSeq()),
-						))
-					} else {
-						_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(curYaw), pk.Float(90.0)))
-					}
+					_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(curYaw), pk.Float(90.0)))
 				}
 				if clutchPrevSlot >= 0 && clutchPrevSlot < 9 && clutchPrevSlot != curSlot {
 					_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlaySetCarriedItem, pk.Short(clutchPrevSlot)))
@@ -1312,16 +1302,24 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 							w.Pitch = 90.0
 							w.Mu.Unlock()
 							_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayMovePlayerRot, pk.Float(curYaw), pk.Float(90.0), pk.Byte(0)))
-							_ = tb.Client.WritePacket(pk.Marshal(
-								proto.C2SPlayUseItemOn, pk.VarInt(0),
-								pk.Long(world.EncodeBlockPos(ix, landY, iz)),
-								pk.VarInt(1), pk.Float(0.5), pk.Float(1.0), pk.Float(0.5),
-								pk.Boolean(false), pk.Boolean(false), pk.VarInt(tb.Ctrl.NextSeq()),
-							))
-							if cItem == "water_bucket" || cItem == "powder_snow_bucket" {
+							if cItem == "water_bucket" {
 								_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(curYaw), pk.Float(90.0)))
 								clutchScoopPending = true
 								clutchScoopAt = now.Add(250 * time.Millisecond)
+							} else {
+								// SolidBucketItem (powder_snow_bucket) and cushion blocks (hay_block/slime_block/cobweb)
+								// are placed strictly via C2SPlayUseItemOn (never send C2SPlayUseItem in the same tick
+								// or an empty bucket immediately scoops powder_snow back mid-air!).
+								_ = tb.Client.WritePacket(pk.Marshal(
+									proto.C2SPlayUseItemOn, pk.VarInt(0),
+									pk.Long(world.EncodeBlockPos(ix, landY, iz)),
+									pk.VarInt(1), pk.Float(0.5), pk.Float(1.0), pk.Float(0.5),
+									pk.Boolean(false), pk.Boolean(false), pk.VarInt(tb.Ctrl.NextSeq()),
+								))
+								if cItem == "powder_snow_bucket" {
+									clutchScoopPending = true
+									clutchScoopAt = now.Add(250 * time.Millisecond)
+								}
 							}
 							msg := fmt.Sprintf("高空坠落触发落地自救 (%s)", cItem)
 							a.Log("SYS", "[REFLEX] "+msg)

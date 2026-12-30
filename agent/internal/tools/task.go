@@ -686,12 +686,35 @@ func (tb *Toolbox) Task(args map[string]any) map[string]any {
 			if length > 32 {
 				length = 32
 			}
+			hasTargetY := false
+			targetY := 0
+			if _, ok := args["target_y"]; ok {
+				targetY = intArg(args, "target_y", 0)
+				hasTargetY = true
+			} else if ore := strings.ToLower(strings.TrimSpace(strArg(args, "target"))); ore != "" {
+				switch {
+				case strings.Contains(ore, "diamond"):
+					targetY, hasTargetY = -58, true
+				case strings.Contains(ore, "debris") || strings.Contains(ore, "netherite"):
+					targetY, hasTargetY = 15, true
+				case strings.Contains(ore, "iron"):
+					targetY, hasTargetY = 16, true
+				case strings.Contains(ore, "gold"):
+					targetY, hasTargetY = -16, true
+				case strings.Contains(ore, "coal"):
+					targetY, hasTargetY = 48, true
+				}
+			}
 			if label == "" {
-				label = fmt.Sprintf("后台自动掘进矿道 %d 格", length)
+				if hasTargetY {
+					label = fmt.Sprintf("后台阶梯下潜至 Y=%d 并掘进矿道 %d 格", targetY, length)
+				} else {
+					label = fmt.Sprintf("后台自动掘进矿道 %d 格", length)
+				}
 			}
 			return dispatch("mine", label, length, func(ctx context.Context, id string) (string, string, map[string]int) {
-				return tb.runMineTask(ctx, tr, id, dir, length)
-			}, "后台自动掘进矿道已启动，本地引擎将自动防岩浆、开采沿途矿脉并插火把。")
+				return tb.runMineTask(ctx, tr, id, dir, length, targetY, hasTargetY)
+			}, "后台自动掘进矿道已启动，本地引擎将自动下潜至目标矿层、防岩浆、开采沿途矿脉并插火把。")
 
 		case "steps":
 			rawSteps, ok := args["steps"].([]any)
@@ -1426,7 +1449,9 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 
 		hasNearbyChest := false
 		if tb.WorldMem != nil && len(ComputeStashPlan(invCopy)) > 0 {
-			if poi, ok := tb.WorldMem.FindNearest(dim, px, py, pz, "chest", "", 36); ok && !tb.IsChestFullRecently(poi.Pos) {
+			if poi, ok := tb.WorldMem.FindNearestFiltered(dim, px, py, pz, "chest", "", 36, func(p POI) bool {
+				return !tb.IsChestFullRecently(p.Pos)
+			}); ok {
 				dyChest := poi.Pos[1] - bp.Y
 				if dyChest < 0 {
 					dyChest = -dyChest
@@ -1476,6 +1501,9 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 		// Evaluate all candidate local goals with IAUS Goal-Weight engine + Action-Masked Colab GoalNet!
 		stepStart := time.Now()
 		_, _, compCrafts := FindBestCompressibleItem(invMap)
+		if !hasNearbyTable && invMap["crafting_table"] == 0 {
+			compCrafts = 0
+		}
 		valuableStoreSlots := 0
 		trashSlots := 0
 		for _, su := range scoredInv {
@@ -1593,8 +1621,15 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 		beforeStepHP := hp
 		epID := fmt.Sprintf("%s-%s", id, dim)
 
-		// Record complete versioned MDP transition (obs, next_obs, raw deltas) into telemetry.db
+		// Record complete versioned MDP transition (obs, next_obs, raw deltas) into telemetry.db.
+		// Strictly at most ONE transition trace per cycle (same obsVec must never emit duplicate traces),
+		// and resample all dynamic spatial features around nbp for a true next_obs!
+		tracedThisCycle := false
 		logTrace := func(act string, reward float32) {
+			if tracedThisCycle {
+				return
+			}
+			tracedThisCycle = true
 			var nextObs [32]float32
 			hasNext := false
 			var deltaInvVal float32
@@ -1603,6 +1638,8 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			if tb.World != nil {
 				nx, ny, nz := tb.World.Pos()
 				nbp := motion.BlockPos{X: int(math.Floor(nx)), Y: int(math.Floor(ny)), Z: int(math.Floor(nz))}
+				ndim := tb.World.DimName()
+				nIsOverworld := ndim == "overworld"
 				tb.World.Mu.RLock()
 				nhp := tb.World.Health
 				nfood := tb.World.Food
@@ -1623,12 +1660,38 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 				deltaY = nbp.Y - beforeStepY
 				deltaHP = float32(math.Round(float64(nhp-beforeStepHP)*10) / 10)
 				nunder, _ := motion.IsUnderground(tb.World, nbp)
-				nNight := isOverworld && ((nday%24000+24000)%24000) >= 12500 && ((nday%24000+24000)%24000) <= 23000
+				nNight := nIsOverworld && ((nday%24000+24000)%24000) >= 12500 && ((nday%24000+24000)%24000) <= 23000
+				nHasTable := len(tb.findBlocksByKeyword("crafting_table", 12, 1)) > 0
+				nHasFurnace := len(tb.findBlocksByKeyword("furnace", 12, 1)) > 0
+				nHasChest := false
+				if tb.WorldMem != nil {
+					if poi, ok := tb.WorldMem.FindNearestFiltered(ndim, nx, ny, nz, "chest", "", 48, func(p POI) bool {
+						return !tb.IsChestFullRecently(p.Pos)
+					}); ok {
+						nHasChest = !tb.IsChestFullRecently(poi.Pos)
+					}
+				}
+				_, nHasDrop := tb.findNearbySafeDrop(7.0)
+				_, _, nHasAnimal := tb.findNearestFoodAnimal(32.0)
+				nHasCrop := nIsOverworld && !nunder && tb.hasNearbyMatureCrop(nbp, 12)
+				nOreProbe, nWoodProbe := "iron_ore", "log"
+				if ndim == "the_nether" {
+					nOreProbe, nWoodProbe = "nether_quartz_ore", "crimson_stem"
+				}
+				nHasOre := len(tb.findGatherPositions(nOreProbe, 12, 1)) > 0
+				if !nHasOre && nIsOverworld {
+					nHasOre = len(tb.findGatherPositions("coal_ore", 12, 1)) > 0
+				}
+				nHasWood := len(tb.findGatherPositions(nWoodProbe, 12, 1)) > 0
+				nHostileDist := 40.0
+				if nh := tb.findNearestHostile(40, ""); nh != nil {
+					nHostileDist = dist3(nx, ny, nz, nh.X, nh.Y, nh.Z)
+				}
 				nextObs = ExtractGoalFeatures(
-					tb.World.DimName(), nhp, float32(nfood), nsat, nbp, nunder, nNight,
+					ndim, nhp, float32(nfood), nsat, nbp, nunder, nNight,
 					ninv, tb.World.InvSummary(), tb.InventoryUsedSlots(), nlow,
-					hasNearbyTable, hasNearbyFurnace, hasNearbyChest, hasNearbyDrop,
-					hasFoodAnimal, hasMatureCrop, hasNearOre, hasNearWood, nearestHostileDist,
+					nHasTable, nHasFurnace, nHasChest, nHasDrop,
+					nHasAnimal, nHasCrop, nHasOre, nHasWood, nHostileDist,
 				)
 				hasNext = true
 			}
@@ -1736,6 +1799,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			}
 			failedGoals["craft_tool"]++
 			logTrace("craft_tool", -1.0)
+			continue
 
 		case "compress_inv":
 			tr.updateProgress(id, actions, 0, "将批量矿石/煤炭 9 合 1 压缩省格")
@@ -1752,6 +1816,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			}
 			failedGoals["compress_inv"]++
 			logTrace("compress_inv", -1.0)
+			continue
 
 		case "expand_storage":
 			tr.updateProgress(id, actions, 0, "附近箱满且有木材，就地造新箱扩容存物")
@@ -1773,6 +1838,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			}
 			failedGoals["expand_storage"]++
 			logTrace("expand_storage", -1.0)
+			continue
 
 		case "smelt_iron":
 			if fuel, craftFurnace, ok := CanSmeltIronForTool(invMap, hasNearbyFurnace); ok {
@@ -1780,16 +1846,48 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 				if craftFurnace {
 					_ = tb.runPhysicalStep(ctx, "use", map[string]any{"action": "craft", "item": "furnace", "count": float64(1)})
 				}
-				res := tb.runPhysicalStep(ctx, "use", map[string]any{"action": "smelt", "op": "put", "item": "raw_iron", "fuel": fuel, "count": float64(3)})
+				// If no furnace is placed nearby yet, place our carried furnace on an adjacent solid block first!
+				if !hasNearbyFurnace && tb.World.InvSummary()["furnace"] > 0 {
+					for _, off := range [][3]int{{1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}} {
+						tx, ty, tz := bp.X+off[0], bp.Y+off[1], bp.Z+off[2]
+						if world.IsPassable(tb.World.GetBlockName(tx, ty, tz)) && world.IsSolid(tb.World.GetBlockName(tx, ty-1, tz)) {
+							pr := tb.runPhysicalStep(ctx, "place", map[string]any{
+								"item": "furnace", "x": float64(tx), "y": float64(ty), "z": float64(tz),
+							})
+							if okp, _ := pr["ok"].(bool); okp {
+								break
+							}
+						}
+					}
+				}
+				beforeIron := tb.World.InvSummary()["iron_ingot"]
+				res := tb.runPhysicalStep(ctx, "use", map[string]any{"action": "smelt", "op": "put", "input": "raw_iron", "fuel": fuel, "count": float64(3)})
 				if okv, _ := res["ok"].(bool); okv {
-					logTrace("smelt_iron", 2.5)
-					failedGoals["smelt_iron"] = 0
-					actions++
-					continue
+					// Wait interruptibly for smelting (~10s/ingot -> ~32s for 3) and take output before awarding reward!
+					furnacePos, hasFPos := res["pos"].([3]int)
+					waitEnd := time.Now().Add(32 * time.Second)
+					for time.Now().Before(waitEnd) && ctx.Err() == nil {
+						if abort, _ := tb.taskDeathOrCrisis(startDeath); abort {
+							break
+						}
+						time.Sleep(1 * time.Second)
+					}
+					takeArgs := map[string]any{"action": "smelt", "op": "take"}
+					if hasFPos {
+						takeArgs["x"], takeArgs["y"], takeArgs["z"] = float64(furnacePos[0]), float64(furnacePos[1]), float64(furnacePos[2])
+					}
+					_ = tb.runPhysicalStep(ctx, "use", takeArgs)
+					if tb.World.InvSummary()["iron_ingot"] > beforeIron {
+						logTrace("smelt_iron", 2.5)
+						failedGoals["smelt_iron"] = 0
+						actions++
+						continue
+					}
 				}
 			}
 			failedGoals["smelt_iron"]++
 			logTrace("smelt_iron", -1.0)
+			continue
 
 		case "stash":
 			tr.updateProgress(id, actions, 0, "按背包物品权重归类存箱")
@@ -1808,36 +1906,9 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 				actions++
 				continue
 			}
-			// Closed-loop fallback: if chest was full, try expanding storage with carried wood FIRST
-			// before ever dropping low-asset trash!
 			failedGoals["stash"]++
 			logTrace("stash", -1.0)
-			if canExpand && valuableStoreSlots >= 1 && failedGoals["expand_storage"] == 0 {
-				tb.ActionMu.Lock()
-				_, expOK := tb.ExpandStorageAndPlace(ctx)
-				tb.ActionMu.Unlock()
-				if expOK {
-					_, _, _ = tb.runStashTask(ctx, tr, id)
-					logTrace("expand_storage", 2.8)
-					prevGoalKind = "expand_storage"
-					actions++
-					continue
-				}
-				failedGoals["expand_storage"]++
-			}
-			if beforeUsed >= gp.InvDiscardMinSlots-2 && trashSlots > 0 {
-				tb.ActionMu.Lock()
-				dropped, _, ok := tb.AutoDropLowestClutter(gp.TrashWeightCutoff)
-				tb.ActionMu.Unlock()
-				if ok {
-					sessionDropped[dropped] = time.Now()
-					tr.updateProgress(id, actions, 0, fmt.Sprintf("箱子已满，改丢低权垃圾 %s", dropped))
-					logTrace("drop_clutter", 1.5)
-					prevGoalKind = "drop_clutter"
-					actions++
-					continue
-				}
-			}
+			continue
 
 		case "drop_clutter":
 			tb.ActionMu.Lock()
@@ -1851,6 +1922,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 				continue
 			}
 			logTrace("drop_clutter", -1.0)
+			continue
 
 		case "pickup_drop":
 			tr.updateProgress(id, actions, 0, "顺手拾取附近掉落物")
@@ -1881,6 +1953,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 				continue
 			}
 			logTrace("pickup_drop", -0.5)
+			continue
 
 		case "hunt":
 			st, _, _ := tb.runHuntTask(ctx, tr, id, 2, 32)
@@ -1892,6 +1965,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			}
 			failedGoals["hunt"]++
 			logTrace("hunt", -0.8)
+			continue
 		}
 
 		// Overworld mature crop check when on surface
@@ -2046,14 +2120,15 @@ func (tb *Toolbox) runStashTask(ctx context.Context, tr *TaskRunner, id string) 
 
 	if tb.WorldMem != nil {
 		px, py, pz := tb.World.Pos()
-		if poi, ok := tb.WorldMem.FindNearest(tb.World.DimName(), px, py, pz, "chest", "", 48); ok {
-			if tb.IsChestFullRecently(poi.Pos) {
-				return "failed", "附近箱子近期已满，跳过空刷存箱", nil
-			}
-			chestArgs["x"] = float64(poi.Pos[0])
-			chestArgs["y"] = float64(poi.Pos[1])
-			chestArgs["z"] = float64(poi.Pos[2])
+		poi, ok := tb.WorldMem.FindNearestFiltered(tb.World.DimName(), px, py, pz, "chest", "", 48, func(p POI) bool {
+			return !tb.IsChestFullRecently(p.Pos)
+		})
+		if !ok {
+			return "failed", "附近已记忆箱子均近期已满，跳过空刷存箱", nil
 		}
+		chestArgs["x"] = float64(poi.Pos[0])
+		chestArgs["y"] = float64(poi.Pos[1])
+		chestArgs["z"] = float64(poi.Pos[2])
 	}
 
 	tr.updateProgress(id, 0, 1, fmt.Sprintf("前往箱子存入 %d 类多余物品", len(reqs)))

@@ -455,13 +455,16 @@ def finetune_goal_from_sqlite(goal_seq, db_path, device, epochs=12, lr=3e-4):
         logits = goal_seq(x).masked_fill(mask < 0.5, -1e9)
         pos_mask = sign > 0
         neg_mask = sign < 0
-        loss = torch.tensor(0.0, device=device)
+        # Compute a single per-sample loss vector divided by total N so rare failure traces
+        # never get amplified by N_pos / N_neg relative to positive traces!
+        per_sample = torch.zeros(len(x), device=device)
         if pos_mask.any():
-            loss = loss + (F.cross_entropy(logits[pos_mask], y[pos_mask], reduction="none") * w[pos_mask]).mean()
+            per_sample[pos_mask] = F.cross_entropy(logits[pos_mask], y[pos_mask], reduction="none") * w[pos_mask]
         if neg_mask.any():
             probs = F.softmax(logits[neg_mask], dim=-1)
             bad_p = probs.gather(1, y[neg_mask].unsqueeze(1)).squeeze(1).clamp(max=0.999)
-            loss = loss + (-torch.log(1.0 - bad_p) * w[neg_mask] * 0.5).mean()
+            per_sample[neg_mask] = -torch.log(1.0 - bad_p) * w[neg_mask] * 0.5
+        loss = per_sample.mean()
         opt.zero_grad()
         loss.backward()
         opt.step()

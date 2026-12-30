@@ -499,18 +499,21 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 		}
 	}
 	tb.equipBestToolFor(blk)
-	// Silk Touch protection for high-value fragile blocks (e.g. ender_chest drops only 8 obsidian without Silk Touch!).
-	if blk == "ender_chest" {
-		if _, needsSilk := proto.BlockNeedsSilkTouch(blk); needsSilk {
+	// Silk Touch handling driven directly by MC 26.4.1 proto.BlockNeedsSilkTouch:
+	// auto-equip a carried Silk Touch tool for fragile blocks that shatter or downgrade (ender_chest,
+	// glass, ice, bookshelf, bee_nest, beehive, sculk_*, sea_lantern, glowstone, turtle_egg, etc.),
+	// and refuse irreversible destruction of irreplaceable containers/nests when lacking Silk Touch!
+	if fb, needsSilk := proto.BlockNeedsSilkTouch(blk); needsSilk {
+		wantSilk := (fb == "" && !proto.BlockHasTag(blk, proto.BlockTagLeaves) && blk != "gravel" && blk != "bush" && blk != "short_dry_grass" && blk != "tall_dry_grass") ||
+			blk == "ender_chest" || blk == "bookshelf" || blk == "sea_lantern" || blk == "glowstone" || blk == "campfire" || blk == "soul_campfire"
+		if wantSilk {
 			held := tb.World.HeldItem()
 			if held.Enchants["silk_touch"] == 0 {
-				// Auto-equip a carried Silk Touch pickaxe if available; otherwise refuse accidental destruction!
-				foundSilk := false
 				tb.World.Mu.RLock()
 				silkSlot := -1
 				for i := 0; i < 9; i++ {
 					s := tb.World.Inv[36+i]
-					if s.Count > 0 && proto.ItemHasTag(s.Name, proto.ItemTagPickaxe) && s.Enchants["silk_touch"] > 0 {
+					if s.Count > 0 && s.Enchants["silk_touch"] > 0 {
 						silkSlot = i
 						break
 					}
@@ -518,9 +521,7 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 				tb.World.Mu.RUnlock()
 				if silkSlot >= 0 {
 					tb.selectHotbar(silkSlot)
-					foundSilk = true
-				}
-				if !foundSilk {
+				} else if blk == "ender_chest" || blk == "bee_nest" || blk == "beehive" || blk == "turtle_egg" {
 					return "", "needs_silk_touch"
 				}
 			}
@@ -565,11 +566,14 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 		hasteLvl = conduit
 	}
 	fatigueLvl := int(tb.World.Effects[world.EffectMiningFatigue])
+	hasAquaAffinity := tb.World.Inv[5].Count > 0 && tb.World.Inv[5].Enchants["aqua_affinity"] > 0
 	tb.World.Mu.RUnlock()
 
 	dur := 0
 	if !isCreative {
-		dur = world.DigTimeMs(blk, tb.World.HeldItem().Name, 0, hasteLvl, fatigueLvl, onGround, inWater)
+		heldNow := tb.World.HeldItem()
+		effLvl := heldNow.Enchants["efficiency"]
+		dur = world.DigTimeMs(blk, heldNow.Name, effLvl, hasteLvl, fatigueLvl, onGround, inWater && !hasAquaAffinity)
 		if dur < 0 {
 			return "", "unbreakable"
 		}

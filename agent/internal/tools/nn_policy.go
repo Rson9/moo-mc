@@ -361,9 +361,7 @@ func ExtractGoalFeatures(
 	if dim == "the_nether" {
 		probeBlk = "basalt"
 	}
-	if dec := EvaluateToolForGoal(invMap, probeBlk, 8, hasNearbyTable); dec.ShouldCraft ||
-		(pickTier < 3 && invMap["iron_ingot"] >= 3) ||
-		(pickTier < 4 && invMap["diamond"] >= 3) {
+	if dec := EvaluateToolForGoal(invMap, probeBlk, 8, hasNearbyTable); dec.ShouldCraft {
 		f[31] = 1
 	}
 	return f

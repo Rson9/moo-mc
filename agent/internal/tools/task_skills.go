@@ -252,10 +252,10 @@ func (tb *Toolbox) runBridgeTask(ctx context.Context, tr *TaskRunner, id, dir st
 	return "completed", fmt.Sprintf("向%s连续铺桥完成（共 %d 格，终点 [%d,%d,%d]）", dirLabel, built, baseX+dx*built, baseY, baseZ+dz*built), tb.diffInvSafe(beforeInv)
 }
 
-// runMineTask digs a safe 1x2 horizontal branch-mining tunnel locally in Go (0 LLM calls),
-// automatically checking for adjacent lava, expanding exposed ore veins, bridging floor pits,
-// and placing torches every 7 blocks.
-func (tb *Toolbox) runMineTask(ctx context.Context, tr *TaskRunner, id, dir string, length int) (string, string, map[string]int) {
+// runMineTask digs a safe 1x2 tunnel (or staircase descent to targetY when hasTargetY && curY > targetY)
+// locally in Go (0 LLM calls), automatically checking for adjacent lava, expanding exposed ore veins,
+// bridging floor pits, and placing torches every 7 blocks.
+func (tb *Toolbox) runMineTask(ctx context.Context, tr *TaskRunner, id, dir string, length, targetY int, hasTargetY bool) (string, string, map[string]int) {
 	if tb.World == nil {
 		return "failed", "world_not_ready", nil
 	}
@@ -276,15 +276,24 @@ func (tb *Toolbox) runMineTask(ctx context.Context, tr *TaskRunner, id, dir stri
 	beforeInv := tb.World.InvSummary()
 
 	dx, dz, dirLabel := parseCardinalDir(dir, yaw)
-	baseX := int(math.Floor(px))
-	baseY := int(math.Floor(py))
-	baseZ := int(math.Floor(pz))
+	curX := int(math.Floor(px))
+	curY := int(math.Floor(py))
+	curZ := int(math.Floor(pz))
 
 	dugSteps := 0
 	oresMined := 0
-	for step := 1; step <= length; step++ {
+	consecutiveFails := 0
+	totalBudget := length
+	if hasTargetY && curY > targetY {
+		descent := curY - targetY
+		if descent > 48 {
+			descent = 48
+		}
+		totalBudget += descent
+	}
+	for step := 1; step <= totalBudget && dugSteps < totalBudget; step++ {
 		if ctx.Err() != nil {
-			return "cancelled", fmt.Sprintf("向%s掘进中止（已推进 %d/%d 格，顺手采矿 %d 块）", dirLabel, dugSteps, length, oresMined), tb.diffInvSafe(beforeInv)
+			return "cancelled", fmt.Sprintf("向%s掘进中止（已推进 %d/%d 格，顺手采矿 %d 块）", dirLabel, dugSteps, totalBudget, oresMined), tb.diffInvSafe(beforeInv)
 		}
 		if abort, why := tb.taskDeathOrCrisis(startDeath); abort {
 			return "cancelled", why, tb.diffInvSafe(beforeInv)
@@ -294,44 +303,72 @@ func (tb *Toolbox) runMineTask(ctx context.Context, tr *TaskRunner, id, dir stri
 			dropped, _, didDrop := tb.AutoDropLowestClutter(12.0)
 			tb.ActionMu.Unlock()
 			if didDrop {
-				tr.updateProgress(id, dugSteps, length, fmt.Sprintf("丢弃多余低权杂物 %s，继续掘进", dropped))
+				tr.updateProgress(id, dugSteps, totalBudget, fmt.Sprintf("丢弃多余低权杂物 %s，继续掘进", dropped))
 			} else {
-				return "completed", fmt.Sprintf("背包将满（%d/36），已向%s掘进 %d/%d 格（采矿 %d 块），建议存箱", tb.InventoryUsedSlots(), dirLabel, dugSteps, length, oresMined), tb.diffInvSafe(beforeInv)
+				return "completed", fmt.Sprintf("背包将满（%d/36），已向%s掘进 %d/%d 格（采矿 %d 块），建议存箱", tb.InventoryUsedSlots(), dirLabel, dugSteps, totalBudget, oresMined), tb.diffInvSafe(beforeInv)
 			}
 		}
 
-		nx := baseX + dx*step
-		nz := baseZ + dz*step
+		descending := hasTargetY && curY > targetY
+		nx := curX + dx
+		ny := curY
+		if descending {
+			ny = curY - 1
+		}
+		nz := curZ + dz
 
-		// Lava guard before digging tunnel slice.
-		if tb.hasAdjacentLava(nx, baseY, nz) || tb.hasAdjacentLava(nx, baseY+1, nz) {
-			return "completed", fmt.Sprintf("前方 [%d,%d,%d] 探测到岩浆，安全停掘（已推进 %d/%d 格，采矿 %d 块）", nx, baseY, nz, dugSteps, length, oresMined), tb.diffInvSafe(beforeInv)
+		// Lava guard before digging tunnel/staircase slice.
+		if tb.hasAdjacentLava(nx, ny, nz) || tb.hasAdjacentLava(nx, ny+1, nz) || (descending && tb.hasAdjacentLava(nx, ny+2, nz)) {
+			status := "completed"
+			if dugSteps == 0 && oresMined == 0 {
+				status = "failed"
+			}
+			return status, fmt.Sprintf("前方 [%d,%d,%d] 探测到岩浆，安全停掘（已推进 %d 格，采矿 %d 块）", nx, ny, nz, dugSteps, oresMined), tb.diffInvSafe(beforeInv)
 		}
 
 		var tunnelSlice [][3]int
-		if world.IsSolid(tb.World.GetBlockName(nx, baseY+1, nz)) {
-			tunnelSlice = append(tunnelSlice, [3]int{nx, baseY + 1, nz})
+		if descending && world.IsSolid(tb.World.GetBlockName(nx, ny+2, nz)) {
+			tunnelSlice = append(tunnelSlice, [3]int{nx, ny + 2, nz})
 		}
-		if world.IsSolid(tb.World.GetBlockName(nx, baseY, nz)) {
-			tunnelSlice = append(tunnelSlice, [3]int{nx, baseY, nz})
+		if world.IsSolid(tb.World.GetBlockName(nx, ny+1, nz)) {
+			tunnelSlice = append(tunnelSlice, [3]int{nx, ny + 1, nz})
 		}
+		if world.IsSolid(tb.World.GetBlockName(nx, ny, nz)) {
+			tunnelSlice = append(tunnelSlice, [3]int{nx, ny, nz})
+		}
+		dugThisSlice := 0
 		if len(tunnelSlice) > 0 {
-			tr.updateProgress(id, dugSteps, length, fmt.Sprintf("向%s掘进矿道 (%d/%d)", dirLabel, step, length))
-			_ = tb.runPhysicalStep(ctx, "dig", map[string]any{"positions": positionsToAny(tunnelSlice)})
+			if descending {
+				tr.updateProgress(id, dugSteps, totalBudget, fmt.Sprintf("向%s阶梯下潜至 Y=%d (当前 Y=%d)", dirLabel, targetY, ny))
+			} else {
+				tr.updateProgress(id, dugSteps, totalBudget, fmt.Sprintf("向%s掘进矿道 (%d/%d)", dirLabel, dugSteps+1, totalBudget))
+			}
+			digRes := tb.runPhysicalStep(ctx, "dig", map[string]any{"positions": positionsToAny(tunnelSlice)})
+			dugThisSlice = countDugResult(digRes)
 		}
 
 		// Bridge floor gap so we don't drop into caves/ravines.
-		if !world.IsSolid(tb.World.GetBlockName(nx, baseY-1, nz)) {
+		if !world.IsSolid(tb.World.GetBlockName(nx, ny-1, nz)) {
 			if mat := tb.pickBridgeBlock(); mat != "" {
 				_ = tb.runPhysicalStep(ctx, "place", map[string]any{
-					"item": mat, "x": float64(nx), "y": float64(baseY - 1), "z": float64(nz),
+					"item": mat, "x": float64(nx), "y": float64(ny - 1), "z": float64(nz),
 				})
 			}
 		}
 
-		_ = tb.runPhysicalStep(ctx, "go", map[string]any{
-			"x": float64(nx), "y": float64(baseY), "z": float64(nz), "radius": 1.0,
+		goRes := tb.runPhysicalStep(ctx, "go", map[string]any{
+			"x": float64(nx), "y": float64(ny), "z": float64(nz), "radius": 1.0,
 		})
+		movedOK, _ := goRes["ok"].(bool)
+		if !movedOK && dugThisSlice == 0 {
+			consecutiveFails++
+			if consecutiveFails >= 2 {
+				break
+			}
+			continue
+		}
+		consecutiveFails = 0
+		curX, curY, curZ = nx, ny, nz
 		dugSteps++
 
 		// Automatically harvest exposed valuable ores in walls/ceiling/floor around current tile!
@@ -339,7 +376,7 @@ func (tb *Toolbox) runMineTask(ctx context.Context, tr *TaskRunner, id, dir stri
 		for oy := -1; oy <= 2; oy++ {
 			for oz := -1; oz <= 1; oz++ {
 				for ox := -1; ox <= 1; ox++ {
-					tx, ty, tz := nx+ox, baseY+oy, nz+oz
+					tx, ty, tz := nx+ox, ny+oy, nz+oz
 					if isValuableTunnelOre(tb.World.GetBlockName(tx, ty, tz)) && !tb.hasAdjacentLava(tx, ty, tz) {
 						vein = append(vein, [3]int{tx, ty, tz})
 					}
@@ -350,18 +387,21 @@ func (tb *Toolbox) runMineTask(ctx context.Context, tr *TaskRunner, id, dir stri
 			if len(vein) > 6 {
 				vein = vein[:6]
 			}
-			tr.updateProgress(id, dugSteps, length, fmt.Sprintf("顺手开采矿脉 x%d (%d/%d)", len(vein), dugSteps, length))
+			tr.updateProgress(id, dugSteps, totalBudget, fmt.Sprintf("顺手开采矿脉 x%d (%d/%d)", len(vein), dugSteps, totalBudget))
 			res := tb.runPhysicalStep(ctx, "dig", map[string]any{"positions": positionsToAny(vein)})
 			oresMined += countDugResult(res)
 		}
 
 		// Place torch every 7 blocks when torches are available.
-		if dugSteps%7 == 0 && tb.World.InvSummary()["torch"] > 0 && tb.World.GetBlockName(nx, baseY, nz) == "air" {
+		if dugSteps%7 == 0 && tb.World.InvSummary()["torch"] > 0 && tb.World.GetBlockName(nx, ny, nz) == "air" {
 			_ = tb.runPhysicalStep(ctx, "place", map[string]any{
-				"item": "torch", "x": float64(nx), "y": float64(baseY), "z": float64(nz),
+				"item": "torch", "x": float64(nx), "y": float64(ny), "z": float64(nz),
 			})
 		}
-		tr.updateProgress(id, dugSteps, length, fmt.Sprintf("向%s掘进矿道 (%d/%d)", dirLabel, dugSteps, length))
+		tr.updateProgress(id, dugSteps, totalBudget, fmt.Sprintf("向%s掘进矿道 (%d/%d)", dirLabel, dugSteps, totalBudget))
 	}
-	return "completed", fmt.Sprintf("向%s自动矿道掘进完成（%d 格，顺手采矿 %d 块）", dirLabel, dugSteps, oresMined), tb.diffInvSafe(beforeInv)
+	if dugSteps == 0 && oresMined == 0 {
+		return "failed", fmt.Sprintf("向%s掘进矿道受阻（0 格进展，终点 [%d,%d,%d]）", dirLabel, curX, curY, curZ), tb.diffInvSafe(beforeInv)
+	}
+	return "completed", fmt.Sprintf("向%s自动矿道掘进完成（%d 格，顺手采矿 %d 块，终点 [%d,%d,%d]）", dirLabel, dugSteps, oresMined, curX, curY, curZ), tb.diffInvSafe(beforeInv)
 }
