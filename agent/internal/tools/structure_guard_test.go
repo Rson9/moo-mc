@@ -135,3 +135,18 @@ func TestPlanFocusCoherence(t *testing.T) {
 		t.Fatalf("explicit focus must win, got %q", got)
 	}
 }
+
+func TestNearestDryStand(t *testing.T) {
+	// Shore: solid dry cells at x>=4 (any z), everything else is water.
+	stand := func(x, y, z int) bool { return y == 62 && x >= 4 }
+	got, ok := nearestDryStand(0, 62, 0, 16, stand)
+	if !ok || got != [3]int{4, 62, 0} {
+		t.Fatalf("nearest dry stand = %v ok=%v, want [4 62 0]", got, ok)
+	}
+	if _, ok := nearestDryStand(0, 62, 0, 3, stand); ok {
+		t.Fatalf("shore beyond radius must not be found")
+	}
+	if !isAquaticBlock("kelp_plant") || isAquaticBlock("stone") {
+		t.Fatalf("aquatic block classification wrong")
+	}
+}

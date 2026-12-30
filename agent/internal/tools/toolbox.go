@@ -73,6 +73,8 @@ type Toolbox struct {
 	openWinPos     [3]int
 	tempTablePos   *[3]int
 	placed         placedRegistry
+	dryMu          sync.Mutex
+	lastDryAttempt time.Time
 	// PlanHint returns the brain's current strategic plan text (stage/strategy/next step) for plan-coherent cruising.
 	PlanHint       func() string
 	homeCache      homeAnchorCache
@@ -1076,6 +1078,9 @@ func (tb *Toolbox) ExecuteWithOptions(ctx context.Context, name string, rawArgs 
 		tb.World.Mu.RUnlock()
 	}
 
+	// Never do physical work while floating on / swimming in water: get onto dry ground first.
+	_, footingNote := tb.ensureDryFooting(ctx, name, args)
+
 	var res any
 	switch name {
 	case "observe":
@@ -1111,6 +1116,9 @@ func (tb *Toolbox) ExecuteWithOptions(ctx context.Context, name string, rawArgs 
 	}
 
 	if resMap, ok := res.(map[string]any); ok && resMap != nil {
+		if footingNote != "" {
+			resMap["footing_note"] = footingNote
+		}
 		if trackInv {
 			if _, hasGained := resMap["gained"]; !hasGained {
 				if delta := diffInvSummary(beforeInv, tb.World.InvSummary()); len(delta) > 0 {

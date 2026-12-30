@@ -446,6 +446,8 @@ func (tb *Toolbox) runPhysicalStep(ctx context.Context, name string, args map[st
 		cancelStep()
 	}()
 
+	_, _ = tb.ensureDryFooting(stepCtx, name, args)
+
 	switch name {
 	case "go":
 		return tb.Go(stepCtx, args)
