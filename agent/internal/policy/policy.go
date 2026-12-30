@@ -46,6 +46,9 @@ type ReflexPolicy struct {
 	EatHealHPThreshold float32 `json:"eat_heal_hp_threshold"`
 	EatCooldownSec     int     `json:"eat_cooldown_sec"`
 	MaintenanceSec     int     `json:"maintenance_sec"`
+	RetreatCriticalHP  float32 `json:"retreat_critical_hp"`
+	CounterMinHP       float32 `json:"counter_min_hp"`
+	RetreatMultiMobHP  float32 `json:"retreat_multi_mob_hp"`
 }
 
 type GoalPolicy struct {
@@ -121,6 +124,9 @@ func Default() Config {
 			EatHealHPThreshold: 15,
 			EatCooldownSec:     8,
 			MaintenanceSec:     25,
+			RetreatCriticalHP:  3.5,
+			CounterMinHP:       4.0,
+			RetreatMultiMobHP:  10.0,
 		},
 		Goal: GoalPolicy{
 			MomentumMultiplier:    1.18,
@@ -256,6 +262,15 @@ func Clamp(c Config) Config {
 	}
 	if c.Reflex.MaintenanceSec < 5 {
 		c.Reflex.MaintenanceSec = d.Reflex.MaintenanceSec
+	}
+	if c.Reflex.RetreatCriticalHP < 1 || c.Reflex.RetreatCriticalHP > 16 {
+		c.Reflex.RetreatCriticalHP = d.Reflex.RetreatCriticalHP
+	}
+	if c.Reflex.CounterMinHP < 1 || c.Reflex.CounterMinHP > 18 {
+		c.Reflex.CounterMinHP = d.Reflex.CounterMinHP
+	}
+	if c.Reflex.RetreatMultiMobHP < 2 || c.Reflex.RetreatMultiMobHP > 18 {
+		c.Reflex.RetreatMultiMobHP = d.Reflex.RetreatMultiMobHP
 	}
 
 	if c.Goal.MomentumMultiplier < 1.0 || c.Goal.MomentumMultiplier > 2.0 {

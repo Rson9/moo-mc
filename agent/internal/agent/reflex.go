@@ -198,6 +198,74 @@ func hasCombatWeapon(tb *tools.Toolbox) bool {
 	return inv["bow"] > 0 && hasArrows
 }
 
+// evaluateShouldRetreat compares estimated win-time against survivability from universal
+// combat physics (weapon DPS, armor mitigation, shield, mob count, ranged/heavy/creeper threat,
+// and observed DPS/TTL) so a low-HP armed player can cleanly finish off 1 slow melee mob
+// instead of fleeing blindly, while still retreating from lethal bursts or multi-mob surrounds.
+func evaluateShouldRetreat(
+	hasThreat bool,
+	closestDist float64,
+	visibleCloseCount int,
+	hp float32,
+	highThreatDPS bool,
+	armed bool,
+	hasShield bool,
+	hasCloseCreeper bool,
+	hasRangedThreat bool,
+	hasHeavyThreat bool,
+	recentDmg bool,
+	weaponDPS float64,
+	armorRed float64,
+	rp policy.ReflexPolicy,
+) bool {
+	if !hasThreat {
+		return false
+	}
+	if !armed && (recentDmg || closestDist <= 6.0) {
+		return true
+	}
+	if hasCloseCreeper && !hasShield && hp < 14 {
+		return true
+	}
+	if closestDist > 14.0 {
+		return false
+	}
+	if highThreatDPS || hp < rp.RetreatCriticalHP {
+		return true
+	}
+	if hasHeavyThreat && hp < 12.0 {
+		return true
+	}
+	if visibleCloseCount >= 2 && hp < rp.RetreatMultiMobHP {
+		return true
+	}
+	if hasRangedThreat && !hasShield && hp < 9.0 {
+		return true
+	}
+	if hasRangedThreat && hp < 6.5 {
+		return true
+	}
+	// 1v1 melee viability: compare estWinSec (20 HP mob / weaponDPS) vs estSurviveSec (effectiveHP / incomingDPS).
+	if hp < 8.0 {
+		if weaponDPS < 4.5 {
+			return true
+		}
+		effEnemyDPS := 2.2 * (1.0 - armorRed)
+		if hasShield {
+			effEnemyDPS *= 0.45
+		}
+		if effEnemyDPS < 0.35 {
+			effEnemyDPS = 0.35
+		}
+		estWinSec := 20.0 / weaponDPS
+		estSurviveSec := float64(hp) / effEnemyDPS
+		if estWinSec >= estSurviveSec*0.75 {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *MooAgent) runReflexTick(
 	ctx context.Context,
 	tb *tools.Toolbox,
@@ -547,11 +615,10 @@ func (a *MooAgent) runReflexTick(
 
 	// First-principles TTL / DPS-driven retreat:
 	// Observed DPS from the 4s damage window automatically accounts for armor, enchants,
-	// difficulty, Fire Resistance, mob count, and DoTs — zero magic per-mob thresholds!
-	// Trigger retreat if:
-	//   - Observed TTL = HP / DPS <= 4.0s (not enough time to survive trading blows)
-	//   - Recent 1.5s burst damage >= 6.0 HP (heavy spike while still under fire)
-	//   - Hard safety floor HP < 8.0, unarmed under threat, or close creeper without shield
+	// Physics-based combat viability evaluation (replaces blunt HP < 8 flee switch!):
+	// Compare estimated win-time vs survivability using carried weapon DPS, armor mitigation,
+	// shield availability, enemy count, ranged/explosive threat, and observed real-time DPS/TTL.
+	rp := policy.Get().Reflex
 	dps, burst := w.RecentDPS()
 	ttl := 999.0
 	if dps > 0.25 {
@@ -560,10 +627,38 @@ func (a *MooAgent) runReflexTick(
 	highThreatDPS := (ttl <= 4.0) || (burst >= 6.0)
 
 	armed := hasCombatWeapon(tb)
-	shouldRetreat := closestThreat != nil &&
-		(((highThreatDPS || hp < 8.0) && closestDist <= 14.0) ||
-			(!armed && (recentDmg || closestDist <= 6.0)) ||
-			(hasCloseCreeper && !hasOffhandShield && hp < 14))
+	hasRangedThreat := false
+	hasHeavyThreat := false
+	for _, e := range nearbyHostiles {
+		if isRangedAimerType(e.TypeName) || e.TypeName == "ghast" || e.TypeName == "witch" {
+			hasRangedThreat = true
+		}
+		if e.TypeName == "warden" || e.TypeName == "wither" || e.TypeName == "ravager" || e.TypeName == "piglin_brute" || e.TypeName == "vindicator" || e.TypeName == "elder_guardian" {
+			hasHeavyThreat = true
+		}
+	}
+
+	w.Mu.RLock()
+	invSnap := w.Inv
+	w.Mu.RUnlock()
+	weaponDPS, _, hasBow := tools.BestCombatWeaponDPS(w.InvSummary())
+	armorRed := tools.ArmorDamageReduction(invSnap)
+	shouldRetreat := evaluateShouldRetreat(
+		closestThreat != nil,
+		closestDist,
+		visibleCloseCount,
+		hp,
+		highThreatDPS,
+		armed,
+		hasOffhandShield,
+		hasCloseCreeper,
+		hasRangedThreat,
+		hasHeavyThreat,
+		recentDmg,
+		weaponDPS,
+		armorRed,
+		rp,
+	)
 	if shouldRetreat && time.Since(*lastRetreatAt) >= 3*time.Second {
 		*lastRetreatAt = time.Now()
 		// Compute inverse-distance weighted threat centroid across ALL nearby hostiles
@@ -642,17 +737,17 @@ func (a *MooAgent) runReflexTick(
 		return
 	}
 
-	// 3. Autonomous self-defense:
+	// 3. Autonomous self-defense (governed by combat viability instead of blunt hp >= 8):
 	// - Close melee/mid threats: <= 5.5m (8.5m if recently damaged)
-	// - Ranged threats (blazes/skeletons/ghasts/pillagers) up to 20m when armed with bow+arrows
+	// - Ranged threats up to 20m when armed with bow+arrows
 	engageRadius := 5.5
 	if recentDmg {
 		engageRadius = 8.5
 	}
 	isRangedCounter := closestThreat != nil && closestDist > engageRadius && closestDist <= 20.0 &&
-		hp >= 10 && hasBowAndArrows(tb) &&
+		hp >= rp.CounterMinHP && hasBow &&
 		(isRangedAimerType(closestThreat.TypeName) || closestThreat.TypeName == "ghast" || recentDmg)
-	if closestThreat != nil && (closestDist <= engageRadius || isRangedCounter) && hp >= 8 && armed && time.Since(*lastDefendAt) >= 2*time.Second {
+	if closestThreat != nil && !shouldRetreat && (closestDist <= engageRadius || isRangedCounter) && hp >= rp.CounterMinHP && armed && time.Since(*lastDefendAt) >= 2*time.Second {
 		*lastDefendAt = time.Now()
 		beforeInv := w.InvSummary()
 		res := tb.Use(ctx, map[string]any{

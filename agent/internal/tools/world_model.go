@@ -20,6 +20,7 @@ type SemanticWorldModel struct {
 	Infrastructure InfrastructureInfo `json:"infrastructure"`
 	Gear           GearReadinessModel `json:"gear"`
 	Storage        StorageHealthModel `json:"storage"`
+	GoalOptions    []GoalOption       `json:"goal_options,omitempty"`
 }
 
 type FarmHealthModel struct {
@@ -261,6 +262,7 @@ func (tb *Toolbox) ComputeSemanticWorldModel() SemanticWorldModel {
 		BedCount:        beds,
 		AutomationCount: autoBlocks,
 	}
+	m.GoalOptions = tb.EvaluateGoalOptions(m)
 	return m
 }
 
@@ -270,7 +272,7 @@ func (m SemanticWorldModel) RenderForPrompt() string {
 	if len(m.Infrastructure.Workstations) > 0 {
 		ws = strings.Join(m.Infrastructure.Workstations, ",")
 	}
-	return fmt.Sprintf(
+	base := fmt.Sprintf(
 		"农田=%s(耕地:%d, 成熟:%d, 生长中:%d, 附近水边可垦地:%d, 随身种子:%d) | 食物经济=%s(随身熟食:%d, 已知箱存:%d) | 基础设施=[工作站:%s, 附近箱子:%d, 床:%d, 自动化方块:%d] | 装备=[护甲:%d/4, 镐:%s, 武器:%s, 盾:%v, 锄:%v] | 背包=%d/36",
 		m.Farm.Status, m.Farm.Farmland, m.Farm.MatureCrops, m.Farm.GrowingCrops, m.Farm.HydratedSoilNear, m.Farm.SeedsCarried,
 		m.Food.Status, m.Food.CarriedEdible, m.Food.StoredEdible,
@@ -278,4 +280,12 @@ func (m SemanticWorldModel) RenderForPrompt() string {
 		m.Gear.ArmorPieces, m.Gear.PickaxeTier, m.Gear.WeaponTier, m.Gear.HasShield, m.Gear.HasHoe,
 		m.Storage.InvUsed,
 	)
+	if len(m.GoalOptions) > 0 {
+		var parts []string
+		for i, o := range m.GoalOptions {
+			parts = append(parts, fmt.Sprintf("%d.[%s/%s] %s (ROI分:%.0f, ~%.0fs, 险:%.2f)", i+1, o.Goal, o.Horizon, o.Label, o.Score, o.EstSec, o.Risk))
+		}
+		base += "\n目标达成ROI评估（高分优先）：" + strings.Join(parts, " ; ")
+	}
+	return base
 }

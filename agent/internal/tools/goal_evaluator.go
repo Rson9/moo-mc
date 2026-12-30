@@ -1,0 +1,531 @@
+package tools
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+
+	"github.com/minorcell/moo-mc/agent/internal/world"
+)
+
+// GoalOption represents one candidate physical path to satisfy a survival/progression deficit,
+// scored uniformly via risk-adjusted ROI: yield / (time_cost * (1 + risk * hp_risk_scale)).
+type GoalOption struct {
+	Goal     string  `json:"goal"`     // food | farm_sustain | gear | storage
+	Method   string  `json:"method"`   // craft_bread | chest_food | smelt_food | harvest_crops | hunt_nearby | fish_nearby | distant_village | rebuild_farm | ...
+	Label    string  `json:"label"`    // concise actionable summary with concrete items/distances
+	Score    float64 `json:"score"`    // 0..100 normalized ROI score
+	EstSec   float64 `json:"est_sec"`  // estimated completion time in seconds
+	Risk     float64 `json:"risk"`     // 0..2+ risk estimate
+	Yield    float64 `json:"yield"`    // expected nutrition / utility gain
+	Horizon  string  `json:"horizon"`  // immediate | sustainable
+	Feasible bool    `json:"feasible"`
+}
+
+// scoreOptionROI maps expected yield, time cost (sec), and HP-adjusted risk to a smooth 0..100 score.
+// Higher yield, shorter time, and lower risk always rank higher; low HP amplifies travel/combat risk.
+func scoreOptionROI(yield, estSec, baseRisk, hp float64) float64 {
+	if yield <= 0 {
+		return 0
+	}
+	if estSec < 2.0 {
+		estSec = 2.0
+	}
+	// Low HP amplifies risk cost smoothly (HP=20 -> 1.0x, HP=10 -> 1.6x, HP=4 -> 2.8x).
+	hpRiskScale := 1.0
+	if hp > 0 && hp < 18 {
+		hpRiskScale = 1.0 + math.Pow((18.0-hp)/10.0, 1.35)
+	}
+	effectiveCost := estSec * (1.0 + baseRisk*hpRiskScale)
+	roi := yield / effectiveCost // typical range: 0.02 (terrible) .. 4.0 (instant bread)
+	// Saturating concave curve: roi=0.1 -> ~15, roi=0.35 -> ~45, roi=0.8 -> ~72, roi=2.0 -> ~91, roi=4.0 -> ~97.
+	score := 100.0 * (1.0 - math.Exp(-1.45*roi))
+	if score < 1 {
+		score = 1
+	} else if score > 99.5 {
+		score = 99.5
+	}
+	return math.Round(score*10) / 10
+}
+
+// EvaluateGoalOptions computes and ranks all feasible paths to resolve active survival and
+// base-economy deficits (food, sustainable farming, gear, storage) from live world state.
+func (tb *Toolbox) EvaluateGoalOptions(wm SemanticWorldModel) []GoalOption {
+	if tb == nil || tb.World == nil {
+		return nil
+	}
+	px, py, pz := tb.World.Pos()
+	tb.World.Mu.RLock()
+	hp := float64(tb.World.Health)
+	food := int(tb.World.Food)
+	tMod := (tb.World.DayTime%24000 + 24000) % 24000
+	isNight := tMod >= 12500 && tMod <= 23000
+	tb.World.Mu.RUnlock()
+	if hp <= 0 {
+		hp = 20
+	}
+	inv := tb.World.InvSummary()
+	dim := normalizeDimName(wm.Dim)
+	nightRisk := 0.0
+	if isNight && dim == "overworld" {
+		nightRisk = 0.35
+	}
+
+	var all []GoalOption
+
+	// --- 1. FOOD DEFICIT MULTI-PATH EVALUATOR ---
+	if wm.Food.Status != "healthy" || food < 14 {
+		foodOpts := tb.evalFoodOptions(wm, dim, px, py, pz, hp, nightRisk, inv)
+		all = append(all, foodOpts...)
+	}
+
+	// --- 2. SUSTAINABLE FARMING EVALUATOR ---
+	if dim == "overworld" && (wm.Farm.Status == "none" || wm.Farm.Status == "empty_farmland") && wm.Farm.HydratedSoilNear > 0 {
+		estSec := 45.0
+		if wm.Farm.Status == "empty_farmland" {
+			estSec = 18.0
+		}
+		if !wm.Gear.HasHoe {
+			estSec += 8.0
+		}
+		if wm.Farm.SeedsCarried == 0 {
+			estSec += 15.0
+		}
+		// Sustainable score is boosted once immediate starvation/critical HP isn't blocking us.
+		yield := 28.0
+		if wm.Food.Status == "critical" && hp < 8 {
+			yield = 10.0 // stabilize immediate food first, then rebuild farm
+		}
+		risk := 0.15 + nightRisk*0.8
+		all = append(all, GoalOption{
+			Goal:     "farm_sustain",
+			Method:   "rebuild_farm",
+			Label:    fmt.Sprintf("水边开垦/补种农田(可用湿润土%d格, 随身种子%d, 锄:%v)", wm.Farm.HydratedSoilNear, wm.Farm.SeedsCarried, wm.Gear.HasHoe),
+			Score:    scoreOptionROI(yield, estSec, risk, hp),
+			EstSec:   math.Round(estSec),
+			Risk:     math.Round(risk*100) / 100,
+			Yield:    yield,
+			Horizon:  "sustainable",
+			Feasible: true,
+		})
+	}
+
+	// --- 3. STORAGE PRESSURE MULTI-PATH EVALUATOR ---
+	if wm.Storage.InvUsed >= 28 {
+		if rawItem, blkItem, crafts := FindBestCompressibleItem(inv); crafts > 0 {
+			all = append(all, GoalOption{
+				Goal:     "storage",
+				Method:   "compress_blocks",
+				Label:    fmt.Sprintf("9合1无损压缩 %s->%s×%d", rawItem, blkItem, crafts),
+				Score:    scoreOptionROI(18.0, 4.0, 0.0, hp),
+				EstSec:   4,
+				Risk:     0,
+				Yield:    18,
+				Horizon:  "immediate",
+				Feasible: true,
+			})
+		}
+		if wm.Infrastructure.ChestCount > 0 {
+			all = append(all, GoalOption{
+				Goal:     "storage",
+				Method:   "stash_chest",
+				Label:    fmt.Sprintf("存入附近箱子(%d个箱子)", wm.Infrastructure.ChestCount),
+				Score:    scoreOptionROI(20.0, 12.0, 0.05, hp),
+				EstSec:   12,
+				Risk:     0.05,
+				Yield:    20,
+				Horizon:  "immediate",
+				Feasible: true,
+			})
+		} else if CountPlankEquivalents(inv) >= 8 || inv["chest"] > 0 {
+			all = append(all, GoalOption{
+				Goal:     "storage",
+				Method:   "expand_chest",
+				Label:    "现场合成并放置新箱子扩容",
+				Score:    scoreOptionROI(18.0, 15.0, 0.05, hp),
+				EstSec:   15,
+				Risk:     0.05,
+				Yield:    18,
+				Horizon:  "sustainable",
+				Feasible: true,
+			})
+		}
+	}
+
+	// --- 4. GEAR / ARMOR DEFICIT EVALUATOR ---
+	if wm.Gear.ArmorPieces < 3 || wm.Gear.PickaxeTier == "none" || wm.Gear.PickaxeTier == "wood_or_gold" {
+		ironReady := inv["iron_ingot"]
+		rawIron := inv["raw_iron"]
+		if ironReady >= 3 {
+			all = append(all, GoalOption{
+				Goal:     "gear",
+				Method:   "craft_iron_gear",
+				Label:    fmt.Sprintf("直接用随身铁锭×%d 合成装备/工具", ironReady),
+				Score:    scoreOptionROI(22.0, 6.0, 0.0, hp),
+				EstSec:   6,
+				Risk:     0,
+				Yield:    22,
+				Horizon:  "immediate",
+				Feasible: true,
+			})
+		} else if rawIron >= 3 {
+			all = append(all, GoalOption{
+				Goal:     "gear",
+				Method:   "smelt_raw_iron",
+				Label:    fmt.Sprintf("熔炼随身原铁×%d 升级铁装/铁镐", rawIron),
+				Score:    scoreOptionROI(20.0, 35.0, 0.05, hp),
+				EstSec:   35,
+				Risk:     0.05,
+				Yield:    20,
+				Horizon:  "immediate",
+				Feasible: true,
+			})
+		}
+	}
+
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].Score != all[j].Score {
+			return all[i].Score > all[j].Score
+		}
+		return all[i].EstSec < all[j].EstSec
+	})
+	if len(all) > 5 {
+		all = all[:5]
+	}
+	return all
+}
+
+func (tb *Toolbox) evalFoodOptions(wm SemanticWorldModel, dim string, px, py, pz, hp, nightRisk float64, inv map[string]int) []GoalOption {
+	var opts []GoalOption
+
+	// Option A: Instant craft bread / mushroom_stew from carried wheat/hay_block/mushrooms!
+	wheatEq := inv["wheat"] + inv["hay_block"]*9
+	if wheatEq >= 3 {
+		breads := wheatEq / 3
+		if breads > 8 {
+			breads = 8
+		}
+		yield := float64(breads) * 5.0
+		estSec := 4.0
+		if inv["hay_block"] > 0 && inv["wheat"] < 3 {
+			estSec = 6.0
+		}
+		opts = append(opts, GoalOption{
+			Goal:     "food",
+			Method:   "craft_bread",
+			Label:    fmt.Sprintf("立刻合成面包×%d (随身小麦/干草块折合%d麦)", breads, wheatEq),
+			Score:    scoreOptionROI(yield, estSec, 0.0, hp),
+			EstSec:   estSec,
+			Risk:     0,
+			Yield:    yield,
+			Horizon:  "immediate",
+			Feasible: true,
+		})
+	}
+	if inv["bowl"] > 0 && inv["red_mushroom"] > 0 && inv["brown_mushroom"] > 0 {
+		opts = append(opts, GoalOption{
+			Goal:     "food",
+			Method:   "craft_stew",
+			Label:    "立刻合成蘑菇煲(碗+红棕蘑菇)",
+			Score:    scoreOptionROI(12.0, 3.0, 0.0, hp),
+			EstSec:   3,
+			Risk:     0,
+			Yield:    12,
+			Horizon:  "immediate",
+			Feasible: true,
+		})
+	}
+
+	// Option B: Smelt carried raw meat / fish / potato in furnace!
+	rawFoodCnt := inv["beef"] + inv["porkchop"] + inv["mutton"] + inv["chicken"] + inv["rabbit"] + inv["cod"] + inv["salmon"] + inv["potato"]
+	if rawFoodCnt > 0 {
+		batch := rawFoodCnt
+		if batch > 6 {
+			batch = 6
+		}
+		yield := float64(batch) * 6.0
+		estSec := 12.0 + float64(batch)*4.0 // furnace takes 10s/item, overlaps with doing other things
+		hasFurnace := false
+		for _, ws := range wm.Infrastructure.Workstations {
+			if strings.Contains(ws, "furnace") || ws == "smoker" {
+				hasFurnace = true
+				break
+			}
+		}
+		if !hasFurnace {
+			estSec += 15.0
+		}
+		opts = append(opts, GoalOption{
+			Goal:     "food",
+			Method:   "smelt_raw_food",
+			Label:    fmt.Sprintf("熔炉烤熟随身生食×%d", rawFoodCnt),
+			Score:    scoreOptionROI(yield, estSec, 0.05, hp),
+			EstSec:   math.Round(estSec),
+			Risk:     0.05,
+			Yield:    yield,
+			Horizon:  "immediate",
+			Feasible: true,
+		})
+	}
+
+	// Option C: Take stored edible food or wheat/hay from nearest remembered chest in WorldMemory!
+	if tb.WorldMem != nil {
+		bestDist := math.MaxFloat64
+		bestQty := 0
+		bestPos := [3]int{}
+		bestKind := ""
+		tb.WorldMem.mu.RLock()
+		for _, poi := range tb.WorldMem.pois {
+			if poi.Dim != dim || len(poi.Items) == 0 {
+				continue
+			}
+			foodInChest := 0
+			wheatInChest := 0
+			for itemName, cnt := range poi.Items {
+				if cnt <= 0 {
+					continue
+				}
+				if isEdibleGoodFoodName(itemName) {
+					foodInChest += cnt
+				} else if itemName == "wheat" {
+					wheatInChest += cnt
+				} else if itemName == "hay_block" {
+					wheatInChest += cnt * 9
+				}
+			}
+			totalEquiv := foodInChest + wheatInChest/3
+			if totalEquiv <= 0 {
+				continue
+			}
+			d := dist3(px, py, pz, float64(poi.Pos[0])+0.5, float64(poi.Pos[1])+0.5, float64(poi.Pos[2])+0.5)
+			if d < bestDist {
+				bestDist = d
+				bestQty = totalEquiv
+				bestPos = poi.Pos
+				if foodInChest > 0 {
+					bestKind = "熟食"
+				} else {
+					bestKind = "小麦/干草块"
+				}
+			}
+		}
+		tb.WorldMem.mu.RUnlock()
+		if bestQty > 0 {
+			estSec := bestDist/4.3 + 4.0
+			risk := math.Min(1.2, bestDist/250.0) + nightRisk*math.Min(1.0, bestDist/40.0)
+			yield := math.Min(40.0, float64(bestQty)*6.0)
+			opts = append(opts, GoalOption{
+				Goal:     "food",
+				Method:   "chest_food",
+				Label:    fmt.Sprintf("去箱子[%d,%d,%d](%.0fm)取%s×%d", bestPos[0], bestPos[1], bestPos[2], bestDist, bestKind, bestQty),
+				Score:    scoreOptionROI(yield, estSec, risk, hp),
+				EstSec:   math.Round(estSec),
+				Risk:     math.Round(risk*100) / 100,
+				Yield:    yield,
+				Horizon:  "immediate",
+				Feasible: true,
+			})
+		}
+	}
+
+	// Option D: Harvest nearby mature crops or hay_block right in loaded chunks!
+	hayBlocks := tb.findBlocksByKeyword("hay_block", 24, 3)
+	if wm.Farm.MatureCrops > 0 || len(hayBlocks) > 0 {
+		yield := float64(wm.Farm.MatureCrops)*2.5 + float64(len(hayBlocks))*15.0
+		if yield > 45 {
+			yield = 45
+		}
+		estSec := 14.0
+		lbl := fmt.Sprintf("收割附近成熟作物(%d格)合面包", wm.Farm.MatureCrops)
+		if len(hayBlocks) > 0 {
+			lbl = fmt.Sprintf("挖取附近干草块(%d块@%v)拆小麦合大量面包", len(hayBlocks), hayBlocks[0])
+			estSec = 10.0
+		}
+		risk := 0.08 + nightRisk*0.5
+		opts = append(opts, GoalOption{
+			Goal:     "food",
+			Method:   "harvest_crops_or_hay",
+			Label:    lbl,
+			Score:    scoreOptionROI(yield, estSec, risk, hp),
+			EstSec:   estSec,
+			Risk:     math.Round(risk*100) / 100,
+			Yield:    yield,
+			Horizon:  "immediate",
+			Feasible: true,
+		})
+	}
+
+	// Option E: Fishing at nearby water (if holding fishing_rod or string+sticks to craft one)!
+	hasRod := inv["fishing_rod"] > 0
+	canCraftRod := inv["string"] >= 2 && (inv["stick"] >= 3 || CountPlankEquivalents(inv) >= 2)
+	if dim == "overworld" && (hasRod || canCraftRod) && wm.Farm.HydratedSoilNear > 0 {
+		estSec := 38.0
+		lbl := "附近水边钓鱼并烤鱼(低风险稳产)"
+		if !hasRod {
+			estSec += 8.0
+			lbl = "合成钓鱼竿后在附近水边钓鱼烤鱼"
+		}
+		risk := 0.12 + nightRisk*0.7
+		opts = append(opts, GoalOption{
+			Goal:     "food",
+			Method:   "fish_nearby",
+			Label:    lbl,
+			Score:    scoreOptionROI(18.0, estSec, risk, hp),
+			EstSec:   estSec,
+			Risk:     math.Round(risk*100) / 100,
+			Yield:    18,
+			Horizon:  "immediate",
+			Feasible: true,
+		})
+	}
+
+	// Option F: Hunt nearby passive food animals (distinguishes LIVE visible animals vs barren area!).
+	if dim == "overworld" {
+		if animalName, pos, ok := tb.findNearestFoodAnimal(32); ok {
+			d := dist3(px, py, pz, pos[0], pos[1], pos[2])
+			estSec := d/4.3 + 22.0 // chase + kill + smelt
+			risk := 0.18 + nightRisk*0.9
+			opts = append(opts, GoalOption{
+				Goal:     "food",
+				Method:   "hunt_nearby",
+				Label:    fmt.Sprintf("狩猎附近 %s(%.0fm)并烤肉", animalName, d),
+				Score:    scoreOptionROI(22.0, estSec, risk, hp),
+				EstSec:   math.Round(estSec),
+				Risk:     math.Round(risk*100) / 100,
+				Yield:    22,
+				Horizon:  "immediate",
+				Feasible: true,
+			})
+		} else {
+			// Area is barren of visible animals -> high search time & outdoor travel risk!
+			estSec := 115.0
+			risk := 0.55 + nightRisk*1.2
+			opts = append(opts, GoalOption{
+				Goal:     "food",
+				Method:   "hunt_explore",
+				Label:    "32格内无食用动物，需外拓探索打猎(耗时高)",
+				Score:    scoreOptionROI(20.0, estSec, risk, hp),
+				EstSec:   estSec,
+				Risk:     math.Round(risk*100) / 100,
+				Yield:    20,
+				Horizon:  "immediate",
+				Feasible: true,
+			})
+		}
+	}
+
+	// Option G: Travel to nearest remembered village (explicitly distance- & risk-penalized!).
+	if dim == "overworld" && tb.WorldMem != nil {
+		bestDist := math.MaxFloat64
+		var bestPos [3]int
+		tb.WorldMem.mu.RLock()
+		for _, poi := range tb.WorldMem.pois {
+			if poi.Dim != dim || poi.Kind != "village" {
+				continue
+			}
+			d := dist3(px, py, pz, float64(poi.Pos[0])+0.5, float64(poi.Pos[1])+0.5, float64(poi.Pos[2])+0.5)
+			if d < bestDist {
+				bestDist = d
+				bestPos = poi.Pos
+			}
+		}
+		tb.WorldMem.mu.RUnlock()
+		if bestDist < math.MaxFloat64 && bestDist > 24 {
+			estSec := bestDist/4.3 + 25.0
+			risk := math.Min(2.0, bestDist/180.0) + nightRisk*1.0
+			opts = append(opts, GoalOption{
+				Goal:     "food",
+				Method:   "travel_village",
+				Label:    fmt.Sprintf("前往已知村庄[%d,%d,%d](距离%.0fm)", bestPos[0], bestPos[1], bestPos[2], bestDist),
+				Score:    scoreOptionROI(28.0, estSec, risk, hp),
+				EstSec:   math.Round(estSec),
+				Risk:     math.Round(risk*100) / 100,
+				Yield:    28,
+				Horizon:  "immediate",
+				Feasible: true,
+			})
+		}
+	}
+
+	// Option H: Emergency bonemeal crop rush if holding bone/bone_meal + seeds + farmland.
+	if dim == "overworld" && (inv["bone_meal"] > 0 || inv["bone"] > 0) && wm.Farm.SeedsCarried > 0 && (wm.Farm.Farmland > 0 || wm.Farm.GrowingCrops > 0) {
+		opts = append(opts, GoalOption{
+			Goal:     "food",
+			Method:   "bonemeal_rush",
+			Label:    "用骨粉催熟耕地作物快速收割合面包",
+			Score:    scoreOptionROI(16.0, 18.0, 0.08+nightRisk*0.4, hp),
+			EstSec:   18,
+			Risk:     math.Round((0.08+nightRisk*0.4)*100) / 100,
+			Yield:    16,
+			Horizon:  "immediate",
+			Feasible: true,
+		})
+	}
+
+	return opts
+}
+
+// bestWeaponDPS estimates the player's effective combat DPS from carried melee/ranged weapons.
+func BestCombatWeaponDPS(inv map[string]int) (dps float64, hasMelee bool, hasBow bool) {
+	bestMelee := 0.0
+	hasArrows := false
+	for name, cnt := range inv {
+		if cnt <= 0 {
+			continue
+		}
+		switch name {
+		case "netherite_sword", "mace":
+			bestMelee = math.Max(bestMelee, 12.0)
+		case "diamond_sword", "netherite_axe", "trident":
+			bestMelee = math.Max(bestMelee, 10.5)
+		case "iron_sword", "diamond_axe":
+			bestMelee = math.Max(bestMelee, 9.0)
+		case "stone_sword", "iron_axe":
+			bestMelee = math.Max(bestMelee, 7.2)
+		case "wooden_sword", "golden_sword", "stone_axe":
+			bestMelee = math.Max(bestMelee, 5.5)
+		case "wooden_axe", "golden_axe":
+			bestMelee = math.Max(bestMelee, 4.5)
+		}
+		if strings.HasSuffix(name, "_arrow") || name == "arrow" {
+			hasArrows = true
+		}
+	}
+	hasMelee = bestMelee > 0
+	hasBow = inv["bow"] > 0 && hasArrows
+	dps = bestMelee
+	if hasBow && 7.5 > dps {
+		dps = 7.5
+	}
+	return dps, hasMelee, hasBow
+}
+
+// ArmorDamageReduction estimates vanilla damage reduction fraction (0..0.75) from equipped armor slots 5..8.
+func ArmorDamageReduction(inv [46]world.Slot) float64 {
+	pts := 0.0
+	for _, idx := range []int{5, 6, 7, 8} {
+		n := inv[idx].Name
+		if inv[idx].Count <= 0 || n == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(n, "netherite_"), strings.HasPrefix(n, "diamond_"):
+			pts += 5.0
+		case strings.HasPrefix(n, "iron_"):
+			pts += 3.75
+		case strings.HasPrefix(n, "chainmail_"), strings.HasPrefix(n, "golden_"):
+			pts += 2.75
+		case strings.HasPrefix(n, "leather_"):
+			pts += 1.75
+		default:
+			pts += 2.0
+		}
+	}
+	// Vanilla formula approx: 4% per armor point, capped at 72%
+	red := pts * 0.04
+	if red > 0.72 {
+		red = 0.72
+	}
+	return red
+}

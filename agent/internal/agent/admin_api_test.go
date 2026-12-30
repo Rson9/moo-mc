@@ -237,4 +237,23 @@ func TestAdminAPIEdgeCases(t *testing.T) {
 	if ch1 != "ambient" || ch2 != "operator" || ch3 != "system" {
 		t.Fatalf("unexpected channel classification: %q %q %q", ch1, ch2, ch3)
 	}
+
+	// Physics-based combat viability:
+	// HP=5 with iron_sword (DPS=9) + shield + iron armor (45% red) vs 1 melee zombie -> FIGHT (do not blindly flee!).
+	rp := policy.Default().Reflex
+	if evaluateShouldRetreat(true, 4.0, 1, 5.0, false, true, true, false, false, false, false, 9.0, 0.45, rp) {
+		t.Fatalf("expected 1v1 armed+shielded fight at HP=5 to counterattack instead of blindly retreating")
+	}
+	// Same HP=5 against 3 mobs -> RETREAT!
+	if !evaluateShouldRetreat(true, 4.0, 3, 5.0, false, true, true, false, false, false, false, 9.0, 0.45, rp) {
+		t.Fatalf("expected 1v3 surround at HP=5 to retreat")
+	}
+	// Critical HP=3 -> RETREAT even 1v1!
+	if !evaluateShouldRetreat(true, 4.0, 1, 3.0, false, true, true, false, false, false, false, 9.0, 0.45, rp) {
+		t.Fatalf("expected critical HP=3 to retreat")
+	}
+	// Ranged threat at HP=5 -> RETREAT!
+	if !evaluateShouldRetreat(true, 10.0, 1, 5.0, false, true, true, false, true, false, false, 9.0, 0.45, rp) {
+		t.Fatalf("expected ranged threat at HP=5 to retreat")
+	}
 }
