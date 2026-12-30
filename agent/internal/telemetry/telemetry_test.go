@@ -162,3 +162,50 @@ func TestSQLiteWALTelemetryAndBinaryRLTrace(t *testing.T) {
 		t.Fatalf("expected non-empty SummarizeRecent output")
 	}
 }
+
+func TestMigrateLegacyRLTracesSchema(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "telemetry.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+	_, err = db.Exec(`
+		CREATE TABLE rl_traces (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			ts_ms INTEGER NOT NULL,
+			source TEXT NOT NULL DEFAULT 'auto',
+			dim TEXT NOT NULL DEFAULT '',
+			obs_blob BLOB NOT NULL,
+			action TEXT NOT NULL,
+			reward REAL NOT NULL DEFAULT 0,
+			ok INTEGER NOT NULL DEFAULT 1,
+			dur_ms INTEGER NOT NULL DEFAULT 0
+		);
+	`)
+	if err != nil {
+		t.Fatalf("create legacy table: %v", err)
+	}
+	_ = db.Close()
+
+	Init(dir)
+	var obs [32]float32
+	obs[0] = 0.5
+	EmitRLTraceFull(RLTraceRecord{
+		Source: "auto", Dim: "overworld", ChosenBy: "nn", Obs: obs, Action: "explore", Reward: 1.0, OK: true,
+	})
+	Close()
+
+	db2, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("reopen migrated db: %v", err)
+	}
+	defer db2.Close()
+	var cnt, obsVer int
+	if err := db2.QueryRow(`SELECT COUNT(*), MAX(obs_schema_ver) FROM rl_traces`).Scan(&cnt, &obsVer); err != nil {
+		t.Fatalf("query migrated rl_traces: %v", err)
+	}
+	if cnt != 1 || obsVer != ObsSchemaVer {
+		t.Fatalf("expected 1 migrated row with obs_schema_ver=%d, got cnt=%d ver=%d", ObsSchemaVer, cnt, obsVer)
+	}
+}

@@ -307,7 +307,6 @@ CREATE TABLE IF NOT EXISTS rl_traces (
 );
 CREATE INDEX IF NOT EXISTS idx_rl_traces_ts ON rl_traces(ts_ms);
 CREATE INDEX IF NOT EXISTS idx_rl_traces_src_act ON rl_traces(source, action);
-CREATE INDEX IF NOT EXISTS idx_rl_traces_ver ON rl_traces(obs_schema_ver, action_exec_ver);
 
 CREATE TABLE IF NOT EXISTS lifecycles (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
