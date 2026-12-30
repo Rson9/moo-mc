@@ -21,7 +21,6 @@ import (
 	"github.com/minorcell/moo-mc/agent/internal/alert"
 	"github.com/minorcell/moo-mc/agent/internal/brain"
 	"github.com/minorcell/moo-mc/agent/internal/discord"
-	"github.com/minorcell/moo-mc/agent/internal/maprender"
 	"github.com/minorcell/moo-mc/agent/internal/motion"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/rcon"
@@ -120,16 +119,8 @@ type MooAgent struct {
 	lastHurtEventAt       time.Time
 	lastGameChatInterrupt map[string]time.Time
 	lastPeerWakeAt        map[string]time.Time
-	viewMu          sync.Mutex
-	viewCache     map[string]cachedView
-	streams       *streamHub
-	webViewers    atomic.Int32
-	configModTime time.Time
-}
-
-type cachedView struct {
-	png []byte
-	at  time.Time
+	webViewers            atomic.Int32
+	configModTime         time.Time
 }
 
 func (a *MooAgent) nearbyHostilesBrief(w *world.World, radius float64) string {
@@ -408,7 +399,6 @@ func New(cfg Config) *MooAgent {
 		currentAction: "初始化中",
 		telemetry:     rcon.Telemetry{Production: []rcon.ProductionItem{}},
 		triggerCh:     make(chan struct{}, 4),
-		streams:       newStreamHub(),
 		adminGuard:    newAdminGuard(),
 	}
 	a.brain = brain.New(brain.Config{
@@ -1696,116 +1686,6 @@ func (a *MooAgent) pollTelemetryLoop(ctx context.Context) {
 	}
 }
 
-func (a *MooAgent) snapshot() map[string]any {
-	a.mu.RLock()
-	w := a.world
-	online := a.online
-	paused := a.paused
-	action := a.currentAction
-	recent := make([]string, len(a.recentSummary))
-	copy(recent, a.recentSummary)
-	logs := a.logs
-	if len(logs) > 80 {
-		logs = logs[len(logs)-80:]
-	}
-	logsCopy := make([]LogEntry, len(logs))
-	copy(logsCopy, logs)
-	telem := a.telemetry
-	a.mu.RUnlock()
-	if telem.Production == nil {
-		telem.Production = []rcon.ProductionItem{}
-	}
-
-	var pos any
-	var gameMode any
-	var yaw, pitch any
-	var dim any
-	hp, food := 0, 0
-	timeStr := "day"
-	players := []map[string]any{}
-	hostiles := []map[string]any{}
-	inv := map[string]int{}
-
-	if w != nil {
-		w.Mu.RLock()
-		px, py, pz := w.X, w.Y, w.Z
-		posReady := w.PositionReady
-		if posReady {
-			pos = [3]int{int(math.Round(px)), int(math.Round(py)), int(math.Round(pz))}
-			yaw = int(math.Round(float64(w.Yaw)))
-			pitch = int(math.Round(float64(w.Pitch)))
-		}
-		if w.GameMode != "" {
-			gameMode = w.GameMode
-		}
-		if w.Dimension != "" {
-			dim = w.Dimension
-		}
-		hp = world.DisplayHP(w.Health)
-		food = int(w.Food)
-		if w.DayTime >= 12500 && w.DayTime <= 23500 {
-			timeStr = "night"
-		}
-		if posReady {
-			for _, e := range w.Entities {
-				if e.ID == w.EntityID {
-					continue
-				}
-				d := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
-				if e.TypeName == "player" {
-					name := e.PlayerName
-					if name == "" {
-						name = "player"
-					}
-					players = append(players, map[string]any{
-						"name": name, "type": "player",
-						"pos":  [3]int{int(math.Round(e.X)), int(math.Round(e.Y)), int(math.Round(e.Z))},
-						"dist": int(math.Round(d)),
-					})
-				} else if world.HostileNames[e.TypeName] && d <= 24 && len(hostiles) < 12 {
-					hostiles = append(hostiles, map[string]any{
-						"name": e.TypeName, "type": "hostile",
-						"pos":  [3]int{int(math.Round(e.X)), int(math.Round(e.Y)), int(math.Round(e.Z))},
-						"dist": int(math.Round(d)),
-					})
-				}
-			}
-		}
-		w.Mu.RUnlock()
-		if summary := w.InvSummary(); summary != nil {
-			inv = summary
-		}
-	}
-
-	pubStrategy := a.brain.GetStrategyPlan()
-	pubStrategy.Model = "" // Never expose internal LLM model names on public endpoints.
-
-	return map[string]any{
-		"agent": map[string]any{
-			"online":        online,
-			"paused":        paused,
-			"username":      a.cfg.Username,
-			"currentAction": action,
-			"pos":           pos,
-			"gameMode":      gameMode,
-			"yaw":           yaw,
-			"pitch":         pitch,
-			"dimension":     dim,
-			"hp":            hp,
-			"food":          food,
-			"time":          timeStr,
-			"players":       players,
-			"hostiles":      hostiles,
-			"inv":           inv,
-			"recent":        recent,
-		},
-		"strategy": pubStrategy,
-		"server":   telem,
-		"marks":    a.marks.List(),
-		"logs":     logsCopy,
-	}
-}
-
 func (a *MooAgent) startAPIServer(ctx context.Context) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/config/idle-throttle", a.handleIdleThrottle)
@@ -1814,35 +1694,9 @@ func (a *MooAgent) startAPIServer(ctx context.Context) {
 	mux.HandleFunc("/api/admin/alert-test", a.handleAdminAlertTest)
 	mux.HandleFunc("/api/admin/danmaku", a.handleAdminDanmaku)
 	mux.HandleFunc("/api/map-memory", a.handleMapMemory)
-	mux.HandleFunc("/api/overview", func(w http.ResponseWriter, r *http.Request) {
-		setCORS(w)
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		a.touchWebViewer()
-		_ = json.NewEncoder(w).Encode(a.snapshot())
-	})
-	mux.HandleFunc("/api/state", func(w http.ResponseWriter, r *http.Request) {
-		setCORS(w)
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		a.touchWebViewer()
-		_ = json.NewEncoder(w).Encode(a.snapshot())
-	})
-	mux.HandleFunc("/api/stream", func(w http.ResponseWriter, r *http.Request) {
-		a.touchWebViewer()
-		a.handleMJPEGStream(ctx, w, r)
-	})
 	mux.HandleFunc("/api/world/ws", func(w http.ResponseWriter, r *http.Request) {
 		a.touchWebViewer()
 		a.handleWorldWS(ctx, w, r)
-	})
-	mux.HandleFunc("/api/world/stream", func(w http.ResponseWriter, r *http.Request) {
-		a.touchWebViewer()
-		a.handleWorldStream(ctx, w, r)
 	})
 	mux.HandleFunc("/api/world/chunks", func(w http.ResponseWriter, r *http.Request) {
 		a.touchWebViewer()
@@ -1850,138 +1704,6 @@ func (a *MooAgent) startAPIServer(ctx context.Context) {
 	})
 	mux.HandleFunc("/api/skin", func(w http.ResponseWriter, r *http.Request) {
 		a.handlePlayerSkin(w, r)
-	})
-	mux.HandleFunc("/api/view", func(w http.ResponseWriter, r *http.Request) {
-		setCORS(w)
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		if r.Method != http.MethodGet {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		mode := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("mode")))
-		switch mode {
-		case "third", "aerial", "iso", "map":
-			if mode == "iso" {
-				mode = "aerial"
-			}
-		default:
-			mode = "pov"
-		}
-		a.mu.RLock()
-		worldRef := a.world
-		a.mu.RUnlock()
-		if worldRef == nil {
-			http.Error(w, "world not ready", http.StatusServiceUnavailable)
-			return
-		}
-
-		// Single-flight 1.5s frame cache per mode: caps CPU regardless of concurrent viewer count.
-		a.viewMu.Lock()
-		if a.viewCache == nil {
-			a.viewCache = map[string]cachedView{}
-		}
-		if cv, ok := a.viewCache[mode]; ok && len(cv.png) > 0 && time.Since(cv.at) < 1500*time.Millisecond {
-			pngBytes := cv.png
-			a.viewMu.Unlock()
-			w.Header().Set("Content-Type", "image/png")
-			w.Header().Set("Cache-Control", "no-store")
-			_, _ = w.Write(pngBytes)
-			return
-		}
-		var pngBytes []byte
-		var err error
-		switch mode {
-		case "third":
-			pngBytes, err = maprender.RenderThird(worldRef)
-		case "aerial":
-			pngBytes, err = maprender.RenderAerial(worldRef)
-		case "map":
-			pngBytes, err = maprender.RenderMap(worldRef)
-		default:
-			pngBytes, err = maprender.RenderPOV(worldRef)
-		}
-		if err == nil && len(pngBytes) > 0 {
-			a.viewCache[mode] = cachedView{png: pngBytes, at: time.Now()}
-		}
-		a.viewMu.Unlock()
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "image/png")
-		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write(pngBytes)
-	})
-	mux.HandleFunc("/api/alert/test", func(w http.ResponseWriter, r *http.Request) {
-		setCORS(w)
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		if r.Method != http.MethodPost {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		if a.alerter == nil || !a.alerter.Enabled() {
-			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "email alert not configured"})
-			return
-		}
-		a.mu.RLock()
-		model := a.cfg.Model
-		act := a.currentAction
-		online := a.online
-		a.mu.RUnlock()
-		body := fmt.Sprintf("这是一封来自 moo-agent 的测试告警邮件。\n\n在线状态: %v\n当前模型: %s\n当前动作: %s\n", online, model, act)
-		if err := a.alerter.SendNow("[测试] 邮件告警连通性验证", body); err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
-	})
-	mux.HandleFunc("/api/control", func(w http.ResponseWriter, r *http.Request) {
-		setCORS(w)
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		if r.Method != http.MethodPost {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		var body struct {
-			Paused           *bool `json:"paused"`
-			ThinkIntervalSec *int  `json:"thinkIntervalSec"`
-			MaxContextTokens *int  `json:"maxContextTokens"`
-			TriggerNow       bool  `json:"triggerNow"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
-			return
-		}
-		a.mu.Lock()
-		if body.Paused != nil {
-			a.paused = *body.Paused
-		}
-		if body.ThinkIntervalSec != nil && *body.ThinkIntervalSec >= 0 && *body.ThinkIntervalSec <= 600 {
-			a.cfg.ThinkIntervalSec = *body.ThinkIntervalSec
-		}
-		a.mu.Unlock()
-		if body.MaxContextTokens != nil && *body.MaxContextTokens >= 16000 && *body.MaxContextTokens <= 500000 {
-			a.brain.SetMaxContextTokens(*body.MaxContextTokens)
-		}
-		if body.TriggerNow {
-			select {
-			case a.triggerCh <- struct{}{}:
-			default:
-			}
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		setCORS(w)

@@ -13,7 +13,7 @@ import {
   setEntityDamageFlash,
   createSpeechBubble,
   updateSpeechBubble,
-} from "/entities.js?v=20261230e";
+} from "/entities.js?v=20261230j";
 
 // 6-face connectivity BFS helpers (matching mesher.worker.js PAIR_BIT)
 const BFS_DIRS = [
@@ -272,7 +272,7 @@ export class MooWebGLViewer {
     this._updateCameraProjection(w, h);
     this.scene.add(this.camera);
 
-    this.fpHand = createFirstPersonHand("moo");
+    this.fpHand = createFirstPersonHand("");
     this.camera.add(this.fpHand);
     this.playerName = "moo";
 
@@ -423,8 +423,8 @@ export class MooWebGLViewer {
     }
     this.scene.add(this.cloudGroup);
 
-    // Full 64x64 textured player character + live floating action bubble
-    this.mooAvatar = createPlayerRig("/api/skin?name=moo", "moo", 64, true);
+    // Full 64x64 textured player character + live floating action bubble (skin loaded on first MetaStatus frame)
+    this.mooAvatar = createPlayerRig("", "", 64, true);
     this.mooBubble = createSpeechBubble();
     this.mooBubble.position.set(0, 2.86, 0);
     this.mooAvatar.add(this.mooBubble);

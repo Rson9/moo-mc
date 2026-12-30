@@ -1,9 +1,7 @@
 package agent
 
 import (
-	"context"
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
@@ -70,88 +68,88 @@ const (
 )
 
 type worldEntityDTO struct {
-	ID          int32   `json:"id"`
-	Type        string  `json:"t"`
-	Name        string  `json:"name,omitempty"`
-	X           float64 `json:"x"`
-	Y           float64 `json:"y"`
-	Z           float64 `json:"z"`
-	Yaw         float32 `json:"yaw"`
-	Pitch       float32 `json:"pitch,omitempty"`
-	Sleeping    bool    `json:"sleeping,omitempty"`
-	SleepFacing string  `json:"sleepFacing,omitempty"`
+	ID          int32
+	Type        string
+	Name        string
+	X           float64
+	Y           float64
+	Z           float64
+	Yaw         float32
+	Pitch       float32
+	Sleeping    bool
+	SleepFacing string
 }
 
 type worldDigDTO struct {
-	X int     `json:"x"`
-	Y int     `json:"y"`
-	Z int     `json:"z"`
-	P float64 `json:"p"` // 0.0 .. 1.0
+	X int
+	Y int
+	Z int
+	P float64 // 0.0 .. 1.0
 }
 
 type worldSlotDTO struct {
-	Name      string `json:"n,omitempty"`
-	Count     int32  `json:"c,omitempty"`
-	Damage    int32  `json:"d,omitempty"`
-	MaxDmg    int32  `json:"m,omitempty"`
-	Enchanted bool   `json:"e,omitempty"`
+	Name      string
+	Count     int32
+	Damage    int32
+	MaxDmg    int32
+	Enchanted bool
 }
 
 type worldInvDTO struct {
-	Hotbar      [9]worldSlotDTO  `json:"hotbar"`
-	Main        [27]worldSlotDTO `json:"main"`
-	Armor       [4]worldSlotDTO  `json:"armor"` // head, chest, legs, feet
-	Offhand     worldSlotDTO     `json:"offhand"`
-	ArmorPoints int              `json:"armorPts"`
+	Hotbar      [9]worldSlotDTO
+	Main        [27]worldSlotDTO
+	Armor       [4]worldSlotDTO // head, chest, legs, feet
+	Offhand     worldSlotDTO
+	ArmorPoints int
 }
 
 type worldEffectDTO struct {
-	Name string `json:"n"`
-	Lvl  int32  `json:"l"`
+	Name string
+	Lvl  int32
 }
 
 type worldSoundDTO struct {
-	Name  string  `json:"n"`
-	X     float64 `json:"x"`
-	Y     float64 `json:"y"`
-	Z     float64 `json:"z"`
-	Vol   float32 `json:"v"`
-	Pitch float32 `json:"p"`
+	Name  string
+	X     float64
+	Y     float64
+	Z     float64
+	Vol   float32
+	Pitch float32
 }
 
 type worldStateDTO struct {
-	TS       int64             `json:"ts"`
-	Online   bool              `json:"online"`
-	Action   string            `json:"action,omitempty"`
-	X        float64           `json:"x"`
-	Y        float64           `json:"y"`
-	Z        float64           `json:"z"`
-	Yaw      float32           `json:"yaw"`
-	Pitch    float32           `json:"pitch"`
-	Dim      string            `json:"dim"`
-	DayTime  int64             `json:"dayTime"`
-	HP       float32           `json:"hp"`
-	Food     int32             `json:"food"`
-	Exp      float32           `json:"exp"`
-	ExpLvl   int32             `json:"expLvl"`
-	Air      int32             `json:"air"`
-	InWater  bool              `json:"inWater,omitempty"`
-	Rain        float32           `json:"rain,omitempty"`
-	Thunder     float32           `json:"thunder,omitempty"`
-	Sleeping    bool              `json:"sleeping,omitempty"`
-	SleepFacing string            `json:"sleepFacing,omitempty"`
-	HeldSlot    int               `json:"heldSlot"`
-	HeldItem string            `json:"heldItem,omitempty"`
-	SwingSeq uint32            `json:"swingSeq,omitempty"`
-	Dig      *worldDigDTO      `json:"dig,omitempty"`
-	Eating   bool              `json:"eating,omitempty"`
-	Effects  []worldEffectDTO  `json:"effects,omitempty"`
-	Inv      *worldInvDTO      `json:"inv,omitempty"`
-	Entities []worldEntityDTO  `json:"entities"`
-	Chat     []GameChatMsg     `json:"chat,omitempty"`
-	Sounds   []worldSoundDTO   `json:"sounds,omitempty"`
-	Chunks   map[string]uint32 `json:"chunks,omitempty"`
-	Dirty    []string          `json:"dirty,omitempty"`
+	TS          int64
+	Online      bool
+	Action      string
+	X           float64
+	Y           float64
+	Z           float64
+	Yaw         float32
+	Pitch       float32
+	Dim         string
+	DayTime     int64
+	HP          float32
+	Food        int32
+	Exp         float32
+	ExpLvl      int32
+	Air         int32
+	InWater     bool
+	Rain        float32
+	Thunder     float32
+	Sleeping    bool
+	SleepFacing string
+	HeldSlot    int
+	HeldItem    string
+	SwingSeq    uint32
+	Dig         *worldDigDTO
+	Eating      bool
+	Effects     []worldEffectDTO
+	Inv         *worldInvDTO
+	Entities    []worldEntityDTO
+	Chat        []GameChatMsg
+	Sounds      []worldSoundDTO
+	Chunks      map[string]uint32
+	Dirty       []string
 }
 
 func armorDefensePoints(name string) int {
@@ -409,145 +407,6 @@ func (a *MooAgent) buildWorldStateDTO(includeChunks bool, includeInv bool, since
 	}
 
 	return dto, chunkHash, invHash, latestSeq
-}
-
-// handleWorldStream streams lightweight timestamped pose & entities at 20 Hz (matching MC 20 TPS)
-// and only includes the chunk revision map when chunks actually change (~85% less SSE traffic).
-func (a *MooAgent) handleWorldStream(ctx context.Context, rw http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		rw.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-	flusher, ok := rw.(http.Flusher)
-	if !ok {
-		http.Error(rw, "streaming unsupported", http.StatusInternalServerError)
-		return
-	}
-	rw.Header().Set("Content-Type", "text/event-stream")
-	rw.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
-	rw.Header().Set("Connection", "keep-alive")
-	rw.Header().Set("X-Accel-Buffering", "no")
-
-	// Persistent streaming zstd sliding-window (128KB FIFO history across 20Hz SSE frames -> ~85-90% smaller stream!)
-	var zstdStream *zstd.Encoder
-	if enc, err := zstd.NewWriter(rw, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithWindowSize(128<<10)); err == nil {
-		rw.Header().Set("Content-Encoding", "zstd")
-		zstdStream = enc
-		defer zstdStream.Close()
-	}
-
-	if a.webViewers.Add(1) >= 1 {
-		select {
-		case a.triggerCh <- struct{}{}:
-		default:
-		}
-	}
-	defer a.webViewers.Add(-1)
-
-	reqCtx := r.Context()
-	ticker := time.NewTicker(50 * time.Millisecond) // 20 Hz matching MC server tick rate
-	defer ticker.Stop()
-
-	var lastCore string
-	var lastChunkHash uint64
-	var lastInvHash uint64
-	var lastDirtySeq uint64
-	var lastChatID uint64
-	var lastSoundSeq uint64
-	var lastEmit time.Time
-
-	emit := func(force bool) bool {
-		dto, chunkHash, invHash, latestSeq := a.buildWorldStateDTO(force, force, lastDirtySeq)
-		chunksChanged := force || chunkHash != lastChunkHash
-		invChanged := force || invHash != lastInvHash
-		if (chunksChanged && dto.Chunks == nil) || (invChanged && dto.Inv == nil) {
-			dto, chunkHash, invHash, latestSeq = a.buildWorldStateDTO(chunksChanged, invChanged, lastDirtySeq)
-		}
-		chats, latestChatID := a.gameChatsSince(lastChatID)
-		if len(chats) > 0 {
-			dto.Chat = chats
-		}
-		a.mu.RLock()
-		wRef := a.world
-		a.mu.RUnlock()
-		latestSoundSeq := lastSoundSeq
-		if wRef != nil {
-			if force && lastSoundSeq == 0 {
-				_, latestSoundSeq = wRef.SoundsSince(^uint64(0))
-			} else {
-				var evs []world.SoundEvent
-				evs, latestSoundSeq = wRef.SoundsSince(lastSoundSeq)
-				if len(evs) > 0 {
-					dto.Sounds = make([]worldSoundDTO, 0, len(evs))
-					for _, se := range evs {
-						dto.Sounds = append(dto.Sounds, worldSoundDTO{
-							Name:  se.Name,
-							X:     math.Round(se.X*10) / 10,
-							Y:     math.Round(se.Y*10) / 10,
-							Z:     math.Round(se.Z*10) / 10,
-							Vol:   float32(math.Round(float64(se.Vol)*100) / 100),
-							Pitch: float32(math.Round(float64(se.Pitch)*100) / 100),
-						})
-					}
-				}
-			}
-		}
-
-		// Compare pose/action/entities/chunks without timestamp to avoid redundant sends when idle
-		savedTS := dto.TS
-		dto.TS = 0
-		coreBytes, err := json.Marshal(dto)
-		if err != nil {
-			return true
-		}
-		coreStr := string(coreBytes)
-		if !force && !chunksChanged && !invChanged && len(dto.Dirty) == 0 && len(dto.Chat) == 0 && len(dto.Sounds) == 0 && coreStr == lastCore && time.Since(lastEmit) < 1200*time.Millisecond {
-			return true
-		}
-		lastCore = coreStr
-		lastChunkHash = chunkHash
-		lastInvHash = invHash
-		lastDirtySeq = latestSeq
-		lastChatID = latestChatID
-		lastSoundSeq = latestSoundSeq
-		lastEmit = time.Now()
-
-		dto.TS = savedTS
-		raw, err := json.Marshal(dto)
-		if err != nil {
-			return true
-		}
-		if zstdStream != nil {
-			if _, err := fmt.Fprintf(zstdStream, "data: %s\n\n", raw); err != nil {
-				return false
-			}
-			if err := zstdStream.Flush(); err != nil {
-				return false
-			}
-		} else {
-			if _, err := fmt.Fprintf(rw, "data: %s\n\n", raw); err != nil {
-				return false
-			}
-		}
-		flusher.Flush()
-		return true
-	}
-
-	if !emit(true) {
-		return
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-reqCtx.Done():
-			return
-		case <-ticker.C:
-			if !emit(false) {
-				return
-			}
-		}
-	}
 }
 
 type rawSectionSnap struct {

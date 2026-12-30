@@ -239,8 +239,8 @@ function pivotPart(parent, geo, mat, pivotX, pivotY, pivotZ, offX, offY, offZ) {
 }
 
 // Creates a first-person right-hand viewmodel attached to camera (bottom-right corner)
-export function createFirstPersonHand(playerName = "moo") {
-  const tex = loadPixelTexture(`/api/skin?name=${encodeURIComponent(playerName)}`);
+export function createFirstPersonHand(playerName = "") {
+  const tex = playerName ? loadPixelTexture(`/api/skin?name=${encodeURIComponent(playerName)}`) : null;
   const mat = new THREE.MeshLambertMaterial({ map: tex, alphaTest: 0.1 });
   const matOverlay = new THREE.MeshLambertMaterial({
     map: tex,
@@ -399,7 +399,7 @@ export function updateHeldItemMesh(holder, itemName, manifest, atlasTex, isFirst
 
 // Creates a full 64x64 Minecraft player or humanoid mob with articulated head, arms, legs, and outer skin layer.
 export function createPlayerRig(skinUrl, label, texH = 64, hasOuterLayer = true) {
-  const tex = loadPixelTexture(skinUrl);
+  const tex = skinUrl ? loadPixelTexture(skinUrl) : null;
   const mat = new THREE.MeshLambertMaterial({ map: tex, alphaTest: 0.1 });
   const matOuter = new THREE.MeshLambertMaterial({
     map: tex,
@@ -492,7 +492,7 @@ export function createPlayerRig(skinUrl, label, texH = 64, hasOuterLayer = true)
 }
 
 // Dynamically updates the player's 3D skin texture and overhead nameplate when the active
-// Minecraft username is fetched from /api/overview (e.g., "yoo" instead of hardcoded "moo").
+// Minecraft username arrives on the first WebSocket MetaStatus frame.
 export function updatePlayerIdentity(rig, fpHand, playerName) {
   const name = (playerName || "").trim();
   if (!name) return;

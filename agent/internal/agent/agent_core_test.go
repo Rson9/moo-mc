@@ -395,7 +395,7 @@ drained:
 	}
 }
 
-func TestSnapshotAndRenderMilestonesAndNearbyHostilesBrief(t *testing.T) {
+func TestRenderMilestonesAndNearbyHostilesBrief(t *testing.T) {
 	b := New(Config{
 		DataDir:          t.TempDir(),
 		Username:         "Moo",
@@ -408,11 +408,6 @@ func TestSnapshotAndRenderMilestonesAndNearbyHostilesBrief(t *testing.T) {
 	}
 	if brief := b.nearbyHostilesBrief(nil, 12); brief != "无" {
 		t.Fatalf("expected 无 for nil world, got %q", brief)
-	}
-	snapNil := b.snapshot()
-	agentNil := snapNil["agent"].(map[string]any)
-	if agentNil["pos"] != nil || agentNil["hp"] != 0 || agentNil["time"] != "day" {
-		t.Fatalf("unexpected nil-world snapshot: %+v", agentNil)
 	}
 
 	// Populated world.
@@ -445,9 +440,6 @@ func TestSnapshotAndRenderMilestonesAndNearbyHostilesBrief(t *testing.T) {
 	b.world = w
 	b.online = true
 	b.currentAction = "巡逻中"
-	for i := 0; i < 95; i++ {
-		b.logs = append(b.logs, LogEntry{Level: "SYS", Msg: fmt.Sprintf("log-%d", i)})
-	}
 	b.mu.Unlock()
 	b.marks.Save("home", [3]int{10, 64, -5}, "base")
 
@@ -464,28 +456,6 @@ func TestSnapshotAndRenderMilestonesAndNearbyHostilesBrief(t *testing.T) {
 		t.Fatalf("expected overworld fallback in milestones, got %q", ms2)
 	}
 
-	snap := b.snapshot()
-	logs := snap["logs"].([]LogEntry)
-	if len(logs) != 80 || logs[0].Msg != "log-15" || logs[79].Msg != "log-94" {
-		t.Fatalf("expected logs capped at last 80 (log-15..log-94), got len=%d first=%v", len(logs), logs[0])
-	}
-	agentMap := snap["agent"].(map[string]any)
-	if agentMap["time"] != "night" || agentMap["hp"] != 18 || agentMap["food"] != 15 {
-		t.Fatalf("unexpected agent snapshot stats: %+v", agentMap)
-	}
-	players := agentMap["players"].([]map[string]any)
-	if len(players) != 1 || players[0]["name"] != "Alice" {
-		t.Fatalf("unexpected players in snapshot: %+v", players)
-	}
-	hostiles := agentMap["hostiles"].([]map[string]any)
-	if len(hostiles) != 12 {
-		t.Fatalf("expected hostiles capped at 12, got %d", len(hostiles))
-	}
-	inv := agentMap["inv"].(map[string]int)
-	if inv["cooked_beef"] != 5 {
-		t.Fatalf("expected cooked_beef=5 in snapshot inv, got %+v", inv)
-	}
-
 	// nearbyHostilesBrief: sorted and capped at 5.
 	brief := b.nearbyHostilesBrief(w, 12)
 	if len(strings.Split(brief, ", ")) != 5 {
@@ -498,15 +468,6 @@ func TestSnapshotAndRenderMilestonesAndNearbyHostilesBrief(t *testing.T) {
 	// No hostiles within radius -> fallback text.
 	if farBrief := b.nearbyHostilesBrief(w, 0.5); !strings.Contains(farBrief, "附近12格未见近身敌对生物") {
 		t.Fatalf("unexpected empty brief: %q", farBrief)
-	}
-
-	// PositionReady=false omits pos and entities in snapshot.
-	w.Mu.Lock()
-	w.PositionReady = false
-	w.Mu.Unlock()
-	snapNoPos := b.snapshot()["agent"].(map[string]any)
-	if snapNoPos["pos"] != nil || len(snapNoPos["players"].([]map[string]any)) != 0 {
-		t.Fatalf("expected nil pos and empty players when PositionReady=false, got %+v", snapNoPos)
 	}
 	_ = tools.Mark{}
 }
