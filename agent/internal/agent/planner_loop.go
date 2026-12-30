@@ -100,6 +100,10 @@ func (a *MooAgent) buildStrategicSnapshot(tb *tools.Toolbox, diagSummary string)
 		sb.WriteString("已穿戴装备/副手：无\n")
 	}
 	sb.WriteString("背包物品：" + strings.Join(invStrs, ", ") + "\n")
+	wmSummary := tb.ComputeSemanticWorldModel().RenderForPrompt()
+	if wmSummary != "" {
+		sb.WriteString("\n【基地与生存语义世界模型】\n" + wmSummary + "\n")
+	}
 	if ms := strings.TrimSpace(a.renderMilestones()); ms != "" {
 		sb.WriteString("\n【成长里程碑】\n" + ms + "\n")
 	}
@@ -111,6 +115,11 @@ func (a *MooAgent) buildStrategicSnapshot(tb *tools.Toolbox, diagSummary string)
 	}
 	if td := strings.TrimSpace(a.todos.RenderForPrompt()); td != "" {
 		sb.WriteString("\n【当前待办】\n" + td + "\n")
+	}
+	if lessons := telemetry.RecallLessons(dim+" "+wmSummary, 5); len(lessons) > 0 {
+		if formatted := telemetry.FormatLessons(lessons); formatted != "" {
+			sb.WriteString("\n【已沉淀经验库】\n" + formatted + "\n")
+		}
 	}
 	if strings.TrimSpace(diagSummary) != "" {
 		sb.WriteString("\n【近期同维度遥测自检（telemetry.db）】\n" + strings.TrimSpace(diagSummary) + "\n")

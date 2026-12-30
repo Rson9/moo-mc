@@ -343,6 +343,17 @@ CREATE TABLE IF NOT EXISTS misc_events (
 	payload BLOB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_misc_events_ts ON misc_events(ts_ms);
+
+CREATE TABLE IF NOT EXISTS lessons (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts_ms INTEGER NOT NULL,
+	topic TEXT NOT NULL DEFAULT '',
+	lesson TEXT NOT NULL,
+	tags TEXT NOT NULL DEFAULT '',
+	source TEXT NOT NULL DEFAULT 'agent',
+	hits INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_lessons_ts ON lessons(ts_ms);
 `
 
 // Init starts (or replaces) the process-wide non-blocking SQLite WAL telemetry writer

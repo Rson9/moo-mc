@@ -141,4 +141,25 @@ func TestCollectRealUserMessagesStrictAllowlist(t *testing.T) {
 	if len(got) != 3 {
 		t.Fatalf("expected strictly 3 human messages (excluding peer bot/alert/timer), got %d: %+v", len(got), got)
 	}
+
+	// Structured Perception Frame: ambient_speech_heard MUST NOT pollute real_user_cnt; ONLY operator_directives survive.
+	frameHist := []Message{
+		{Role: "user", Content: `[感知帧] {"self":{"hp":20},"ambient_speech_heard":["Bob：快给我送食物","Alice：贴身跟我"]}`},
+		{Role: "user", Content: `[感知帧] {"self":{"hp":20},"operator_directives":["[Discord频道 | Justin] 建一座自动化农庄"]}`},
+	}
+	gotFrames := collectRealUserMessages(frameHist, 2000)
+	if len(gotFrames) != 1 || !strings.Contains(gotFrames[0], "建一座自动化农庄") {
+		t.Fatalf("expected only operator_directives from perception frames, got: %+v", gotFrames)
+	}
+
+	// General causal critic fires on 3 consecutive non-observe tool failures.
+	failHist := []Message{
+		{Role: "tool", Name: "use", Content: `{"ok":false,"reason":"not_smeltable"}`},
+		{Role: "tool", Name: "use", Content: `{"ok":false,"reason":"not_smeltable"}`},
+		{Role: "tool", Name: "use", Content: `{"ok":false,"reason":"not_smeltable"}`},
+	}
+	rem, names := BuildSystemReminder(failHist, DefaultReminderRules)
+	if !strings.Contains(strings.Join(names, ","), "causal_no_progress") || !strings.Contains(rem, "wiki") {
+		t.Fatalf("expected causal_no_progress critic reminder, got names=%v rem=%q", names, rem)
+	}
 }

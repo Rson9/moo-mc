@@ -17,6 +17,7 @@ import (
 	"github.com/minorcell/moo-mc/agent/internal/policy"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/rcon"
+	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 	"github.com/minorcell/moo-mc/agent/internal/spatial"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
@@ -500,15 +501,15 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "mark",
-				Description: "长期记忆与按需回忆：保存/查看/删除地点书签，或用 action=\"recall\" 按关键词/物品/设施名按需回忆你去过的箱子（含箱内物品）、熔炉、工作台、床、传送门、矿脉与书签。",
+				Description: "长期记忆与经验库：保存/查看/删除地点书签，用 action=\"recall\" 按关键词回忆去过的箱子/熔炉/设施/书签与历史经验，或用 action=\"lesson\" 把新学到的 Minecraft 机制规律、工程做法或避坑经验持久化到经验库。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"description": desc,
-						"action":      map[string]any{"type": "string", "enum": []string{"save", "list", "delete", "recall"}},
-						"name":        map[string]any{"type": "string"},
-						"note":        map[string]any{"type": "string"},
-						"query":       map[string]any{"type": "string", "description": "recall 时的回忆关键词，如 铁锭/iron/熔炉/箱子/传送门/钻石/床"},
+						"action":      map[string]any{"type": "string", "enum": []string{"save", "list", "delete", "recall", "lesson"}},
+						"name":        map[string]any{"type": "string", "description": "地点书签名（save/delete）或经验主题名（lesson）"},
+						"note":        map[string]any{"type": "string", "description": "地点备注（save）或可复用的通用经验/教训内容（lesson）"},
+						"query":       map[string]any{"type": "string", "description": "recall 时的回忆关键词，如 铁锭/iron/熔炉/箱子/传送门/农田/红石"},
 					},
 					"required": []string{"description", "action"},
 				},
@@ -1344,6 +1345,14 @@ func (tb *Toolbox) Mark(args map[string]any) map[string]any {
 		x, y, z := tb.World.Pos()
 		note := truncateRunes(strArg(args, "note"), 40)
 		return tb.Marks.Save(name, [3]int{int(math.Round(x)), int(math.Round(y)), int(math.Round(z))}, note)
+	case "lesson":
+		topic := truncateRunes(strArg(args, "name"), 40)
+		note := strings.TrimSpace(strArg(args, "note"))
+		if note == "" {
+			return map[string]any{"ok": false, "reason": "missing_note", "hint": "保存经验需提供 note（具体可复用的机制规律或工程经验）。"}
+		}
+		saved := telemetry.SaveLesson(topic, note, strArg(args, "query"), "agent")
+		return map[string]any{"ok": saved, "action": "lesson", "topic": topic, "lesson": note}
 	case "delete":
 		name := truncateRunes(strArg(args, "name"), 16)
 		return tb.Marks.Remove(name)
@@ -1385,12 +1394,17 @@ func (tb *Toolbox) Mark(args map[string]any) map[string]any {
 				poiHits = append(poiHits, entry)
 			}
 		}
-		return map[string]any{
+		lessonHits := telemetry.RecallLessons(q, 4)
+		out := map[string]any{
 			"ok":     true,
 			"query":  q,
 			"marks":  markHits,
 			"memory": poiHits,
 		}
+		if len(lessonHits) > 0 {
+			out["lessons"] = lessonHits
+		}
+		return out
 	}
 	return map[string]any{"ok": false, "reason": "unknown_action"}
 }

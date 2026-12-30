@@ -220,6 +220,89 @@ func (a *MooAgent) enqueueInputSilent(text string) {
 	a.mu.Unlock()
 }
 
+// classifyPendingInput partitions queued event strings into three semantically distinct channels:
+//   - operator: external human operator directives (Discord / Feishu / IM / Livestream / Admin)
+//   - ambient:  passive overheard in-game speech from equal players in the Minecraft world
+//   - system:   internal agent events (background task finish, timers, crisis alerts)
+func classifyPendingInput(line string) (channel string, cleaned string) {
+	tl := strings.TrimSpace(line)
+	if tl == "" {
+		return "", ""
+	}
+	if strings.HasPrefix(tl, "[游戏公屏]") {
+		return "ambient", strings.TrimSpace(strings.TrimPrefix(tl, "[游戏公屏]"))
+	}
+	if strings.HasPrefix(tl, "[同伴Bot][紧急]") {
+		return "ambient", "[紧急] " + strings.TrimSpace(strings.TrimPrefix(tl, "[同伴Bot][紧急]"))
+	}
+	if strings.HasPrefix(tl, "[同伴Bot]") {
+		return "ambient", strings.TrimSpace(strings.TrimPrefix(tl, "[同伴Bot]"))
+	}
+	if strings.HasPrefix(tl, "[") {
+		if end := strings.IndexByte(tl, ']'); end > 1 {
+			hdr := tl[1:end]
+			if strings.Contains(hdr, "私聊 |") ||
+				strings.Contains(hdr, "群聊 |") ||
+				strings.Contains(hdr, "频道 |") ||
+				strings.Contains(hdr, "| 观众 ") ||
+				strings.Contains(hdr, "主人指令") {
+				return "operator", tl
+			}
+		}
+	}
+	return "system", tl
+}
+
+func (a *MooAgent) buildPerceptionFrame(tb *tools.Toolbox, queued []string, includeWorldModel bool) (frameText string, hasOperatorOrSystem bool) {
+	var operatorDirs []string
+	var ambientSpeech []string
+	var sysEvents []string
+	for _, q := range queued {
+		ch, cleaned := classifyPendingInput(q)
+		switch ch {
+		case "operator":
+			operatorDirs = append(operatorDirs, cleaned)
+			hasOperatorOrSystem = true
+		case "ambient":
+			ambientSpeech = append(ambientSpeech, cleaned)
+		case "system":
+			sysEvents = append(sysEvents, cleaned)
+			hasOperatorOrSystem = true
+		}
+	}
+
+	frame := map[string]any{
+		"self": tb.Heartbeat(),
+	}
+	if includeWorldModel {
+		frame["world_model"] = tb.ComputeSemanticWorldModel()
+	}
+	if a.brain != nil {
+		st := a.brain.GetStrategyPlan()
+		if st.Stage != "" || st.Strategy != "" {
+			proj := map[string]any{
+				"stage":    st.Stage,
+				"strategy": st.Strategy,
+			}
+			if st.DoneCriteria != "" {
+				proj["done_when"] = st.DoneCriteria
+			}
+			frame["active_project"] = proj
+		}
+	}
+	if len(sysEvents) > 0 {
+		frame["system_events"] = sysEvents
+	}
+	if len(ambientSpeech) > 0 {
+		frame["ambient_speech_heard"] = ambientSpeech
+	}
+	if len(operatorDirs) > 0 {
+		frame["operator_directives"] = operatorDirs
+	}
+	raw, _ := json.Marshal(frame)
+	return "[感知帧] " + string(raw), hasOperatorOrSystem
+}
+
 func (a *MooAgent) enqueueOrReplacePending(dedupPrefix, text string, wake bool) {
 	a.mu.Lock()
 	replaced := false
@@ -1134,6 +1217,7 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 	continuingTools := false
 	burstSteps := 0
 	wakeReason := "startup"
+	var lastWorldModelAt time.Time
 	const maxCommittedBurst = 16
 	for {
 		if ctx.Err() != nil {
@@ -1191,33 +1275,29 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 		}
 		a.mu.Unlock()
 
+		// Build Agent-Centric Perception Frame instead of chatbot "收到消息" prompt:
+		// ambient in-game speech sits as a passive sensory field and NEVER resets burst budget.
+		var userInput string
+		needWorldModel := lastWorldModelAt.IsZero() || time.Since(lastWorldModelAt) >= 20*time.Second
 		if len(queued) > 0 {
-			hasNonPeer := false
-			for _, q := range queued {
-				if !strings.HasPrefix(q, "[同伴Bot] ") {
-					hasNonPeer = true
-					break
-				}
+			var hasPriority bool
+			userInput, hasPriority = a.buildPerceptionFrame(tb, queued, needWorldModel)
+			if needWorldModel {
+				lastWorldModelAt = time.Now()
 			}
-			if hasNonPeer {
-				burstSteps = 0 // Fresh human/urgent/timer intent grants a fresh fast-burst budget!
+			if hasPriority {
+				burstSteps = 0
 				wakeReason = "pending_input"
 			} else {
-				wakeReason = "peer_chat_buffered"
+				wakeReason = "ambient_speech_buffered"
+			}
+		} else if !continuingTools {
+			userInput, _ = a.buildPerceptionFrame(tb, nil, needWorldModel)
+			if needWorldModel {
+				lastWorldModelAt = time.Now()
 			}
 		}
 		a.brain.SetNextWakeReason(wakeReason)
-
-		// Only call tb.Heartbeat() when pulse will actually be sent to the LLM,
-		// so reflexEvents are NEVER silently drained and discarded during continuingTools!
-		var userInput string
-		if len(queued) > 0 {
-			pulseJSON, _ := json.Marshal(tb.Heartbeat())
-			userInput = fmt.Sprintf("状态：%s\n收到消息：\n%s", string(pulseJSON), strings.Join(queued, "\n"))
-		} else if !continuingTools {
-			pulseJSON, _ := json.Marshal(tb.Heartbeat())
-			userInput = fmt.Sprintf("状态：%s", string(pulseJSON))
-		}
 
 		reply, calledTools, err := a.brain.Step(ctx, userInput, tb)
 		if err != nil {

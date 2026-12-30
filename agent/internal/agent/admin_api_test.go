@@ -229,4 +229,12 @@ func TestAdminAPIEdgeCases(t *testing.T) {
 	if len(gotPending) != 1 || gotPending[0] != "[游戏公屏] Alice：HP3 速回屋！" {
 		t.Fatalf("expected 3 rapid messages from Alice to fold into 1 latest entry, got %+v", gotPending)
 	}
+
+	// Perception frame separation: in-game speech -> ambient_speech_heard (not priority), Discord -> operator_directives (priority).
+	ch1, _ := classifyPendingInput("[游戏公屏] Alice：快回来")
+	ch2, _ := classifyPendingInput("[Discord频道 | Justin] 修建自动化农庄")
+	ch3, _ := classifyPendingInput("[定时提醒到点] 收铁锭")
+	if ch1 != "ambient" || ch2 != "operator" || ch3 != "system" {
+		t.Fatalf("unexpected channel classification: %q %q %q", ch1, ch2, ch3)
+	}
 }

@@ -37,6 +37,10 @@ var DefaultReminderRules = []ReminderRule{
 		Name:  "macro_stall",
 		Match: matchMacroStall,
 	},
+	{
+		Name:  "causal_no_progress",
+		Match: matchCausalNoProgress,
+	},
 }
 
 // BuildSystemReminder evaluates rules against history and returns an ephemeral
@@ -129,6 +133,55 @@ func matchConsecutiveObserveOnly(history []Message) string {
 		}
 	}
 	return "你已连续 4 轮只调用了 `observe` 而未执行行动。若当前信息已足够判断下一步，建议直接开始行动并在行动反馈中继续感知周边变化。"
+}
+
+// matchCausalNoProgress is a domain-agnostic causal critic: whenever the last 3 non-observe
+// tool calls all failed (ok=false) or repeated the exact same failure reason, it prompts the
+// model to pause, verify Minecraft mechanics via wiki/world inspection, switch strategy, and
+// persist reusable lessons instead of blindly retrying.
+func matchCausalNoProgress(history []Message) string {
+	// Avoid duplicating advice if the broader 6-step macro_stall critic already triggered.
+	if matchMacroStall(history) != "" {
+		return ""
+	}
+	checked := 0
+	failed := 0
+	reasons := make(map[string]int)
+	for i := len(history) - 1; i >= 0 && checked < 3; i-- {
+		m := history[i]
+		if m.Role != "tool" || m.Name == "observe" || m.Name == "wiki" || m.Name == "todo" || m.Name == "mark" {
+			continue
+		}
+		checked++
+		s, ok := m.Content.(string)
+		if !ok {
+			continue
+		}
+		var out map[string]any
+		if json.Unmarshal([]byte(s), &out) != nil {
+			continue
+		}
+		if okv, exists := out["ok"].(bool); exists && !okv {
+			failed++
+			if r, _ := out["reason"].(string); r != "" {
+				reasons[r]++
+			}
+		}
+	}
+	if checked < 3 || failed < 3 {
+		return ""
+	}
+	topReason := ""
+	for r, c := range reasons {
+		if c >= 2 {
+			topReason = r
+			break
+		}
+	}
+	if topReason != "" {
+		return fmt.Sprintf("【因果自检】最近连续 3 次行动均未生效（反复出现 `%s`）。请停止机械重试：先核对前置条件或用 `wiki` 查证原版机制，换一种完全不同的物理方案；确认新规律后可用 `mark(action=\"lesson\")` 沉淀为长期经验。", topReason)
+	}
+	return "【因果自检】最近连续 3 次行动均失败，当前假设可能与世界现实不符。请先检查实际物理条件、调用 `wiki` 验证机制，或切换更高可行性的替代方案。"
 }
 
 // matchMacroStall detects macro-level oscillation where the last 6 tool results produced

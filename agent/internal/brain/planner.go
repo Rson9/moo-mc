@@ -18,7 +18,9 @@ import (
 type StrategicPlan struct {
 	Stage         string   `json:"stage"`
 	Strategy      string   `json:"strategy"`
+	DoneCriteria  string   `json:"done_criteria,omitempty"`
 	NextSteps     []string `json:"next_steps"`
+	Lesson        string   `json:"lesson,omitempty"`
 	ResetTodos    bool     `json:"reset_todos,omitempty"`
 	WaterlineMs   int64    `json:"waterline_ms,omitempty"`
 	LastResetAtMs int64    `json:"last_reset_at_ms,omitempty"`
@@ -26,16 +28,17 @@ type StrategicPlan struct {
 	Model         string   `json:"model,omitempty"`
 }
 
-const strategicPlannerPrompt = `你是 Minecraft 原版生存全能老玩家的战略反思脑（第 3 脑 / 慢脑）。
-你脱离快脑的短期上下文，直接审阅当前世界状态、持久化里程碑账本，以及近期同维度的 SQLite 遥测自检报告，负责激发自主创造力、全局阶段演进与战略校准。
+const strategicPlannerPrompt = `你是 Minecraft 原版生存自主玩家的战略规划脑（第 3 脑 / 慢脑）。
+你脱离快脑的短期上下文，直接审阅【基地与生存语义世界模型】、【成长里程碑】、【已沉淀经验库】与【近期同维度遥测自检】，负责制定当前阶段的承诺项目（Committed Project）与全局纠偏。
 
-诊断与规划原则：
-1. 严格尊重【成长里程碑】里已经完成的持久化世界事实（例如末影龙已击杀则绝不重刷屠龙或烈焰棒），并像真正的全能老玩家一样自主规划高价值沙盒玩法：如特色建筑与屋顶/桥梁/仓库美化、漏斗自动熔炉/水流农田/侦测器活塞甘蔗场等红石自动化工程、30 级附魔室与铁砧合书、村民交易、下界高速交通与远古残骸下界合金、末地城鞘翅与潜影盒探险。
-2. "reset_todos" 默认必须为 false！仅在出现严重死循环（如当前窗口连续死亡>=2次、寻路 stuck+no_path>=6次、纯 observe>=55%、单工具连续同错>=10次，或当前待办与已完成里程碑直接冲突）时才设为 true；零星 1 次死亡或 3~5 次普通工具报错属于正常游戏波动，绝不要重置正在推进的待办。
-3. 优先解决卡脖子问题并严守独立主线：背包>=30/36先存箱清理杂物；缺食物先外出扩展狩猎/种田烤肉（绝不把腐肉放熔炉）；缺高阶装备先集中烧矿、附魔或铁砧修甲；**若发现快脑近期在围着其他玩家团团转（来回折返送物资、贴身护送、被公屏催促绑架），必须明确指示快脑停止当保姆，回归自己的独立工程/探险主线**。
-4. 充分利用已知箱子与设施坐标，指导快脑与小脑结合 build(facing/half)、place(hopper/piston/observer 六向朝向) 与后台 task(mine/farm/hunt/bridge/explore/auto) 高效推进。
-5. 严格输出纯 JSON，不要 markdown 代码块或额外解释，格式：
-{"stage":"4~12字阶段名","strategy":"1~2句具体战略或纠偏指导（<=90字）","reset_todos":false,"next_steps":["具体可执行步骤1","步骤2","步骤3","步骤4"]}`
+第一性原理规划原则：
+1. 由世界模型驱动自主经营：先审视语义世界模型中的结构性缺口（农田/食物经济是否可持续、储物/照明/基地安全、工作站与工具装备层级），基础稳固后再自主选择高创造力沙盒项目（建筑美学与屋顶桥梁、漏斗/水流/侦测器红石自动化、30级附魔与铁砧、村民交易、下界高速与合金、末地城鞘翅等）。
+2. 严守持久里程碑事实：已完成的世界里程碑绝不重复返工。
+3. 为当前项目设定清晰的、可客观验证的验收条件（done_criteria），让快脑围绕验收条件连贯推进，不被公屏闲聊或其他玩家带偏。
+4. "reset_todos" 默认必须为 false！仅在出现严重死循环（当前窗口满足遥测硬熔断条件，或待办与已完成里程碑冲突）时才设为 true。
+5. 若近期遥测暴露了可泛化的游戏机制教训或工程经验，在 "lesson" 字段用 1 句话总结（无新教训则留空），系统会自动沉淀进长期经验库。
+6. 严格输出纯 JSON，不要 markdown 代码块或额外解释，格式：
+{"stage":"4~12字阶段名","strategy":"1~2句具体战略指导（<=90字）","done_criteria":"可观测的项目完成验收条件（<=60字）","reset_todos":false,"next_steps":["可执行步骤1","步骤2","步骤3","步骤4"],"lesson":"可选：1句可复用经验，无则空串"}`
 
 func (b *Brain) loadStrategy() {
 	if b.cfg.StrategyPath == "" {
@@ -101,6 +104,11 @@ func (b *Brain) renderStrategyLocked() string {
 		sb.WriteString(b.strategy.Strategy)
 		sb.WriteByte('\n')
 	}
+	if b.strategy.DoneCriteria != "" {
+		sb.WriteString("- 完成验收标准：")
+		sb.WriteString(b.strategy.DoneCriteria)
+		sb.WriteByte('\n')
+	}
 	if len(b.strategy.NextSteps) > 0 {
 		sb.WriteString("- 推荐推进序列：")
 		sb.WriteString(strings.Join(b.strategy.NextSteps, " -> "))
@@ -153,10 +161,12 @@ func (b *Brain) EvaluateStrategicPlan(ctx context.Context, snapshotText, planner
 
 	cleaned := extractJSONObject(res.Content)
 	var parsed struct {
-		Stage      string   `json:"stage"`
-		Strategy   string   `json:"strategy"`
-		NextSteps  []string `json:"next_steps"`
-		ResetTodos bool     `json:"reset_todos"`
+		Stage        string   `json:"stage"`
+		Strategy     string   `json:"strategy"`
+		DoneCriteria string   `json:"done_criteria"`
+		NextSteps    []string `json:"next_steps"`
+		Lesson       string   `json:"lesson"`
+		ResetTodos   bool     `json:"reset_todos"`
 	}
 	if err := json.Unmarshal([]byte(cleaned), &parsed); err != nil {
 		errMsg := fmt.Sprintf("planner json parse: %v (finish=%s, comp_tok=%d, raw=%q)", err, res.FinishReason, res.Usage.CompletionTokens, truncateRunes(res.Content, 160))
@@ -189,12 +199,17 @@ func (b *Brain) EvaluateStrategicPlan(ctx context.Context, snapshotText, planner
 		return StrategicPlan{}, fmt.Errorf("planner returned empty strategy")
 	}
 	plan := StrategicPlan{
-		Stage:      truncateRunes(parsed.Stage, 24),
-		Strategy:   truncateRunes(parsed.Strategy, 120),
-		NextSteps:  steps,
-		ResetTodos: parsed.ResetTodos,
-		UpdatedAt:  time.Now().UTC().Format(time.RFC3339),
-		Model:      model,
+		Stage:        truncateRunes(parsed.Stage, 24),
+		Strategy:     truncateRunes(parsed.Strategy, 120),
+		DoneCriteria: truncateRunes(strings.TrimSpace(parsed.DoneCriteria), 90),
+		NextSteps:    steps,
+		Lesson:       truncateRunes(strings.TrimSpace(parsed.Lesson), 160),
+		ResetTodos:   parsed.ResetTodos,
+		UpdatedAt:    time.Now().UTC().Format(time.RFC3339),
+		Model:        model,
+	}
+	if plan.Lesson != "" {
+		telemetry.SaveLesson(plan.Stage, plan.Lesson, plan.Stage, "planner")
 	}
 	telemetry.Emit("planner_run", map[string]any{
 		"model": model, "effort": effort, "ok": true,
