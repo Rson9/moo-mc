@@ -1034,6 +1034,16 @@ func weaponAttackCooldown(held string) time.Duration {
 	return 250 * time.Millisecond // bare hand / 4.0 attacks/sec
 }
 
+func isCloseMeleeMobType(t string) bool {
+	switch t {
+	case "zombie", "husk", "drowned", "zombie_villager", "creeper", "spider", "cave_spider",
+		"slime", "magma_cube", "silverfish", "endermite", "vindicator", "zombified_piglin",
+		"piglin", "hoglin", "zoglin", "wolf", "polar_bear", "enderman", "wither_skeleton":
+		return true
+	}
+	return false
+}
+
 func shouldUseBowAttack(targetType string, initDist, dy float64, canShoot, wantBow, wantMelee bool) bool {
 	if !canShoot || wantMelee || targetType == "enderman" || targetType == "breeze" {
 		return false
@@ -1045,8 +1055,12 @@ func shouldUseBowAttack(targetType string, initDist, dy float64, canShoot, wantB
 	case "ghast", "ender_dragon", "phantom", "end_crystal":
 		return true
 	}
-	// Prefer melee when target is within melee reach (including close blazes),
-	// never letting a stale bow left in hand hijack close-quarters combat.
+	// Never stand still drawing a 1.1s bow while a ground melee mob rushes into our face!
+	// Engage ground melee mobs with sword/axe knockback up to 9.0m on level terrain.
+	if isCloseMeleeMobType(targetType) && initDist <= 9.0 && math.Abs(dy) <= 2.5 {
+		return false
+	}
+	// For ranged mobs (skeleton/blaze/pillager), prefer melee once already in close quarters.
 	if initDist <= 4.8 && math.Abs(dy) <= 2.5 {
 		return false
 	}
@@ -1131,7 +1145,12 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		} else if shots > 6 {
 			shots = 6
 		}
-		return tb.useBowAttack(ctx, target, bowSlot, shots)
+		bowRes := tb.useBowAttack(ctx, target, bowSlot, shots)
+		// If bow shot was blocked by terrain/cover and target is reachable on foot, seamlessly fall back
+		// to sword/axe melee rush instead of giving up with arc_blocked!
+		if bowRes["ok"] == true || wantBow || bowRes["reason"] != "arc_blocked" || initDist > 18 || math.Abs(target.Y-py) > 4.5 {
+			return bowRes
+		}
 	}
 
 	if sword := tb.ensureInHotbar(func(n string) bool { return n == "netherite_sword" || n == "diamond_sword" }); sword >= 0 {
@@ -1193,7 +1212,29 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		if time.Now().After(attackDeadline) {
 			break
 		}
-		if curHP <= 6 && curHP < startHP && hits > 0 {
+		// Count nearby active hostiles so melee combat adapts dynamically:
+		// - Safe 1v1 (HP >= 12, 1 hostile, outer reach) -> jump-crit (+50% dmg)
+		// - Multi-mob / low HP / creeper / close-in -> W-Tap sprint-knockback + active S-Tap kiting + shield weave!
+		nearbyHostileCnt := 0
+		hasOffhandShield := false
+		tb.World.Mu.RLock()
+		for _, other := range tb.World.Entities {
+			if other == nil || other.ID == tb.World.EntityID {
+				continue
+			}
+			if (world.HostileNames[other.TypeName] || other.TypeName == "ender_dragon") &&
+				dist3(other.X, other.Y, other.Z, px, py, pz) <= 8.0 {
+				nearbyHostileCnt++
+			}
+		}
+		hasOffhandShield = tb.World.Inv[45].Count > 0 && tb.World.Inv[45].Name == "shield"
+		tb.World.Mu.RUnlock()
+
+		lowHPFloor := float32(3.5)
+		if nearbyHostileCnt >= 2 {
+			lowHPFloor = 6.5
+		}
+		if curHP <= lowHPFloor && curHP < startHP && hits > 0 {
 			lowHPStop = true
 			break
 		}
@@ -1206,14 +1247,19 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		if d > 20 || math.Abs(ey-py) > 5 {
 			break
 		}
-		meleeApproach := 3.0
+		meleeApproach := 2.95
 		meleeSwingMax := 3.6
 		if target.TypeName == "ender_dragon" {
 			meleeApproach = 5.2
 			meleeSwingMax = 6.2
 		}
 		if d > meleeApproach {
-			mv := tb.Ctrl.Goto(ctx, ex, ey, ez, meleeApproach-0.6, 2500*time.Millisecond)
+			// Stop at the outer edge of player's 3.0m reach (2.7m) instead of walking into the mob's 1.5m bite range!
+			stopRange := meleeApproach - 0.25
+			if stopRange < 2.2 {
+				stopRange = 2.2
+			}
+			mv := tb.Ctrl.Goto(ctx, ex, ey, ez, stopRange, 2500*time.Millisecond)
 			lastMoveBlocked = !mv.OK && mv.Reason != "interrupted_by_damage"
 			// Re-read live entity & self position after Goto before swinging!
 			tb.World.Mu.RLock()
@@ -1237,8 +1283,9 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		tb.Ctrl.LookAt(ex, ey+1.0, ez)
 
 		// Pro melee technique selection:
-		// - Creepers: W-Tap sprint-reset knockback to keep fuse safely out of blast range.
-		// - Other living mobs: jump-crit (+50% vanilla damage when falling with !onGround && VY < 0 && !sprinting).
+		// - Creepers, multi-mob crowds, low HP (<12), or too-close enemies (d<=2.4m):
+		//   W-Tap sprint-reset knockback pushes threats cleanly out of bite/blast range.
+		// - Safe 1v1 at healthy HP (>=12) with outer spacing: jump-crit (+50% vanilla damage).
 		tb.World.Mu.RLock()
 		selfID := tb.World.EntityID
 		onGnd := tb.World.OnGround
@@ -1248,7 +1295,7 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		feetBlk := tb.World.GetBlockName(ix, iy, iz)
 		headroomOK := world.IsPassable(tb.World.GetBlockName(ix, iy+2, iz))
 
-		useWTap := !isStaticNonLiving && (target.TypeName == "creeper" || (d <= 2.2 && !headroomOK))
+		useWTap := !isStaticNonLiving && (target.TypeName == "creeper" || nearbyHostileCnt >= 2 || curHP < 12 || d <= 2.4 || !headroomOK)
 		useCrit := !isStaticNonLiving && !useWTap && onGnd && headroomOK &&
 			!world.IsLiquid(feetBlk) && !world.IsClimbable(feetBlk) && tb.Ctrl != nil
 
@@ -1282,25 +1329,58 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		tb.World.RecordSwing()
 		hits++
 		lastHitAt = time.Now()
-		// Hit-and-back kiting for creepers: step back during swing cooldown so the fuse resets.
-		if target.TypeName == "creeper" && tb.Ctrl != nil {
+
+		// Pro S-Tap spacing + shield weaving during the swing cooldown:
+		// Never stand frozen for 625ms letting melee mobs walk into bite range!
+		needKite := !isStaticNonLiving && tb.Ctrl != nil && (target.TypeName == "creeper" || d < 3.0 || nearbyHostileCnt >= 2)
+		if needKite {
 			dx, dz := px-ex, pz-ez
 			horiz := math.Hypot(dx, dz)
 			if horiz < 0.1 {
 				dx, dz, horiz = 1, 0, 1
 			}
-			back := motion.Vec3{
-				X: px + (dx/horiz)*2.8,
-				Y: py,
-				Z: pz + (dz/horiz)*2.8,
+			stepDist := 1.8
+			if target.TypeName == "creeper" {
+				stepDist = 3.0
+			} else if nearbyHostileCnt >= 2 {
+				stepDist = 2.4
 			}
-			tb.Ctrl.SetTarget(&back)
+			bx := px + (dx/horiz)*stepDist
+			bz := pz + (dz/horiz)*stepDist
+			// Only backstep if destination isn't lava, fire, or a deep drop!
+			bix, biy, biz := int(math.Floor(bx)), int(math.Floor(py)), int(math.Floor(bz))
+			safeBack := !world.IsLiquid(tb.World.GetBlockName(bix, biy, biz)) &&
+				tb.World.GetBlockName(bix, biy-1, biz) != "lava" &&
+				(world.IsSolid(tb.World.GetBlockName(bix, biy-1, biz)) || world.IsSolid(tb.World.GetBlockName(bix, biy-2, biz)))
+			if safeBack {
+				back := motion.Vec3{X: bx, Y: py, Z: bz}
+				tb.Ctrl.SetTarget(&back)
+			}
+			// Shield-weave during cooldown when holding offhand shield and mobs are close (not creeper sprint-retreat).
+			raisedShield := false
+			if hasOffhandShield && target.TypeName != "creeper" && (d <= 2.8 || nearbyHostileCnt >= 2) && swingDelay >= 350*time.Millisecond {
+				tb.World.Mu.RLock()
+				syaw, spitch := tb.World.Yaw, tb.World.Pitch
+				tb.World.Mu.RUnlock()
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(1), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(syaw), pk.Float(spitch)))
+				raisedShield = true
+			}
+			waitDur := swingDelay
+			if raisedShield {
+				waitDur = swingDelay - 100*time.Millisecond
+				if waitDur < 150*time.Millisecond {
+					waitDur = 150 * time.Millisecond
+				}
+			}
 			select {
 			case <-ctx.Done():
 				tb.Ctrl.Stop()
-				break
-			case <-time.After(swingDelay):
+			case <-time.After(waitDur):
 				tb.Ctrl.Stop()
+			}
+			if raisedShield {
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(proto.PlayerActionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+				time.Sleep(80 * time.Millisecond)
 			}
 		} else {
 			select {

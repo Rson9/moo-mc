@@ -152,12 +152,16 @@ func lethalHazardReason(w *world.World, activeTool string) string {
 			return "溺水"
 		}
 	}
-	if closeCreeper {
+	// Do NOT self-interrupt an active `use` combat call when fighting a creeper (useAttack already
+	// performs W-Tap knockback + backstep fuse reset!), preventing the 6x self-preempt stall loop.
+	if closeCreeper && activeTool != "use" {
 		return "近身苦力怕"
 	}
-	// Never cancel an active go() on low-HP damage (the agent may already be retreating via go!).
-	if hp <= 8 && recentDmg && activeTool != "go" {
-		return "残血受击"
+	// Never cancel an active go() (may already be retreating) or a viable 1v1 combat unless critically low.
+	if recentDmg && activeTool != "go" {
+		if (activeTool == "use" && hp <= 4) || (activeTool != "use" && hp <= 8) {
+			return "残血受击"
+		}
 	}
 	return ""
 }

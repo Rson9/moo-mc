@@ -54,3 +54,23 @@ func TestGoalEvaluatorFoodROIRankingAndRiskSensitivity(t *testing.T) {
 		t.Fatalf("unexpected score spread: bread=%.1f village=%.1f", scores["craft_bread"], scores["travel_village"])
 	}
 }
+
+func TestShouldUseBowAttackCombatSpacing(t *testing.T) {
+	// Ground melee mobs within 9m on level terrain should use sword/axe melee, NEVER slow 1.1s bow draw!
+	if shouldUseBowAttack("zombie", 6.5, 0.0, true, false, false) {
+		t.Fatal("zombie at 6.5m on level ground should use melee, not bow")
+	}
+	if shouldUseBowAttack("creeper", 5.6, 0.0, true, false, false) {
+		t.Fatal("creeper at 5.6m on level ground should use W-Tap melee, not bow")
+	}
+	// Distant melee mob (>9m) or elevated mob (dy=4) or ranged skeleton at 8m -> bow is appropriate.
+	if !shouldUseBowAttack("zombie", 14.0, 0.0, true, false, false) {
+		t.Fatal("zombie at 14m should allow bow")
+	}
+	if !shouldUseBowAttack("zombie", 6.0, 4.0, true, false, false) {
+		t.Fatal("elevated zombie (dy=4) should allow bow")
+	}
+	if !shouldUseBowAttack("skeleton", 8.0, 0.0, true, false, false) {
+		t.Fatal("skeleton at 8m should allow bow")
+	}
+}
