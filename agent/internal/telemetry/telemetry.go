@@ -1,22 +1,50 @@
 package telemetry
 
 import (
+	"database/sql"
+	"encoding/binary"
 	"encoding/json"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	_ "modernc.org/sqlite"
 )
 
 const (
-	maxDailyBytes int64 = 100 * 1024 * 1024 // 100 MiB/day safety cap
-	chanBuffer    int   = 1024
+	chanBuffer    = 2048
+	maxBatchSize  = 64
+	flushInterval = 250 * time.Millisecond
+	retentionDays = 30
 )
+
+type rawEvent struct {
+	tsMs   int64
+	event  string
+	fields map[string]any
+	rl     *rlRecord
+}
+
+type rlRecord struct {
+	source string
+	dim    string
+	obs    [32]float32
+	action string
+	reward float32
+	ok     bool
+	durMs  int64
+}
 
 type logger struct {
 	dir     string
-	ch      chan []byte
+	dbPath  string
+	db      *sql.DB
+	ch      chan rawEvent
 	done    chan struct{}
 	closeMu sync.Mutex
 	closed  bool
@@ -28,17 +56,278 @@ var (
 	global   *logger
 )
 
-// Init starts (or replaces) the process-wide non-blocking JSONL telemetry writer
-// storing daily files at <dir>/telemetry_YYYY-MM-DD.jsonl.
+const schemaSQL = `
+CREATE TABLE IF NOT EXISTS brain_turns (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts_ms INTEGER NOT NULL,
+	wake_reason TEXT NOT NULL DEFAULT '',
+	model TEXT NOT NULL DEFAULT '',
+	tools TEXT NOT NULL DEFAULT '',
+	tool_count INTEGER NOT NULL DEFAULT 0,
+	reply_len INTEGER NOT NULL DEFAULT 0,
+	prompt_tok INTEGER NOT NULL DEFAULT 0,
+	cached_tok INTEGER NOT NULL DEFAULT 0,
+	comp_tok INTEGER NOT NULL DEFAULT 0,
+	total_tok INTEGER NOT NULL DEFAULT 0,
+	llm_ms INTEGER NOT NULL DEFAULT 0,
+	ttft_ms INTEGER NOT NULL DEFAULT 0,
+	stream_ms INTEGER NOT NULL DEFAULT 0,
+	turn_cooldown_ms INTEGER NOT NULL DEFAULT 0,
+	observe_masked INTEGER NOT NULL DEFAULT 0,
+	reminders TEXT NOT NULL DEFAULT '',
+	history_len INTEGER NOT NULL DEFAULT 0,
+	finish_reason TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_brain_turns_ts ON brain_turns(ts_ms);
+
+CREATE TABLE IF NOT EXISTS tool_calls (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts_ms INTEGER NOT NULL,
+	tool TEXT NOT NULL,
+	desc TEXT NOT NULL DEFAULT '',
+	args TEXT NOT NULL DEFAULT '',
+	dur_ms INTEGER NOT NULL DEFAULT 0,
+	ok INTEGER NOT NULL DEFAULT 1,
+	reason TEXT NOT NULL DEFAULT '',
+	dup INTEGER NOT NULL DEFAULT 0,
+	dim TEXT NOT NULL DEFAULT '',
+	x0 INTEGER NOT NULL DEFAULT 0,
+	y0 INTEGER NOT NULL DEFAULT 0,
+	z0 INTEGER NOT NULL DEFAULT 0,
+	x1 INTEGER NOT NULL DEFAULT 0,
+	y1 INTEGER NOT NULL DEFAULT 0,
+	z1 INTEGER NOT NULL DEFAULT 0,
+	hp0 REAL NOT NULL DEFAULT 0,
+	hp1 REAL NOT NULL DEFAULT 0,
+	food INTEGER NOT NULL DEFAULT 0,
+	inv_used INTEGER NOT NULL DEFAULT 0,
+	out_len INTEGER NOT NULL DEFAULT 0,
+	out TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_tool_calls_ts ON tool_calls(ts_ms);
+CREATE INDEX IF NOT EXISTS idx_tool_calls_tool_ok ON tool_calls(tool, ok);
+
+CREATE TABLE IF NOT EXISTS compactions (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts_ms INTEGER NOT NULL,
+	before_msgs INTEGER NOT NULL DEFAULT 0,
+	real_user_cnt INTEGER NOT NULL DEFAULT 0,
+	summary_tok INTEGER NOT NULL DEFAULT 0,
+	latency_ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_compactions_ts ON compactions(ts_ms);
+
+CREATE TABLE IF NOT EXISTS vitals (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts_ms INTEGER NOT NULL,
+	kind TEXT NOT NULL,
+	dim TEXT NOT NULL DEFAULT '',
+	x INTEGER NOT NULL DEFAULT 0,
+	y INTEGER NOT NULL DEFAULT 0,
+	z INTEGER NOT NULL DEFAULT 0,
+	vy REAL NOT NULL DEFAULT 0,
+	on_ground INTEGER NOT NULL DEFAULT 0,
+	below_blk TEXT NOT NULL DEFAULT '',
+	feet_blk TEXT NOT NULL DEFAULT '',
+	eye_blk TEXT NOT NULL DEFAULT '',
+	hp_before REAL NOT NULL DEFAULT 0,
+	hp_after REAL NOT NULL DEFAULT 0,
+	hp_delta REAL NOT NULL DEFAULT 0,
+	food INTEGER NOT NULL DEFAULT 0,
+	air INTEGER NOT NULL DEFAULT 0,
+	on_fire INTEGER NOT NULL DEFAULT 0,
+	reason TEXT NOT NULL DEFAULT '',
+	hostile_nearby TEXT NOT NULL DEFAULT '',
+	death_loop INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_vitals_ts ON vitals(ts_ms);
+CREATE INDEX IF NOT EXISTS idx_vitals_kind ON vitals(kind);
+
+CREATE TABLE IF NOT EXISTS reflexes (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts_ms INTEGER NOT NULL,
+	level TEXT NOT NULL DEFAULT '',
+	msg TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_reflexes_ts ON reflexes(ts_ms);
+
+CREATE TABLE IF NOT EXISTS tasks (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts_ms INTEGER NOT NULL,
+	phase TEXT NOT NULL,
+	task_id TEXT NOT NULL DEFAULT '',
+	kind TEXT NOT NULL DEFAULT '',
+	label TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT '',
+	elapsed_sec REAL NOT NULL DEFAULT 0,
+	done_steps INTEGER NOT NULL DEFAULT 0,
+	total_steps INTEGER NOT NULL DEFAULT 0,
+	summary TEXT NOT NULL DEFAULT '',
+	inv_delta TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_ts ON tasks(ts_ms);
+CREATE INDEX IF NOT EXISTS idx_tasks_kind_status ON tasks(kind, status);
+
+CREATE TABLE IF NOT EXISTS chats (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts_ms INTEGER NOT NULL,
+	dir TEXT NOT NULL DEFAULT '',
+	channel TEXT NOT NULL DEFAULT '',
+	sender TEXT NOT NULL DEFAULT '',
+	is_peer INTEGER NOT NULL DEFAULT 0,
+	urgent INTEGER NOT NULL DEFAULT 0,
+	text TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_chats_ts ON chats(ts_ms);
+
+CREATE TABLE IF NOT EXISTS pathfinds (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts_ms INTEGER NOT NULL,
+	dim TEXT NOT NULL DEFAULT '',
+	sx INTEGER NOT NULL DEFAULT 0,
+	sy INTEGER NOT NULL DEFAULT 0,
+	sz INTEGER NOT NULL DEFAULT 0,
+	gx INTEGER NOT NULL DEFAULT 0,
+	gy INTEGER NOT NULL DEFAULT 0,
+	gz INTEGER NOT NULL DEFAULT 0,
+	dist REAL NOT NULL DEFAULT 0,
+	moved REAL NOT NULL DEFAULT 0,
+	underground INTEGER NOT NULL DEFAULT 0,
+	ok INTEGER NOT NULL DEFAULT 0,
+	arrived INTEGER NOT NULL DEFAULT 0,
+	reason TEXT NOT NULL DEFAULT '',
+	replans INTEGER NOT NULL DEFAULT 0,
+	nodes_expanded INTEGER NOT NULL DEFAULT 0,
+	plan_ms INTEGER NOT NULL DEFAULT 0,
+	exec_ms INTEGER NOT NULL DEFAULT 0,
+	blocks_broken INTEGER NOT NULL DEFAULT 0,
+	blocks_placed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_pathfinds_ts ON pathfinds(ts_ms);
+CREATE INDEX IF NOT EXISTS idx_pathfinds_ok_reason ON pathfinds(ok, reason);
+
+CREATE TABLE IF NOT EXISTS goal_decisions (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts_ms INTEGER NOT NULL,
+	kind TEXT NOT NULL DEFAULT '',
+	dim TEXT NOT NULL DEFAULT '',
+	target_block TEXT NOT NULL DEFAULT '',
+	expected_blocks INTEGER NOT NULL DEFAULT 0,
+	chosen_tool TEXT NOT NULL DEFAULT '',
+	steps INTEGER NOT NULL DEFAULT 0,
+	est_sec REAL NOT NULL DEFAULT 0,
+	saved_sec REAL NOT NULL DEFAULT 0,
+	ok INTEGER NOT NULL DEFAULT 0,
+	dur_ms INTEGER NOT NULL DEFAULT 0,
+	detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_goal_decisions_ts ON goal_decisions(ts_ms);
+
+CREATE TABLE IF NOT EXISTS inv_evals (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts_ms INTEGER NOT NULL,
+	kind TEXT NOT NULL DEFAULT '',
+	dim TEXT NOT NULL DEFAULT '',
+	used_slots INTEGER NOT NULL DEFAULT 0,
+	stash_count INTEGER NOT NULL DEFAULT 0,
+	equip_count INTEGER NOT NULL DEFAULT 0,
+	drop_count INTEGER NOT NULL DEFAULT 0,
+	lowest_weight REAL NOT NULL DEFAULT 0,
+	detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_inv_evals_ts ON inv_evals(ts_ms);
+
+CREATE TABLE IF NOT EXISTS auto_steps (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts_ms INTEGER NOT NULL,
+	cycle INTEGER NOT NULL DEFAULT 0,
+	dim TEXT NOT NULL DEFAULT '',
+	x INTEGER NOT NULL DEFAULT 0,
+	y INTEGER NOT NULL DEFAULT 0,
+	z INTEGER NOT NULL DEFAULT 0,
+	hp REAL NOT NULL DEFAULT 0,
+	food INTEGER NOT NULL DEFAULT 0,
+	inv_used INTEGER NOT NULL DEFAULT 0,
+	underground INTEGER NOT NULL DEFAULT 0,
+	has_chest INTEGER NOT NULL DEFAULT 0,
+	rule_goal TEXT NOT NULL DEFAULT '',
+	rule_weight REAL NOT NULL DEFAULT 0,
+	nn_top_goal TEXT NOT NULL DEFAULT '',
+	nn_top_prob REAL NOT NULL DEFAULT 0,
+	chosen_goal TEXT NOT NULL DEFAULT '',
+	action TEXT NOT NULL DEFAULT '',
+	reward REAL NOT NULL DEFAULT 0,
+	dur_ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_auto_steps_ts ON auto_steps(ts_ms);
+
+CREATE TABLE IF NOT EXISTS rl_traces (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts_ms INTEGER NOT NULL,
+	source TEXT NOT NULL DEFAULT 'auto',
+	dim TEXT NOT NULL DEFAULT '',
+	obs_blob BLOB NOT NULL,
+	action TEXT NOT NULL,
+	reward REAL NOT NULL DEFAULT 0,
+	ok INTEGER NOT NULL DEFAULT 1,
+	dur_ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_rl_traces_ts ON rl_traces(ts_ms);
+CREATE INDEX IF NOT EXISTS idx_rl_traces_src_act ON rl_traces(source, action);
+
+CREATE TABLE IF NOT EXISTS lifecycles (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts_ms INTEGER NOT NULL,
+	kind TEXT NOT NULL DEFAULT '',
+	username TEXT NOT NULL DEFAULT '',
+	model TEXT NOT NULL DEFAULT '',
+	detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_lifecycles_ts ON lifecycles(ts_ms);
+
+CREATE TABLE IF NOT EXISTS misc_events (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts_ms INTEGER NOT NULL,
+	event TEXT NOT NULL,
+	payload BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_misc_events_ts ON misc_events(ts_ms);
+`
+
+// Init starts (or replaces) the process-wide non-blocking SQLite WAL telemetry writer
+// storing strongly-typed machine-ready tables at <dir>/telemetry.db.
 func Init(dir string) {
 	if dir == "" {
 		return
 	}
 	_ = os.MkdirAll(dir, 0755)
+	dbPath := filepath.Join(dir, "telemetry.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	for _, pragma := range []string{
+		"PRAGMA journal_mode=WAL;",
+		"PRAGMA synchronous=NORMAL;",
+		"PRAGMA busy_timeout=5000;",
+		"PRAGMA temp_store=MEMORY;",
+		"PRAGMA cache_size=-4000;",
+	} {
+		_, _ = db.Exec(pragma)
+	}
+	if _, err := db.Exec(schemaSQL); err != nil {
+		_ = db.Close()
+		return
+	}
+
 	l := &logger{
-		dir:  dir,
-		ch:   make(chan []byte, chanBuffer),
-		done: make(chan struct{}),
+		dir:    dir,
+		dbPath: dbPath,
+		db:     db,
+		ch:     make(chan rawEvent, chanBuffer),
+		done:   make(chan struct{}),
 	}
 	go l.loop()
 
@@ -51,7 +340,18 @@ func Init(dir string) {
 	}
 }
 
-// Close flushes pending records and shuts down the background writer (mainly for tests).
+// DBPath returns the active telemetry.db path, or empty string if uninitialized.
+func DBPath() string {
+	globalMu.RLock()
+	l := global
+	globalMu.RUnlock()
+	if l == nil {
+		return ""
+	}
+	return l.dbPath
+}
+
+// Close flushes pending records, checkpoints WAL, and shuts down the background writer.
 func Close() {
 	globalMu.Lock()
 	old := global
@@ -62,7 +362,8 @@ func Close() {
 	}
 }
 
-// Emit asynchronously records a structured telemetry event. It NEVER blocks the caller.
+// Emit asynchronously records a structured telemetry event into its strongly-typed SQLite table.
+// It NEVER blocks the caller.
 func Emit(event string, fields map[string]any) {
 	globalMu.RLock()
 	l := global
@@ -70,27 +371,52 @@ func Emit(event string, fields map[string]any) {
 	if l == nil || event == "" {
 		return
 	}
-	now := time.Now()
-	rec := make(map[string]any, len(fields)+3)
-	rec["ts"] = now.Format(time.RFC3339Nano)
-	rec["ts_ms"] = now.UnixMilli()
-	rec["event"] = event
+	cp := make(map[string]any, len(fields))
 	for k, v := range fields {
-		rec[k] = v
+		cp[k] = v
 	}
-	b, err := json.Marshal(rec)
-	if err != nil {
+	l.enqueue(rawEvent{
+		tsMs:   time.Now().UnixMilli(),
+		event:  event,
+		fields: cp,
+	})
+}
+
+// EmitRLTrace asynchronously records a binary float32[32] observation transition into rl_traces.
+// source should be "auto" (GOAP/NN cruise) or "brain_expert" (distilled from LLM brain actions).
+func EmitRLTrace(source, dim string, obs [32]float32, action string, reward float32, ok bool, durMs int64) {
+	globalMu.RLock()
+	l := global
+	globalMu.RUnlock()
+	if l == nil || action == "" {
 		return
 	}
-	b = append(b, '\n')
+	if source == "" {
+		source = "auto"
+	}
+	l.enqueue(rawEvent{
+		tsMs:  time.Now().UnixMilli(),
+		event: "rl_trace",
+		rl: &rlRecord{
+			source: source,
+			dim:    dim,
+			obs:    obs,
+			action: action,
+			reward: reward,
+			ok:     ok,
+			durMs:  durMs,
+		},
+	})
+}
 
+func (l *logger) enqueue(ev rawEvent) {
 	l.closeMu.Lock()
 	if l.closed {
 		l.closeMu.Unlock()
 		return
 	}
 	select {
-	case l.ch <- b:
+	case l.ch <- ev:
 	default:
 		l.dropped.Add(1)
 	}
@@ -119,59 +445,317 @@ func (l *logger) close() {
 }
 
 func (l *logger) loop() {
-	defer close(l.done)
-	var (
-		curDay  string
-		curFile *os.File
-		curSize int64
-	)
-	closeCur := func() {
-		if curFile != nil {
-			_ = curFile.Sync()
-			_ = curFile.Close()
-			curFile = nil
-		}
-	}
-	defer closeCur()
+	defer func() {
+		_, _ = l.db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
+		_ = l.db.Close()
+		close(l.done)
+	}()
 
-	syncTicker := time.NewTicker(10 * time.Second)
-	defer syncTicker.Stop()
-	dirty := false
+	ticker := time.NewTicker(flushInterval)
+	defer ticker.Stop()
+	pruneTicker := time.NewTicker(1 * time.Hour)
+	defer pruneTicker.Stop()
+
+	batch := make([]rawEvent, 0, maxBatchSize)
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		l.writeBatch(batch)
+		batch = batch[:0]
+	}
 
 	for {
 		select {
-		case line, ok := <-l.ch:
+		case ev, ok := <-l.ch:
 			if !ok {
+				flush()
 				return
 			}
-			day := time.Now().Format("2006-01-02")
-			if day != curDay || curFile == nil {
-				closeCur()
-				curDay = day
-				p := filepath.Join(l.dir, "telemetry_"+day+".jsonl")
-				f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-				if err != nil {
-					continue
-				}
-				curFile = f
-				if st, err := f.Stat(); err == nil {
-					curSize = st.Size()
-				} else {
-					curSize = 0
-				}
+			batch = append(batch, ev)
+			if len(batch) >= maxBatchSize {
+				flush()
 			}
-			if curSize+int64(len(line)) > maxDailyBytes {
-				continue
-			}
-			if n, err := curFile.Write(line); err == nil {
-				curSize += int64(n)
-				dirty = true
-			}
-		case <-syncTicker.C:
-			if dirty && curFile != nil {
-				_ = curFile.Sync()
-				dirty = false
-			}
+		case <-ticker.C:
+			flush()
+		case <-pruneTicker.C:
+			flush()
+			l.pruneOld()
 		}
 	}
+}
+
+func (l *logger) pruneOld() {
+	cutoff := time.Now().Add(-retentionDays * 24 * time.Hour).UnixMilli()
+	tables := []string{
+		"brain_turns", "tool_calls", "compactions", "vitals", "reflexes",
+		"tasks", "chats", "pathfinds", "goal_decisions", "inv_evals",
+		"auto_steps", "rl_traces", "lifecycles", "misc_events",
+	}
+	for _, tbl := range tables {
+		_, _ = l.db.Exec("DELETE FROM "+tbl+" WHERE ts_ms < ?", cutoff)
+	}
+}
+
+func (l *logger) writeBatch(batch []rawEvent) {
+	tx, err := l.db.Begin()
+	if err != nil {
+		return
+	}
+	for i := range batch {
+		l.insertOne(tx, &batch[i])
+	}
+	_ = tx.Commit()
+}
+
+func encodeObsBlob(obs [32]float32) []byte {
+	b := make([]byte, 32*4)
+	for i := 0; i < 32; i++ {
+		binary.LittleEndian.PutUint32(b[i*4:], math.Float32bits(obs[i]))
+	}
+	return b
+}
+
+func (l *logger) insertOne(tx *sql.Tx, ev *rawEvent) {
+	if ev.rl != nil {
+		r := ev.rl
+		_, _ = tx.Exec(
+			`INSERT INTO rl_traces(ts_ms,source,dim,obs_blob,action,reward,ok,dur_ms) VALUES(?,?,?,?,?,?,?,?)`,
+			ev.tsMs, r.source, r.dim, encodeObsBlob(r.obs), r.action, r.reward, boolToInt(r.ok), r.durMs,
+		)
+		return
+	}
+	f := ev.fields
+	switch ev.event {
+	case "brain_turn":
+		toolsStr, toolsCnt := asJoinedStrings(f["tools"])
+		remStr, _ := asJoinedStrings(f["reminders"])
+		_, _ = tx.Exec(
+			`INSERT INTO brain_turns(ts_ms,wake_reason,model,tools,tool_count,reply_len,prompt_tok,cached_tok,comp_tok,total_tok,llm_ms,ttft_ms,stream_ms,turn_cooldown_ms,observe_masked,reminders,history_len,finish_reason)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			ev.tsMs, asStr(f["wake_reason"]), asStr(f["model"]), toolsStr, toolsCnt,
+			asInt(f["reply_len"]), asInt(f["prompt_tok"]), asInt(f["cached_tok"]),
+			asInt(f["comp_tok"]), asInt(f["total_tok"]), asInt(f["llm_ms"]),
+			asInt(f["ttft_ms"]), asInt(f["stream_ms"]), asInt(f["turn_cooldown_ms"]),
+			boolToInt(asBool(f["observe_masked"])), remStr, asInt(f["history_len"]),
+			asStr(f["finish_reason"]),
+		)
+	case "tool_call":
+		x0, y0, z0 := asPos3(f["pos_before"])
+		x1, y1, z1 := asPos3(f["pos_after"])
+		outStr := asStr(f["out"])
+		_, _ = tx.Exec(
+			`INSERT INTO tool_calls(ts_ms,tool,desc,args,dur_ms,ok,reason,dup,dim,x0,y0,z0,x1,y1,z1,hp0,hp1,food,inv_used,out_len,out)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			ev.tsMs, asStr(f["tool"]), asStr(f["desc"]), asStr(f["args"]),
+			asInt(f["dur_ms"]), boolToInt(asBoolDefault(f["ok"], true)),
+			asStr(f["reason"]), boolToInt(asBool(f["dup"])), asStr(f["dim"]),
+			x0, y0, z0, x1, y1, z1, asFloat(f["hp_before"]), asFloat(f["hp_after"]),
+			asInt(f["food"]), asInt(f["inv_used"]), len(outStr), outStr,
+		)
+	case "compaction":
+		_, _ = tx.Exec(
+			`INSERT INTO compactions(ts_ms,before_msgs,real_user_cnt,summary_tok,latency_ms) VALUES(?,?,?,?,?)`,
+			ev.tsMs, asInt(f["before_msgs"]), asInt(f["real_user_cnt"]),
+			asInt(f["summary_tok"]), asInt(f["latency_ms"]),
+		)
+	case "vital":
+		x, y, z := asPos3(f["pos"])
+		_, _ = tx.Exec(
+			`INSERT INTO vitals(ts_ms,kind,dim,x,y,z,vy,on_ground,below_blk,feet_blk,eye_blk,hp_before,hp_after,hp_delta,food,air,on_fire,reason,hostile_nearby,death_loop)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			ev.tsMs, asStr(f["kind"]), asStr(f["dim"]), x, y, z, asFloat(f["vy"]),
+			boolToInt(asBool(f["on_ground"])), asStr(f["below_blk"]), asStr(f["feet_blk"]),
+			asStr(f["eye_blk"]), asFloat(f["hp_before"]), asFloat(f["hp_after"]),
+			asFloat(f["hp_delta"]), asInt(f["food"]), asInt(f["air"]),
+			boolToInt(asBool(f["on_fire"])), asStr(f["reason"]),
+			asStr(f["hostile_nearby"]), boolToInt(asBool(f["death_loop"])),
+		)
+	case "reflex":
+		_, _ = tx.Exec(
+			`INSERT INTO reflexes(ts_ms,level,msg) VALUES(?,?,?)`,
+			ev.tsMs, asStr(f["level"]), asStr(f["msg"]),
+		)
+	case "task":
+		invDelta := ""
+		if v := f["inv_delta"]; v != nil {
+			if b, err := json.Marshal(v); err == nil {
+				invDelta = string(b)
+			}
+		}
+		_, _ = tx.Exec(
+			`INSERT INTO tasks(ts_ms,phase,task_id,kind,label,status,elapsed_sec,done_steps,total_steps,summary,inv_delta)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+			ev.tsMs, asStr(f["phase"]), asStr(f["task_id"]), asStr(f["kind"]),
+			asStr(f["label"]), asStr(f["status"]), asFloat(f["elapsed_sec"]),
+			asInt(f["done_steps"]), asInt(f["total_steps"]), asStr(f["summary"]), invDelta,
+		)
+	case "chat":
+		_, _ = tx.Exec(
+			`INSERT INTO chats(ts_ms,dir,channel,sender,is_peer,urgent,text) VALUES(?,?,?,?,?,?,?)`,
+			ev.tsMs, asStr(f["dir"]), asStr(f["channel"]), asStr(f["sender"]),
+			boolToInt(asBool(f["is_peer"])), boolToInt(asBool(f["urgent"])), asStr(f["text"]),
+		)
+	case "pathfind":
+		sx, sy, sz := asPos3(f["start"])
+		gx, gy, gz := asPos3(f["goal"])
+		_, _ = tx.Exec(
+			`INSERT INTO pathfinds(ts_ms,dim,sx,sy,sz,gx,gy,gz,dist,moved,underground,ok,arrived,reason,replans,nodes_expanded,plan_ms,exec_ms,blocks_broken,blocks_placed)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			ev.tsMs, asStr(f["dim"]), sx, sy, sz, gx, gy, gz,
+			asFloat(f["dist"]), asFloat(f["moved"]), boolToInt(asBool(f["underground"])),
+			boolToInt(asBool(f["ok"])), boolToInt(asBool(f["arrived"])), asStr(f["reason"]),
+			asInt(f["replans"]), asInt(f["nodes_expanded"]), asInt(f["plan_ms"]),
+			asInt(f["exec_ms"]), asInt(f["blocks_broken"]), asInt(f["blocks_placed"]),
+		)
+	case "goal_decision":
+		_, _ = tx.Exec(
+			`INSERT INTO goal_decisions(ts_ms,kind,dim,target_block,expected_blocks,chosen_tool,steps,est_sec,saved_sec,ok,dur_ms,detail)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+			ev.tsMs, asStr(f["kind"]), asStr(f["dim"]), asStr(f["target_block"]),
+			asInt(f["expected_blocks"]), asStr(f["chosen_tool"]), asInt(f["steps"]),
+			asFloat(f["est_sec"]), asFloat(f["saved_sec"]), boolToInt(asBool(f["ok"])),
+			asInt(f["dur_ms"]), asStr(f["detail"]),
+		)
+	case "inv_eval":
+		_, _ = tx.Exec(
+			`INSERT INTO inv_evals(ts_ms,kind,dim,used_slots,stash_count,equip_count,drop_count,lowest_weight,detail)
+			 VALUES(?,?,?,?,?,?,?,?,?)`,
+			ev.tsMs, asStr(f["kind"]), asStr(f["dim"]), asInt(f["used_slots"]),
+			asInt(f["stash_count"]), asInt(f["equip_count"]), asInt(f["drop_count"]),
+			asFloat(f["lowest_weight"]), asStr(f["detail"]),
+		)
+	case "auto_step":
+		x, y, z := asPos3(f["pos"])
+		_, _ = tx.Exec(
+			`INSERT INTO auto_steps(ts_ms,cycle,dim,x,y,z,hp,food,inv_used,underground,has_chest,rule_goal,rule_weight,nn_top_goal,nn_top_prob,chosen_goal,action,reward,dur_ms)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			ev.tsMs, asInt(f["cycle"]), asStr(f["dim"]), x, y, z, asFloat(f["hp"]),
+			asInt(f["food"]), asInt(f["inv_used"]), boolToInt(asBool(f["underground"])),
+			boolToInt(asBool(f["has_chest"])), asStr(f["rule_goal"]), asFloat(f["rule_weight"]),
+			asStr(f["nn_top_goal"]), asFloat(f["nn_top_prob"]), asStr(f["chosen_goal"]),
+			asStr(f["action"]), asFloat(f["reward"]), asInt(f["dur_ms"]),
+		)
+	case "lifecycle":
+		_, _ = tx.Exec(
+			`INSERT INTO lifecycles(ts_ms,kind,username,model,detail) VALUES(?,?,?,?,?)`,
+			ev.tsMs, asStr(f["kind"]), asStr(f["username"]), asStr(f["model"]), asStr(f["detail"]),
+		)
+	default:
+		b, err := json.Marshal(f)
+		if err != nil {
+			b = []byte("{}")
+		}
+		_, _ = tx.Exec(`INSERT INTO misc_events(ts_ms,event,payload) VALUES(?,?,?)`, ev.tsMs, ev.event, b)
+	}
+}
+
+func boolToInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+func asStr(v any) string {
+	if v == nil {
+		return ""
+	}
+	switch x := v.(type) {
+	case string:
+		return x
+	case fmt.Stringer:
+		return x.String()
+	default:
+		return fmt.Sprintf("%v", x)
+	}
+}
+
+func asJoinedStrings(v any) (string, int) {
+	if v == nil {
+		return "", 0
+	}
+	switch x := v.(type) {
+	case []string:
+		return strings.Join(x, ","), len(x)
+	case string:
+		if x == "" {
+			return "", 0
+		}
+		return x, 1
+	default:
+		s := asStr(v)
+		if s == "" {
+			return "", 0
+		}
+		return s, 1
+	}
+}
+
+func asBool(v any) bool {
+	if b, ok := v.(bool); ok {
+		return b
+	}
+	return false
+}
+
+func asBoolDefault(v any, def bool) bool {
+	if b, ok := v.(bool); ok {
+		return b
+	}
+	return def
+}
+
+func asInt(v any) int64 {
+	switch x := v.(type) {
+	case int:
+		return int64(x)
+	case int32:
+		return int64(x)
+	case int64:
+		return x
+	case uint:
+		return int64(x)
+	case uint32:
+		return int64(x)
+	case uint64:
+		return int64(x)
+	case float32:
+		return int64(x)
+	case float64:
+		return int64(x)
+	default:
+		return 0
+	}
+}
+
+func asFloat(v any) float64 {
+	switch x := v.(type) {
+	case float64:
+		return x
+	case float32:
+		return float64(x)
+	case int:
+		return float64(x)
+	case int32:
+		return float64(x)
+	case int64:
+		return float64(x)
+	default:
+		return 0
+	}
+}
+
+func asPos3(v any) (int64, int64, int64) {
+	switch p := v.(type) {
+	case [3]int:
+		return int64(p[0]), int64(p[1]), int64(p[2])
+	case []int:
+		if len(p) >= 3 {
+			return int64(p[0]), int64(p[1]), int64(p[2])
+		}
+	case [3]int64:
+		return p[0], p[1], p[2]
+	}
+	return 0, 0, 0
 }

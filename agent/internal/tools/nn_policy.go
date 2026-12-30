@@ -7,11 +7,13 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/minorcell/moo-mc/agent/internal/motion"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -483,39 +485,145 @@ func ExtractInvSlotFeatures(
 	return f
 }
 
-// RLTraceEntry is one compact real-world survival decision transition logged for Colab offline fine-tuning.
+// RLTraceEntry is one compact real-world survival decision transition logged into telemetry.db.
 type RLTraceEntry struct {
-	TS     int64               `json:"ts"`
-	Dim    string              `json:"dim"`
-	Obs    [nnGoalObsDim]float32 `json:"obs"`
-	Action string              `json:"action"`
-	Reward float32             `json:"reward"`
+	TS     int64
+	Dim    string
+	Obs    [nnGoalObsDim]float32
+	Action string
+	Reward float32
 }
 
-var rlTraceMu sync.Mutex
-
-// AppendRLTrace appends a compact JSONL decision transition to <AGENT_DATA_DIR>/rl_traces.jsonl
-// (soft-capped at 5MB to keep the bare-metal disk tiny).
+// AppendRLTrace records a binary float32[32] decision transition into SQLite telemetry.db (rl_traces).
 func AppendRLTrace(entry RLTraceEntry) {
-	dir := os.Getenv("AGENT_DATA_DIR")
-	if dir == "" {
+	telemetry.EmitRLTrace("auto", entry.Dim, entry.Obs, entry.Action, entry.Reward, entry.Reward >= 0, 0)
+}
+
+// RecordBrainExpertTrace distills high-value LLM brain tool calls into GoalNet (obs_blob, action, reward)
+// training samples (source="brain_expert") for Colab imitation learning & offline RL fine-tuning.
+func (tb *Toolbox) RecordBrainExpertTrace(toolName, rawArgs string, ok bool, durMs int64) {
+	if tb == nil || tb.World == nil {
 		return
 	}
-	path := filepath.Join(dir, "rl_traces.jsonl")
-	rlTraceMu.Lock()
-	defer rlTraceMu.Unlock()
-	if st, err := os.Stat(path); err == nil && st.Size() > 5*1024*1024 {
-		// Rotate once when > 5MB so we keep recent real traces without unbounded disk growth.
-		_ = os.Rename(path, path+".prev")
+	var args map[string]any
+	_ = json.Unmarshal([]byte(rawArgs), &args)
+	strArg := func(k string) string {
+		if v, exists := args[k]; exists {
+			if s, ok := v.(string); ok {
+				return strings.ToLower(strings.TrimSpace(s))
+			}
+		}
+		return ""
 	}
-	b, err := json.Marshal(entry)
-	if err != nil {
+
+	mapped := ""
+	switch toolName {
+	case "use":
+		act := strArg("action")
+		item := strArg("item")
+		switch act {
+		case "eat":
+			mapped = "eat"
+		case "craft":
+			if strings.Contains(item, "pickaxe") || strings.Contains(item, "axe") ||
+				strings.Contains(item, "sword") || strings.Contains(item, "shovel") ||
+				item == "crafting_table" || item == "furnace" {
+				mapped = "craft_tool"
+			}
+		case "smelt":
+			if strings.Contains(item, "iron") || strings.Contains(item, "gold") || strings.Contains(item, "copper") {
+				mapped = "smelt_iron"
+			}
+		case "chest":
+			if op := strArg("op"); op == "put" || op == "store" || op == "deposit" {
+				mapped = "stash"
+			}
+		case "drop":
+			mapped = "drop_clutter"
+		case "attack":
+			mapped = "hunt"
+		}
+	case "dig":
+		if tb.World != nil {
+			// Check target block or nearest ore/wood keyword in args
+			if strings.Contains(rawArgs, "ore") || strings.Contains(rawArgs, "debris") || strings.Contains(rawArgs, "quartz") {
+				mapped = "gather_ore"
+			} else if strings.Contains(rawArgs, "log") || strings.Contains(rawArgs, "stem") {
+				mapped = "gather_wood"
+			}
+		}
+	case "task":
+		switch strArg("kind") {
+		case "mine":
+			mapped = "gather_ore"
+		case "farm":
+			mapped = "farm"
+		case "hunt":
+			mapped = "hunt"
+		case "explore":
+			mapped = "explore"
+		}
+	}
+	if mapped == "" {
 		return
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return
+
+	px, py, pz := tb.World.Pos()
+	bp := motion.BlockPos{X: int(math.Floor(px)), Y: int(math.Floor(py)), Z: int(math.Floor(pz))}
+	dim := tb.World.DimName()
+	tb.World.Mu.RLock()
+	hp := tb.World.Health
+	food := float32(tb.World.Food)
+	sat := tb.World.Saturation
+	dayTime := tb.World.DayTime
+	invSlots := tb.World.Inv
+	tb.World.Mu.RUnlock()
+
+	isOverworld := dim == "" || dim == "overworld"
+	invMap := tb.World.InvSummary()
+	usedSlots := tb.InventoryUsedSlots()
+	underground, _ := motion.IsUnderground(tb.World, bp)
+	isNight := isOverworld && ((dayTime%24000+24000)%24000) >= 12500 && ((dayTime%24000+24000)%24000) <= 23000
+	lowestWeight := 100.0
+	for _, sc := range ScoreInventorySlots(invSlots) {
+		if sc.CarryUtility < lowestWeight {
+			lowestWeight = sc.CarryUtility
+		}
 	}
-	defer f.Close()
-	_, _ = f.Write(append(b, '\n'))
+	supply := tb.ProbeWorldSupply()
+	hasChest := false
+	if tb.WorldMem != nil {
+		if poi, found := tb.WorldMem.FindNearest(dim, px, py, pz, "chest", "", 36); found && !tb.IsChestFullRecently(poi.Pos) {
+			dyChest := poi.Pos[1] - bp.Y
+			if dyChest < 0 {
+				dyChest = -dyChest
+			}
+			if dyChest <= 6 && (dim != "the_nether" || poi.AccessCount > 0) {
+				hasChest = true
+			}
+		}
+	}
+	_, hasDrop := tb.findNearbySafeDrop(7.0)
+	hasAnimal := false
+	if isOverworld {
+		_, _, hasAnimal = tb.findNearestFoodAnimal(32)
+	}
+	hasCrop := isOverworld && !underground && tb.hasNearbyMatureCrop(bp, 12)
+	hostileDist := 40.0
+	if nh := tb.findNearestHostile(40, ""); nh != nil {
+		hostileDist = dist3(px, py, pz, nh.X, nh.Y, nh.Z)
+	}
+
+	obs := ExtractGoalFeatures(
+		dim, hp, food, sat, bp, underground, isNight,
+		invSlots, invMap, usedSlots, lowestWeight,
+		supply.HasNearbyTable, supply.HasNearbyFurnace, hasChest, hasDrop, hasAnimal,
+		hasCrop, supply.NearIronDist > 0 || supply.NearCoalDist > 0, supply.NearWoodDist > 0,
+		hostileDist,
+	)
+	var reward float32 = 1.5
+	if !ok {
+		reward = -0.8
+	}
+	telemetry.EmitRLTrace("brain_expert", dim, obs, mapped, reward, ok, durMs)
 }

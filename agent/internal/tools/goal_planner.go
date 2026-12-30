@@ -4,9 +4,11 @@ import (
 	"context"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/minorcell/moo-mc/agent/internal/motion"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -356,6 +358,7 @@ func (tb *Toolbox) EnsureOptimalToolForTarget(ctx context.Context, blockName str
 	if ctx.Value(ctxKeyInGoalPath{}) != nil {
 		return "", false
 	}
+	t0 := time.Now()
 	inv := tb.World.InvSummary()
 	supply := tb.ProbeWorldSupply()
 	plan := PlanOptimalToolPath(inv, supply, blockName, expectedBlocks)
@@ -363,7 +366,25 @@ func (tb *Toolbox) EnsureOptimalToolForTarget(ctx context.Context, blockName str
 		return "", false
 	}
 	subCtx := context.WithValue(ctx, ctxKeyInGoalPath{}, true)
-	return tb.ExecuteOptimalToolPath(subCtx, plan, blockName)
+	gotTool, ok := tb.ExecuteOptimalToolPath(subCtx, plan, blockName)
+	savedSec := 0.0
+	if !math.IsInf(plan.DirectCostSec, 1) && !math.IsNaN(plan.DirectCostSec) {
+		savedSec = math.Round((plan.DirectCostSec-plan.TotalCostSec)*10) / 10
+	}
+	telemetry.Emit("goal_decision", map[string]any{
+		"kind":            "optimal_tool",
+		"dim":             tb.World.DimName(),
+		"target_block":    blockName,
+		"expected_blocks": expectedBlocks,
+		"chosen_tool":     plan.TargetTool,
+		"steps":           len(plan.Steps),
+		"est_sec":         math.Round(plan.TotalCostSec*10) / 10,
+		"saved_sec":       savedSec,
+		"ok":              ok,
+		"dur_ms":          time.Since(t0).Milliseconds(),
+		"detail":          plan.Summary,
+	})
+	return gotTool, ok
 }
 
 type ctxKeyInGoalPath struct{}

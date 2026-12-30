@@ -1220,6 +1220,7 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 			"inv_used":   tb.InventoryUsedSlots(),
 			"out":        telemetry.TruncateRunes(out, 600),
 		})
+		tb.RecordBrainExpertTrace(fn, raw, recOK, execDurMs)
 		shortOut := truncateRunes(out, 140)
 		if meta.Description != "" {
 			b.log("ACT", fmt.Sprintf("%s (%s) -> %s", meta.Description, fn, shortOut))

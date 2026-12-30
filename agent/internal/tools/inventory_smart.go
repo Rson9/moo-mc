@@ -2,8 +2,10 @@ package tools
 
 import (
 	"sort"
+	"strings"
 
 	"github.com/minorcell/moo-mc/agent/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -201,6 +203,15 @@ func (tb *Toolbox) AutoEquipBestGear() []string {
 		} else if shieldIdx >= 0 && tb.movePlayerSlot(shieldIdx, 45) {
 			upgraded = append(upgraded, "shield->offhand")
 		}
+	}
+	if len(upgraded) > 0 {
+		telemetry.Emit("inv_eval", map[string]any{
+			"kind":        "auto_equip",
+			"dim":         tb.World.DimName(),
+			"used_slots":  tb.InventoryUsedSlots(),
+			"equip_count": len(upgraded),
+			"detail":      strings.Join(upgraded, ","),
+		})
 	}
 	return upgraded
 }

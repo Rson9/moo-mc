@@ -9,6 +9,7 @@ import (
 
 	pk "github.com/Tnze/go-mc/net/packet"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -1808,21 +1809,36 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 // GotoGoal navigates toward any Goal implementation (GoalNear, GoalXZ, GoalCompositeAny,
 // GoalInvert, GoalLookAtBlock) with hostility avoidance, 50ms path-cell invalidation,
 // background lookahead path splicing, cooperative temporary reflex pausing, and door closing.
-func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, rangeDist float64, timeout time.Duration) GotoResult {
+func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, rangeDist float64, timeout time.Duration) (ret GotoResult) {
 	ctl.WakeUp()
 
+	gotoStart := time.Now()
 	sx, sy, sz := ctl.world.Pos()
 	startPos := Vec3{X: sx, Y: sy, Z: sz}
+	startBP := BlockPos{X: int(math.Floor(sx)), Y: int(math.Floor(sy)), Z: int(math.Floor(sz))}
+	startUnderground, _ := IsUnderground(ctl.world, startBP)
 	var goalHint *BlockPos
+	var goalInt [3]int
+	initDist := goal.Heuristic(startBP)
 	if goalPos != nil {
 		gp := BlockPos{X: int(math.Floor(goalPos.X)), Y: int(math.Floor(goalPos.Y)), Z: int(math.Floor(goalPos.Z))}
 		goalHint = &gp
+		goalInt = [3]int{gp.X, gp.Y, gp.Z}
+		initDist = math.Sqrt(distSq3(startPos, *goalPos))
 	}
+	var (
+		totalReplans       int
+		totalNodesExpanded int
+		totalPlanMs        int64
+		blocksBroken       int
+		blocksPlaced       int
+	)
 
 	ctl.world.Mu.RLock()
 	startDmgSeq := ctl.world.DamageSeq
 	startDeathSeq := ctl.world.DeathSeq
 	startChatSeq := ctl.world.ChatSeq
+	dimName := ctl.world.DimName()
 	ctl.world.Mu.RUnlock()
 
 	var deadline time.Time
@@ -1837,6 +1853,23 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 			ctl.SetSneak(false)
 		}
 		ctl.fullStop()
+		telemetry.Emit("pathfind", map[string]any{
+			"dim":            dimName,
+			"start":          [3]int{startBP.X, startBP.Y, startBP.Z},
+			"goal":           goalInt,
+			"dist":           math.Round(initDist*10) / 10,
+			"moved":          ret.Moved,
+			"underground":    startUnderground,
+			"ok":             ret.OK,
+			"arrived":        ret.Arrived,
+			"reason":         ret.Reason,
+			"replans":        totalReplans,
+			"nodes_expanded": totalNodesExpanded,
+			"plan_ms":        totalPlanMs,
+			"exec_ms":        time.Since(gotoStart).Milliseconds(),
+			"blocks_broken":  blocksBroken,
+			"blocks_placed":  blocksPlaced,
+		})
 	}()
 
 	var path []pathWaypoint
@@ -1988,6 +2021,9 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 		if len(path) == 0 {
 			startBlock := ctl.startBlockForPos(cx, cy, cz)
 			res, usable := ctl.planTwoStage(startBlock, goal, goalHint, visitedCounts, stuckReplans > 0)
+			totalReplans++
+			totalNodesExpanded += res.visitedNodes
+			totalPlanMs += res.elapsed.Milliseconds()
 			if !usable || len(res.path) == 0 {
 				if moved >= 1.0 && distToGoal <= 1.5 {
 					return GotoResult{OK: true, Arrived: true, Moved: movedRounded, Pos: posInt}
@@ -2044,6 +2080,7 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 							failedOp = true
 							break
 						}
+						blocksBroken++
 						modified = true
 					}
 				}
@@ -2062,6 +2099,7 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 							failedOp = true
 							break
 						}
+						blocksPlaced++
 						modified = true
 					}
 				}

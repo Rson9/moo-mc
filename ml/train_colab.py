@@ -14,6 +14,7 @@ import ctypes
 import math
 import os
 import platform
+import sqlite3
 import struct
 import sys
 import time
@@ -359,17 +360,80 @@ def verify_key_scenarios(lib, goal_seq, inv_seq):
     assert max_err < 1e-4, f"Zig parity mismatch: {max_err}"
 
 
+def load_real_traces_sqlite(db_path):
+    """Zero-parse binary reader for rl_traces (128-byte float32 obs_blob) in telemetry.db."""
+    if not db_path or not os.path.exists(db_path):
+        return None
+    action_to_idx = {name: i for i, name in enumerate(ACTION_NAMES)}
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        rows = conn.execute(
+            "SELECT obs_blob, action, reward, source FROM rl_traces WHERE length(obs_blob)=128 AND ok=1 AND reward > 0"
+        ).fetchall()
+    finally:
+        conn.close()
+    obs_list, act_list, w_list = [], [], []
+    for blob, act, rew, src in rows:
+        idx = action_to_idx.get(act)
+        if idx is None:
+            continue
+        vec = np.frombuffer(blob, dtype="<f4", count=OBS_DIM)
+        if not np.all(np.isfinite(vec)):
+            continue
+        obs_list.append(vec.copy())
+        act_list.append(idx)
+        # Weight LLM expert demonstrations slightly higher than auto rules
+        w_list.append(min(3.0, max(0.5, float(rew))) * (1.3 if src == "brain_expert" else 1.0))
+    if not obs_list:
+        return None
+    return (
+        np.stack(obs_list, axis=0),
+        np.array(act_list, dtype=np.int64),
+        np.array(w_list, dtype=np.float32),
+    )
+
+
+def finetune_goal_from_sqlite(goal_seq, db_path, device, epochs=12, lr=3e-4):
+    data = load_real_traces_sqlite(db_path)
+    if data is None:
+        return goal_seq
+    obs_np, act_np, w_np = data
+    print(f"[bc-finetune] Loaded {len(obs_np)} real binary traces from {db_path}")
+    goal_seq = goal_seq.to(device)
+    goal_seq.train()
+    opt = torch.optim.Adam(goal_seq.parameters(), lr=lr)
+    x = torch.from_numpy(obs_np).to(device)
+    y = torch.from_numpy(act_np).to(device)
+    w = torch.from_numpy(w_np).to(device)
+    for ep in range(epochs):
+        logits = goal_seq(x)
+        loss = (F.cross_entropy(logits, y, reduction="none") * w).mean()
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    goal_seq.eval()
+    print(f"[bc-finetune] Final weighted CE loss = {loss.item():.4f}")
+    return goal_seq.cpu()
+
+
 def main():
     base_dir = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
     out_path = os.path.join(base_dir, "policy_weights.bin")
-    if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
-        out_path = sys.argv[1]
+    db_path = None
+    args = sys.argv[1:]
+    for i, a in enumerate(args):
+        if a == "--telemetry-db" and i + 1 < len(args):
+            db_path = args[i + 1]
+        elif not a.startswith("-") and (i == 0 or args[i - 1] != "--telemetry-db"):
+            out_path = a
     device = torch.device(
         "cuda" if torch.cuda.is_available()
         else ("mps" if hasattr(torch.backends, "mps") and torch.backends.mps.is_available() else "cpu")
     )
     lib = load_zig_sim()
     goal_seq = train_goal_policy_ppo(lib, device)
+    if db_path:
+        goal_seq = finetune_goal_from_sqlite(goal_seq, db_path, device)
     inv_seq = train_inv_value_net(lib, device)
     verify_key_scenarios(lib, goal_seq, inv_seq)
     export_moow_weights(goal_seq, inv_seq, out_path)
