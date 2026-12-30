@@ -853,7 +853,7 @@
   <header class="topbar">
     <div class="brand">
       <img src="/mc/block/grass_block_side.png" alt="" width="16" height="16" class="mc-pixel" />
-      <span class="mc-font title">MOO</span>
+      <span id="brandTitle" class="mc-font title">MOO</span>
       <img id="lamp" src="/mc/block/redstone_lamp.png" alt="" width="14" height="14" class="mc-pixel" />
       <span id="action" class="action">▶ 连接中...</span>
     </div>
@@ -934,8 +934,8 @@
     <div id="invVanilla" class="inv-vanilla">
       <button id="btnInvClose" class="inv-close-x" type="button" title="关闭 (E)">✕</button>
       <div class="inv-preview">
-        <div class="inv-preview-face"></div>
-        <div class="mc-font inv-preview-name">moo</div>
+        <div id="invPreviewFace" class="inv-preview-face"></div>
+        <div id="invPreviewName" class="mc-font inv-preview-name">moo</div>
       </div>
       <div id="invSlotsLayer"></div>
     </div>
@@ -947,9 +947,13 @@
   </section>
 
   <script type="module">
-    import { MooWebGLViewer } from "/viewer.js?v=20261230d";
+    import { MooWebGLViewer } from "/viewer.js?v=20261230e";
 
     const $mcChat = document.getElementById("mcChat");
+    const $brandTitle = document.getElementById("brandTitle");
+    const $invPreviewFace = document.getElementById("invPreviewFace");
+    const $invPreviewName = document.getElementById("invPreviewName");
+    let currentPlayerName = "moo";
 
     const $lamp = document.getElementById("lamp");
     const $action = document.getElementById("action");
@@ -1438,7 +1442,7 @@
       if (m === "follow") {
         showToast("智能视角：自动背后追尾 + 遇墙绕避 + 室内外自适应（滚轮调距 · 拖拽临时观察）", 4200);
       } else if (m === "free") {
-        showToast("自由视角：WASD 移动 · Space/Shift 升降 · 拖拽/双击锁定视角 · 滚轮调速 · R 回到 moo", 5200);
+        showToast(`自由视角：WASD 移动 · Space/Shift 升降 · 拖拽/双击锁定视角 · 滚轮调速 · R 回到 ${currentPlayerName}`, 5200);
       }
     }
 
@@ -1460,9 +1464,26 @@
     }
 
     let lastLogKey = "";
+    function applyPlayerIdentity(username) {
+      const name = (username || "").trim();
+      if (!name || name === currentPlayerName) return;
+      currentPlayerName = name;
+      const upper = name.toUpperCase();
+      document.title = `${upper} · Minecraft 实时视角`;
+      if ($brandTitle) $brandTitle.textContent = upper;
+      if ($invPreviewName) $invPreviewName.textContent = name;
+      if ($invPreviewFace) {
+        $invPreviewFace.style.backgroundImage = `url("/api/skin?name=${encodeURIComponent(name)}")`;
+      }
+      const adminTitle = document.getElementById("adminModalTitle");
+      if (adminTitle) adminTitle.textContent = `⚙ ${upper} ADMIN`;
+      viewer.setPlayerName(name);
+    }
+
     function renderOverview(data) {
       const agent = data.agent || {};
       const srv = data.server || {};
+      if (agent.username) applyPlayerIdentity(agent.username);
 
       $lamp.src = agent.online ? "/mc/block/redstone_lamp_on.png" : "/mc/block/redstone_lamp.png";
       const actText = "▶ " + (agent.currentAction || (agent.online ? "运行中" : "连接中..."));
@@ -1630,7 +1651,7 @@
   <div id="adminModal" class="admin-backdrop" role="dialog" aria-modal="true" aria-label="Admin 配置面板">
     <div class="admin-card">
       <div class="admin-head">
-        <h3 class="mc-font">⚙ MOO ADMIN</h3>
+        <h3 id="adminModalTitle" class="mc-font">⚙ MOO ADMIN</h3>
         <button id="adminClose" class="admin-close" type="button" title="关闭">✕</button>
       </div>
 

@@ -4,6 +4,7 @@ import {
   loadCelestialTexture,
   createPlayerRig,
   createFirstPersonHand,
+  updatePlayerIdentity,
   updateHeldItemMesh,
   updatePlayerArmor,
   updateDroppedItemVisual,
@@ -12,7 +13,7 @@ import {
   setEntityDamageFlash,
   createSpeechBubble,
   updateSpeechBubble,
-} from "/entities.js?v=20261228b";
+} from "/entities.js?v=20261230e";
 
 // 6-face connectivity BFS helpers (matching mesher.worker.js PAIR_BIT)
 const BFS_DIRS = [
@@ -271,6 +272,7 @@ export class MooWebGLViewer {
 
     this.fpHand = createFirstPersonHand("moo");
     this.camera.add(this.fpHand);
+    this.playerName = "moo";
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
@@ -419,7 +421,7 @@ export class MooWebGLViewer {
     }
     this.scene.add(this.cloudGroup);
 
-    // Full 64x64 textured Moo player character + live floating action bubble
+    // Full 64x64 textured player character + live floating action bubble
     this.mooAvatar = createPlayerRig("/api/skin?name=moo", "moo", 64, true);
     this.mooBubble = createSpeechBubble();
     this.mooBubble.position.set(0, 2.86, 0);
@@ -995,6 +997,13 @@ export class MooWebGLViewer {
     this.fpHand.visible = this.mode === "pov";
     this.shadowDirty = true;
     this._emitHud();
+  }
+
+  setPlayerName(name) {
+    const clean = (name || "").trim();
+    if (!clean || clean === this.playerName) return;
+    this.playerName = clean;
+    updatePlayerIdentity(this.mooAvatar, this.fpHand, clean);
   }
 
   setPaused(p) {

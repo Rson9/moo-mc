@@ -259,6 +259,7 @@ export function createFirstPersonHand(playerName = "moo") {
   holder.position.set(0.46, -0.44, -0.58);
   holder.rotation.set(-0.55, 0.35, 0.22);
   holder.userData.armMeshes = [arm, sleeve];
+  holder.userData.handMats = [mat, matOverlay];
   holder.userData.itemSlot = new THREE.Group();
   holder.add(holder.userData.itemSlot);
   holder.userData.heldItemName = "";
@@ -446,6 +447,7 @@ export function createPlayerRig(skinUrl, label, texH = 64, hasOuterLayer = true)
     const tag = makeNameTag(label);
     tag.position.y = 2.3;
     root.add(tag);
+    root.userData.nameTag = tag;
   }
 
   // Attach 3D worn armor layers (initially hidden, toggled dynamically by updatePlayerArmor)
@@ -487,6 +489,41 @@ export function createPlayerRig(skinUrl, label, texH = 64, hasOuterLayer = true)
   };
   root.userData.rig = { headPivot, rightArm, leftArm, rightLeg, leftLeg, walkPhase: 0, swingProg: 0, bodyMats: [mat, matOuter] };
   return root;
+}
+
+// Dynamically updates the player's 3D skin texture and overhead nameplate when the active
+// Minecraft username is fetched from /api/overview (e.g., "yoo" instead of hardcoded "moo").
+export function updatePlayerIdentity(rig, fpHand, playerName) {
+  const name = (playerName || "").trim();
+  if (!name) return;
+  const skinUrl = `/api/skin?name=${encodeURIComponent(name)}`;
+  const tex = loadPixelTexture(skinUrl);
+  if (rig) {
+    if (rig.userData.rig && Array.isArray(rig.userData.rig.bodyMats)) {
+      for (const m of rig.userData.rig.bodyMats) {
+        m.map = tex;
+        m.needsUpdate = true;
+      }
+    }
+    if (rig.userData.nameTag) {
+      rig.remove(rig.userData.nameTag);
+      if (rig.userData.nameTag.material && rig.userData.nameTag.material.map) {
+        rig.userData.nameTag.material.map.dispose();
+      }
+      if (rig.userData.nameTag.material) rig.userData.nameTag.material.dispose();
+      rig.userData.nameTag = null;
+    }
+    const tag = makeNameTag(name);
+    tag.position.y = 2.3;
+    rig.add(tag);
+    rig.userData.nameTag = tag;
+  }
+  if (fpHand && Array.isArray(fpHand.userData.handMats)) {
+    for (const m of fpHand.userData.handMats) {
+      m.map = tex;
+      m.needsUpdate = true;
+    }
+  }
 }
 
 function armorMaterialKey(itemName) {
