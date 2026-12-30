@@ -230,6 +230,105 @@ func (tb *Toolbox) DrinkForReflex(ctx context.Context, itemName string) bool {
 	return ok
 }
 
+// findPotionSlotByEffect locates a drinkable or splash potion in inventory (hotbar preferred)
+// whose Potion component contains effectKeyword (e.g. "fire_resistance", "healing", "water").
+func (tb *Toolbox) findPotionSlotByEffect(itemName, effectKeyword string) int {
+	if tb.World == nil {
+		return -1
+	}
+	kw := strings.ToLower(strings.TrimSpace(effectKeyword))
+	matches := func(sl world.Slot) bool {
+		if sl.Count <= 0 || sl.Name != itemName {
+			return false
+		}
+		p := strings.ToLower(strings.TrimPrefix(sl.Potion, "minecraft:"))
+		if kw == "water" {
+			return p == "water"
+		}
+		return strings.Contains(p, kw)
+	}
+	tb.World.Mu.RLock()
+	defer tb.World.Mu.RUnlock()
+	for i := 36; i <= 44; i++ {
+		if matches(tb.World.Inv[i]) {
+			return i
+		}
+	}
+	for i := 9; i <= 35; i++ {
+		if matches(tb.World.Inv[i]) {
+			return i
+		}
+	}
+	return -1
+}
+
+// DrinkPotionForReflex drinks a carried potion matching effectKeyword (e.g. "fire_resistance")
+// without re-locking ActionMu.
+func (tb *Toolbox) DrinkPotionForReflex(ctx context.Context, effectKeyword string) bool {
+	idx := tb.findPotionSlotByEffect("potion", effectKeyword)
+	if idx < 0 {
+		return false
+	}
+	hotbarSlot := idx - 36
+	if idx < 36 {
+		target := 36 + tb.World.HeldSlot
+		if !tb.movePlayerSlot(idx, target) {
+			return false
+		}
+		hotbarSlot = tb.World.HeldSlot
+	}
+	tb.selectHotbar(hotbarSlot)
+	dur := drinkDuration("potion")
+	if dur <= 0 {
+		dur = 1750 * time.Millisecond
+	}
+	res := tb.drinkHeldItem(ctx, "potion", dur)
+	ok, _ := res["ok"].(bool)
+	return ok
+}
+
+// ThrowSplashPotionForReflex throws a carried splash_potion matching effectKeyword
+// (e.g. "water" to extinguish Nether fire, "fire_resistance", or "healing") straight at feet (0ms animation).
+func (tb *Toolbox) ThrowSplashPotionForReflex(ctx context.Context, effectKeyword string) bool {
+	if tb.Client == nil || tb.Ctrl == nil || tb.World == nil {
+		return false
+	}
+	idx := tb.findPotionSlotByEffect("splash_potion", effectKeyword)
+	if idx < 0 {
+		return false
+	}
+	hotbarSlot := idx - 36
+	if idx < 36 {
+		target := 36 + tb.World.HeldSlot
+		if !tb.movePlayerSlot(idx, target) {
+			return false
+		}
+		hotbarSlot = tb.World.HeldSlot
+	}
+	tb.selectHotbar(hotbarSlot)
+	tb.Ctrl.Stop()
+	tb.World.Mu.Lock()
+	wasShield := tb.World.ReflexShieldUp
+	tb.World.ReflexShieldUp = false
+	tb.World.UsingMainHand = true
+	curYaw := tb.World.Yaw
+	tb.World.Mu.Unlock()
+	if wasShield {
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(proto.PlayerActionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+		time.Sleep(40 * time.Millisecond)
+	}
+	defer func() {
+		tb.World.Mu.Lock()
+		tb.World.UsingMainHand = false
+		tb.World.Mu.Unlock()
+	}()
+	tb.Ctrl.LookAngles(curYaw, 88.0)
+	time.Sleep(40 * time.Millisecond)
+	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(curYaw), pk.Float(88.0)))
+	time.Sleep(80 * time.Millisecond)
+	return true
+}
+
 // EnsureHotbarInvariants keeps at least 1 disposable scaffold stack in the hotbar when available
 // in slots 9..35 (stationary-safe, Baritone InventoryBehavior invariant).
 func (tb *Toolbox) EnsureHotbarInvariants() {

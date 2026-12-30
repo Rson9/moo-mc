@@ -940,35 +940,37 @@ func EntityHasTag(name string, tag uint32) bool { return entityTagBits[name]&tag
 }
 
 type blockPropJSON struct {
-	HasCollision  bool    `json:"hasCollision"`
-	EmptyShape    bool    `json:"emptyShape"`
-	FullCube      bool    `json:"fullCube"`
-	MinY          float64 `json:"minY"`
-	MaxY          float64 `json:"maxY"`
-	Friction      float64 `json:"friction"`
-	SpeedFactor   float64 `json:"speedFactor"`
-	JumpFactor    float64 `json:"jumpFactor"`
-	DestroyTime   float64 `json:"destroyTime"`
-	CanOcclude    bool    `json:"canOcclude"`
-	RequiresTool  bool    `json:"requiresTool"`
-	Replaceable   bool    `json:"replaceable"`
-	LightEmission int     `json:"lightEmission"`
-	HasFluid      bool    `json:"hasFluid"`
-	IsAir         bool    `json:"isAir"`
+	HasCollision    bool    `json:"hasCollision"`
+	EmptyShape      bool    `json:"emptyShape"`
+	FullCube        bool    `json:"fullCube"`
+	MinY            float64 `json:"minY"`
+	MaxY            float64 `json:"maxY"`
+	Friction        float64 `json:"friction"`
+	SpeedFactor     float64 `json:"speedFactor"`
+	JumpFactor      float64 `json:"jumpFactor"`
+	DestroyTime     float64 `json:"destroyTime"`
+	BlastResistance float64 `json:"blastResistance"`
+	CanOcclude      bool    `json:"canOcclude"`
+	RequiresTool    bool    `json:"requiresTool"`
+	Replaceable     bool    `json:"replaceable"`
+	LightEmission   int     `json:"lightEmission"`
+	HasFluid        bool    `json:"hasFluid"`
+	IsAir           bool    `json:"isAir"`
 }
 
 type itemPropJSON struct {
-	MaxStack       int     `json:"maxStack"`
-	MaxDamage      int32   `json:"maxDamage"`
-	FoodNutrition  int     `json:"foodNutrition"`
-	FoodSaturation float64 `json:"foodSaturation"`
-	CanAlwaysEat   bool    `json:"canAlwaysEat"`
-	EquipSlot      string  `json:"equipSlot"`
-	IsFuel         bool    `json:"isFuel"`
-	Armor          float64 `json:"armor"`
-	ArmorToughness float64 `json:"armorToughness"`
-	AttackDamage   float64 `json:"attackDamage"`
-	AttackSpeed    float64 `json:"attackSpeed"`
+	MaxStack            int     `json:"maxStack"`
+	MaxDamage           int32   `json:"maxDamage"`
+	FoodNutrition       int     `json:"foodNutrition"`
+	FoodSaturation      float64 `json:"foodSaturation"`
+	CanAlwaysEat        bool    `json:"canAlwaysEat"`
+	EquipSlot           string  `json:"equipSlot"`
+	IsFuel              bool    `json:"isFuel"`
+	Armor               float64 `json:"armor"`
+	ArmorToughness      float64 `json:"armorToughness"`
+	AttackDamage        float64 `json:"attackDamage"`
+	AttackSpeed         float64 `json:"attackSpeed"`
+	KnockbackResistance float64 `json:"knockbackResistance"`
 }
 
 type entityPropJSON struct {
@@ -980,7 +982,152 @@ type entityPropJSON struct {
 	FireImmune bool    `json:"fireImmune"`
 }
 
-func genRuntimeProps(reportsDir, outDir string) error {
+type itemComponentExtra struct {
+	FuelBurnTicks     int32
+	ConsumeSeconds    float32
+	HasHarmfulEffect  bool
+	ClearsAllEffects  bool
+	CuresPoison       bool
+	TeleportOnConsume bool
+	DeathProtection   bool
+}
+
+func loadFuelBurnTimesFromJar(jarPath string) map[string]int32 {
+	out := make(map[string]int32)
+	if jarPath == "" {
+		return out
+	}
+	r, err := zip.OpenReader(jarPath)
+	if err != nil {
+		return out
+	}
+	defer r.Close()
+	for _, f := range r.File {
+		if !strings.HasPrefix(f.Name, "data/minecraft/context_int_provider/cooking/") || !strings.HasSuffix(f.Name, ".json") {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			continue
+		}
+		raw, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		var obj struct {
+			Left int32 `json:"left"`
+		}
+		if json.Unmarshal(raw, &obj) == nil && obj.Left > 0 {
+			id := "minecraft:cooking/" + strings.TrimSuffix(filepath.Base(f.Name), ".json")
+			out[id] = obj.Left
+		}
+	}
+	return out
+}
+
+func isHarmfulEffectID(id string) bool {
+	id = strings.TrimPrefix(id, "minecraft:")
+	switch id {
+	case "poison", "hunger", "nausea", "wither", "weakness", "slowness",
+		"mining_fatigue", "blindness", "darkness", "instant_damage",
+		"fatal_poison", "bad_omen", "oozing", "weaving", "wind_charged", "infested":
+		return true
+	}
+	return false
+}
+
+func loadItemComponents(reportsDir, jarPath string) map[string]itemComponentExtra {
+	out := make(map[string]itemComponentExtra)
+	burnMap := loadFuelBurnTimesFromJar(jarPath)
+	compDir := filepath.Join(reportsDir, "minecraft", "components", "item")
+	entries, err := os.ReadDir(compDir)
+	if err != nil {
+		return out
+	}
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+			continue
+		}
+		name := strings.TrimSuffix(ent.Name(), ".json")
+		raw, err := os.ReadFile(filepath.Join(compDir, ent.Name()))
+		if err != nil {
+			continue
+		}
+		var doc struct {
+			Components map[string]json.RawMessage `json:"components"`
+		}
+		if json.Unmarshal(raw, &doc) != nil {
+			continue
+		}
+		var ex itemComponentExtra
+		if cfRaw, ok := doc.Components["minecraft:cooking_fuel"]; ok {
+			var cf struct {
+				BurnTime string `json:"burn_time"`
+			}
+			if json.Unmarshal(cfRaw, &cf) == nil {
+				if ticks, found := burnMap[cf.BurnTime]; found {
+					ex.FuelBurnTicks = ticks
+				}
+			}
+		}
+		if _, ok := doc.Components["minecraft:death_protection"]; ok {
+			ex.DeathProtection = true
+		}
+		if consRaw, ok := doc.Components["minecraft:consumable"]; ok {
+			var cons struct {
+				ConsumeSeconds   *float64 `json:"consume_seconds"`
+				OnConsumeEffects []struct {
+					Type    string          `json:"type"`
+					Effects json.RawMessage `json:"effects"`
+				} `json:"on_consume_effects"`
+			}
+			if json.Unmarshal(consRaw, &cons) == nil {
+				if cons.ConsumeSeconds != nil {
+					ex.ConsumeSeconds = float32(*cons.ConsumeSeconds)
+				} else {
+					ex.ConsumeSeconds = 1.6
+				}
+				for _, eff := range cons.OnConsumeEffects {
+					switch eff.Type {
+					case "minecraft:clear_all_effects":
+						ex.ClearsAllEffects = true
+					case "minecraft:teleport_randomly":
+						ex.TeleportOnConsume = true
+					case "minecraft:remove_effects":
+						var single string
+						if json.Unmarshal(eff.Effects, &single) == nil {
+							if strings.TrimPrefix(single, "minecraft:") == "poison" {
+								ex.CuresPoison = true
+							}
+						} else {
+							var list []string
+							if json.Unmarshal(eff.Effects, &list) == nil {
+								for _, id := range list {
+									if strings.TrimPrefix(id, "minecraft:") == "poison" {
+										ex.CuresPoison = true
+									}
+								}
+							}
+						}
+					case "minecraft:apply_effects":
+						var list []struct {
+							ID string `json:"id"`
+						}
+						if json.Unmarshal(eff.Effects, &list) == nil {
+							for _, e := range list {
+								if isHarmfulEffectID(e.ID) {
+									ex.HasHarmfulEffect = true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		out[name] = ex
+	}
+	return out
+}
+
+func genRuntimeProps(reportsDir, jarPath, outDir string) error {
 	bRaw, err := os.ReadFile(filepath.Join(reportsDir, "blocks_props.json"))
 	if err != nil {
 		return err
@@ -1006,40 +1153,50 @@ func genRuntimeProps(reportsDir, outDir string) error {
 	if err := json.Unmarshal(eRaw, &entities); err != nil {
 		return err
 	}
+	compExtras := loadItemComponents(reportsDir, jarPath)
 
 	var buf bytes.Buffer
-	buf.WriteString("// Code generated by cmd/codegen from MC 26.4.1 Bootstrap runtime dump; DO NOT EDIT.\n\n")
+	buf.WriteString("// Code generated by cmd/codegen from MC 26.4.1 Bootstrap runtime dump + default components; DO NOT EDIT.\n\n")
 	buf.WriteString("package proto\n\n")
 	buf.WriteString(`type BlockRuntimeProps struct {
-	HasCollision  bool
-	EmptyShape    bool
-	FullCube      bool
-	MinY          float32
-	MaxY          float32
-	Friction      float32
-	SpeedFactor   float32
-	JumpFactor    float32
-	DestroyTime   float32
-	CanOcclude    bool
-	RequiresTool  bool
-	Replaceable   bool
-	LightEmission uint8
-	HasFluid      bool
-	IsAir         bool
+	HasCollision    bool
+	EmptyShape      bool
+	FullCube        bool
+	MinY            float32
+	MaxY            float32
+	Friction        float32
+	SpeedFactor     float32
+	JumpFactor      float32
+	DestroyTime     float32
+	BlastResistance float32
+	CanOcclude      bool
+	RequiresTool    bool
+	Replaceable     bool
+	LightEmission   uint8
+	HasFluid        bool
+	IsAir           bool
 }
 
 type ItemRuntimeProps struct {
-	MaxStack       int16
-	MaxDamage      int32
-	FoodNutrition  int16
-	FoodSaturation float32
-	CanAlwaysEat   bool
-	EquipSlot      string
-	IsFuel         bool
-	Armor          float32
-	ArmorToughness float32
-	AttackDamage   float32
-	AttackSpeed    float32
+	MaxStack            int16
+	MaxDamage           int32
+	FoodNutrition       int16
+	FoodSaturation      float32
+	CanAlwaysEat        bool
+	EquipSlot           string
+	IsFuel              bool
+	FuelBurnTicks       int32
+	ConsumeSeconds      float32
+	HasHarmfulEffect    bool
+	ClearsAllEffects    bool
+	CuresPoison         bool
+	TeleportOnConsume   bool
+	DeathProtection     bool
+	Armor               float32
+	ArmorToughness      float32
+	KnockbackResistance float32
+	AttackDamage        float32
+	AttackSpeed         float32
 }
 
 type EntityRuntimeProps struct {
@@ -1061,9 +1218,9 @@ type EntityRuntimeProps struct {
 	buf.WriteString("var blockRuntimeProps = map[string]BlockRuntimeProps{\n")
 	for _, k := range bKeys {
 		p := blocks[k]
-		fmt.Fprintf(&buf, "\t%q: {%v, %v, %v, %g, %g, %g, %g, %g, %g, %v, %v, %v, %d, %v, %v},\n",
+		fmt.Fprintf(&buf, "\t%q: {%v, %v, %v, %g, %g, %g, %g, %g, %g, %g, %v, %v, %v, %d, %v, %v},\n",
 			k, p.HasCollision, p.EmptyShape, p.FullCube, p.MinY, p.MaxY, p.Friction, p.SpeedFactor, p.JumpFactor,
-			p.DestroyTime, p.CanOcclude, p.RequiresTool, p.Replaceable, p.LightEmission, p.HasFluid, p.IsAir)
+			p.DestroyTime, p.BlastResistance, p.CanOcclude, p.RequiresTool, p.Replaceable, p.LightEmission, p.HasFluid, p.IsAir)
 	}
 	buf.WriteString("}\n\n")
 
@@ -1075,9 +1232,13 @@ type EntityRuntimeProps struct {
 	buf.WriteString("var itemRuntimeProps = map[string]ItemRuntimeProps{\n")
 	for _, k := range iKeys {
 		p := items[k]
-		fmt.Fprintf(&buf, "\t%q: {%d, %d, %d, %g, %v, %q, %v, %g, %g, %g, %g},\n",
+		ex := compExtras[k]
+		isFuel := p.IsFuel || ex.FuelBurnTicks > 0
+		fmt.Fprintf(&buf, "\t%q: {%d, %d, %d, %g, %v, %q, %v, %d, %g, %v, %v, %v, %v, %v, %g, %g, %g, %g, %g},\n",
 			k, p.MaxStack, p.MaxDamage, p.FoodNutrition, p.FoodSaturation, p.CanAlwaysEat,
-			p.EquipSlot, p.IsFuel, p.Armor, p.ArmorToughness, p.AttackDamage, p.AttackSpeed)
+			p.EquipSlot, isFuel, ex.FuelBurnTicks, ex.ConsumeSeconds,
+			ex.HasHarmfulEffect, ex.ClearsAllEffects, ex.CuresPoison, ex.TeleportOnConsume, ex.DeathProtection,
+			p.Armor, p.ArmorToughness, p.KnockbackResistance, p.AttackDamage, p.AttackSpeed)
 	}
 	buf.WriteString("}\n\n")
 
@@ -1114,6 +1275,463 @@ func AllItemRuntimeProps() map[string]ItemRuntimeProps     { return itemRuntimeP
 `)
 
 	return writeFormatted(filepath.Join(outDir, "runtime_props_gen.go"), buf.Bytes())
+}
+
+func expandRecipeIngredient(raw json.RawMessage, itemTags map[string]map[string]bool) []string {
+	var single string
+	if json.Unmarshal(raw, &single) == nil && single != "" {
+		if strings.HasPrefix(single, "#") {
+			tag := strings.TrimPrefix(strings.TrimPrefix(single, "#"), "minecraft:")
+			var out []string
+			for k := range itemTags[tag] {
+				out = append(out, k)
+			}
+			sort.Strings(out)
+			return out
+		}
+		return []string{strings.TrimPrefix(single, "minecraft:")}
+	}
+	var list []string
+	if json.Unmarshal(raw, &list) == nil && len(list) > 0 {
+		seen := make(map[string]bool, len(list))
+		var out []string
+		for _, s := range list {
+			if strings.HasPrefix(s, "#") {
+				tag := strings.TrimPrefix(strings.TrimPrefix(s, "#"), "minecraft:")
+				for k := range itemTags[tag] {
+					if !seen[k] {
+						seen[k] = true
+						out = append(out, k)
+					}
+				}
+			} else {
+				n := strings.TrimPrefix(s, "minecraft:")
+				if n != "" && !seen[n] {
+					seen[n] = true
+					out = append(out, n)
+				}
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
+	return nil
+}
+
+func genSmelting(jarPath, outDir string) error {
+	resolved, err := resolveJarTags(jarPath)
+	if err != nil {
+		return err
+	}
+	itemTags := resolved["item"]
+
+	r, err := zip.OpenReader(jarPath)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	type smeltEntry struct {
+		Output string
+		Ticks  int
+		XP     float64
+	}
+	byStation := map[string]map[string]smeltEntry{
+		"furnace":       {},
+		"blast_furnace": {},
+		"smoker":        {},
+		"campfire":      {},
+	}
+
+	for _, f := range r.File {
+		if !strings.HasPrefix(f.Name, "data/minecraft/recipe/") || !strings.HasSuffix(f.Name, ".json") {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			continue
+		}
+		raw, _ := io.ReadAll(rc)
+		_ = rc.Close()
+
+		var rec struct {
+			Type        string          `json:"type"`
+			CookingTime int             `json:"cookingtime"`
+			Experience  float64         `json:"experience"`
+			Ingredient  json.RawMessage `json:"ingredient"`
+			Result      struct {
+				ID string `json:"id"`
+			} `json:"result"`
+		}
+		if json.Unmarshal(raw, &rec) != nil || rec.Result.ID == "" {
+			continue
+		}
+		var station string
+		defaultTicks := 200
+		switch rec.Type {
+		case "minecraft:smelting":
+			station = "furnace"
+			defaultTicks = 200
+		case "minecraft:blasting":
+			station = "blast_furnace"
+			defaultTicks = 100
+		case "minecraft:smoking":
+			station = "smoker"
+			defaultTicks = 100
+		case "minecraft:campfire_cooking":
+			station = "campfire"
+			defaultTicks = 600
+		default:
+			continue
+		}
+		ticks := rec.CookingTime
+		if ticks <= 0 {
+			ticks = defaultTicks
+		}
+		if (station == "blast_furnace" || station == "smoker") && ticks == 200 {
+			// In MC 26.4.1 JSONs cookingtime may be nominal 200 while fast_cooking halves it to 100 ticks.
+			ticks = 100
+		}
+		outID := strings.TrimPrefix(rec.Result.ID, "minecraft:")
+		for _, ing := range expandRecipeIngredient(rec.Ingredient, itemTags) {
+			if ing == "" {
+				continue
+			}
+			byStation[station][ing] = smeltEntry{
+				Output: outID,
+				Ticks:  ticks,
+				XP:     rec.Experience,
+			}
+		}
+	}
+
+	var buf bytes.Buffer
+	buf.WriteString("// Code generated by cmd/codegen from MC 26.4.1 JAR data/minecraft/recipe/*; DO NOT EDIT.\n\n")
+	buf.WriteString("package proto\n\n")
+	buf.WriteString(`import "strings"
+
+type SmeltRecipe struct {
+	Output       string
+	CookingTicks int16
+	Experience   float32
+}
+
+var smeltingRecipesByStation = map[string]map[string]SmeltRecipe{
+`)
+	for _, st := range []string{"furnace", "blast_furnace", "smoker", "campfire"} {
+		fmt.Fprintf(&buf, "\t%q: {\n", st)
+		keys := make([]string, 0, len(byStation[st]))
+		for k := range byStation[st] {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			e := byStation[st][k]
+			fmt.Fprintf(&buf, "\t\t%q: {%q, %d, %g},\n", k, e.Output, e.Ticks, e.XP)
+		}
+		buf.WriteString("\t},\n")
+	}
+	buf.WriteString(`}
+
+func normalizeSmeltStation(station string) string {
+	s := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(station)), "minecraft:")
+	switch s {
+	case "blast_furnace":
+		return "blast_furnace"
+	case "smoker":
+		return "smoker"
+	case "campfire", "soul_campfire":
+		return "campfire"
+	default:
+		return "furnace"
+	}
+}
+
+// SmeltRecipeFor returns the exact vanilla 26.4.1 smelting/cooking recipe for (station, item).
+func SmeltRecipeFor(station, item string) (SmeltRecipe, bool) {
+	st := normalizeSmeltStation(station)
+	nm := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(item)), "minecraft:")
+	r, ok := smeltingRecipesByStation[st][nm]
+	return r, ok
+}
+
+// CanSmeltIn reports whether item is a valid vanilla 26.4.1 input for the given station
+// ("furnace", "blast_furnace", "smoker", "campfire", or "soul_campfire").
+func CanSmeltIn(station, item string) bool {
+	_, ok := SmeltRecipeFor(station, item)
+	return ok
+}
+
+// IsSmeltableAny reports whether item can be smelted/cooked in at least one vanilla furnace-family station.
+func IsSmeltableAny(item string) bool {
+	nm := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(item)), "minecraft:")
+	for _, tbl := range smeltingRecipesByStation {
+		if _, ok := tbl[nm]; ok {
+			return true
+		}
+	}
+	return false
+}
+`)
+	return writeFormatted(filepath.Join(outDir, "smelting_gen.go"), buf.Bytes())
+}
+
+func genLootAndTrades(jarPath, outDir string) error {
+	r, err := zip.OpenReader(jarPath)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	silkLoss := map[string]string{} // block -> fallback item dropped without silk touch ("" means drops nothing)
+	type barterEntry struct {
+		Item   string
+		Weight int
+	}
+	var barter []barterEntry
+	totalBarterWeight := 0
+
+	type tradeEntry struct {
+		Prof       string
+		Level      int
+		WantsItem  string
+		WantsCount int
+		GivesItem  string
+		GivesCount int
+		MaxUses    int
+	}
+	var trades []tradeEntry
+
+	for _, f := range r.File {
+		switch {
+		case strings.HasPrefix(f.Name, "data/minecraft/loot_table/blocks/") && strings.HasSuffix(f.Name, ".json"):
+			rc, err := f.Open()
+			if err != nil {
+				continue
+			}
+			raw, _ := io.ReadAll(rc)
+			_ = rc.Close()
+			if !bytes.Contains(raw, []byte("can_silk_touch")) {
+				continue
+			}
+			bname := strings.TrimSuffix(filepath.Base(f.Name), ".json")
+			// Skip ores that intentionally yield minerals without silk touch (coal_ore, diamond_ore, etc.)
+			if strings.HasSuffix(bname, "_ore") || bname == "ancient_debris" {
+				continue
+			}
+			var lt struct {
+				Pools []struct {
+					Entries []struct {
+						Type      string `json:"type"`
+						Name      string `json:"name"`
+						Condition any    `json:"condition"`
+						Children  []struct {
+							Type      string `json:"type"`
+							Name      string `json:"name"`
+							Condition any    `json:"condition"`
+						} `json:"children"`
+					} `json:"entries"`
+				} `json:"pools"`
+			}
+			if json.Unmarshal(raw, &lt) != nil {
+				continue
+			}
+			hasSilkSelf := false
+			fallbackDrop := ""
+			for _, pool := range lt.Pools {
+				for _, ent := range pool.Entries {
+					if ent.Type == "minecraft:item" && strings.TrimPrefix(ent.Name, "minecraft:") == bname {
+						hasSilkSelf = true
+					}
+					if ent.Type == "minecraft:alternatives" && len(ent.Children) > 0 {
+						for _, ch := range ent.Children {
+							chName := strings.TrimPrefix(ch.Name, "minecraft:")
+							cStr := fmt.Sprintf("%v", ch.Condition)
+							if strings.Contains(cStr, "can_silk_touch") && chName == bname {
+								hasSilkSelf = true
+							} else if ch.Type == "minecraft:item" && chName != "" && chName != bname && fallbackDrop == "" {
+								fallbackDrop = chName
+							}
+						}
+					}
+				}
+			}
+			if hasSilkSelf {
+				silkLoss[bname] = fallbackDrop
+			}
+
+		case f.Name == "data/minecraft/loot_table/gameplay/piglin_bartering.json":
+			rc, err := f.Open()
+			if err != nil {
+				continue
+			}
+			raw, _ := io.ReadAll(rc)
+			_ = rc.Close()
+			var lt struct {
+				Pools []struct {
+					Entries []struct {
+						Name   string `json:"name"`
+						Weight int    `json:"weight"`
+					} `json:"entries"`
+				} `json:"pools"`
+			}
+			if json.Unmarshal(raw, &lt) == nil {
+				for _, pool := range lt.Pools {
+					for _, ent := range pool.Entries {
+						nm := strings.TrimPrefix(ent.Name, "minecraft:")
+						wt := ent.Weight
+						if wt <= 0 {
+							wt = 1
+						}
+						if nm != "" {
+							barter = append(barter, barterEntry{Item: nm, Weight: wt})
+							totalBarterWeight += wt
+						}
+					}
+				}
+			}
+
+		case strings.HasPrefix(f.Name, "data/minecraft/villager_trade/") && strings.HasSuffix(f.Name, ".json"):
+			rel := strings.TrimPrefix(f.Name, "data/minecraft/villager_trade/")
+			parts := strings.Split(rel, "/")
+			if len(parts) < 3 {
+				continue
+			}
+			prof := parts[0]
+			lvl := 1
+			_, _ = fmt.Sscanf(parts[1], "%d", &lvl)
+			rc, err := f.Open()
+			if err != nil {
+				continue
+			}
+			raw, _ := io.ReadAll(rc)
+			_ = rc.Close()
+			var tr struct {
+				Wants struct {
+					ID    string `json:"id"`
+					Count any    `json:"count"`
+				} `json:"wants"`
+				Gives struct {
+					ID    string `json:"id"`
+					Count any    `json:"count"`
+				} `json:"gives"`
+				MaxUses int `json:"max_uses"`
+			}
+			if json.Unmarshal(raw, &tr) != nil {
+				continue
+			}
+			wID := strings.TrimPrefix(tr.Wants.ID, "minecraft:")
+			gID := strings.TrimPrefix(tr.Gives.ID, "minecraft:")
+			if wID == "" || gID == "" {
+				continue
+			}
+			parseCnt := func(v any) int {
+				switch x := v.(type) {
+				case float64:
+					if int(x) > 0 {
+						return int(x)
+					}
+				}
+				return 1
+			}
+			mu := tr.MaxUses
+			if mu <= 0 {
+				mu = 12
+			}
+			trades = append(trades, tradeEntry{
+				Prof:       prof,
+				Level:      lvl,
+				WantsItem:  wID,
+				WantsCount: parseCnt(tr.Wants.Count),
+				GivesItem:  gID,
+				GivesCount: parseCnt(tr.Gives.Count),
+				MaxUses:    mu,
+			})
+		}
+	}
+
+	sort.Slice(trades, func(i, j int) bool {
+		if trades[i].Prof != trades[j].Prof {
+			return trades[i].Prof < trades[j].Prof
+		}
+		if trades[i].Level != trades[j].Level {
+			return trades[i].Level < trades[j].Level
+		}
+		if trades[i].WantsItem != trades[j].WantsItem {
+			return trades[i].WantsItem < trades[j].WantsItem
+		}
+		return trades[i].GivesItem < trades[j].GivesItem
+	})
+
+	var buf bytes.Buffer
+	buf.WriteString("// Code generated by cmd/codegen from MC 26.4.1 JAR loot_table/ & villager_trade/; DO NOT EDIT.\n\n")
+	buf.WriteString("package proto\n\n")
+	buf.WriteString(`import "strings"
+
+type PiglinBarterEntry struct {
+	Item        string
+	Weight      int16
+	Probability float32
+}
+
+type VillagerTradeEntry struct {
+	Profession string
+	Level      uint8
+	WantsItem  string
+	WantsCount uint8
+	GivesItem  string
+	GivesCount uint8
+	MaxUses    uint8
+}
+
+// blockSilkTouchFallback maps non-ore blocks that require Silk Touch to recover intact
+// to what they drop without Silk Touch ("" means the block drops nothing at all).
+var blockSilkTouchFallback = map[string]string{
+`)
+	silkKeys := make([]string, 0, len(silkLoss))
+	for k := range silkLoss {
+		silkKeys = append(silkKeys, k)
+	}
+	sort.Strings(silkKeys)
+	for _, k := range silkKeys {
+		fmt.Fprintf(&buf, "\t%q: %q,\n", k, silkLoss[k])
+	}
+	buf.WriteString("}\n\nvar PiglinBarterTable = []PiglinBarterEntry{\n")
+	for _, b := range barter {
+		prob := float32(0)
+		if totalBarterWeight > 0 {
+			prob = float32(b.Weight) / float32(totalBarterWeight)
+		}
+		fmt.Fprintf(&buf, "\t{%q, %d, %.5f},\n", b.Item, b.Weight, prob)
+	}
+	buf.WriteString("}\n\nvar VillagerTradeTable = []VillagerTradeEntry{\n")
+	for _, t := range trades {
+		fmt.Fprintf(&buf, "\t{%q, %d, %q, %d, %q, %d, %d},\n",
+			t.Prof, t.Level, t.WantsItem, t.WantsCount, t.GivesItem, t.GivesCount, t.MaxUses)
+	}
+	buf.WriteString(`}
+
+// BlockNeedsSilkTouch reports whether breaking block without Silk Touch destroys or downgrades it
+// (e.g. ender_chest -> obsidian, glass -> "", bookshelf -> book), returning the fallback drop.
+func BlockNeedsSilkTouch(block string) (fallbackDrop string, needsSilk bool) {
+	nm := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(block)), "minecraft:")
+	fb, ok := blockSilkTouchFallback[nm]
+	return fb, ok
+}
+
+// VillagerTradesByProfession returns all vanilla 26.4.1 trades for the given villager profession.
+func VillagerTradesByProfession(profession string) []VillagerTradeEntry {
+	p := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(profession)), "minecraft:")
+	var out []VillagerTradeEntry
+	for _, t := range VillagerTradeTable {
+		if t.Profession == p {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+`)
+	return writeFormatted(filepath.Join(outDir, "loot_trade_gen.go"), buf.Bytes())
 }
 
 func genBlocksHardness(reportsDir, jarPath, worldDir string) error {
@@ -1346,10 +1964,20 @@ func main() {
 				os.Exit(1)
 			}
 			fmt.Println("Generated internal/proto/tags_gen.go from", resolvedJar)
+			if err := genSmelting(resolvedJar, *outDir); err != nil {
+				fmt.Fprintf(os.Stderr, "genSmelting: %v\n", err)
+				os.Exit(1)
+			}
+			fmt.Println("Generated internal/proto/smelting_gen.go from", resolvedJar)
+			if err := genLootAndTrades(resolvedJar, *outDir); err != nil {
+				fmt.Fprintf(os.Stderr, "genLootAndTrades: %v\n", err)
+				os.Exit(1)
+			}
+			fmt.Println("Generated internal/proto/loot_trade_gen.go from", resolvedJar)
 		}
 	}
 	if _, err := os.Stat(filepath.Join(*reportsDir, "blocks_props.json")); err == nil {
-		if err := genRuntimeProps(*reportsDir, *outDir); err != nil {
+		if err := genRuntimeProps(*reportsDir, resolvedJar, *outDir); err != nil {
 			fmt.Fprintf(os.Stderr, "genRuntimeProps: %v\n", err)
 			os.Exit(1)
 		}

@@ -239,7 +239,19 @@ func (m *Movements) envPenalty(pos BlockPos) float64 {
 	}
 	if below == "magma_block" {
 		// Magma blocks deal 1 HP/0.5s burn damage and interrupt navigation; strongly avoid stepping on them!
-		pen += 35.0
+		if m.RetreatSafe {
+			pen += 1000.0
+		} else {
+			pen += 35.0
+		}
+	}
+	if below == "brittle_ice" || below == "pointed_dripstone" || below == "icicle" || below == "sulfur_spike" {
+		// MC 26.4 environmental hazards: brittle_ice shatters into abyss; dripstone/icicle double fall damage!
+		if m.RetreatSafe {
+			pen += 1000.0
+		} else {
+			pen += 80.0
+		}
 	}
 	if below == "farmland" {
 		// Avoid trampling players' farmland crops when a nearby path exists.
@@ -247,7 +259,41 @@ func (m *Movements) envPenalty(pos BlockPos) float64 {
 	}
 	feet := m.w.GetBlockName(pos.X, pos.Y, pos.Z)
 	if feet == "powder_snow" || below == "powder_snow" {
-		pen += 8.0
+		// Leather boots allow walking safely on powder snow without sinking or freezing!
+		m.w.Mu.RLock()
+		hasLeatherBoots := m.w.Inv[8].Count > 0 && m.w.Inv[8].Name == "leather_boots"
+		m.w.Mu.RUnlock()
+		if !hasLeatherBoots {
+			if m.RetreatSafe {
+				pen += 1000.0
+			} else {
+				pen += 60.0
+			}
+		}
+	}
+	if feet == "pointed_dripstone" || feet == "icicle" || feet == "sulfur_spike" {
+		if m.RetreatSafe {
+			pen += 1000.0
+		} else {
+			pen += 80.0
+		}
+	}
+	if feet == "bubble_column" {
+		// Distinguish lethal downward magma-block whirlpools from helpful upward soul-sand elevators!
+		for dy := 1; dy <= 16; dy++ {
+			b := m.w.GetBlockName(pos.X, pos.Y-dy, pos.Z)
+			if b == "bubble_column" || b == "water" {
+				continue
+			}
+			if b == "magma_block" {
+				if m.RetreatSafe {
+					pen += 500.0
+				} else {
+					pen += 50.0
+				}
+			}
+			break
+		}
 	}
 
 	isEnd := m.w.DimName() == "the_end"

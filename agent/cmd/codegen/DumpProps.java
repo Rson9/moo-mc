@@ -88,6 +88,7 @@ public class DumpProps {
             m.put("speedFactor", Math.round(block.getSpeedFactor() * 10000.0) / 10000.0);
             m.put("jumpFactor", Math.round(block.getJumpFactor() * 10000.0) / 10000.0);
             m.put("destroyTime", Math.round(block.defaultDestroyTime() * 10000.0) / 10000.0);
+            m.put("blastResistance", Math.round(block.getExplosionResistance() * 10000.0) / 10000.0);
             m.put("canOcclude", st.canOcclude());
             m.put("requiresTool", st.requiresCorrectToolForDrops());
             m.put("replaceable", st.canBeReplaced());
@@ -146,6 +147,8 @@ public class DumpProps {
                         m.put("attackDamage", Math.round(amt * 100.0) / 100.0);
                     } else if ("minecraft:attack_speed".equals(attr)) {
                         m.put("attackSpeed", Math.round(amt * 1000.0) / 1000.0);
+                    } else if ("minecraft:knockback_resistance".equals(attr)) {
+                        m.put("knockbackResistance", Math.round(amt * 1000.0) / 1000.0);
                     }
                 }
             }

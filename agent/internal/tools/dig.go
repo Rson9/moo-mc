@@ -492,6 +492,60 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 		return "", "blocked_by_los"
 	}
 	tb.equipBestToolFor(blk)
+	// Silk Touch protection for high-value fragile blocks (e.g. ender_chest drops only 8 obsidian without Silk Touch!).
+	if blk == "ender_chest" {
+		if _, needsSilk := proto.BlockNeedsSilkTouch(blk); needsSilk {
+			held := tb.World.HeldItem()
+			if held.Enchants["silk_touch"] == 0 {
+				// Auto-equip a carried Silk Touch pickaxe if available; otherwise refuse accidental destruction!
+				foundSilk := false
+				tb.World.Mu.RLock()
+				silkSlot := -1
+				for i := 0; i < 9; i++ {
+					s := tb.World.Inv[36+i]
+					if s.Count > 0 && proto.ItemHasTag(s.Name, proto.ItemTagPickaxe) && s.Enchants["silk_touch"] > 0 {
+						silkSlot = i
+						break
+					}
+				}
+				tb.World.Mu.RUnlock()
+				if silkSlot >= 0 {
+					tb.selectHotbar(silkSlot)
+					foundSilk = true
+				}
+				if !foundSilk {
+					return "", "needs_silk_touch"
+				}
+			}
+		}
+	}
+
+	headSt := tb.World.GetBlockState(int(math.Floor(px)), int(math.Floor(py+1.62)), int(math.Floor(pz)))
+	headBlk := proto.BlockNameByState(headSt)
+	inWater := headBlk == "water" || headBlk == "bubble_column" || proto.IsStateWaterlogged(headSt)
+
+	// Avoid vanilla's 25x underwater+floating mining penalty (0.2x underwater * 0.2x !onGround):
+	// if floating underwater with solid ground within 2 blocks below, briefly settle onto the floor first (5x faster!).
+	tb.World.Mu.RLock()
+	curOnGround := tb.World.OnGround
+	tb.World.Mu.RUnlock()
+	if inWater && !curOnGround && tb.Ctrl != nil {
+		ix, iy, iz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
+		if world.IsSolid(tb.World.GetBlockName(ix, iy-1, iz)) || world.IsSolid(tb.World.GetBlockName(ix, iy-2, iz)) {
+			tb.Ctrl.Stop()
+			settleDeadline := time.Now().Add(450 * time.Millisecond)
+			for time.Now().Before(settleDeadline) && ctx.Err() == nil {
+				tb.World.Mu.RLock()
+				g := tb.World.OnGround
+				tb.World.Mu.RUnlock()
+				if g {
+					break
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+		}
+	}
+
 	tb.World.Mu.RLock()
 	isCreative := tb.World.GameMode == "creative"
 	onGround := tb.World.OnGround
@@ -503,10 +557,6 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 	}
 	fatigueLvl := int(tb.World.Effects[world.EffectMiningFatigue])
 	tb.World.Mu.RUnlock()
-
-	headSt := tb.World.GetBlockState(int(math.Floor(px)), int(math.Floor(py+1.62)), int(math.Floor(pz)))
-	headBlk := proto.BlockNameByState(headSt)
-	inWater := headBlk == "water" || headBlk == "bubble_column" || proto.IsStateWaterlogged(headSt)
 
 	dur := 0
 	if !isCreative {

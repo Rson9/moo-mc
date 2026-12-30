@@ -589,9 +589,16 @@ func maxStackSize(name string) int {
 	return 64
 }
 
+func fuelBurnTicks(name string) int32 {
+	if p, ok := proto.ItemProps(name); ok && p.FuelBurnTicks > 0 {
+		return p.FuelBurnTicks
+	}
+	return 0
+}
+
 func isFuelItem(name string) bool {
 	if p, ok := proto.ItemProps(name); ok {
-		return p.IsFuel
+		return p.FuelBurnTicks > 0 || p.IsFuel
 	}
 	return proto.ItemHasTag(name, proto.ItemTagFurnaceFuel)
 }
@@ -754,19 +761,34 @@ func (tb *Toolbox) useSmelt(ctx context.Context, args map[string]any) map[string
 		sl := tb.World.Inv[srcIdx]
 		tb.World.Mu.RUnlock()
 
+		stationBlk := tb.World.GetBlockName(bx, by, bz)
+		if stationBlk == "" {
+			stationBlk = "furnace"
+		}
 		fSlot := 0
 		slotHint := strings.ToLower(strArg(args, "slot"))
-		if slotHint == "fuel" || (slotHint == "" && isFuelItem(sl.Name) && !isVanillaSmeltable(sl.Name)) {
+		if slotHint == "fuel" || (slotHint == "" && isFuelItem(sl.Name) && !isVanillaSmeltableIn(stationBlk, sl.Name)) {
 			fSlot = 1
 		}
-		if fSlot == 0 && !isVanillaSmeltable(sl.Name) {
+		if fSlot == 0 && !isVanillaSmeltableIn(stationBlk, sl.Name) {
+			return map[string]any{
+				"ok":      false,
+				"op":      "put",
+				"pos":     [3]int{bx, by, bz},
+				"station": stationBlk,
+				"item":    sl.Name,
+				"reason":  "not_smeltable",
+				"hint":    fmt.Sprintf("原版 MC 26.4.1 中 %s 不能放入 %s 烧制（高炉仅限矿石/金属装备，烟熏炉仅限食物，加燃料请传 fuel 或 slot=\"fuel\"）。", sl.Name, stationBlk),
+			}
+		}
+		if fSlot == 1 && fuelBurnTicks(sl.Name) <= 0 {
 			return map[string]any{
 				"ok":     false,
 				"op":     "put",
 				"pos":    [3]int{bx, by, bz},
 				"item":   sl.Name,
-				"reason": "not_smeltable",
-				"hint":   fmt.Sprintf("原版 Minecraft 中 %s 无法在熔炉烧制（例如腐肉不能烤熟），请勿放入熔炉；烤肉请用生肉或生土豆，加燃料请传 fuel 或 slot=\"fuel\"。", sl.Name),
+				"reason": "not_fuel",
+				"hint":   fmt.Sprintf("原版 MC 26.4.1 中 %s 不可作为燃料。", sl.Name),
 			}
 		}
 		var existing *containerSlot

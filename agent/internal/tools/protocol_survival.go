@@ -292,38 +292,16 @@ func parseChestTransferReqs(args map[string]any, defaultCount int) []chestTransf
 	return reqs
 }
 
-// isVanillaSmeltable returns true if item is a valid vanilla Minecraft 26.4.1 furnace/smoker/blast_furnace input.
-// Prevents wasting furnace slots/time on non-smeltable items like rotten_flesh, spider_eye, bread, or dirt.
+// isVanillaSmeltable returns true if item is a valid vanilla Minecraft 26.4.1 smelting/cooking input
+// in any furnace-family workstation (backed 100% by codegen proto/smelting_gen.go from official JAR).
 func isVanillaSmeltable(item string) bool {
-	name := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(item)), "minecraft:")
-	if name == "" {
-		return false
-	}
-	switch name {
-	case "beef", "porkchop", "chicken", "mutton", "rabbit", "cod", "salmon", "potato", "kelp",
-		"raw_iron", "raw_gold", "raw_copper", "ancient_debris",
-		"cobblestone", "cobbled_deepslate", "stone", "sand", "red_sand", "sandstone", "red_sandstone",
-		"clay", "clay_ball", "netherrack", "nether_bricks", "stone_bricks",
-		"deepslate_bricks", "deepslate_tiles", "polished_blackstone_bricks",
-		"quartz_block", "basalt", "wet_sponge", "cactus", "chorus_fruit", "sea_pickle", "resin_clump":
-		return true
-	}
-	if strings.HasSuffix(name, "_ore") ||
-		strings.HasSuffix(name, "_log") ||
-		strings.HasSuffix(name, "_wood") {
-		return true
-	}
-	if strings.HasSuffix(name, "_terracotta") && !strings.HasSuffix(name, "_glazed_terracotta") {
-		return true
-	}
-	if strings.HasPrefix(name, "iron_") || strings.HasPrefix(name, "golden_") || strings.HasPrefix(name, "chainmail_") {
-		for _, suf := range []string{"_sword", "_pickaxe", "_axe", "_shovel", "_hoe", "_helmet", "_chestplate", "_leggings", "_boots", "_horse_armor"} {
-			if strings.HasSuffix(name, suf) {
-				return true
-			}
-		}
-	}
-	return false
+	return proto.IsSmeltableAny(item)
+}
+
+// isVanillaSmeltableIn returns true if item is a valid vanilla MC 26.4.1 input for the specific station
+// ("furnace", "blast_furnace", "smoker", "campfire", "soul_campfire").
+func isVanillaSmeltableIn(station, item string) bool {
+	return proto.CanSmeltIn(station, item)
 }
 
 // useSmeltProto implements furnace/blast_furnace/smoker inspect, put, take, and clear_input over pure MC 26.4.1
@@ -430,53 +408,129 @@ func (tb *Toolbox) useSmeltProto(ctx context.Context, op string, bx, by, bz int,
 		if itemKw == "" && fuelKw == "" {
 			return map[string]any{"ok": false, "op": "put", "reason": "missing_item", "hint": "请指定要放入熔炉的物品 item 或燃料 fuel。"}
 		}
+		stationBlk := tb.World.GetBlockName(bx, by, bz)
+		if stationBlk == "" {
+			stationBlk = "furnace"
+		}
 
-		// Pre-validate input item against vanilla smeltable whitelist before clicking any container slot.
+		// Pre-validate input & fuel against MC 26.4.1 official station recipe & fuel tables.
 		targetItemSlot := int16(0)
 		if slotArg == "fuel" {
 			targetItemSlot = 1
 		}
-		if itemKw != "" && targetItemSlot == 0 {
-			tb.World.Mu.RLock()
-			var pSlots [36]world.Slot
-			if len(tb.World.OpenSlots) >= 39 {
-				copy(pSlots[:], tb.World.OpenSlots[3:39])
-			} else {
-				copy(pSlots[:], tb.World.Inv[9:45])
+		tb.World.Mu.RLock()
+		var pSlots [36]world.Slot
+		if len(tb.World.OpenSlots) >= 39 {
+			copy(pSlots[:], tb.World.OpenSlots[3:39])
+		} else {
+			copy(pSlots[:], tb.World.Inv[9:45])
+		}
+		var curInSlot world.Slot
+		if len(tb.World.OpenSlots) > 0 {
+			curInSlot = tb.World.OpenSlots[0]
+		}
+		tb.World.Mu.RUnlock()
+
+		findMatchingInv := func(kw string) (string, int) {
+			if kw == "" {
+				return "", 0
 			}
-			tb.World.Mu.RUnlock()
-			matchedName := ""
 			for i := 0; i < 36; i++ {
-				if pSlots[i].Count > 0 && matchesItemKeyword(pSlots[i].Name, itemKw) {
-					matchedName = pSlots[i].Name
-					break
+				if pSlots[i].Count > 0 && matchesItemKeyword(pSlots[i].Name, kw) {
+					return pSlots[i].Name, int(pSlots[i].Count)
 				}
 			}
+			return "", 0
+		}
+
+		var fuelTip string
+		if itemKw != "" && targetItemSlot == 0 {
+			matchedName, _ := findMatchingInv(itemKw)
 			if matchedName != "" {
-				if slotArg == "" && isFuelItem(matchedName) && !isVanillaSmeltable(matchedName) {
+				if slotArg == "" && isFuelItem(matchedName) && !isVanillaSmeltableIn(stationBlk, matchedName) {
 					targetItemSlot = 1
-				} else if !isVanillaSmeltable(matchedName) {
+				} else if !isVanillaSmeltableIn(stationBlk, matchedName) {
+					hint := fmt.Sprintf("原版 MC 26.4.1 中 %s 不能放入 %s 烧制。", matchedName, stationBlk)
+					if isVanillaSmeltable(matchedName) {
+						hint += "该物品只能在匹配的炉灶烧制（高炉 blast_furnace 仅限矿石/金属装备，烟熏炉 smoker 仅限食物，普通熔炉 furnace 支持全品类）。"
+					} else {
+						hint += "加燃料请传 fuel 或 slot=\"fuel\"。"
+					}
 					return map[string]any{
-						"ok":     false,
-						"op":     "put",
-						"pos":    [3]int{bx, by, bz},
-						"item":   matchedName,
-						"reason": "not_smeltable",
-						"hint":   fmt.Sprintf("原版 Minecraft 中 %s 无法在熔炉烧制（例如腐肉不能烤熟），请勿放入熔炉；烤肉请用生肉(beef/porkchop/chicken/mutton/cod/salmon)或生土豆(potato)，加燃料请传 fuel 或 slot=\"fuel\"。", matchedName),
+						"ok":      false,
+						"op":      "put",
+						"pos":     [3]int{bx, by, bz},
+						"station": stationBlk,
+						"item":    matchedName,
+						"reason":  "not_smeltable",
+						"hint":    hint,
 					}
 				}
 			}
 		}
 
+		// Validate fuel item against official FuelBurnTicks (blocks non-flammable Nether wood & guards lava_bucket waste).
+		checkFuel := func(kw string, plannedInputCount int) map[string]any {
+			matchedFuel, _ := findMatchingInv(kw)
+			if matchedFuel == "" {
+				return nil
+			}
+			bt := fuelBurnTicks(matchedFuel)
+			if bt <= 0 {
+				return map[string]any{
+					"ok":     false,
+					"op":     "put",
+					"pos":    [3]int{bx, by, bz},
+					"item":   matchedFuel,
+					"reason": "not_fuel",
+					"hint":   fmt.Sprintf("原版 MC 26.4.1 中 %s 不可作为燃料（下界绯红/诡异木燃烧时间为 0）。请使用煤炭/木炭/主世界木板/干海带块等合法燃料。", matchedFuel),
+				}
+			}
+			if matchedFuel == "lava_bucket" && plannedInputCount > 0 && plannedInputCount < 32 {
+				// Only block lava_bucket waste if player carries another cheaper fuel!
+				for i := 0; i < 36; i++ {
+					if pSlots[i].Count > 0 && pSlots[i].Name != "lava_bucket" && fuelBurnTicks(pSlots[i].Name) > 0 {
+						return map[string]any{
+							"ok":     false,
+							"op":     "put",
+							"pos":    [3]int{bx, by, bz},
+							"item":   matchedFuel,
+							"reason": "fuel_waste_guard",
+							"hint":   fmt.Sprintf("岩浆桶可烧 100 件物品，当前仅烧约 %d 件且背包有其他燃料（如 %s），已拦截防止浪费 70%%+ 火力。", plannedInputCount, pSlots[i].Name),
+						}
+					}
+				}
+			}
+			if proto.BlockHasTag(matchedFuel, proto.BlockTagLog) {
+				fuelTip = "提示：1 个原木仅烧 1.5 件，先合成为 4 块木板可烧 6 件（热值翻 4 倍）。"
+			}
+			return nil
+		}
+
+		plannedInputCnt := int(curInSlot.Count)
+		if itemKw != "" && targetItemSlot == 0 {
+			if _, cnt := findMatchingInv(itemKw); cnt > 0 {
+				want := int(numArg(args, "count", float64(cnt)))
+				if want > 0 && want < cnt {
+					cnt = want
+				}
+				plannedInputCnt += cnt
+			}
+		}
+		if targetItemSlot == 1 && itemKw != "" {
+			if errResp := checkFuel(itemKw, plannedInputCnt); errResp != nil {
+				return errResp
+			}
+		}
+		if fuelKw != "" {
+			if errResp := checkFuel(fuelKw, plannedInputCnt); errResp != nil {
+				return errResp
+			}
+		}
+
 		// Auto-eject any non-smeltable junk stuck in furnace slot 0 before loading a valid smeltable item.
 		if itemKw != "" && targetItemSlot == 0 {
-			tb.World.Mu.RLock()
-			var cur0 world.Slot
-			if len(tb.World.OpenSlots) > 0 {
-				cur0 = tb.World.OpenSlots[0]
-			}
-			tb.World.Mu.RUnlock()
-			if cur0.Count > 0 && cur0.Name != "" && !isVanillaSmeltable(cur0.Name) {
+			if curInSlot.Count > 0 && curInSlot.Name != "" && !isVanillaSmeltableIn(stationBlk, curInSlot.Name) {
 				tb.clickContainerSlot(winID, 0, 0, clickModeQuickMove)
 				time.Sleep(100 * time.Millisecond)
 			}
@@ -569,12 +623,17 @@ func (tb *Toolbox) useSmeltProto(ctx context.Context, op string, bx, by, bz int,
 		if len(loaded) == 0 {
 			return map[string]any{"ok": false, "op": "put", "pos": [3]int{bx, by, bz}, "reason": "no_item", "hint": "背包里没有匹配的可放入材料/燃料。"}
 		}
-		return map[string]any{
-			"ok":     true,
-			"op":     "put",
-			"pos":    [3]int{bx, by, bz},
-			"loaded": loaded,
+		out := map[string]any{
+			"ok":      true,
+			"op":      "put",
+			"pos":     [3]int{bx, by, bz},
+			"station": stationBlk,
+			"loaded":  loaded,
 		}
+		if fuelTip != "" {
+			out["tip"] = fuelTip
+		}
+		return out
 
 	default:
 		return map[string]any{"ok": false, "op": op, "reason": "invalid_op", "hint": "熔炉操作 op 仅支持 inspect / put / take / clear_input。"}

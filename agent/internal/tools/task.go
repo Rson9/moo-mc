@@ -1784,10 +1784,13 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 				res := tb.runPhysicalStep(ctx, "use", map[string]any{"action": "smelt", "item": "raw_iron", "fuel": fuel, "count": float64(3)})
 				if okv, _ := res["ok"].(bool); okv {
 					logTrace("smelt_iron", 2.5)
+					failedGoals["smelt_iron"] = 0
 					actions++
 					continue
 				}
 			}
+			failedGoals["smelt_iron"]++
+			logTrace("smelt_iron", -1.0)
 
 		case "stash":
 			tr.updateProgress(id, actions, 0, "按背包物品权重归类存箱")
@@ -1884,9 +1887,12 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			st, _, _ := tb.runHuntTask(ctx, tr, id, 2, 32)
 			if st == "completed" {
 				logTrace("hunt", 2.0)
+				failedGoals["hunt"] = 0
 				actions++
 				continue
 			}
+			failedGoals["hunt"]++
+			logTrace("hunt", -0.8)
 		}
 
 		// Overworld mature crop check when on surface

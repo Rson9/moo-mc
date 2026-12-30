@@ -92,25 +92,21 @@ func (tb *Toolbox) Use(ctx context.Context, args map[string]any) map[string]any 
 	}
 }
 
-// foodPriority ranks all 44 vanilla MC 26.4.1 foods directly from generated ItemRuntimeProps
-// (FoodSaturation*10 + FoodNutrition*4), strongly preferring high-saturation foods for rapid combat healing
-// while STRICTLY rejecting harmful/debuff foods (pufferfish, spider_eye, poisonous_potato, rotten_flesh,
-// raw chicken, chorus_fruit) for automatic eating so Reflex never poisons/starves the agent.
+// foodPriority ranks all vanilla MC 26.4.1 foods directly from generated ItemRuntimeProps
+// (minecraft:food + minecraft:consumable components), preferring high-saturation foods for rapid
+// combat healing while STRICTLY rejecting items with HasHarmfulEffect (pufferfish, spider_eye,
+// poisonous_potato, rotten_flesh, raw chicken) or TeleportOnConsume (chorus_fruit).
 func foodPriority(name string) int {
-	switch name {
-	case "pufferfish", "spider_eye", "poisonous_potato", "rotten_flesh", "chicken", "chorus_fruit":
-		return 0
-	}
 	if p, ok := proto.ItemProps(name); ok && p.FoodNutrition > 0 {
+		if p.HasHarmfulEffect || p.TeleportOnConsume {
+			return 0
+		}
 		// Reserve golden_apple slightly below top staple meals so we don't waste it on normal hunger,
 		// while still ranking it above raw/low-saturation snacks (emergency reflex eats it directly).
 		if name == "golden_apple" || name == "enchanted_golden_apple" {
 			return 70
 		}
 		return int(p.FoodSaturation*10) + int(p.FoodNutrition*4)
-	}
-	if world.FoodNames[name] {
-		return 30
 	}
 	return 0
 }
@@ -134,6 +130,11 @@ func (tb *Toolbox) bestFoodName() string {
 }
 
 func drinkDuration(itemName string) time.Duration {
+	if p, ok := proto.ItemProps(itemName); ok && p.ConsumeSeconds > 0 {
+		if p.ClearsAllEffects || p.CuresPoison || itemName == "potion" || itemName == "ominous_bottle" {
+			return time.Duration(math.Round(float64(p.ConsumeSeconds)*1000))*time.Millisecond + 150*time.Millisecond
+		}
+	}
 	switch itemName {
 	case "potion", "milk_bucket", "ominous_bottle":
 		return 1750 * time.Millisecond
@@ -1227,7 +1228,7 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 				nearbyHostileCnt++
 			}
 		}
-		hasOffhandShield = tb.World.Inv[45].Count > 0 && tb.World.Inv[45].Name == "shield"
+		hasOffhandShield = tb.World.Inv[45].Count > 0 && tb.World.Inv[45].Name == "shield" && !tb.World.IsItemOnCooldownLocked("shield", time.Now())
 		tb.World.Mu.RUnlock()
 
 		lowHPFloor := float32(3.5)
@@ -1366,11 +1367,11 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 				back := motion.Vec3{X: bx, Y: py, Z: bz}
 				tb.Ctrl.SetTarget(&back)
 			}
-			// Shield-weave during cooldown when holding offhand shield:
+			// Shield-weave during cooldown when holding offhand shield (and not on 5s axe-disable cooldown):
 			// - For creepers within 3.8m (or cornered when !safeBack), face it and raise shield to block 100% blast dmg!
-			// - For other close melee/multi-mob threats (except axe-disabling vindicators), weave shield block during cooldown.
+			// - For other close melee/multi-mob threats (except 100% axe-disabling vindicators / piglin_brutes), weave shield block.
 			raisedShield := false
-			wantShieldWeave := hasOffhandShield && target.TypeName != "vindicator" && swingDelay >= 350*time.Millisecond &&
+			wantShieldWeave := hasOffhandShield && target.TypeName != "vindicator" && target.TypeName != "piglin_brute" && swingDelay >= 350*time.Millisecond &&
 				((target.TypeName == "creeper" && (d <= 3.8 || !safeBack)) ||
 					(target.TypeName != "creeper" && (d <= 2.8 || nearbyHostileCnt >= 2)))
 			if wantShieldWeave {

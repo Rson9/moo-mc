@@ -112,7 +112,9 @@ func lethalHazardReason(w *world.World, activeTool string) string {
 	w.Mu.RLock()
 	ready := w.PositionReady
 	hp := w.Health
+	food := w.Food
 	air := w.Air
+	onFire := w.OnFire
 	px, py, pz := w.X, w.Y, w.Z
 	selfID := w.EntityID
 	recentDmg := !w.LastDamageAt.IsZero() && time.Since(w.LastDamageAt) < 3*time.Second
@@ -136,6 +138,9 @@ func lethalHazardReason(w *world.World, activeTool string) string {
 	head := w.GetBlockName(ix, iy+1, iz)
 	if (feet == "lava" || head == "lava") && w.EffectLevel(world.EffectFireResistance) == 0 {
 		return "岩浆"
+	}
+	if onFire && w.EffectLevel(world.EffectFireResistance) == 0 && hp <= 10 && food < 18 && activeTool != "use" {
+		return "余火低饱食"
 	}
 	if isSuffocatingBlock(head) {
 		return "窒息"
@@ -412,30 +417,70 @@ func (a *MooAgent) runReflexTick(
 	w.Mu.RUnlock()
 	hasFireRes := w.EffectLevel(world.EffectFireResistance) > 0
 	inFireOrLava := !hasFireRes && (feetBlk == "lava" || headBlk == "lava" || feetBlk == "fire" || headBlk == "fire" || feetBlk == "soul_fire")
-	// In Overworld, use water_bucket at feet to extinguish fire/lava immediately, then scoop it back up!
-	if (inFireOrLava || (onFire && !hasFireRes)) && w.DimName() == "overworld" && feetBlk != "water" && time.Since(*lastHazardLogAt) > 4*time.Second {
-		if wbSlot := findHotbarSlotByName(w, "water_bucket"); wbSlot >= 0 {
+	if (inFireOrLava || (onFire && !hasFireRes)) && time.Since(*lastHazardLogAt) > 3*time.Second {
+		// 1a. Best cross-dimension rescue: instant Splash Fire Resistance or drink Fire Resistance potion!
+		if tb.ThrowSplashPotionForReflex(ctx, "fire_resistance") || tb.DrinkPotionForReflex(ctx, "fire_resistance") {
 			*lastHazardLogAt = time.Now()
-			a.Log("SYS", "[REFLEX] 着火/触岩浆，自动脚下倒水灭火并收回水桶")
-			tb.RecordReflexEvent("着火/触岩浆，自动使用水桶灭火")
-			tb.Ctrl.Stop()
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlaySetCarriedItem, pk.Short(wbSlot)))
-			w.Mu.Lock()
-			w.HeldSlot = wbSlot
-			w.UsingMainHand = true
-			curYaw := w.Yaw
-			w.Mu.Unlock()
-			tb.Ctrl.LookAngles(curYaw, 88.0)
-			time.Sleep(50 * time.Millisecond)
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(curYaw), pk.Float(88.0)))
-			time.Sleep(350 * time.Millisecond)
-			// Scoop the water source back up.
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(curYaw), pk.Float(88.0)))
-			time.Sleep(100 * time.Millisecond)
-			w.Mu.Lock()
-			w.UsingMainHand = false
-			w.Mu.Unlock()
+			a.Log("SYS", "[REFLEX] 着火/触岩浆，自动使用抗火药水免疫火焰")
+			tb.RecordReflexEvent("着火/触岩浆，已自动使用抗火药水")
 			return
+		}
+		// 1b. Overworld water_bucket self-extinguish + scoop back up.
+		if w.DimName() == "overworld" && feetBlk != "water" {
+			if wbSlot := findHotbarSlotByName(w, "water_bucket"); wbSlot >= 0 {
+				*lastHazardLogAt = time.Now()
+				a.Log("SYS", "[REFLEX] 着火/触岩浆，自动脚下倒水灭火并收回水桶")
+				tb.RecordReflexEvent("着火/触岩浆，自动使用水桶灭火")
+				tb.Ctrl.Stop()
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlaySetCarriedItem, pk.Short(wbSlot)))
+				w.Mu.Lock()
+				w.HeldSlot = wbSlot
+				w.UsingMainHand = true
+				curYaw := w.Yaw
+				w.Mu.Unlock()
+				tb.Ctrl.LookAngles(curYaw, 88.0)
+				time.Sleep(50 * time.Millisecond)
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(curYaw), pk.Float(88.0)))
+				time.Sleep(350 * time.Millisecond)
+				// Scoop the water source back up.
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(curYaw), pk.Float(88.0)))
+				time.Sleep(100 * time.Millisecond)
+				w.Mu.Lock()
+				w.UsingMainHand = false
+				w.Mu.Unlock()
+				return
+			}
+		}
+		// 1c. Nether / dry-dimension fire extinguish: Splash Water Bottle (works in Nether!) or Powder Snow Bucket!
+		if !inFireOrLava && onFire {
+			if tb.ThrowSplashPotionForReflex(ctx, "water") {
+				*lastHazardLogAt = time.Now()
+				a.Log("SYS", "[REFLEX] 下界/无水环境着火，脚下投掷喷溅水瓶瞬间灭火")
+				tb.RecordReflexEvent("着火时已使用喷溅水瓶灭火")
+				return
+			}
+			if psSlot := findHotbarSlotByName(w, "powder_snow_bucket"); psSlot >= 0 && feetBlk != "powder_snow" {
+				*lastHazardLogAt = time.Now()
+				a.Log("SYS", "[REFLEX] 着火，脚下放置细雪桶灭火并回收")
+				tb.RecordReflexEvent("着火时已使用细雪桶灭火")
+				tb.Ctrl.Stop()
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlaySetCarriedItem, pk.Short(psSlot)))
+				w.Mu.Lock()
+				w.HeldSlot = psSlot
+				w.UsingMainHand = true
+				curYaw := w.Yaw
+				w.Mu.Unlock()
+				tb.Ctrl.LookAngles(curYaw, 88.0)
+				time.Sleep(50 * time.Millisecond)
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(curYaw), pk.Float(88.0)))
+				time.Sleep(250 * time.Millisecond)
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(curYaw), pk.Float(88.0)))
+				time.Sleep(80 * time.Millisecond)
+				w.Mu.Lock()
+				w.UsingMainHand = false
+				w.Mu.Unlock()
+				return
+			}
 		}
 	}
 	if inFireOrLava {
@@ -461,7 +506,7 @@ func (a *MooAgent) runReflexTick(
 			}
 			tb.Ctrl.Stop()
 			// Immediately eat safe food after escaping lava/fire if food < 18 so natural regen
-			// counteracts afterburn instead of slowly burning to death!
+			// counteracts the 15s afterburn instead of slowly burning to death!
 			if hp < 18 && food < 18 && time.Since(*lastEatAt) >= 2*time.Second {
 				*lastEatAt = time.Now()
 				if eatRes := tb.Use(ctx, map[string]any{"action": "eat"}); eatRes["ok"] == true {
@@ -475,10 +520,16 @@ func (a *MooAgent) runReflexTick(
 			return
 		}
 	}
-	// Active afterburn or Wither DoT survival hold: force-eat safe food to restore natural regen (food >= 18).
+	// Active afterburn or Wither DoT survival hold: force-eat safe high-saturation food to keep food >= 18
+	// (natural regen threshold) and hold reflex control while onFire && HP is still endangered!
 	if ((onFire && !hasFireRes && hp < 18 && food < 18) || (w.EffectLevel(world.EffectWither) > 0 && hp < 16 && food < 20)) &&
 		time.Since(*lastEatAt) >= 2*time.Second {
 		*lastEatAt = time.Now()
+		if onFire && hp < 14 {
+			w.Mu.Lock()
+			w.CrisisSeq++
+			w.Mu.Unlock()
+		}
 		if eatRes := tb.Use(ctx, map[string]any{"action": "eat"}); eatRes["ok"] == true {
 			if already, _ := eatRes["alreadyFull"].(bool); !already {
 				emsg := fmt.Sprintf("燃烧/凋灵掉血强制进食回血: %v (HP=%.0f, food=%v)", eatRes["ate"], hp, eatRes["food"])
@@ -497,6 +548,20 @@ func (a *MooAgent) runReflexTick(
 			swimAir = 240
 		}
 		if air < swimAir {
+			// Check if directly overhead is capped by a solid ceiling (wooden dock / ice / cave overhang):
+			// Vanilla 0.6-height swimming traps players who swim straight up into a ceiling!
+			// Escape horizontally to the nearest open-sky water column first before surfacing.
+			if openTarget, capped := findUnderwaterOpenAirEscape(w, ix, iy, iz, depth); capped {
+				if time.Since(*lastHazardLogAt) > 3*time.Second {
+					a.Log("SYS", fmt.Sprintf("[REFLEX] 水下头顶被封盖 (air=%d)，先水平潜游出顶板至 [%.0f,%.0f,%.0f] 再上浮", air, openTarget.X, openTarget.Y, openTarget.Z))
+					tb.RecordReflexEvent("水下被顶板封盖，已水平游出封顶区换气")
+					*lastHazardLogAt = time.Now()
+				}
+				tb.Ctrl.SetTarget(&openTarget)
+				time.Sleep(650 * time.Millisecond)
+				tb.Ctrl.Stop()
+				return
+			}
 			if time.Since(*lastHazardLogAt) > 3*time.Second {
 				a.Log("SYS", fmt.Sprintf("[REFLEX] 水下氧气偏低 (air=%d, 水深=%d)，自动上浮换气", air, depth))
 				*lastHazardLogAt = time.Now()
@@ -505,31 +570,7 @@ func (a *MooAgent) runReflexTick(
 			tb.Ctrl.SetTarget(&upTarget)
 			time.Sleep(500 * time.Millisecond)
 			tb.Ctrl.Stop()
-			// Immediately eat safe food after escaping lava/fire if food < 18 so natural regen
-			// counteracts afterburn instead of slowly burning to death!
-			if hp < 18 && food < 18 && time.Since(*lastEatAt) >= 2*time.Second {
-				*lastEatAt = time.Now()
-				if eatRes := tb.Use(ctx, map[string]any{"action": "eat"}); eatRes["ok"] == true {
-					if already, _ := eatRes["alreadyFull"].(bool); !already {
-						emsg := fmt.Sprintf("脱离岩浆/火焰后强制进食抗余火: %v (HP=%.0f, food=%v)", eatRes["ate"], hp, eatRes["food"])
-						a.Log("SYS", "[REFLEX] "+emsg)
-						tb.RecordReflexEvent(emsg)
-					}
-				}
-			}
 			return
-		}
-	}
-	// Active afterburn or Wither DoT survival hold: force-eat safe food to restore natural regen (food >= 18).
-	if ((onFire && !hasFireRes && hp < 18 && food < 18) || (w.EffectLevel(world.EffectWither) > 0 && hp < 16 && food < 20)) &&
-		time.Since(*lastEatAt) >= 2*time.Second {
-		*lastEatAt = time.Now()
-		if eatRes := tb.Use(ctx, map[string]any{"action": "eat"}); eatRes["ok"] == true {
-			if already, _ := eatRes["alreadyFull"].(bool); !already {
-				emsg := fmt.Sprintf("燃烧/凋灵掉血强制进食回血: %v (HP=%.0f, food=%v)", eatRes["ate"], hp, eatRes["food"])
-				a.Log("SYS", "[REFLEX] "+emsg)
-				tb.RecordReflexEvent(emsg)
-			}
 		}
 	}
 
@@ -600,19 +641,26 @@ func (a *MooAgent) runReflexTick(
 		return
 	}
 
-	// Emergency golden apple / enchanted golden apple (CanAlwaysEat == true) works even at food == 20!
+	// Emergency instant splash healing potion (0ms) or golden apple / enchanted golden apple (CanAlwaysEat == true)!
 	if hp <= 10 && time.Since(*lastEatAt) >= 4*time.Second {
-		inv := w.InvSummary()
-		for _, gapp := range []string{"golden_apple", "enchanted_golden_apple"} {
-			if inv[gapp] > 0 {
-				*lastEatAt = time.Now()
-				res := tb.Use(ctx, map[string]any{"action": "eat", "item": gapp})
-				if ok, _ := res["ok"].(bool); ok {
-					msg := fmt.Sprintf("危急回血: 自动食用 %s (HP=%.0f)", gapp, hp)
-					a.Log("SYS", "[REFLEX] "+msg)
-					tb.RecordReflexEvent(msg)
+		if tb.ThrowSplashPotionForReflex(ctx, "healing") {
+			*lastEatAt = time.Now()
+			msg := fmt.Sprintf("危急回血: 自动脚下投掷喷溅治疗药水 (HP=%.0f)", hp)
+			a.Log("SYS", "[REFLEX] "+msg)
+			tb.RecordReflexEvent(msg)
+		} else {
+			inv := w.InvSummary()
+			for _, gapp := range []string{"golden_apple", "enchanted_golden_apple"} {
+				if inv[gapp] > 0 {
+					*lastEatAt = time.Now()
+					res := tb.Use(ctx, map[string]any{"action": "eat", "item": gapp})
+					if ok, _ := res["ok"].(bool); ok {
+						msg := fmt.Sprintf("危急回血: 自动食用 %s (HP=%.0f)", gapp, hp)
+						a.Log("SYS", "[REFLEX] "+msg)
+						tb.RecordReflexEvent(msg)
+					}
+					break
 				}
-				break
 			}
 		}
 	}
@@ -1244,6 +1292,26 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 							return
 						}
 					}
+					// If falling at lethal speed with no clutch item, immediately swap Totem of Undying into offhand!
+					w.Mu.RLock()
+					hasTotemOff := w.Inv[45].Count > 0 && w.Inv[45].Name == "totem_of_undying"
+					hasTotemBag := false
+					for i := 9; i <= 44; i++ {
+						if w.Inv[i].Count > 0 && w.Inv[i].Name == "totem_of_undying" {
+							hasTotemBag = true
+							break
+						}
+					}
+					w.Mu.RUnlock()
+					if vy < -0.62 && !hasTotemOff && hasTotemBag {
+						lastClutchAt = now
+						if tb.EquipOffhandForReflex("totem_of_undying") {
+							msg := "高空致命坠落无落地垫，自动切换不死图腾至副手保命"
+							a.Log("SYS", "[REFLEX] "+msg)
+							tb.RecordReflexEvent(msg)
+							return
+						}
+					}
 				}
 				// 0b-2. Void / deep-cliff Ender Pearl rescue when there is NO floor within 12 blocks below.
 				isVoidDanger := (dim == "the_end" && py < 48) || vy < -0.65
@@ -1562,6 +1630,70 @@ func waterDepthAbove(w *world.World, ix, iy, iz int) int {
 		}
 	}
 	return depth
+}
+
+func isWaterLike(name string) bool {
+	return name == "water" || name == "bubble_column" || name == "kelp" || name == "kelp_plant" || name == "seagrass" || name == "tall_seagrass"
+}
+
+// findUnderwaterOpenAirEscape checks whether the water column directly above (ix, iy, iz) is
+// capped by a solid ceiling (e.g. wooden dock, ice sheet, stone overhang). If capped, it searches
+// horizontally (radius 1..8) for the nearest adjacent water column with open air at the surface
+// so the 0.6-tall swimming player exits horizontally from under the ceiling instead of banging into it.
+func findUnderwaterOpenAirEscape(w *world.World, ix, iy, iz, depth int) (motion.Vec3, bool) {
+	if w == nil {
+		return motion.Vec3{}, false
+	}
+	topBlk := w.GetBlockName(ix, iy+depth+1, iz)
+	if world.IsAir(topBlk) || (!world.IsSolid(topBlk) && !isWaterLike(topBlk)) {
+		return motion.Vec3{}, false
+	}
+	// Overhead is capped by a solid block (or deeper than 16 blocks of water): find nearest open-air water column!
+	bestDist2 := 9999
+	var best motion.Vec3
+	found := false
+	for r := 1; r <= 8; r++ {
+		for dx := -r; dx <= r; dx++ {
+			for dz := -r; dz <= r; dz++ {
+				if dx != -r && dx != r && dz != -r && dz != r {
+					continue
+				}
+				tx, tz := ix+dx, iz+dz
+				if !w.HasChunkAt(tx, tz) {
+					continue
+				}
+				cur := w.GetBlockName(tx, iy, tz)
+				if !isWaterLike(cur) && !world.IsPassable(cur) {
+					continue
+				}
+				// Check whether column (tx, tz) has unobstructed air above water within +1..+12.
+				openAir := false
+				for dy := 1; dy <= 12; dy++ {
+					b := w.GetBlockName(tx, iy+dy, tz)
+					if isWaterLike(b) {
+						continue
+					}
+					if world.IsAir(b) || (!world.IsSolid(b) && world.IsPassable(b)) {
+						openAir = true
+					}
+					break
+				}
+				if !openAir {
+					continue
+				}
+				d2 := dx*dx + dz*dz
+				if d2 < bestDist2 {
+					bestDist2 = d2
+					best = motion.Vec3{X: float64(tx) + 0.5, Y: float64(iy), Z: float64(tz) + 0.5}
+					found = true
+				}
+			}
+		}
+		if found {
+			break
+		}
+	}
+	return best, found
 }
 
 func findHotbarSlotByName(w *world.World, name string) int {

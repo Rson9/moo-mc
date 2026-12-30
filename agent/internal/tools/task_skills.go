@@ -6,6 +6,7 @@ import (
 	"math"
 	"strings"
 
+	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -41,9 +42,36 @@ func (tb *Toolbox) pickBridgeBlock() string {
 		return ""
 	}
 	inv := tb.World.InvSummary()
+	isNether := tb.World.DimName() == "the_nether"
+	// In the Nether, Ghast fireballs (power 1) destroy blocks with BlastResistance < 4.0 (e.g. netherrack=0.4).
+	// Strictly prefer blast-resistant blocks (BlastResistance >= 4.2: cobblestone/cobbled_deepslate/blackstone/basalt/stone)
+	// from MC 26.4.1 BlockRuntimeProps before ever falling back to fragile terrain blocks!
+	blastSafePrefs := []string{
+		"cobblestone", "cobbled_deepslate", "blackstone", "basalt",
+		"stone", "deepslate", "andesite", "diorite", "granite", "tuff", "stone_bricks",
+		"nether_bricks", "polished_blackstone", "smooth_basalt",
+	}
+	if isNether {
+		for _, p := range blastSafePrefs {
+			if inv[p] > 0 {
+				if bp, ok := proto.BlockProps(p); ok && bp.BlastResistance >= 4.2 {
+					return p
+				}
+			}
+		}
+		// Any other carried full-cube blast-resistant stone/brick block (excluding valuable ores/containers).
+		for name, cnt := range inv {
+			if cnt <= 0 || !isBulkTerrainBlock(name) {
+				continue
+			}
+			if bp, ok := proto.BlockProps(name); ok && bp.FullCube && bp.BlastResistance >= 4.2 {
+				return name
+			}
+		}
+	}
 	prefs := []string{
-		"cobblestone", "cobbled_deepslate", "netherrack", "blackstone", "basalt",
-		"dirt", "stone", "andesite", "diorite", "granite", "tuff",
+		"cobblestone", "cobbled_deepslate", "blackstone", "basalt",
+		"stone", "andesite", "diorite", "granite", "tuff", "dirt", "netherrack",
 		"oak_planks", "spruce_planks", "birch_planks", "cherry_planks", "stone_bricks",
 	}
 	for _, p := range prefs {

@@ -125,3 +125,54 @@ func TestAvoidEndermanGaze(t *testing.T) {
 		t.Fatal("should not trigger when looking perpendicular away from enderman")
 	}
 }
+
+func TestUnderwaterCeilingEscape(t *testing.T) {
+	w, ch := makeChunkWorld(t)
+	water := blockStateForTest(t, "water")
+	planks := blockStateForTest(t, "oak_planks")
+
+	// Wooden dock covering x=4..6, z=4..6 at y=65 over water at y=63..64.
+	for x := 3; x <= 7; x++ {
+		for z := 3; z <= 7; z++ {
+			ch.SetBlockState(x, 63, z, water)
+			ch.SetBlockState(x, 64, z, water)
+		}
+	}
+	for x := 4; x <= 6; x++ {
+		for z := 4; z <= 6; z++ {
+			ch.SetBlockState(x, 65, z, planks)
+		}
+	}
+	// Player at (5, 63, 5) under the dock ceiling -> must escape horizontally out from under planks!
+	depth := waterDepthAbove(w, 5, 63, 5)
+	tgt, capped := findUnderwaterOpenAirEscape(w, 5, 63, 5, depth)
+	if !capped {
+		t.Fatal("expected underwater dock ceiling to trigger horizontal open-air escape")
+	}
+	tx, tz := int(math.Floor(tgt.X)), int(math.Floor(tgt.Z))
+	if tx >= 4 && tx <= 6 && tz >= 4 && tz <= 6 {
+		t.Fatalf("escape target (%d,%d) is still under the planks dock!", tx, tz)
+	}
+	// At (3, 63, 5), sky above water is open -> should NOT trigger horizontal escape.
+	depthOpen := waterDepthAbove(w, 3, 63, 5)
+	if _, cappedOpen := findUnderwaterOpenAirEscape(w, 3, 63, 5, depthOpen); cappedOpen {
+		t.Fatal("open-sky water column should not report capped")
+	}
+}
+
+func TestAfterburnLowFoodPreempt(t *testing.T) {
+	w, _ := makeChunkWorld(t)
+	w.X, w.Y, w.Z = 5.5, 64.0, 5.5
+	w.PositionReady = true
+	w.Health = 9
+	w.Food = 12
+	w.OnFire = true
+
+	if reason := lethalHazardReason(w, "go"); reason != "余火低饱食" {
+		t.Fatalf("expected 余火低饱食 preempt when onFire & hp<=10 & food<18, got %q", reason)
+	}
+	w.Effects = map[int32]int32{world.EffectFireResistance: 1}
+	if reason := lethalHazardReason(w, "go"); reason != "" {
+		t.Fatalf("with Fire Resistance, onFire should not preempt, got %q", reason)
+	}
+}
