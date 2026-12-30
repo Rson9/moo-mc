@@ -40,16 +40,25 @@ function getSectionSlot(cx, sy, cz) {
   return s ? s.slot : -1;
 }
 
-async function init(modelsUrl, wasmUrl) {
+async function init(modelsUrl, wasmUrl, preloadedBundle, preloadedWasmMod, preloadedWasmBytes) {
   try {
-    const [res, wasmRes] = await Promise.all([
-      fetch(modelsUrl, { credentials: "same-origin" }),
-      fetch(wasmUrl || "/mesher_core.wasm?v=20261230c", { credentials: "same-origin" }),
-    ]);
-    if (!res.ok) throw new Error(`models HTTP ${res.status}`);
-    if (!wasmRes.ok) throw new Error(`wasm HTTP ${wasmRes.status}`);
-    const [bundle, wasmBytes] = await Promise.all([res.json(), wasmRes.arrayBuffer()]);
-    const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+    let bundle = preloadedBundle;
+    let instance;
+    if (bundle && preloadedWasmMod) {
+      instance = await WebAssembly.instantiate(preloadedWasmMod, {});
+    } else if (bundle && preloadedWasmBytes) {
+      ({ instance } = await WebAssembly.instantiate(preloadedWasmBytes, {}));
+    } else {
+      const [res, wasmRes] = await Promise.all([
+        fetch(modelsUrl, { credentials: "same-origin" }),
+        fetch(wasmUrl || "/mesher_core.wasm?v=20261230c", { credentials: "same-origin" }),
+      ]);
+      if (!res.ok) throw new Error(`models HTTP ${res.status}`);
+      if (!wasmRes.ok) throw new Error(`wasm HTTP ${wasmRes.status}`);
+      const [b, wasmBytes] = await Promise.all([res.json(), wasmRes.arrayBuffer()]);
+      bundle = b;
+      ({ instance } = await WebAssembly.instantiate(wasmBytes, {}));
+    }
     wasm = instance.exports;
 
     const stateModel = bundle.stateModel;
@@ -410,7 +419,7 @@ self.onmessage = (ev) => {
   if (msg.type === "init") {
     workerId = msg.workerId || 0;
     workerCount = msg.workerCount || 1;
-    init(msg.modelsUrl, msg.wasmUrl);
+    init(msg.modelsUrl, msg.wasmUrl, msg.bundle, msg.wasmModule, msg.wasmBytes);
   } else if (msg.type === "peerPort") {
     const port = ev.ports && ev.ports[0];
     if (port) {

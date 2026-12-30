@@ -278,7 +278,7 @@ export class MooWebGLViewer {
       antialias: true,
       powerPreference: "high-performance",
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
     this.renderer.setSize(w, h);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -531,7 +531,7 @@ export class MooWebGLViewer {
 
     const workerReady = new Promise((resolve, reject) => {
       for (let i = 0; i < workerCount; i++) {
-        const w = new Worker("/mesher.worker.js?v=20261230c");
+        const w = new Worker("/mesher.worker.js?v=20261230f");
         w.onmessage = (ev) => {
           const msg = ev.data;
           if (!msg) return;
@@ -550,6 +550,27 @@ export class MooWebGLViewer {
       }
     });
 
+    // Fetch vanilla_models.json (5.6MB raw), mesher_core.wasm, and vanilla_atlas.png ONCE in parallel
+    // and share the parsed bundle + compiled WebAssembly.Module with all workers (eliminates N× downloads & parses!).
+    const [modelsBundle, wasmBytes, atlasBlob] = await Promise.all([
+      fetch("/mc/vanilla_models.json?v=20261228a", { credentials: "same-origin" }).then((r) => {
+        if (!r.ok) throw new Error(`models HTTP ${r.status}`);
+        return r.json();
+      }),
+      fetch("/mesher_core.wasm?v=20261230c", { credentials: "same-origin" }).then((r) => {
+        if (!r.ok) throw new Error(`wasm HTTP ${r.status}`);
+        return r.arrayBuffer();
+      }),
+      fetch("/mc/vanilla_atlas.png?v=20261228a", { credentials: "same-origin" }).then((r) => {
+        if (!r.ok) throw new Error(`atlas HTTP ${r.status}`);
+        return r.blob();
+      }),
+    ]);
+    let wasmModule = null;
+    try {
+      wasmModule = await WebAssembly.compile(wasmBytes);
+    } catch (_) {}
+
     // Initialize worker IDs first, then wire direct Worker 0 -> sibling MessageChannels with explicit roles
     for (let i = 0; i < workerCount; i++) {
       workers[i].postMessage({
@@ -558,6 +579,9 @@ export class MooWebGLViewer {
         workerCount,
         modelsUrl: "/mc/vanilla_models.json?v=20261228a",
         wasmUrl: "/mesher_core.wasm?v=20261230c",
+        bundle: modelsBundle,
+        wasmModule,
+        wasmBytes: wasmModule ? null : wasmBytes,
       });
     }
     for (let i = 1; i < workerCount; i++) {
@@ -577,10 +601,6 @@ export class MooWebGLViewer {
       },
     };
 
-    const atlasBlob = await fetch("/mc/vanilla_atlas.png?v=20261228a", { credentials: "same-origin" }).then((r) => {
-      if (!r.ok) throw new Error(`atlas HTTP ${r.status}`);
-      return r.blob();
-    });
     const objUrl = URL.createObjectURL(atlasBlob);
     const img = await new Promise((resolve, reject) => {
       const im = new Image();
@@ -1275,8 +1295,10 @@ export class MooWebGLViewer {
 
   // Dynamic upload budget: drain up to 14 sections/frame during initial burst load, 6/frame steady-state!
   _drainUploadQueue() {
-    let budget = this.uploadQueue.length > 32 ? 14 : 6;
+    const startMs = performance.now();
+    let budget = this.uploadQueue.length > 32 ? 6 : 4;
     while (budget > 0 && this.uploadQueue.length > 0) {
+      if (budget < 4 && performance.now() - startMs > 5.5) break;
       const msg = this.uploadQueue.shift();
       const key = `${msg.cx},${msg.sy},${msg.cz}`;
       if (msg.type === "sectionRemove") {
