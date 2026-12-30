@@ -11,15 +11,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	pk "github.com/Tnze/go-mc/net/packet"
+	"github.com/minorcell/moo-mc/agent/internal/mapvec"
 	"github.com/minorcell/moo-mc/agent/internal/motion"
 	"github.com/minorcell/moo-mc/agent/internal/policy"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/rcon"
-	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 	"github.com/minorcell/moo-mc/agent/internal/spatial"
+	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -37,17 +39,18 @@ type ToolFunction struct {
 }
 
 type Toolbox struct {
-	Client    *proto.Client
-	World     *world.World
-	Ctrl      *motion.Controller
-	Spatial   *spatial.Engine
-	RCON      *rcon.Client
-	Marks     *MarkStore
-	WorldMem  *WorldMemoryStore
-	Todos     *TodoStore
-	Timers    *TimerStore
-	Contacts  *ContactStore
-	IMBackend IMBackend
+	Client         *proto.Client
+	World          *world.World
+	Ctrl           *motion.Controller
+	Spatial        *spatial.Engine
+	RCON           *rcon.Client
+	Marks          *MarkStore
+	WorldMem       *WorldMemoryStore
+	MapVec         *mapvec.Store
+	Todos          *TodoStore
+	Timers         *TimerStore
+	Contacts       *ContactStore
+	IMBackend      IMBackend
 	Username       string
 	OnAction       func(label string)
 	Tasks          *TaskRunner
@@ -78,8 +81,20 @@ type Toolbox struct {
 	dryMu          sync.Mutex
 	lastDryAttempt time.Time
 	// PlanHint returns the brain's current strategic plan text (stage/strategy/next step) for plan-coherent cruising.
-	PlanHint       func() string
-	homeCache      homeAnchorCache
+	PlanHint     func() string
+	homeCache    homeAnchorCache
+	supplyMu     sync.Mutex
+	supplyCache  supplyCacheEntry
+	SupplyHits   atomic.Int64
+	SupplyMisses atomic.Int64
+}
+
+type supplyCacheEntry struct {
+	valid  bool
+	dim    string
+	cell   [3]int
+	mapRev uint32
+	val    WorldSupply
 }
 
 type reflexKillEntry struct {
@@ -582,13 +597,14 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "observe",
-				Description: "三维空间查询引擎（只读、0ms 本地体素计算）。支持五种正交模式：scan=周围空间区域拓扑/通道/实体/背包；read=无损3D盒分解或高度场/单格详情；match=按几何与物理条件检索位置；relate=两点距离/触及/3D视线/A*可达性与途经通道；diff=时间快照或两片空间对比。",
+				Description: "三维空间与持久化向量地图查询引擎（只读、0ms 本地计算）。支持六种模式：scan=周围空间区域拓扑/通道/实体/背包；vector=持久化四叉树向量地图长距检索（最大512格，跨已卸载区块秒查平坦建房地基/水源/树林/农田/地形粗糙度）；read=无损3D盒分解或高度场/单格详情；match=按几何与物理条件检索位置；relate=两点距离/触及/3D视线/A*可达性；diff=时间快照或两片空间对比。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"description": desc,
-						"mode":        map[string]any{"type": "string", "enum": []string{"scan", "read", "match", "relate", "diff"}, "description": "查询模式，不传默认 scan"},
-						"radius":      map[string]any{"type": "number", "description": "scan(默认24,最大48) 或 match(默认20,最大32) 搜索半径"},
+						"mode":        map[string]any{"type": "string", "enum": []string{"scan", "vector", "read", "match", "relate", "diff"}, "description": "查询模式，不传默认 scan；长距选址/找水/找林优先用 vector（低Token、跨视距）"},
+						"target":      map[string]any{"type": "string", "description": "vector 模式可选目标类别：flat(平坦建房/农田选址) / water / forest / crop / structure / soil / sand / lava"},
+						"radius":      map[string]any{"type": "number", "description": "vector(默认160,最大512) / scan(默认24,最大48) / match(默认20,最大32) 搜索半径"},
 						"center":      map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "scan 可选中心 [x,y,z]，默认自身"},
 						"pos":         map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "read 单格坐标 [x,y,z]"},
 						"box":         map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "read/match/diff 立方体范围 [x1,y1,z1,x2,y2,z2]"},
@@ -2093,35 +2109,102 @@ func (tb *Toolbox) findNearestHostile(maxDist float64, wanted string) *world.Ent
 }
 
 func (tb *Toolbox) findBlocksMatching(match func(string) bool, radius, limit int) [][3]int {
+	if tb == nil || tb.World == nil || limit <= 0 || radius <= 0 {
+		return nil
+	}
 	px, py, pz := tb.World.Pos()
 	bx, by, bz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
-	eye := [3]int{bx, int(math.Floor(py + 1.62)), bz}
-	win := spatial.Box{
-		MinX: bx - radius, MinY: by - 4, MinZ: bz - radius,
-		MaxX: bx + radius, MaxY: by + 5, MaxZ: bz + radius,
-	}
-	vis := spatial.BuildVisibilityMask(tb.World, win, eye)
+	minX, maxX := bx-radius, bx+radius
+	minY, maxY := by-4, by+5
+	minZ, maxZ := bz-radius, bz+radius
+	r2 := float64(radius * radius)
+
 	type cand struct {
 		pos  [3]int
 		dist float64
 	}
-	var cands []cand
-	for dx := -radius; dx <= radius; dx++ {
-		for dy := -4; dy <= 5; dy++ {
-			for dz := -radius; dz <= radius; dz++ {
-				x, y, z := bx+dx, by+dy, bz+dz
-				if !vis.IsVisible(x, y, z) {
+	var rawCands []cand
+	stateMatch := make(map[int32]bool, 32)
+	checkState := func(st int32) bool {
+		if st == 0 {
+			return false
+		}
+		if res, ok := stateMatch[st]; ok {
+			return res
+		}
+		res := match(proto.BlockNameByState(st))
+		stateMatch[st] = res
+		return res
+	}
+
+	// Stage 1: Section-skipping candidate scan under a single RLock (avoids 3D visibility BFS when 0 matches exist!).
+	minCX, maxCX := int32(minX>>4), int32(maxX>>4)
+	minCZ, maxCZ := int32(minZ>>4), int32(maxZ>>4)
+	tb.World.Mu.RLock()
+	for cz := minCZ; cz <= maxCZ; cz++ {
+		cBaseZ := int(cz) << 4
+		lz0 := max(0, minZ-cBaseZ)
+		lz1 := min(15, maxZ-cBaseZ)
+		for cx := minCX; cx <= maxCX; cx++ {
+			ch := tb.World.Chunks[world.ChunkKey{X: cx, Z: cz}]
+			if ch == nil {
+				continue
+			}
+			cBaseX := int(cx) << 4
+			lx0 := max(0, minX-cBaseX)
+			lx1 := min(15, maxX-cBaseX)
+			s0 := max(0, (minY-ch.MinY)>>4)
+			s1 := min(len(ch.Sections)-1, (maxY-ch.MinY)>>4)
+			for si := s0; si <= s1; si++ {
+				sec := ch.Sections[si]
+				if sec == nil {
 					continue
 				}
-				name := tb.World.GetBlockName(x, y, z)
-				if match(name) {
-					d := math.Sqrt(float64(dx*dx + dy*dy + dz*dz))
-					if d <= float64(radius) {
-						cands = append(cands, cand{pos: [3]int{x, y, z}, dist: d})
+				if sec.Blocks == nil && !checkState(int32(sec.SingleState)) {
+					continue
+				}
+				sBaseY := ch.MinY + (si << 4)
+				ly0 := max(0, minY-sBaseY)
+				ly1 := min(15, maxY-sBaseY)
+				for ly := ly0; ly <= ly1; ly++ {
+					y := sBaseY + ly
+					dy := y - by
+					for lz := lz0; lz <= lz1; lz++ {
+						z := cBaseZ + lz
+						dz := z - bz
+						for lx := lx0; lx <= lx1; lx++ {
+							if !checkState(sec.Get(lx, ly, lz)) {
+								continue
+							}
+							x := cBaseX + lx
+							dx := x - bx
+							d2 := float64(dx*dx + dy*dy + dz*dz)
+							if d2 <= r2 {
+								rawCands = append(rawCands, cand{pos: [3]int{x, y, z}, dist: math.Sqrt(d2)})
+							}
+						}
 					}
 				}
 			}
 		}
+	}
+	tb.World.Mu.RUnlock()
+
+	if len(rawCands) == 0 {
+		return nil
+	}
+	// Stage 2: Only build visibility mask when candidate blocks actually exist!
+	eye := [3]int{bx, int(math.Floor(py + 1.62)), bz}
+	win := spatial.Box{MinX: minX, MinY: minY, MinZ: minZ, MaxX: maxX, MaxY: maxY, MaxZ: maxZ}
+	vis := spatial.BuildVisibilityMask(tb.World, win, eye)
+	cands := rawCands[:0]
+	for _, c := range rawCands {
+		if vis.IsVisible(c.pos[0], c.pos[1], c.pos[2]) {
+			cands = append(cands, c)
+		}
+	}
+	if len(cands) == 0 {
+		return nil
 	}
 	sort.Slice(cands, func(i, j int) bool { return cands[i].dist < cands[j].dist })
 	out := make([][3]int, 0, min(limit, len(cands)))

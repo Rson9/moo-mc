@@ -21,6 +21,7 @@ import (
 	"github.com/minorcell/moo-mc/agent/internal/alert"
 	"github.com/minorcell/moo-mc/agent/internal/brain"
 	"github.com/minorcell/moo-mc/agent/internal/discord"
+	"github.com/minorcell/moo-mc/agent/internal/mapvec"
 	"github.com/minorcell/moo-mc/agent/internal/motion"
 	"github.com/minorcell/moo-mc/agent/internal/policy"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
@@ -31,40 +32,40 @@ import (
 )
 
 type Config struct {
-	MCAddr           string
-	Username         string
-	AuthPass         string
-	PeerBots         []string
-	BaseURL          string
-	WireAPI          string
-	ExtraHeaders     map[string]string
+	MCAddr             string
+	Username           string
+	AuthPass           string
+	PeerBots           []string
+	BaseURL            string
+	WireAPI            string
+	ExtraHeaders       map[string]string
 	Model              string
 	ModelPresets       []string
 	ReasoningEffort    string
 	PlannerModel       string
 	PlannerIntervalMin int
 	APIKey             string
-	SessionID        string
-	ThinkIntervalSec int
-	IdleThrottle     bool
-	IdleMinSec       int
-	IdleMaxSec       int
-	MaxContextTokens int
-	InvincibleBuffs  bool
-	RespawnInPlace   bool
-	Goal             string
-	DataDir          string
-	DiscordToken     string
-	DiscordChannelID string
-	APIPort          int
-	AdminPassword    string
-	AlertSMTPHost    string
-	AlertSMTPPort    int
-	AlertSMTPUser    string
-	AlertSMTPPass    string
-	AlertFrom        string
-	AlertTo          []string
-	AlertCooldownMin int
+	SessionID          string
+	ThinkIntervalSec   int
+	IdleThrottle       bool
+	IdleMinSec         int
+	IdleMaxSec         int
+	MaxContextTokens   int
+	InvincibleBuffs    bool
+	RespawnInPlace     bool
+	Goal               string
+	DataDir            string
+	DiscordToken       string
+	DiscordChannelID   string
+	APIPort            int
+	AdminPassword      string
+	AlertSMTPHost      string
+	AlertSMTPPort      int
+	AlertSMTPUser      string
+	AlertSMTPPass      string
+	AlertFrom          string
+	AlertTo            []string
+	AlertCooldownMin   int
 }
 
 type LogEntry struct {
@@ -84,42 +85,43 @@ type GameChatMsg struct {
 }
 
 type MooAgent struct {
-	cfg      Config
-	rcon     *rcon.Client
-	marks    *tools.MarkStore
-	worldMem *tools.WorldMemoryStore
-	todos    *tools.TodoStore
-	contacts *tools.ContactStore
+	cfg        Config
+	rcon       *rcon.Client
+	marks      *tools.MarkStore
+	worldMem   *tools.WorldMemoryStore
+	mapVec     *mapvec.Store
+	todos      *tools.TodoStore
+	contacts   *tools.ContactStore
 	brain      *brain.Brain
 	discord    *discord.Bot
 	alerter    *alert.Notifier
 	adminGuard *adminGuard
 
-	mu                 sync.RWMutex
-	world              *world.World
-	client             *proto.Client
-	ctrl               *motion.Controller
-	toolbox            *tools.Toolbox
-	online             bool
-	onlineSince        time.Time
-	offlineSince       time.Time
-	lastBrainOKAt      time.Time
-	idleSleepingUntil  time.Time
-	consecutiveLLMErrs int
-	paused             bool
-	currentAction string
-	logs          []LogEntry
-	logSeq        uint64
-	gameChats     []GameChatMsg
-	gameChatSeq   uint64
-	pendingInputs []string
-	recentSummary []string
-	telemetry     rcon.Telemetry
-	triggerCh     chan struct{}
-	plannerWakeCh chan string
-	phaseEpoch    atomic.Uint64
-	plannerMu     sync.Mutex
-	plannerCancel context.CancelFunc
+	mu                    sync.RWMutex
+	world                 *world.World
+	client                *proto.Client
+	ctrl                  *motion.Controller
+	toolbox               *tools.Toolbox
+	online                bool
+	onlineSince           time.Time
+	offlineSince          time.Time
+	lastBrainOKAt         time.Time
+	idleSleepingUntil     time.Time
+	consecutiveLLMErrs    int
+	paused                bool
+	currentAction         string
+	logs                  []LogEntry
+	logSeq                uint64
+	gameChats             []GameChatMsg
+	gameChatSeq           uint64
+	pendingInputs         []string
+	recentSummary         []string
+	telemetry             rcon.Telemetry
+	triggerCh             chan struct{}
+	plannerWakeCh         chan string
+	phaseEpoch            atomic.Uint64
+	plannerMu             sync.Mutex
+	plannerCancel         context.CancelFunc
 	lastIMAt              time.Time
 	lastWebViewAt         time.Time
 	lastHurtEventAt       time.Time
@@ -551,6 +553,7 @@ func New(cfg Config) *MooAgent {
 		rcon:          rcon.NewFromEnv(),
 		marks:         tools.NewMarkStore(filepath.Join(dataDir, "marks.json")),
 		worldMem:      tools.NewWorldMemoryStore(filepath.Join(dataDir, "world_memory.json")),
+		mapVec:        mapvec.NewStore(filepath.Join(dataDir, "map_vectors.bin")),
 		todos:         tools.NewTodoStore(filepath.Join(dataDir, "todos.json")),
 		contacts:      tools.NewContactStore(filepath.Join(dataDir, "contacts.json")),
 		currentAction: "初始化中",
@@ -731,6 +734,8 @@ func (a *MooAgent) Run(ctx context.Context) {
 func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 	a.Log("SYS", fmt.Sprintf("直连 %s -> %s (MC %s / Protocol %d)...", a.cfg.Username, a.cfg.MCAddr, proto.MCVersion, proto.ProtocolVersion))
 	w := world.New()
+	vecRec := mapvec.NewRecorder(a.mapVec)
+	w.ChunkEvents = vecRec.Notify
 
 	var (
 		client        *proto.Client
@@ -1090,6 +1095,7 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 		RCON:      a.rcon,
 		Marks:     a.marks,
 		WorldMem:  a.worldMem,
+		MapVec:    a.mapVec,
 		Todos:     a.todos,
 		Timers:    timers,
 		Contacts:  a.contacts,
@@ -1123,7 +1129,6 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 		}
 		return hint
 	}
-	go tb.RunTelemetrySampler(parentCtx)
 	ctrl.SetBlockOps(tb.BlockOps())
 	ctrl.SetTickReflex(a.newTickReflex(tb))
 
@@ -1145,6 +1150,17 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 	sessionCtx, cancel := context.WithCancel(parentCtx)
 	tb.SetSessionContext(sessionCtx)
 	var wg sync.WaitGroup
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		vecRec.Run(sessionCtx, w)
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		tb.RunTelemetrySampler(sessionCtx)
+	}()
 
 	wg.Add(1)
 	go func() {

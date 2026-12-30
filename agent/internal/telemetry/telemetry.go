@@ -404,7 +404,16 @@ CREATE TABLE IF NOT EXISTS progress (
 	struct_missing INTEGER NOT NULL DEFAULT 0,
 	chunks INTEGER NOT NULL DEFAULT 0,
 	pois INTEGER NOT NULL DEFAULT 0,
-	on_water INTEGER NOT NULL DEFAULT 0
+	on_water INTEGER NOT NULL DEFAULT 0,
+	vec_chunks INTEGER NOT NULL DEFAULT 0,
+	vec_bytes INTEGER NOT NULL DEFAULT 0,
+	scan_done INTEGER NOT NULL DEFAULT 0,
+	scan_skip INTEGER NOT NULL DEFAULT 0,
+	supply_hits INTEGER NOT NULL DEFAULT 0,
+	supply_misses INTEGER NOT NULL DEFAULT 0,
+	hostile_dist REAL NOT NULL DEFAULT 40,
+	underground INTEGER NOT NULL DEFAULT 0,
+	is_night INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_progress_ts ON progress(ts_ms);
 
@@ -423,6 +432,48 @@ CREATE TABLE IF NOT EXISTS struct_events (
 	detail TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_struct_events_ts ON struct_events(ts_ms);
+
+-- Content-addressed spatio-temporal vector map snapshots (8-dim semantic feature vector + quadtree rectangles).
+CREATE TABLE IF NOT EXISTS chunk_vectors (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts_ms INTEGER NOT NULL,
+	dim TEXT NOT NULL DEFAULT '',
+	cx INTEGER NOT NULL DEFAULT 0,
+	cz INTEGER NOT NULL DEFAULT 0,
+	digest INTEGER NOT NULL DEFAULT 0,
+	prev_digest INTEGER NOT NULL DEFAULT 0,
+	trigger TEXT NOT NULL DEFAULT '',
+	leaves INTEGER NOT NULL DEFAULT 0,
+	max_err INTEGER NOT NULL DEFAULT 0,
+	class_mask INTEGER NOT NULL DEFAULT 0,
+	feat_vec BLOB NOT NULL,
+	vec_blob BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chunk_vectors_ts ON chunk_vectors(ts_ms);
+CREATE INDEX IF NOT EXISTS idx_chunk_vectors_coord ON chunk_vectors(dim, cx, cz);
+
+-- Compact 3D trajectory polyline vectors & risk-exposure context.
+CREATE TABLE IF NOT EXISTS motion_vectors (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts_ms INTEGER NOT NULL,
+	dim TEXT NOT NULL DEFAULT '',
+	x0 REAL NOT NULL DEFAULT 0,
+	y0 REAL NOT NULL DEFAULT 0,
+	z0 REAL NOT NULL DEFAULT 0,
+	x1 REAL NOT NULL DEFAULT 0,
+	y1 REAL NOT NULL DEFAULT 0,
+	z1 REAL NOT NULL DEFAULT 0,
+	dx REAL NOT NULL DEFAULT 0,
+	dy REAL NOT NULL DEFAULT 0,
+	dz REAL NOT NULL DEFAULT 0,
+	speed_mps REAL NOT NULL DEFAULT 0,
+	on_water INTEGER NOT NULL DEFAULT 0,
+	underground INTEGER NOT NULL DEFAULT 0,
+	is_night INTEGER NOT NULL DEFAULT 0,
+	hostile_dist REAL NOT NULL DEFAULT 40,
+	task_kind TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_motion_vectors_ts ON motion_vectors(ts_ms);
 `
 
 // Init starts (or replaces) the process-wide non-blocking SQLite WAL telemetry writer
@@ -455,6 +506,19 @@ func Init(dir string) {
 	migrateRLTracesColumns(db)
 	addColumnIfMissing(db, "auto_steps", "focus", "TEXT NOT NULL DEFAULT ''")
 	addColumnIfMissing(db, "brain_turns", "effort", "TEXT NOT NULL DEFAULT ''")
+	for _, pc := range [][2]string{
+		{"vec_chunks", "INTEGER NOT NULL DEFAULT 0"},
+		{"vec_bytes", "INTEGER NOT NULL DEFAULT 0"},
+		{"scan_done", "INTEGER NOT NULL DEFAULT 0"},
+		{"scan_skip", "INTEGER NOT NULL DEFAULT 0"},
+		{"supply_hits", "INTEGER NOT NULL DEFAULT 0"},
+		{"supply_misses", "INTEGER NOT NULL DEFAULT 0"},
+		{"hostile_dist", "REAL NOT NULL DEFAULT 40"},
+		{"underground", "INTEGER NOT NULL DEFAULT 0"},
+		{"is_night", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		addColumnIfMissing(db, "progress", pc[0], pc[1])
+	}
 
 	l := &logger{
 		dir:    dir,
@@ -884,6 +948,7 @@ func (l *logger) pruneOld() {
 		"brain_turns", "tool_calls", "compactions", "vitals", "reflexes",
 		"tasks", "chats", "pathfinds", "goal_decisions", "inv_evals",
 		"auto_steps", "rl_traces", "lifecycles", "planner_runs", "misc_events",
+		"block_ops", "progress", "struct_events", "chunk_vectors", "motion_vectors",
 	}
 	for _, tbl := range tables {
 		_, _ = l.db.Exec("DELETE FROM "+tbl+" WHERE ts_ms < ?", cutoff)
@@ -1052,20 +1117,52 @@ func (l *logger) insertOne(tx *sql.Tx, ev *rawEvent) {
 	case "progress":
 		x, y, z := asPos3(f["pos"])
 		_, _ = tx.Exec(
-			`INSERT INTO progress(ts_ms,build,dim,x,y,z,hp,food,inv_used,inv_value,pick_tier,edible,focus,stage,todo,task_kind,farmland,crops_mature,crops_growing,hydrated,structures,struct_total,struct_missing,chunks,pois,on_water)
-			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			`INSERT INTO progress(ts_ms,build,dim,x,y,z,hp,food,inv_used,inv_value,pick_tier,edible,focus,stage,todo,task_kind,farmland,crops_mature,crops_growing,hydrated,structures,struct_total,struct_missing,chunks,pois,on_water,vec_chunks,vec_bytes,scan_done,scan_skip,supply_hits,supply_misses,hostile_dist,underground,is_night)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			ev.tsMs, asStr(f["build"]), asStr(f["dim"]), x, y, z, asFloat(f["hp"]), asInt(f["food"]),
 			asInt(f["inv_used"]), asFloat(f["inv_value"]), asInt(f["pick_tier"]), asInt(f["edible"]),
 			asStr(f["focus"]), asStr(f["stage"]), asStr(f["todo"]), asStr(f["task_kind"]),
 			asInt(f["farmland"]), asInt(f["crops_mature"]), asInt(f["crops_growing"]), asInt(f["hydrated"]),
 			asInt(f["structures"]), asInt(f["struct_total"]), asInt(f["struct_missing"]),
 			asInt(f["chunks"]), asInt(f["pois"]), boolToInt(asBool(f["on_water"])),
+			asInt(f["vec_chunks"]), asInt(f["vec_bytes"]), asInt(f["scan_done"]), asInt(f["scan_skip"]),
+			asInt(f["supply_hits"]), asInt(f["supply_misses"]), asFloat(f["hostile_dist"]),
+			boolToInt(asBool(f["underground"])), boolToInt(asBool(f["is_night"])),
 		)
 	case "struct_event":
 		_, _ = tx.Exec(
 			`INSERT INTO struct_events(ts_ms,kind,sid,skind,total,missing,done,remaining,dur_ms,detail) VALUES(?,?,?,?,?,?,?,?,?,?)`,
 			ev.tsMs, asStr(f["kind"]), asStr(f["sid"]), asStr(f["skind"]), asInt(f["total"]), asInt(f["missing"]),
 			asInt(f["done"]), asInt(f["remaining"]), asInt(f["dur_ms"]), asStr(f["detail"]),
+		)
+	case "chunk_vector":
+		featVec, _ := f["feat_vec"].([]byte)
+		if featVec == nil {
+			featVec = []byte{}
+		}
+		vecBlob, _ := f["vec_blob"].([]byte)
+		if vecBlob == nil {
+			vecBlob = []byte{}
+		}
+		_, _ = tx.Exec(
+			`INSERT INTO chunk_vectors(ts_ms,dim,cx,cz,digest,prev_digest,trigger,leaves,max_err,class_mask,feat_vec,vec_blob)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+			ev.tsMs, asStr(f["dim"]), asInt(f["cx"]), asInt(f["cz"]),
+			asInt(f["digest"]), asInt(f["prev_digest"]), asStr(f["trigger"]),
+			asInt(f["leaves"]), asInt(f["max_err"]), asInt(f["class_mask"]),
+			featVec, vecBlob,
+		)
+	case "motion_vector":
+		_, _ = tx.Exec(
+			`INSERT INTO motion_vectors(ts_ms,dim,x0,y0,z0,x1,y1,z1,dx,dy,dz,speed_mps,on_water,underground,is_night,hostile_dist,task_kind)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			ev.tsMs, asStr(f["dim"]),
+			asFloat(f["x0"]), asFloat(f["y0"]), asFloat(f["z0"]),
+			asFloat(f["x1"]), asFloat(f["y1"]), asFloat(f["z1"]),
+			asFloat(f["dx"]), asFloat(f["dy"]), asFloat(f["dz"]),
+			asFloat(f["speed_mps"]), boolToInt(asBool(f["on_water"])),
+			boolToInt(asBool(f["underground"])), boolToInt(asBool(f["is_night"])),
+			asFloat(f["hostile_dist"]), asStr(f["task_kind"]),
 		)
 	case "lifecycle":
 		_, _ = tx.Exec(

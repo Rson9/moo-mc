@@ -289,12 +289,26 @@ func PlanOptimalToolPath(inv map[string]int, supply WorldSupply, blockName strin
 	return best
 }
 
-// ProbeWorldSupply scans loaded chunks around the player (fast, read-only) for reachable raw materials.
+// ProbeWorldSupply scans loaded chunks around the player (section-skipping + revision-cached) for reachable raw materials.
 func (tb *Toolbox) ProbeWorldSupply() WorldSupply {
 	if tb == nil || tb.World == nil {
 		return WorldSupply{}
 	}
 	px, py, pz := tb.World.Pos()
+	cell := [3]int{int(math.Floor(px)) >> 1, int(math.Floor(py)) >> 1, int(math.Floor(pz)) >> 1}
+	dim := tb.World.DimName()
+	rev := tb.World.MapRev()
+
+	tb.supplyMu.Lock()
+	if tb.supplyCache.valid && tb.supplyCache.dim == dim && tb.supplyCache.cell == cell && tb.supplyCache.mapRev == rev {
+		val := tb.supplyCache.val
+		tb.supplyMu.Unlock()
+		tb.SupplyHits.Add(1)
+		return val
+	}
+	tb.supplyMu.Unlock()
+	tb.SupplyMisses.Add(1)
+
 	nearestDist := func(target string, rad int) float64 {
 		pos := tb.findGatherPositions(target, rad, 1)
 		if len(pos) == 0 {
@@ -302,7 +316,7 @@ func (tb *Toolbox) ProbeWorldSupply() WorldSupply {
 		}
 		return dist3(float64(pos[0][0])+0.5, float64(pos[0][1])+0.5, float64(pos[0][2])+0.5, px, py, pz)
 	}
-	return WorldSupply{
+	res := WorldSupply{
 		HasNearbyTable:   len(tb.findBlocksByKeyword("crafting_table", 12, 1)) > 0,
 		HasNearbyFurnace: len(tb.findBlocksByKeyword("furnace", 12, 1)) > 0,
 		NearWoodDist:     nearestDist("log", 18),
@@ -310,6 +324,10 @@ func (tb *Toolbox) ProbeWorldSupply() WorldSupply {
 		NearCoalDist:     nearestDist("coal_ore", 18),
 		NearIronDist:     nearestDist("iron_ore", 18),
 	}
+	tb.supplyMu.Lock()
+	tb.supplyCache = supplyCacheEntry{valid: true, dim: dim, cell: cell, mapRev: rev, val: res}
+	tb.supplyMu.Unlock()
+	return res
 }
 
 // ExecuteOptimalToolPath executes a multi-step GOAP OptimalGoalPlan (gather -> craft -> smelt -> equip),

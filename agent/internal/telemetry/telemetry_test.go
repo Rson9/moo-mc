@@ -247,3 +247,45 @@ func TestMapAwareTelemetryTables(t *testing.T) {
 		t.Fatalf("brain_turns.effort: %v %q", err, effort)
 	}
 }
+
+func TestVectorTelemetryTables(t *testing.T) {
+	dir := t.TempDir()
+	Init(dir)
+	Emit("chunk_vector", map[string]any{
+		"dim": "overworld", "cx": -44, "cz": 28, "digest": 123456, "prev_digest": 0,
+		"trigger": "load", "leaves": 4, "max_err": 1, "class_mask": 6,
+		"feat_vec": []byte{200, 30, 0, 10, 0, 0, 86, 8}, "vec_blob": []byte{2, 1, 2, 3},
+	})
+	Emit("motion_vector", map[string]any{
+		"dim": "overworld", "x0": 0.0, "y0": 64.0, "z0": 0.0, "x1": 4.5, "y1": 64.0, "z1": 0.0,
+		"dx": 4.5, "dy": 0.0, "dz": 0.0, "speed_mps": 0.9, "on_water": false, "underground": false,
+		"is_night": true, "hostile_dist": 14.5, "task_kind": "auto",
+	})
+	Emit("progress", map[string]any{
+		"build": BuildVersion(), "dim": "overworld", "pos": [3]int{4, 64, 0},
+		"vec_chunks": 120, "vec_bytes": 14800, "scan_done": 9, "scan_skip": 270,
+		"supply_hits": 42, "supply_misses": 3, "hostile_dist": 14.5, "underground": false, "is_night": true,
+	})
+	Close()
+
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "telemetry.db")+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	var leaves int
+	var feat []byte
+	if err := db.QueryRow(`SELECT leaves, feat_vec FROM chunk_vectors WHERE cx=-44`).Scan(&leaves, &feat); err != nil || leaves != 4 || len(feat) != 8 {
+		t.Fatalf("chunk_vectors mismatch: err=%v leaves=%d feat=%v", err, leaves, feat)
+	}
+	var spd float64
+	var night int
+	if err := db.QueryRow(`SELECT speed_mps, is_night FROM motion_vectors`).Scan(&spd, &night); err != nil || spd != 0.9 || night != 1 {
+		t.Fatalf("motion_vectors mismatch: err=%v spd=%v night=%d", err, spd, night)
+	}
+	var vc, sd, ss, sh int
+	if err := db.QueryRow(`SELECT vec_chunks, scan_done, scan_skip, supply_hits FROM progress`).Scan(&vc, &sd, &ss, &sh); err != nil || vc != 120 || sd != 9 || ss != 270 || sh != 42 {
+		t.Fatalf("progress vector stats mismatch: err=%v vc=%d sd=%d ss=%d sh=%d", err, vc, sd, ss, sh)
+	}
+}

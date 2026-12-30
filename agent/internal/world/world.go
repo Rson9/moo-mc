@@ -88,6 +88,15 @@ type MerchantOffer struct {
 	OutOfStock       bool
 }
 
+// ChunkEvent identifies a chunk lifecycle transition emitted to World.ChunkEvents.
+type ChunkEvent uint8
+
+const (
+	ChunkLoaded ChunkEvent = iota + 1
+	ChunkChanged
+	ChunkForgotten
+)
+
 type World struct {
 	Mu sync.RWMutex
 
@@ -96,26 +105,26 @@ type World struct {
 	PositionReady  bool
 	LastTeleportAt time.Time
 	X, Y, Z        float64
-	VX, VY, VZ float64
-	Yaw, Pitch float32
-	OnGround   bool
-	Health      float32
-	Food        int32
-	Saturation  float32
-	ExpProgress float32
-	ExpLevel    int32
-	Air         int32 // 0..300 (300 = full air / 10 bubbles)
-	OnFire      bool
-	RidingID    int32 // Vehicle entity ID when riding horse/boat/minecart (0 = not riding)
-	FallFlying  bool  // True while actively gliding with Elytra (C2SPlayPlayerCommand START_FALL_FLYING=6)
-	RainLevel   float32
-	ThunderLvl  float32
-	Sleeping    bool
-	GameMode    string
-	Dimension   string
-	HeldSlot    int
-	GameTime    int64
-	DayTime     int64
+	VX, VY, VZ     float64
+	Yaw, Pitch     float32
+	OnGround       bool
+	Health         float32
+	Food           int32
+	Saturation     float32
+	ExpProgress    float32
+	ExpLevel       int32
+	Air            int32 // 0..300 (300 = full air / 10 bubbles)
+	OnFire         bool
+	RidingID       int32 // Vehicle entity ID when riding horse/boat/minecart (0 = not riding)
+	FallFlying     bool  // True while actively gliding with Elytra (C2SPlayPlayerCommand START_FALL_FLYING=6)
+	RainLevel      float32
+	ThunderLvl     float32
+	Sleeping       bool
+	GameMode       string
+	Dimension      string
+	HeldSlot       int
+	GameTime       int64
+	DayTime        int64
 
 	// Latest damage & death causality (from S2CPlayDamageEvent & S2CPlayPlayerCombatKill)
 	LastDamageAttackerID int32
@@ -129,13 +138,15 @@ type World struct {
 	SignTexts map[[3]int]string
 
 	// World & Entities
-	Chunks        map[ChunkKey]*Chunk
+	Chunks map[ChunkKey]*Chunk
+	// ChunkEvents (optional) is notified, never blocking, when chunks load / change / are forgotten.
+	ChunkEvents   func(kind ChunkEvent, dim string, key ChunkKey, ch *Chunk)
 	VisitedChunks map[string]map[ChunkKey]bool // dim -> visited ChunkKeys (persisted for frontier exploration)
 	visitedPath   string
 	visitedDirty  bool
 	Entities      map[int32]*Entity
-	Players     map[uuid.UUID]string
-	PlayerSkins map[uuid.UUID]string
+	Players       map[uuid.UUID]string
+	PlayerSkins   map[uuid.UUID]string
 
 	// Inventory (player window 0: 0..45)
 	Inv       [46]Slot
@@ -147,9 +158,9 @@ type World struct {
 	WindowStateID       int32
 	PlayerWindowStateID int32
 	OpenSlotCount       int
-	OpenSlots       []Slot
-	OpenWindowProps map[int16]int16
-	MerchantOffers  []MerchantOffer
+	OpenSlots           []Slot
+	OpenWindowProps     map[int16]int16
+	MerchantOffers      []MerchantOffer
 
 	// Active potion/mob effects on self (MC 26.4.1 registry ID -> level 1..N, i.e., amplifier+1)
 	Effects map[int32]int32
@@ -427,18 +438,18 @@ func EffectNameByID(id int32) string {
 
 func New() *World {
 	return &World{
-		GameMode:    "survival",
-		Dimension:   "overworld",
-		Health:      20,
-		Food:        20,
-		Air:         300,
+		GameMode:      "survival",
+		Dimension:     "overworld",
+		Health:        20,
+		Food:          20,
+		Air:           300,
 		Chunks:        make(map[ChunkKey]*Chunk),
 		VisitedChunks: make(map[string]map[ChunkKey]bool),
 		Entities:      make(map[int32]*Entity),
-		Players:     make(map[uuid.UUID]string),
-		PlayerSkins: make(map[uuid.UUID]string),
-		Effects:     make(map[int32]int32),
-		SignTexts:   make(map[[3]int]string),
+		Players:       make(map[uuid.UUID]string),
+		PlayerSkins:   make(map[uuid.UUID]string),
+		Effects:       make(map[int32]int32),
+		SignTexts:     make(map[[3]int]string),
 	}
 }
 
@@ -450,6 +461,13 @@ func (w *World) SignTextAt(x, y, z int) string {
 		return ""
 	}
 	return w.SignTexts[[3]int{x, y, z}]
+}
+
+// MapRev returns the monotonic map revision counter bumped on every chunk load/unload or block update.
+func (w *World) MapRev() uint32 {
+	w.Mu.RLock()
+	defer w.Mu.RUnlock()
+	return w.chunkRevSeq
 }
 
 func (w *World) GetBlockState(x, y, z int) int32 {
@@ -567,6 +585,9 @@ func (w *World) HandlePacket(p pk.Packet) {
 		w.Mu.RUnlock()
 		numSec, minY := dimensionBounds(dim)
 		ch, err := ParseLevelChunkWithLight(p.Data, numSec, minY)
+		var cb func(ChunkEvent, string, ChunkKey, *Chunk)
+		var evDim string
+		var evKey ChunkKey
 		w.Mu.Lock()
 		if err != nil {
 			w.ChunkParseErrors++
@@ -577,32 +598,47 @@ func (w *World) HandlePacket(p pk.Packet) {
 			key := ChunkKey{X: ch.X, Z: ch.Z}
 			w.Chunks[key] = ch
 			w.ChunksLoaded = len(w.Chunks)
-			dim := strings.TrimPrefix(w.Dimension, "minecraft:")
-			if dim == "" {
-				dim = "overworld"
+			normDim := strings.TrimPrefix(w.Dimension, "minecraft:")
+			if normDim == "" {
+				normDim = "overworld"
 			}
 			if w.VisitedChunks == nil {
 				w.VisitedChunks = make(map[string]map[ChunkKey]bool)
 			}
-			if w.VisitedChunks[dim] == nil {
-				w.VisitedChunks[dim] = make(map[ChunkKey]bool)
+			if w.VisitedChunks[normDim] == nil {
+				w.VisitedChunks[normDim] = make(map[ChunkKey]bool)
 			}
-			if !w.VisitedChunks[dim][key] {
-				w.VisitedChunks[dim][key] = true
+			if !w.VisitedChunks[normDim][key] {
+				w.VisitedChunks[normDim][key] = true
 				w.visitedDirty = true
 			}
+			cb, evDim, evKey = w.ChunkEvents, normDim, key
 		}
 		w.Mu.Unlock()
+		if cb != nil && err == nil && ch != nil {
+			cb(ChunkLoaded, evDim, evKey, nil)
+		}
 
 	case proto.S2CPlayForgetLevelChunk:
 		var packed pk.Long
 		if err := p.Scan(&packed); err == nil {
 			cz := int32(packed >> 32)
 			cx := int32(packed)
+			key := ChunkKey{X: cx, Z: cz}
 			w.Mu.Lock()
-			delete(w.Chunks, ChunkKey{X: cx, Z: cz})
+			forgotten := w.Chunks[key]
+			delete(w.Chunks, key)
 			w.ChunksLoaded = len(w.Chunks)
+			w.chunkRevSeq++
+			cb := w.ChunkEvents
+			evDim := strings.TrimPrefix(w.Dimension, "minecraft:")
+			if evDim == "" {
+				evDim = "overworld"
+			}
 			w.Mu.Unlock()
+			if cb != nil && forgotten != nil {
+				cb(ChunkForgotten, evDim, key, forgotten)
+			}
 		}
 
 	case proto.S2CPlayBlockUpdate:
@@ -611,12 +647,23 @@ func (w *World) HandlePacket(p pk.Packet) {
 		if err := p.Scan(&pos, &state); err == nil {
 			x, y, z := DecodeBlockPos(int64(pos))
 			cx, cz := int32(x>>4), int32(z>>4)
+			var cb func(ChunkEvent, string, ChunkKey, *Chunk)
+			var evDim string
 			w.Mu.Lock()
 			if ch, ok := w.Chunks[ChunkKey{X: cx, Z: cz}]; ok {
 				ch.SetBlockState(x&15, y, z&15, int32(state))
+				w.chunkRevSeq++
 				w.recordDirtySectionLocked(cx, y>>4, cz)
+				cb = w.ChunkEvents
+				evDim = strings.TrimPrefix(w.Dimension, "minecraft:")
+				if evDim == "" {
+					evDim = "overworld"
+				}
 			}
 			w.Mu.Unlock()
+			if cb != nil {
+				cb(ChunkChanged, evDim, ChunkKey{X: cx, Z: cz}, nil)
+			}
 		}
 
 	case proto.S2CPlaySectionBlocksUpdate:
@@ -632,6 +679,8 @@ func (w *World) HandlePacket(p pk.Packet) {
 		if _, err := count.ReadFrom(r); err != nil {
 			return
 		}
+		var cb func(ChunkEvent, string, ChunkKey, *Chunk)
+		var evDim string
 		w.Mu.Lock()
 		if ch, ok := w.Chunks[ChunkKey{X: int32(sx), Z: int32(sz)}]; ok {
 			for i := 0; i < int(count); i++ {
@@ -645,9 +694,18 @@ func (w *World) HandlePacket(p pk.Packet) {
 				ly := int(entry & 0xF)
 				ch.SetBlockState(lx, sy*16+ly, lz, state)
 			}
+			w.chunkRevSeq++
 			w.recordDirtySectionLocked(int32(sx), sy, int32(sz))
+			cb = w.ChunkEvents
+			evDim = strings.TrimPrefix(w.Dimension, "minecraft:")
+			if evDim == "" {
+				evDim = "overworld"
+			}
 		}
 		w.Mu.Unlock()
+		if cb != nil {
+			cb(ChunkChanged, evDim, ChunkKey{X: int32(sx), Z: int32(sz)}, nil)
+		}
 
 	case proto.S2CPlayAddEntity:
 		var (
@@ -850,9 +908,9 @@ func (w *World) HandlePacket(p pk.Packet) {
 			return
 		}
 		var (
-			source      pk.VarInt
-			ix, iy, iz  pk.Int
-			vol, pitch  pk.Float
+			source     pk.VarInt
+			ix, iy, iz pk.Int
+			vol, pitch pk.Float
 		)
 		if _, err := source.ReadFrom(r); err != nil {
 			return

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/minorcell/moo-mc/agent/internal/mapvec"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/spatial"
 	"github.com/minorcell/moo-mc/agent/internal/world"
@@ -111,11 +112,13 @@ func (tb *Toolbox) ObserveDispatch(args map[string]any) map[string]any {
 		return tb.observeRelate(args)
 	case "diff":
 		return tb.observeDiff(args)
+	case "vector":
+		return tb.observeVector(args)
 	default:
 		return map[string]any{
 			"ok":     false,
 			"reason": "invalid_params",
-			"hint":   fmt.Sprintf("未知 mode=%q，仅支持 scan / read / match / relate / diff。", mode),
+			"hint":   fmt.Sprintf("未知 mode=%q，仅支持 scan / read / match / relate / diff / vector。", mode),
 		}
 	}
 }
@@ -1229,14 +1232,14 @@ func (tb *Toolbox) observeDiff(args map[string]any) map[string]any {
 			return map[string]any{"ok": false, "reason": "snapshot_not_found", "hint": fmt.Sprintf("未找到快照 %s（内存中保留最近 16 个快照）。", since)}
 		}
 		return map[string]any{
-			"ok":          true,
-			"mode":        "diff",
-			"since":       since,
-			"box":         box.Array(),
-			"total_diff":  res.Total,
-			"added":       res.Added,
-			"removed":     res.Removed,
-			"changed":     res.Changed,
+			"ok":         true,
+			"mode":       "diff",
+			"since":      since,
+			"box":        box.Array(),
+			"total_diff": res.Total,
+			"added":      res.Added,
+			"removed":    res.Removed,
+			"changed":    res.Changed,
 		}
 	}
 
@@ -1341,4 +1344,70 @@ func maxInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// observeVector answers long-range terrain & site-selection queries (up to 512 blocks, including
+// unloaded chunks!) in O(1) per chunk from the persistent quadtree + 8-dim feature vector store.
+func (tb *Toolbox) observeVector(args map[string]any) map[string]any {
+	if tb == nil || tb.World == nil || tb.MapVec == nil {
+		return map[string]any{"ok": false, "reason": "vector_map_unavailable"}
+	}
+	px, py, pz := tb.World.Pos()
+	cx, cy, cz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
+	if rawC, ok := args["center"]; ok && rawC != nil {
+		if c, ok2 := parseInt3(rawC); ok2 {
+			cx, cy, cz = c[0], c[1], c[2]
+		}
+	}
+	_ = cy
+	dim := normalizeDimName(tb.World.DimName())
+	radius := int(numArg(args, "radius", 160))
+	if radius < 16 {
+		radius = 16
+	}
+	if radius > 512 {
+		radius = 512
+	}
+	target := strings.ToLower(strings.TrimSpace(strArg(args, "target")))
+	reg := tb.MapVec.SummarizeRegion(dim, cx, cz, minInt(16, radius/16+1))
+	totalChunks, totalBytes := tb.MapVec.Totals()
+	out := map[string]any{
+		"ok":          true,
+		"mode":        "vector",
+		"center":      [3]int{cx, cy, cz},
+		"radius":      radius,
+		"region":      reg,
+		"storeChunks": totalChunks,
+		"storeKB":     math.Round(float64(totalBytes)/102.4) / 10,
+	}
+	if pos, hasPos := parseInt3(args["pos"]); hasPos {
+		if h, cls, seen, ok := tb.MapVec.SurfaceAt(dim, pos[0], pos[2]); ok {
+			out["surface"] = map[string]any{"x": pos[0], "z": pos[2], "y": h, "class": cls.String(), "seen": seen}
+		} else {
+			out["surface"] = nil
+		}
+	}
+	switch target {
+	case "flat", "build", "site", "house", "farm_site":
+		if sx, sy, sz, ok := tb.MapVec.NearestFlatSite(dim, cx, cz, 14, radius); ok {
+			out["nearestFlatSite"] = [3]int{sx, sy, sz}
+		}
+	case "":
+		if wx, wz, wh, ok := tb.MapVec.NearestClass(dim, cx, cz, mapvec.ClassWater, radius); ok {
+			out["nearestWater"] = [3]int{wx, wh, wz}
+		}
+		if fx, fz, fh, ok := tb.MapVec.NearestClass(dim, cx, cz, mapvec.ClassPlant, radius); ok {
+			out["nearestForest"] = [3]int{fx, fh, fz}
+		}
+		if sx, sy, sz, ok := tb.MapVec.NearestFlatSite(dim, cx, cz, 14, radius); ok {
+			out["nearestFlatSite"] = [3]int{sx, sy, sz}
+		}
+	default:
+		if cls, ok := mapvec.ParseClass(target); ok {
+			if tx, tz, th, found := tb.MapVec.NearestClass(dim, cx, cz, cls, radius); found {
+				out["nearest"] = map[string]any{"class": cls.String(), "pos": [3]int{tx, th, tz}}
+			}
+		}
+	}
+	return out
 }

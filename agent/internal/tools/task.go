@@ -58,16 +58,16 @@ type TaskRunner struct {
 }
 
 type runningTask struct {
-	id          string
-	kind        string
-	label       string
-	startedAt   time.Time
-	cancel      context.CancelFunc
-	done        chan struct{}
-	progress    string
-	doneSteps   int
-	totalSteps  int
-	preWoke     bool
+	id         string
+	kind       string
+	label      string
+	startedAt  time.Time
+	cancel     context.CancelFunc
+	done       chan struct{}
+	progress   string
+	doneSteps  int
+	totalSteps int
+	preWoke    bool
 }
 
 func NewTaskRunner() *TaskRunner {
@@ -857,7 +857,7 @@ func matchesGatherTarget(blockName, target string) bool {
 }
 
 func (tb *Toolbox) findGatherPositions(target string, radius, limit int) [][3]int {
-	if tb.World == nil || limit <= 0 {
+	if tb.World == nil || limit <= 0 || radius <= 0 {
 		return nil
 	}
 	tb.World.Mu.RLock()
@@ -866,28 +866,80 @@ func (tb *Toolbox) findGatherPositions(target string, radius, limit int) [][3]in
 	if radius < yRange {
 		yRange = radius
 	}
+	minX, maxX := px-radius, px+radius
+	minY, maxY := py-yRange, py+yRange
+	minZ, maxZ := pz-radius, pz+radius
+	r2 := radius * radius
+
 	type cand struct {
 		pos [3]int
 		d2  int
 	}
 	var cands []cand
-	for dx := -radius; dx <= radius; dx++ {
-		for dz := -radius; dz <= radius; dz++ {
-			if dx*dx+dz*dz > radius*radius {
+	stateMatch := make(map[int32]bool, 32)
+	checkState := func(st int32) bool {
+		if st == 0 {
+			return false
+		}
+		if res, ok := stateMatch[st]; ok {
+			return res
+		}
+		res := matchesGatherTarget(proto.BlockNameByState(st), target)
+		stateMatch[st] = res
+		return res
+	}
+
+	minCX, maxCX := int32(minX>>4), int32(maxX>>4)
+	minCZ, maxCZ := int32(minZ>>4), int32(maxZ>>4)
+	for cz := minCZ; cz <= maxCZ; cz++ {
+		cBaseZ := int(cz) << 4
+		lz0 := max(0, minZ-cBaseZ)
+		lz1 := min(15, maxZ-cBaseZ)
+		for cx := minCX; cx <= maxCX; cx++ {
+			ch := tb.World.Chunks[world.ChunkKey{X: cx, Z: cz}]
+			if ch == nil {
 				continue
 			}
-			for dy := -yRange; dy <= yRange; dy++ {
-				bx, by, bz := px+dx, py+dy, pz+dz
-				bn := tb.World.GetBlockNameLocked(bx, by, bz)
-				if !matchesGatherTarget(bn, target) {
+			cBaseX := int(cx) << 4
+			lx0 := max(0, minX-cBaseX)
+			lx1 := min(15, maxX-cBaseX)
+			s0 := max(0, (minY-ch.MinY)>>4)
+			s1 := min(len(ch.Sections)-1, (maxY-ch.MinY)>>4)
+			for si := s0; si <= s1; si++ {
+				sec := ch.Sections[si]
+				if sec == nil {
 					continue
 				}
-				// Skip submerged blocks (mining underwater is 25x slower and risks drowning).
-				if tb.World.GetBlockNameLocked(bx, by+1, bz) == "water" {
+				if sec.Blocks == nil && !checkState(int32(sec.SingleState)) {
 					continue
 				}
-				d2 := dx*dx + dy*dy*2 + dz*dz
-				cands = append(cands, cand{pos: [3]int{bx, by, bz}, d2: d2})
+				sBaseY := ch.MinY + (si << 4)
+				ly0 := max(0, minY-sBaseY)
+				ly1 := min(15, maxY-sBaseY)
+				for ly := ly0; ly <= ly1; ly++ {
+					by := sBaseY + ly
+					dy := by - py
+					for lz := lz0; lz <= lz1; lz++ {
+						bz := cBaseZ + lz
+						dz := bz - pz
+						for lx := lx0; lx <= lx1; lx++ {
+							bx := cBaseX + lx
+							dx := bx - px
+							if dx*dx+dz*dz > r2 {
+								continue
+							}
+							if !checkState(sec.Get(lx, ly, lz)) {
+								continue
+							}
+							// Skip submerged blocks (mining underwater is 25x slower and risks drowning).
+							if proto.BlockNameByState(ch.GetBlockState(lx, by+1, lz)) == "water" {
+								continue
+							}
+							d2 := dx*dx + dy*dy*2 + dz*dz
+							cands = append(cands, cand{pos: [3]int{bx, by, bz}, d2: d2})
+						}
+					}
+				}
 			}
 		}
 	}

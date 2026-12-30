@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/minorcell/moo-mc/agent/internal/proto"
@@ -47,12 +48,16 @@ type worldMemoryFile struct {
 
 // WorldMemoryStore persists automatically discovered POIs, chest contents, and durable world facts across sessions.
 type WorldMemoryStore struct {
-	mu          sync.RWMutex
-	filePath    string
-	pois        map[string]POI
-	facts       map[string]WorldFact
-	dirty       bool
-	OnMilestone func(key string)
+	mu            sync.RWMutex
+	filePath      string
+	pois          map[string]POI
+	facts         map[string]WorldFact
+	dirty         bool
+	OnMilestone   func(key string)
+	revMu         sync.Mutex
+	scannedRev    map[string]map[world.ChunkKey]uint32
+	ChunksScanned atomic.Int64
+	ChunksSkipped atomic.Int64
 }
 
 func NewWorldMemoryStore(filePath string) *WorldMemoryStore {
@@ -346,7 +351,27 @@ func (wm *WorldMemoryStore) ScanLoadedChunks(w *world.World) int {
 	var discovered []foundEntry
 	var dim string
 	loadedSet := make(map[world.ChunkKey]bool)
+	dirtyScanned := make(map[world.ChunkKey]uint32)
 
+	w.Mu.RLock()
+	if !w.PositionReady || len(w.Chunks) == 0 {
+		w.Mu.RUnlock()
+		return 0
+	}
+	dim = normalizeDimName(w.Dimension)
+	w.Mu.RUnlock()
+
+	// Snapshot previously verified chunk revisions outside w.Mu to maintain strict lock separation.
+	prevRevs := make(map[world.ChunkKey]uint32)
+	wm.revMu.Lock()
+	if m := wm.scannedRev[dim]; m != nil {
+		for k, rv := range m {
+			prevRevs[k] = rv
+		}
+	}
+	wm.revMu.Unlock()
+
+	var scannedCnt, skippedCnt int64
 	w.Mu.RLock()
 	if !w.PositionReady || len(w.Chunks) == 0 {
 		w.Mu.RUnlock()
@@ -356,7 +381,7 @@ func (wm *WorldMemoryStore) ScanLoadedChunks(w *world.World) int {
 	pcx := int32(int(math.Floor(w.X)) >> 4)
 	pcz := int32(int(math.Floor(w.Z)) >> 4)
 
-	// Scan chunks within 4-chunk radius (64 blocks) of the player.
+	// Scan chunks within 4-chunk radius (64 blocks) of the player, skipping unchanged revisions in O(1).
 	for ck, ch := range w.Chunks {
 		if ch == nil {
 			continue
@@ -367,6 +392,12 @@ func (wm *WorldMemoryStore) ScanLoadedChunks(w *world.World) int {
 		if dx < -4 || dx > 4 || dz < -4 || dz > 4 {
 			continue
 		}
+		if prev, known := prevRevs[ck]; known && prev == ch.Rev {
+			skippedCnt++
+			continue
+		}
+		scannedCnt++
+		dirtyScanned[ck] = ch.Rev
 		seenChunkKind := make(map[string]bool)
 		baseX := int(ck.X) * 16
 		baseZ := int(ck.Z) * 16
@@ -430,7 +461,7 @@ func (wm *WorldMemoryStore) ScanLoadedChunks(w *world.World) int {
 		}
 	}
 
-	// Collect existing POIs in currently loaded chunks to validate freshness under RLock.
+	// Only re-validate existing POIs in loaded chunks whose revision changed (or wasn't verified yet).
 	wm.mu.RLock()
 	var staleKeys []string
 	for k, p := range wm.pois {
@@ -441,6 +472,11 @@ func (wm *WorldMemoryStore) ScanLoadedChunks(w *world.World) int {
 		if !loadedSet[ck] {
 			continue
 		}
+		if _, changed := dirtyScanned[ck]; !changed {
+			if _, alreadyVerified := prevRevs[ck]; alreadyVerified {
+				continue
+			}
+		}
 		curBlk := w.GetBlockNameLocked(p.Pos[0], p.Pos[1], p.Pos[2])
 		curKind, _ := classifyPOIBlock(curBlk)
 		if curKind != p.Kind {
@@ -449,6 +485,27 @@ func (wm *WorldMemoryStore) ScanLoadedChunks(w *world.World) int {
 	}
 	wm.mu.RUnlock()
 	w.Mu.RUnlock()
+
+	wm.ChunksScanned.Add(scannedCnt)
+	wm.ChunksSkipped.Add(skippedCnt)
+	wm.revMu.Lock()
+	if wm.scannedRev == nil {
+		wm.scannedRev = make(map[string]map[world.ChunkKey]uint32)
+	}
+	curMap := wm.scannedRev[dim]
+	if curMap == nil {
+		curMap = make(map[world.ChunkKey]uint32)
+		wm.scannedRev[dim] = curMap
+	}
+	for ck := range curMap {
+		if !loadedSet[ck] {
+			delete(curMap, ck)
+		}
+	}
+	for ck, rv := range dirtyScanned {
+		curMap[ck] = rv
+	}
+	wm.revMu.Unlock()
 
 	now := time.Now().Unix()
 	added := 0

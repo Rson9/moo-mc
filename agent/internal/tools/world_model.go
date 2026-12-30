@@ -6,9 +6,24 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/minorcell/moo-mc/agent/internal/mapvec"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
+
+// VectorMapOverview provides O(1) persistent vector-map awareness (terrain composition, relief,
+// nearest water/forest/flat buildable site across both loaded and unloaded chunks) directly in
+// the perception frame so the brain does not need repeated observe(scan) queries.
+type VectorMapOverview struct {
+	ChunksKnown     int     `json:"chunks_known"`
+	SoilPct         int     `json:"soil_pct"`
+	WaterPct        int     `json:"water_pct"`
+	ForestPct       int     `json:"forest_pct"`
+	AvgReliefBlocks float64 `json:"avg_relief_blocks"`
+	NearestWater    *[3]int `json:"nearest_water,omitempty"`
+	NearestForest   *[3]int `json:"nearest_forest,omitempty"`
+	NearestFlatSite *[3]int `json:"nearest_flat_site,omitempty"`
+}
 
 // SemanticWorldModel is a compact, general-purpose semantic summary of the agent's current
 // survival, base infrastructure, agriculture, food economy, and gear state computed directly
@@ -22,6 +37,7 @@ type SemanticWorldModel struct {
 	Storage        StorageHealthModel `json:"storage"`
 	GoalOptions    []GoalOption       `json:"goal_options,omitempty"`
 	Structures     []StructureStatus  `json:"structures,omitempty"`
+	VectorMap      *VectorMapOverview `json:"vector_map,omitempty"`
 }
 
 type FarmHealthModel struct {
@@ -108,47 +124,94 @@ func (tb *Toolbox) ComputeSemanticWorldModel() SemanticWorldModel {
 	px, py, pz := tb.World.Pos()
 	cx, cy, cz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
 
-	// 1. Scan local 24-block radius around current position for agriculture & infrastructure truth.
+	// 1. Section-skipping local 20-block radius scan around current position (skips empty/stone sections in O(1)).
 	const scanR = 20
 	wsSet := make(map[string]bool)
 	var chests, beds, autoBlocks int
 	var farmland, mature, growing, hydratedSoil int
 
+	minX, maxX := cx-scanR, cx+scanR
+	minY, maxY := cy-6, cy+8
+	minZ, maxZ := cz-scanR, cz+scanR
+	minCX, maxCX := int32(minX>>4), int32(maxX>>4)
+	minCZ, maxCZ := int32(minZ>>4), int32(maxZ>>4)
+
+	isBoringBulk := func(blk string) bool {
+		return blk == "" || blk == "air" || blk == "cave_air" || blk == "void_air" ||
+			blk == "stone" || blk == "deepslate" || blk == "netherrack" || blk == "bedrock" ||
+			blk == "end_stone" || blk == "water"
+	}
+
 	tb.World.Mu.RLock()
-	for dx := -scanR; dx <= scanR; dx++ {
-		for dz := -scanR; dz <= scanR; dz++ {
-			for dy := -6; dy <= 8; dy++ {
-				bx, by, bz := cx+dx, cy+dy, cz+dz
-				blk := tb.World.GetBlockNameLocked(bx, by, bz)
-				if blk == "" || blk == "air" || blk == "cave_air" || blk == "stone" || blk == "deepslate" || blk == "netherrack" {
+	for chunkZ := minCZ; chunkZ <= maxCZ; chunkZ++ {
+		cBaseZ := int(chunkZ) << 4
+		lz0 := max(0, minZ-cBaseZ)
+		lz1 := min(15, maxZ-cBaseZ)
+		for chunkX := minCX; chunkX <= maxCX; chunkX++ {
+			ch := tb.World.Chunks[world.ChunkKey{X: chunkX, Z: chunkZ}]
+			if ch == nil {
+				continue
+			}
+			cBaseX := int(chunkX) << 4
+			lx0 := max(0, minX-cBaseX)
+			lx1 := min(15, maxX-cBaseX)
+			s0 := max(0, (minY-ch.MinY)>>4)
+			s1 := min(len(ch.Sections)-1, (maxY-ch.MinY)>>4)
+			for si := s0; si <= s1; si++ {
+				sec := ch.Sections[si]
+				if sec == nil {
 					continue
 				}
-				switch blk {
-				case "farmland":
-					farmland++
-				case "wheat", "carrots", "potatoes", "beetroots":
-					st := tb.World.GetBlockStateLocked(bx, by, bz)
-					if _, isMature, ok := proto.LookupCropAge(st); ok && isMature {
-						mature++
-					} else {
-						growing++
-					}
-				case "crafting_table", "furnace", "blast_furnace", "smoker", "anvil", "chipped_anvil", "damaged_anvil",
-					"enchanting_table", "brewing_stand", "grindstone", "smithing_table", "stonecutter", "loom":
-					wsSet[blk] = true
-				case "chest", "trapped_chest", "barrel", "shulker_box":
-					chests++
-				case "hopper", "piston", "sticky_piston", "observer", "dispenser", "dropper", "crafter", "comparator", "repeater":
-					autoBlocks++
-				case "dirt", "grass_block":
-					if hydratedSoil < 32 && dx >= -14 && dx <= 14 && dz >= -14 && dz <= 14 &&
-						world.IsAir(tb.World.GetBlockNameLocked(bx, by+1, bz)) &&
-						tb.hasHydratedWaterNearbyLocked(bx, by, bz) {
-						hydratedSoil++
-					}
-				default:
-					if strings.HasSuffix(blk, "_bed") {
-						beds++
+				if sec.Blocks == nil && isBoringBulk(proto.BlockNameByState(int32(sec.SingleState))) {
+					continue
+				}
+				sBaseY := ch.MinY + (si << 4)
+				ly0 := max(0, minY-sBaseY)
+				ly1 := min(15, maxY-sBaseY)
+				for ly := ly0; ly <= ly1; ly++ {
+					by := sBaseY + ly
+					for lz := lz0; lz <= lz1; lz++ {
+						bz := cBaseZ + lz
+						dz := bz - cz
+						for lx := lx0; lx <= lx1; lx++ {
+							st := sec.Get(lx, ly, lz)
+							if st == 0 {
+								continue
+							}
+							blk := proto.BlockNameByState(st)
+							if isBoringBulk(blk) {
+								continue
+							}
+							bx := cBaseX + lx
+							dx := bx - cx
+							switch blk {
+							case "farmland":
+								farmland++
+							case "wheat", "carrots", "potatoes", "beetroots":
+								if _, isMature, ok := proto.LookupCropAge(st); ok && isMature {
+									mature++
+								} else {
+									growing++
+								}
+							case "crafting_table", "furnace", "blast_furnace", "smoker", "anvil", "chipped_anvil", "damaged_anvil",
+								"enchanting_table", "brewing_stand", "grindstone", "smithing_table", "stonecutter", "loom":
+								wsSet[blk] = true
+							case "chest", "trapped_chest", "barrel", "shulker_box":
+								chests++
+							case "hopper", "piston", "sticky_piston", "observer", "dispenser", "dropper", "crafter", "comparator", "repeater":
+								autoBlocks++
+							case "dirt", "grass_block":
+								if hydratedSoil < 32 && dx >= -14 && dx <= 14 && dz >= -14 && dz <= 14 &&
+									world.IsAir(tb.World.GetBlockNameLocked(bx, by+1, bz)) &&
+									tb.hasHydratedWaterNearbyLocked(bx, by, bz) {
+									hydratedSoil++
+								}
+							default:
+								if strings.HasSuffix(blk, "_bed") {
+									beds++
+								}
+							}
+						}
 					}
 				}
 			}
@@ -259,6 +322,29 @@ func (tb *Toolbox) ComputeSemanticWorldModel() SemanticWorldModel {
 		AutomationCount: autoBlocks,
 	}
 	m.Structures = tb.structureStatuses(normalizeDimName(dim), px, py, pz, 64)
+	if tb.MapVec != nil {
+		nd := normalizeDimName(dim)
+		reg := tb.MapVec.SummarizeRegion(nd, cx, cz, 4)
+		if reg.ChunksKnown > 0 {
+			vm := &VectorMapOverview{
+				ChunksKnown:     reg.ChunksKnown,
+				SoilPct:         reg.SoilPct,
+				WaterPct:        reg.WaterPct,
+				ForestPct:       reg.ForestPct,
+				AvgReliefBlocks: reg.AvgRelief,
+			}
+			if wx, wz, wh, ok := tb.MapVec.NearestClass(nd, cx, cz, mapvec.ClassWater, 160); ok {
+				vm.NearestWater = &[3]int{wx, wh, wz}
+			}
+			if fx, fz, fh, ok := tb.MapVec.NearestClass(nd, cx, cz, mapvec.ClassPlant, 160); ok {
+				vm.NearestForest = &[3]int{fx, fh, fz}
+			}
+			if sx, sy, sz, ok := tb.MapVec.NearestFlatSite(nd, cx, cz, 16, 192); ok {
+				vm.NearestFlatSite = &[3]int{sx, sy, sz}
+			}
+			m.VectorMap = vm
+		}
+	}
 	m.GoalOptions = tb.EvaluateGoalOptions(m)
 	return m
 }

@@ -183,6 +183,38 @@ func TestTillHeadroom(t *testing.T) {
 	}
 }
 
+func TestIncrementalChunkScanAndSupplyCache(t *testing.T) {
+	w := newTestChunkWorld()
+	w.PositionReady = true
+	w.X, w.Y, w.Z = 4.5, 64, 4.5
+	ch := w.Chunks[world.ChunkKey{X: 0, Z: 0}]
+	ch.SetBlockState(2, 64, 2, blockStateID("crafting_table"))
+
+	wm := NewWorldMemoryStore(filepath.Join(t.TempDir(), "wm.json"))
+	if added := wm.ScanLoadedChunks(w); added != 1 || wm.ChunksScanned.Load() != 1 || wm.ChunksSkipped.Load() != 0 {
+		t.Fatalf("first scan unexpected: added=%d scanned=%d skipped=%d", added, wm.ChunksScanned.Load(), wm.ChunksSkipped.Load())
+	}
+	// Second scan with no block changes must skip the chunk in O(1) via ch.Rev gate!
+	if added := wm.ScanLoadedChunks(w); added != 0 || wm.ChunksScanned.Load() != 1 || wm.ChunksSkipped.Load() != 1 {
+		t.Fatalf("second scan must skip unchanged chunk: added=%d scanned=%d skipped=%d", added, wm.ChunksScanned.Load(), wm.ChunksSkipped.Load())
+	}
+	// Breaking the crafting_table bumps ch.Rev -> next scan re-scans ONLY that dirty chunk and prunes the stale POI.
+	ch.SetBlockState(2, 64, 2, 0)
+	wm.ScanLoadedChunks(w)
+	if _, found := wm.FindNearest("overworld", 4.5, 64, 4.5, "workstation", "crafting_table", 32); found {
+		t.Fatalf("broken crafting_table POI must be pruned when chunk rev bumps")
+	}
+
+	// ProbeWorldSupply revision-cache test.
+	ch.SetBlockState(3, 64, 3, blockStateID("furnace"))
+	tb := &Toolbox{World: w, WorldMem: wm}
+	s1 := tb.ProbeWorldSupply()
+	s2 := tb.ProbeWorldSupply()
+	if !s1.HasNearbyFurnace || !s2.HasNearbyFurnace || tb.SupplyMisses.Load() != 1 || tb.SupplyHits.Load() != 1 {
+		t.Fatalf("supply cache unexpected: s1=%+v hits=%d misses=%d", s1, tb.SupplyHits.Load(), tb.SupplyMisses.Load())
+	}
+}
+
 func TestPlanFarmLayout(t *testing.T) {
 	p, why := planFarm([3]int{0, 64, 0}, [3]int{8, 64, 8})
 	if why != "" {
