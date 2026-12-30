@@ -1007,6 +1007,46 @@ func cropSeedItem(crop string) (cropBlock string, maxAge string, seedItem string
 	}
 }
 
+func (tb *Toolbox) hasHydratedWaterNearbyLocked(bx, by, bz int) bool {
+	for dx := -4; dx <= 4; dx++ {
+		for dz := -4; dz <= 4; dz++ {
+			for dy := 0; dy <= 1; dy++ {
+				if tb.World.GetBlockNameLocked(bx+dx, by+dy, bz+dz) == "water" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (tb *Toolbox) findCarriedHoe() string {
+	if tb.World == nil {
+		return ""
+	}
+	tb.World.Mu.RLock()
+	defer tb.World.Mu.RUnlock()
+	for _, s := range tb.World.Inv {
+		if s.Count > 0 && strings.HasSuffix(s.Name, "_hoe") {
+			return s.Name
+		}
+	}
+	return ""
+}
+
+func (tb *Toolbox) ensureHoeForFarming(ctx context.Context) string {
+	if h := tb.findCarriedHoe(); h != "" {
+		return h
+	}
+	for _, hoeItem := range []string{"stone_hoe", "wooden_hoe", "iron_hoe"} {
+		res := tb.runPhysicalStep(ctx, "use", map[string]any{"action": "craft", "item": hoeItem, "count": float64(1)})
+		if okv, _ := res["ok"].(bool); okv {
+			return hoeItem
+		}
+	}
+	return tb.findCarriedHoe()
+}
+
 func (tb *Toolbox) runFarmTask(ctx context.Context, tr *TaskRunner, id, crop string, radius int) (string, string, map[string]int) {
 	if tb.World == nil {
 		return "failed", "world_not_ready", nil
@@ -1016,17 +1056,26 @@ func (tb *Toolbox) runFarmTask(ctx context.Context, tr *TaskRunner, id, crop str
 	startDeath := tb.World.DeathSeq
 	px, py, pz := int(math.Floor(tb.World.X)), int(math.Floor(tb.World.Y)), int(math.Floor(tb.World.Z))
 	var mature [][3]int
+	var emptyFarmland [][3]int
+	var tillableHydrated [][3]int
 	for dx := -radius; dx <= radius; dx++ {
 		for dz := -radius; dz <= radius; dz++ {
-			for dy := -8; dy <= 8; dy++ {
+			for dy := -6; dy <= 6; dy++ {
 				bx, by, bz := px+dx, py+dy, pz+dz
-				if tb.World.GetBlockNameLocked(bx, by, bz) != cropBlock {
-					continue
-				}
-				st := tb.World.GetBlockStateLocked(bx, by, bz)
-				props := proto.StatePropsMap(st)
-				if props["age"] == maxAge {
-					mature = append(mature, [3]int{bx, by, bz})
+				blk := tb.World.GetBlockNameLocked(bx, by, bz)
+				if blk == cropBlock {
+					st := tb.World.GetBlockStateLocked(bx, by, bz)
+					props := proto.StatePropsMap(st)
+					if props["age"] == maxAge {
+						mature = append(mature, [3]int{bx, by, bz})
+					}
+				} else if blk == "farmland" && world.IsAir(tb.World.GetBlockNameLocked(bx, by+1, bz)) {
+					emptyFarmland = append(emptyFarmland, [3]int{bx, by + 1, bz})
+				} else if (blk == "dirt" || blk == "grass_block") &&
+					world.IsAir(tb.World.GetBlockNameLocked(bx, by+1, bz)) &&
+					world.IsAir(tb.World.GetBlockNameLocked(bx, by+2, bz)) &&
+					tb.hasHydratedWaterNearbyLocked(bx, by, bz) {
+					tillableHydrated = append(tillableHydrated, [3]int{bx, by, bz})
 				}
 			}
 		}
@@ -1034,20 +1083,26 @@ func (tb *Toolbox) runFarmTask(ctx context.Context, tr *TaskRunner, id, crop str
 	tb.World.Mu.RUnlock()
 	beforeInv := tb.World.InvSummary()
 
-	if len(mature) == 0 {
-		return "failed", fmt.Sprintf("附近 %d 格（±8层）内暂无成熟 %s（age=%s）", radius, cropBlock, maxAge), nil
+	sortNear := func(pts [][3]int, limit int) [][3]int {
+		sort.Slice(pts, func(i, j int) bool {
+			di := (pts[i][0]-px)*(pts[i][0]-px) + (pts[i][2]-pz)*(pts[i][2]-pz)
+			dj := (pts[j][0]-px)*(pts[j][0]-px) + (pts[j][2]-pz)*(pts[j][2]-pz)
+			return di < dj
+		})
+		if len(pts) > limit {
+			pts = pts[:limit]
+		}
+		return pts
 	}
-	sort.Slice(mature, func(i, j int) bool {
-		di := (mature[i][0]-px)*(mature[i][0]-px) + (mature[i][2]-pz)*(mature[i][2]-pz)
-		dj := (mature[j][0]-px)*(mature[j][0]-px) + (mature[j][2]-pz)*(mature[j][2]-pz)
-		return di < dj
-	})
-	if len(mature) > 24 {
-		mature = mature[:24]
-	}
+	mature = sortNear(mature, 24)
+	emptyFarmland = sortNear(emptyFarmland, 16)
+	tillableHydrated = sortNear(tillableHydrated, 12)
 
 	harvested := 0
 	replanted := 0
+	tilled := 0
+
+	// Phase 1: Harvest mature crops and immediately replant.
 	for i, pos := range mature {
 		if ctx.Err() != nil {
 			return "cancelled", fmt.Sprintf("农田任务中止：已收割 %d、补种 %d", harvested, replanted), tb.diffInvSafe(beforeInv)
@@ -1070,8 +1125,72 @@ func (tb *Toolbox) runFarmTask(ctx context.Context, tr *TaskRunner, id, crop str
 			}
 		}
 	}
-	tr.updateProgress(id, harvested, len(mature), fmt.Sprintf("已收割 %d、补种 %d", harvested, replanted))
-	return "completed", fmt.Sprintf("农田收种完成：收割 %s %d 格，补种 %d 格", cropBlock, harvested, replanted), tb.diffInvSafe(beforeInv)
+
+	// Phase 2: Plant seeds onto any empty existing farmland tiles!
+	if len(emptyFarmland) > 0 && tb.World.InvSummary()[seedItem] > 0 {
+		for i, pos := range emptyFarmland {
+			if ctx.Err() != nil || tb.World.InvSummary()[seedItem] <= 0 {
+				break
+			}
+			if abort, why := tb.taskDeathOrCrisis(startDeath); abort {
+				return "cancelled", fmt.Sprintf("%s（已补种 %d）", why, replanted), tb.diffInvSafe(beforeInv)
+			}
+			tr.updateProgress(id, i, len(emptyFarmland), fmt.Sprintf("补种空耕地 (%d/%d)", i+1, len(emptyFarmland)))
+			placeRes := tb.runPhysicalStep(ctx, "place", map[string]any{
+				"item": seedItem,
+				"x":    float64(pos[0]), "y": float64(pos[1]), "z": float64(pos[2]),
+			})
+			if pok, _ := placeRes["ok"].(bool); pok {
+				replanted++
+			}
+		}
+	}
+
+	// Phase 3: Auto-repair / rebuild farmland near water when no mature/planted crops were tended!
+	if harvested == 0 && replanted == 0 && len(tillableHydrated) > 0 {
+		// If we're out of wheat_seeds, cut nearby grass briefly to gather seeds first.
+		if seedItem == "wheat_seeds" && tb.World.InvSummary()[seedItem] == 0 {
+			if grassPos := tb.findGatherPositions("short_grass", 16, 6); len(grassPos) > 0 {
+				tr.updateProgress(id, 0, len(grassPos), "割草收集小麦种子以重建农田")
+				_ = tb.runPhysicalStep(ctx, "dig", map[string]any{"positions": positionsToAny(grassPos)})
+			}
+		}
+		if tb.World.InvSummary()[seedItem] > 0 {
+			hoe := tb.ensureHoeForFarming(ctx)
+			if hoe != "" {
+				for i, soil := range tillableHydrated {
+					if ctx.Err() != nil || tb.World.InvSummary()[seedItem] <= 0 {
+						break
+					}
+					if abort, why := tb.taskDeathOrCrisis(startDeath); abort {
+						return "cancelled", fmt.Sprintf("%s（已开垦 %d、种植 %d）", why, tilled, replanted), tb.diffInvSafe(beforeInv)
+					}
+					tr.updateProgress(id, i, len(tillableHydrated), fmt.Sprintf("水边开垦重建农田 (%d/%d)", i+1, len(tillableHydrated)))
+					tillRes := tb.runPhysicalStep(ctx, "use", map[string]any{
+						"action": "interact",
+						"item":   hoe,
+						"x":      float64(soil[0]), "y": float64(soil[1]), "z": float64(soil[2]),
+					})
+					if tok, _ := tillRes["ok"].(bool); tok && tb.World.GetBlockName(soil[0], soil[1], soil[2]) == "farmland" {
+						tilled++
+						placeRes := tb.runPhysicalStep(ctx, "place", map[string]any{
+							"item": seedItem,
+							"x":    float64(soil[0]), "y": float64(soil[1] + 1), "z": float64(soil[2]),
+						})
+						if pok, _ := placeRes["ok"].(bool); pok {
+							replanted++
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if harvested == 0 && replanted == 0 && tilled == 0 {
+		return "failed", fmt.Sprintf("附近 %d 格内暂无成熟 %s，且缺少种子/锄头或水边可开垦土地", radius, cropBlock), tb.diffInvSafe(beforeInv)
+	}
+	tr.updateProgress(id, harvested+tilled+replanted, harvested+tilled+replanted, fmt.Sprintf("农田经营完成：收割 %d、开垦 %d、种植 %d", harvested, tilled, replanted))
+	return "completed", fmt.Sprintf("农田经营完成：收割 %s %d 格，开垦耕地 %d 格，种植 %d 格", cropBlock, harvested, tilled, replanted), tb.diffInvSafe(beforeInv)
 }
 
 func (tb *Toolbox) runFollowTask(ctx context.Context, tr *TaskRunner, id, targetPlayer string, keepDist float64) (string, string, map[string]int) {
@@ -2080,7 +2199,7 @@ func taskToolDef(desc map[string]any) ToolDef {
 				"properties": map[string]any{
 					"description": desc,
 					"action":      map[string]any{"type": "string", "enum": []string{"start", "queue", "status", "cancel"}, "description": "start=立即启动后台任务(替换旧任务), queue=预排队下一任务(当前任务结束后0ms无缝接棒), status=查看进度, cancel=立即中止"},
-					"kind":        map[string]any{"type": "string", "enum": []string{"auto", "gather", "farm", "follow", "explore", "stash", "hunt", "bridge", "mine", "steps"}, "description": "start/queue 时必填：auto=自主持续生存巡航, gather=循环采集方块, farm=收割补种, stash=整理存箱, hunt=狩猎食用动物, bridge=沿方向自动清障连续铺桥(最多96格), mine=沿方向自动安全掘进矿道+挖沿途矿脉+插火把(最多32格), follow=持续跟随玩家, explore=探索周边, steps=后台无缝顺序执行多步队列"},
+					"kind":        map[string]any{"type": "string", "enum": []string{"auto", "gather", "farm", "follow", "explore", "stash", "hunt", "bridge", "mine", "steps"}, "description": "start/queue 时必填：auto=自主持续生存巡航, gather=循环采集方块(找不到会自动外拓), farm=农田全自动经营(收割成熟作物+补种空耕地+农田被毁时自动造锄头在水边开垦重建), stash=整理存箱, hunt=狩猎食用动物(找不到会自动外拓), bridge=沿方向自动清障连续铺桥(最多96格), mine=沿方向自动安全掘进矿道+挖沿途矿脉+插火把(最多32格), follow=持续跟随玩家, explore=探索周边, steps=后台无缝顺序执行多步队列"},
 					"target":      map[string]any{"type": "string", "description": "gather 目标方块(如 oak_log/log/coal_ore/iron_ore/stone)、farm 作物(wheat/carrots/potatoes/beetroots)、或 follow 目标玩家名"},
 					"count":       map[string]any{"type": "integer", "description": "gather 采集数量(1~32, 默认8) 或 explore 推进段数(1~8, 默认4)"},
 					"radius":      map[string]any{"type": "integer", "description": "搜索半径（gather 默认28，farm 默认16）"},

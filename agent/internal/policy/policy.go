@@ -79,8 +79,10 @@ type InventoryPolicy struct {
 }
 
 type ChatPolicy struct {
-	PeerWakeCooldownSec int      `json:"peer_wake_cooldown_sec"`
-	UrgentKeywords      []string `json:"urgent_keywords"`
+	PeerWakeCooldownSec     int      `json:"peer_wake_cooldown_sec"`
+	PlayerWakeCooldownSec   int      `json:"player_wake_cooldown_sec"`
+	OutboundChatCooldownSec int      `json:"outbound_chat_cooldown_sec"`
+	UrgentKeywords          []string `json:"urgent_keywords"`
 }
 
 var current atomic.Pointer[Config]
@@ -148,8 +150,10 @@ func Default() Config {
 			NeuralBlendWeight:    0.70,
 		},
 		Chat: ChatPolicy{
-			PeerWakeCooldownSec: 60,
-			UrgentKeywords:      []string{"⚠️", "SOS", "sos", "救命", "快撤", "别下去", "封口", "封死", "紧急", "围死", "着火", "快跑", "小心背后"},
+			PeerWakeCooldownSec:     60,
+			PlayerWakeCooldownSec:   45,
+			OutboundChatCooldownSec: 60,
+			UrgentKeywords:          []string{"⚠️", "SOS", "sos", "救命", "快撤", "别下去", "封口", "封死", "紧急", "围死", "着火", "快跑", "小心背后"},
 		},
 	}
 }
@@ -340,6 +344,12 @@ func Clamp(c Config) Config {
 
 	if c.Chat.PeerWakeCooldownSec < 0 {
 		c.Chat.PeerWakeCooldownSec = d.Chat.PeerWakeCooldownSec
+	}
+	if c.Chat.PlayerWakeCooldownSec < 0 {
+		c.Chat.PlayerWakeCooldownSec = d.Chat.PlayerWakeCooldownSec
+	}
+	if c.Chat.OutboundChatCooldownSec < 0 {
+		c.Chat.OutboundChatCooldownSec = d.Chat.OutboundChatCooldownSec
 	}
 	if len(c.Chat.UrgentKeywords) == 0 {
 		c.Chat.UrgentKeywords = append([]string(nil), d.Chat.UrgentKeywords...)

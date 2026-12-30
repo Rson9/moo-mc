@@ -445,6 +445,121 @@ func (tb *Toolbox) tpCoordsCmd(x, y, z float64) string {
 	return fmt.Sprintf("tp %s %.1f %.1f %.1f", tb.Username, x, y, z)
 }
 
+func (tb *Toolbox) findNearestDroppedItem(keyword string, maxDist float64) *world.Entity {
+	if tb.World == nil {
+		return nil
+	}
+	kw := normalizeItemKeyword(keyword)
+	px, py, pz := tb.World.Pos()
+	tb.World.Mu.RLock()
+	defer tb.World.Mu.RUnlock()
+	var best *world.Entity
+	bestD := maxDist
+	for _, e := range tb.World.Entities {
+		if e == nil || e.TypeName != "item" {
+			continue
+		}
+		if kw != "" && !matchesItemKeyword(e.ItemName, kw) {
+			continue
+		}
+		d := dist3(px, py, pz, e.X, e.Y, e.Z)
+		if d < bestD {
+			bestD = d
+			cp := *e
+			best = &cp
+		}
+	}
+	return best
+}
+
+// goPickupDrop walks or swims directly into the nearest matching dropped item entity
+// (within 0.65m pickup magnet range, live-tracking drifting items in water currents).
+func (tb *Toolbox) goPickupDrop(ctx context.Context, keyword string, maxRadius float64) map[string]any {
+	if tb.World == nil || tb.Ctrl == nil {
+		return map[string]any{"ok": false, "mode": "pickup", "reason": "not_ready"}
+	}
+	if maxRadius <= 0 || maxRadius > 32 {
+		maxRadius = 24
+	}
+	e := tb.findNearestDroppedItem(keyword, maxRadius)
+	if e == nil {
+		return map[string]any{
+			"ok":     false,
+			"mode":   "pickup",
+			"reason": "no_dropped_item",
+			"hint":   fmt.Sprintf("附近 %.0f 格内没有匹配的地面或水面掉落物。", maxRadius),
+		}
+	}
+	beforeInv := tb.World.InvSummary()
+	itemLabel := e.ItemName
+	if itemLabel == "" {
+		itemLabel = "item"
+	}
+	targetID := e.ID
+	deadline := time.Now().Add(15 * time.Second)
+	var lastRes motion.GotoResult
+	pickedUp := false
+
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			break
+		}
+		// 0.65m enters MC's 1.0m pickup magnet hitbox cleanly both on land and swimming in water!
+		lastRes = tb.Ctrl.Goto(ctx, e.X, e.Y, e.Z, 0.65, 2500*time.Millisecond)
+		time.Sleep(180 * time.Millisecond)
+
+		tb.World.Mu.RLock()
+		dead := tb.World.Health <= 0
+		cur, stillThere := tb.World.Entities[targetID]
+		if stillThere && cur != nil {
+			cp := *cur
+			e = &cp
+		}
+		tb.World.Mu.RUnlock()
+
+		if dead {
+			break
+		}
+		if !stillThere {
+			pickedUp = true
+			break
+		}
+		if lastRes.Reason == "interrupted_by_damage" || lastRes.Reason == "interrupted_by_message" || lastRes.Reason == "cancelled" {
+			break
+		}
+		if lastRes.Arrived {
+			// Give server a brief moment to grant the pickup if we're right on top of it.
+			time.Sleep(250 * time.Millisecond)
+			tb.World.Mu.RLock()
+			_, stillThere = tb.World.Entities[targetID]
+			tb.World.Mu.RUnlock()
+			if !stillThere {
+				pickedUp = true
+				break
+			}
+		}
+	}
+
+	out := tb.moveResult("pickup", lastRes)
+	out["target_item"] = itemLabel
+	out["picked_up"] = pickedUp
+	if delta := tb.diffInvSafe(beforeInv); len(delta) > 0 {
+		out["invDelta"] = delta
+		pickedUp = true
+		out["picked_up"] = true
+	}
+	if pickedUp {
+		out["ok"] = true
+		out["hint"] = fmt.Sprintf("已贴脸捡起掉落物 %s。", itemLabel)
+	} else if out["ok"] == true {
+		out["ok"] = false
+		out["reason"] = "pickup_failed"
+		out["hint"] = fmt.Sprintf("已靠近 %s 但未能拾取（可能背包已满或被水流冲走）。", itemLabel)
+	}
+	return out
+}
+
+// Go handles all movement modes.
 func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 	tb.closeActiveWindow()
 	mode := strArg(args, "mode")
@@ -480,16 +595,32 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 			"hint":   "纯原版生存模式下不支持瞬移传送，请使用 mode=point / target / wander 正常行走，或用 place 在脚下垫方块跳出坑。",
 		}
 
+	case "pickup":
+		return tb.goPickupDrop(ctx, strArg(args, "target"), numArg(args, "radius", 24))
+
 	case "target":
 		wanted := strArg(args, "target")
+		wantedLow := strings.ToLower(strings.TrimSpace(wanted))
+		if wantedLow == "item" || wantedLow == "drop" || wantedLow == "drops" {
+			return tb.goPickupDrop(ctx, "", 24)
+		}
 		var e *world.Entity
 		if wanted == "" {
 			e = tb.findNearestPlayer(36)
 		} else {
 			e = tb.findEntityByName(wanted, 36)
 		}
+		if e == nil && wanted != "" {
+			// Fallback: if caller passed a dropped item name (e.g. target="iron_leggings"), go pick it up!
+			if dropEnt := tb.findNearestDroppedItem(wanted, 24); dropEnt != nil {
+				return tb.goPickupDrop(ctx, wanted, 24)
+			}
+		}
 		if e == nil {
 			return map[string]any{"ok": false, "reason": "target_not_found", "hint": "附近 36 格内没找到目标，先 observe 看看。"}
+		}
+		if e.TypeName == "item" {
+			return tb.goPickupDrop(ctx, e.ItemName, 24)
 		}
 		// Continuously re-track moving targets in 3.5s legs until arrival, target lost, death, stuck, damage interrupt, or 30s cap.
 		var res motion.GotoResult

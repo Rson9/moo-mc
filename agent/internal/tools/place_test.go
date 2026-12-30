@@ -180,3 +180,32 @@ func TestVanillaSmeltAndEnchantGuardrailsAndBuildValidation(t *testing.T) {
 		t.Errorf("expected Build invalid half -> invalid_params, got %+v", r)
 	}
 }
+
+func TestPickBestDropDirAvoidsWater(t *testing.T) {
+	w := world.New()
+	secs := make([]*world.Section, world.OverworldSections)
+	for i := range secs {
+		secs[i] = &world.Section{}
+	}
+	ch := &world.Chunk{X: 0, Z: 0, MinY: world.OverworldMinY, Sections: secs}
+	w.Chunks[world.ChunkKey{X: 0, Z: 0}] = ch
+
+	grassID := findStateID("grass_block")
+	waterID := findStateID("water")
+	if grassID == 0 || waterID == 0 {
+		t.Fatal("missing grass_block or water state id")
+	}
+	// Player stands at (8, 70, 8): +X, +Z, -Z are all water; ONLY -X (x=5..7) is dry grass!
+	ch.SetBlockState(8, 69, 8, grassID)
+	for step := 1; step <= 3; step++ {
+		ch.SetBlockState(8+step, 69, 8, waterID)
+		ch.SetBlockState(8, 69, 8+step, waterID)
+		ch.SetBlockState(8, 69, 8-step, waterID)
+		ch.SetBlockState(8-step, 69, 8, grassID)
+	}
+	tb := &Toolbox{World: w}
+	dx, dz := tb.pickBestDropDir(8, 70, 8)
+	if dx != -1 || dz != 0 {
+		t.Fatalf("expected pickBestDropDir to pick dry land (-1,0) and avoid water, got (%d,%d)", dx, dz)
+	}
+}

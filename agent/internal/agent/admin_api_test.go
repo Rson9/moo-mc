@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/minorcell/moo-mc/agent/internal/policy"
+	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
 func TestAdminAPIAuthRateLimitAndHotReload(t *testing.T) {
@@ -206,5 +207,26 @@ func TestAdminAPIEdgeCases(t *testing.T) {
 	}
 	if policy.Get().Planner.AnomalyDeaths != 5 || policy.Get().Goal.HuntExploreHops != 4 {
 		t.Fatalf("expected hot-updated policy, got %+v", policy.Get())
+	}
+
+	// Anti-spam public chat folding: rapid repeated messages from same sender fold in-place without stacking or bumping world.ChatSeq.
+	w := world.New()
+	bot.mu.Lock()
+	bot.world = w
+	bot.pendingInputs = nil
+	bot.lastPeerWakeAt = nil
+	bot.mu.Unlock()
+	beforeSeq := w.ChatSeq
+	bot.enqueuePlayerChat("Alice", "HP3 快给我熟肉！")
+	bot.enqueuePlayerChat("Alice", "HP3 贴身别分开！")
+	bot.enqueuePlayerChat("Alice", "HP3 速回屋！")
+	if w.ChatSeq != beforeSeq {
+		t.Fatalf("ordinary public chat must not interrupt active movement via world.ChatSeq")
+	}
+	bot.mu.Lock()
+	gotPending := append([]string(nil), bot.pendingInputs...)
+	bot.mu.Unlock()
+	if len(gotPending) != 1 || gotPending[0] != "[游戏公屏] Alice：HP3 速回屋！" {
+		t.Fatalf("expected 3 rapid messages from Alice to fold into 1 latest entry, got %+v", gotPending)
 	}
 }

@@ -2066,35 +2066,55 @@ func (tb *Toolbox) useDrop(args map[string]any) map[string]any {
 	return tb.useDropSingle(args)
 }
 
-// aimForDrop turns toward the most open horizontal direction (at least 2-3 blocks clear)
-// with a slight upward pitch so thrown items land 3.5-4.5 blocks away instead of at our feet.
+// aimForDrop turns toward the safest dry, open horizontal direction (avoiding water, lava,
+// and deep cliffs!) so thrown items land on reachable dry ground instead of drifting away in a river.
 func (tb *Toolbox) aimForDrop() {
 	if tb.Ctrl == nil || tb.World == nil {
 		return
 	}
 	px, py, pz := tb.World.Pos()
 	bx, by, bz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
-	dirs := [4][2]int{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}
-	bestDX, bestDZ := 1, 0
-	bestClear := -1
-	for _, d := range dirs {
-		clear := 0
-		for step := 1; step <= 3; step++ {
-			foot := tb.World.GetBlockName(bx+d[0]*step, by, bz+d[1]*step)
-			eye := tb.World.GetBlockName(bx+d[0]*step, by+1, bz+d[1]*step)
-			if !world.IsPassable(foot) || !world.IsPassable(eye) {
-				break
-			}
-			clear = step
-		}
-		if clear > bestClear {
-			bestClear = clear
-			bestDX, bestDZ = d[0], d[1]
-		}
-	}
+	bestDX, bestDZ := tb.pickBestDropDir(bx, by, bz)
 	// Slight upward throw arc (eyeY + 0.45 at 3 blocks ≈ -8.5° pitch) clears the 1.25-block pickup magnet.
 	tb.Ctrl.LookAt(px+float64(bestDX)*3.0, py+2.07, pz+float64(bestDZ)*3.0)
 	time.Sleep(60 * time.Millisecond)
+}
+
+func (tb *Toolbox) pickBestDropDir(bx, by, bz int) (int, int) {
+	dirs := [4][2]int{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}
+	bestDX, bestDZ := 1, 0
+	bestScore := math.Inf(-1)
+	for _, d := range dirs {
+		score := 0.0
+		for step := 1; step <= 3; step++ {
+			nx, nz := bx+d[0]*step, bz+d[1]*step
+			foot := tb.World.GetBlockName(nx, by, nz)
+			eye := tb.World.GetBlockName(nx, by+1, nz)
+			if !world.IsPassable(foot) || !world.IsPassable(eye) {
+				break
+			}
+			below1 := tb.World.GetBlockName(nx, by-1, nz)
+			below2 := tb.World.GetBlockName(nx, by-2, nz)
+			if world.IsLiquid(foot) || world.IsLiquid(below1) || world.IsLiquid(below2) {
+				// Strongly avoid throwing items into rivers, lakes, or lava!
+				score -= 100.0
+			} else if foot == "fire" || below1 == "fire" || below1 == "cactus" || below1 == "magma_block" {
+				score -= 120.0
+			} else if world.IsSolid(below1) {
+				score += 20.0
+			} else if world.IsSolid(below2) {
+				score += 10.0
+			} else {
+				// Deep drop / cliff
+				score -= 40.0
+			}
+		}
+		if score > bestScore {
+			bestScore = score
+			bestDX, bestDZ = d[0], d[1]
+		}
+	}
+	return bestDX, bestDZ
 }
 
 func (tb *Toolbox) useDropSingle(args map[string]any) map[string]any {

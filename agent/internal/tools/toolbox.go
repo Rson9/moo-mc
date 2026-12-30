@@ -14,6 +14,7 @@ import (
 
 	pk "github.com/Tnze/go-mc/net/packet"
 	"github.com/minorcell/moo-mc/agent/internal/motion"
+	"github.com/minorcell/moo-mc/agent/internal/policy"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/rcon"
 	"github.com/minorcell/moo-mc/agent/internal/spatial"
@@ -397,12 +398,12 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "go",
-				Description: "移动或探索。point=3D A*寻路到(x,y,z)（只传x,z可自动水平抵达）；target=走向玩家/生物；explore=向未访问过的区块前沿探索；search=沿方向连续探索直到发现指定 target_block 或 target_entity；wander=附近漫步；turn=转身。",
+				Description: "移动、拾取掉落物或探索。point=3D A*寻路到(x,y,z)（只传x,z可自动水平抵达）；pickup=走或游到地面/水里掉落物贴脸捡起（可传 target 指定物品名）；target=走向玩家/生物；explore=向未访问过的区块前沿探索；search=沿方向连续探索直到发现指定 target_block 或 target_entity；wander=附近漫步；turn=转身。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"description":   desc,
-						"mode":          map[string]any{"type": "string", "enum": []string{"point", "target", "explore", "search", "wander", "turn"}},
+						"mode":          map[string]any{"type": "string", "enum": []string{"point", "pickup", "target", "explore", "search", "wander", "turn"}},
 						"x":             map[string]any{"type": "number"},
 						"y":             map[string]any{"type": "number"},
 						"z":             map[string]any{"type": "number"},
@@ -2057,18 +2058,20 @@ func (tb *Toolbox) sendChat(raw string) map[string]any {
 		return map[string]any{"ok": false, "reason": "empty"}
 	}
 	joined := strings.Join(chunks, " ")
-	// Anti-ping-pong throttle: suppress rapid low-information pleasantries (<30s since last chat)
-	// while always allowing coordinates, questions, numbers, or urgent alerts through immediately.
-	hasInfo := strings.ContainsAny(joined, "?？0123456789⚠️")
+	// Anti-chatter throttle: enforce configurable outbound chat cooldown (default 60s)
+	// so the agent focuses on gameplay instead of nonstop back-and-forth chatter.
+	// Only explicit urgent alerts ("⚠️") bypass cooldown.
+	isUrgentOut := strings.Contains(joined, "⚠️")
+	cooldownSec := policy.Get().Chat.OutboundChatCooldownSec
 	tb.chatCooldownMu.Lock()
 	sinceLast := time.Since(tb.lastChatAt)
 	sameText := strings.TrimSpace(joined) == strings.TrimSpace(tb.lastChatText)
-	if !tb.lastChatAt.IsZero() && ((sameText && sinceLast < 60*time.Second) || (!hasInfo && sinceLast < 30*time.Second)) {
+	if !tb.lastChatAt.IsZero() && ((sameText && sinceLast < 90*time.Second) || (!isUrgentOut && cooldownSec > 0 && sinceLast < time.Duration(cooldownSec)*time.Second)) {
 		tb.chatCooldownMu.Unlock()
 		return map[string]any{
 			"ok":     false,
 			"reason": "chat_cooldown",
-			"hint":   "刚刚才发过公屏消息，无需高频客套互聊；请专注执行任务，有坐标/进度变更或紧急情况再发。",
+			"hint":   fmt.Sprintf("距离上次公屏发言不足 %d 秒，无需频繁聊天；请专注建造/经营/探险，有重大进展再发。", cooldownSec),
 		}
 	}
 	tb.lastChatAt = time.Now()

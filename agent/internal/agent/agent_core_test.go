@@ -356,18 +356,19 @@ func TestEnqueuePlayerChatFiltering(t *testing.T) {
 	if len(gotInputs) != 1 || gotInputs[0] != "[游戏公屏] Steve：need iron" {
 		t.Fatalf("unexpected pendingInputs: %v", gotInputs)
 	}
-	if w.ChatSeq != 1 {
-		t.Fatalf("expected ChatSeq=1, got %d", w.ChatSeq)
+	// Ordinary public chat NEVER interrupts in-progress movement (ChatSeq stays 0).
+	if w.ChatSeq != 0 {
+		t.Fatalf("expected ChatSeq=0 for ordinary public chat, got %d", w.ChatSeq)
 	}
-	// Second rapid routine message from the same sender must be enqueued WITHOUT re-bumping ChatSeq (anti ping-pong).
+	// Second rapid routine message from same sender folds in-place without interrupting.
 	b.enqueuePlayerChat("Steve", "收到，好的")
-	if w.ChatSeq != 1 {
-		t.Fatalf("expected ChatSeq to stay 1 during cooldown, got %d", w.ChatSeq)
+	if w.ChatSeq != 0 {
+		t.Fatalf("expected ChatSeq to stay 0 for routine chat, got %d", w.ChatSeq)
 	}
-	// Message from a different sender still interrupts immediately.
-	b.enqueuePlayerChat("Alex", "hi")
-	if w.ChatSeq != 2 {
-		t.Fatalf("expected ChatSeq=2 for different sender, got %d", w.ChatSeq)
+	// Explicit urgent + self-mention DOES interrupt immediately (ChatSeq=1).
+	b.enqueuePlayerChat("Alex", "moo SOS 救命")
+	if w.ChatSeq != 1 {
+		t.Fatalf("expected ChatSeq=1 for urgent self-mention, got %d", w.ChatSeq)
 	}
 	select {
 	case <-b.triggerCh:

@@ -220,6 +220,34 @@ func (a *MooAgent) enqueueInputSilent(text string) {
 	a.mu.Unlock()
 }
 
+func (a *MooAgent) enqueueOrReplacePending(dedupPrefix, text string, wake bool) {
+	a.mu.Lock()
+	replaced := false
+	if dedupPrefix != "" {
+		for i := len(a.pendingInputs) - 1; i >= 0; i-- {
+			if strings.HasPrefix(a.pendingInputs[i], dedupPrefix) {
+				a.pendingInputs[i] = text
+				replaced = true
+				break
+			}
+		}
+	}
+	if !replaced {
+		a.pendingInputs = append(a.pendingInputs, text)
+		if len(a.pendingInputs) > 20 {
+			a.pendingInputs = a.pendingInputs[len(a.pendingInputs)-20:]
+		}
+	}
+	paused := a.paused
+	a.mu.Unlock()
+	if wake && !paused {
+		select {
+		case a.triggerCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
 func (a *MooAgent) enqueuePlayerChat(sender, body string) {
 	s := strings.TrimSpace(sender)
 	if s == "" ||
@@ -232,6 +260,8 @@ func (a *MooAgent) enqueuePlayerChat(sender, body string) {
 	a.Log("CHAT", fmt.Sprintf("[游戏公屏] <%s> %s", s, body))
 	isPeer := a.isPeerBot(s)
 	urgent := isUrgentPeerMessage(body)
+	selfName := strings.ToLower(strings.TrimSpace(a.cfg.Username))
+	mentionsSelf := selfName != "" && strings.Contains(strings.ToLower(body), selfName)
 	telemetry.Emit("chat", map[string]any{
 		"dir":     "in",
 		"channel": "mc",
@@ -240,17 +270,16 @@ func (a *MooAgent) enqueuePlayerChat(sender, body string) {
 		"urgent":  urgent,
 		"text":    telemetry.TruncateRunes(body, 400),
 	})
+
+	key := strings.ToLower(s)
+	now := time.Now()
 	if isPeer {
-		// Peer bot chatter NEVER interrupts active go/dig/place/build unless explicit urgent/SOS!
-		// Non-urgent peer messages are queued with [同伴Bot] prefix so they don't pollute
-		// compaction real_user_cnt or ping-pong interrupt pathfinding.
-		if urgent && a.shouldInterruptForGameChat(s, body) {
+		// Peer bot chatter NEVER interrupts active go/dig/place/build unless explicit urgent/SOS mentioning us.
+		if urgent && mentionsSelf && a.shouldInterruptForGameChat(s, body) {
 			a.bumpChatSeq()
-			a.enqueueInput(fmt.Sprintf("[同伴Bot][紧急] %s：%s", s, body))
+			a.enqueueOrReplacePending("[同伴Bot]", fmt.Sprintf("[同伴Bot][紧急] %s：%s", s, body), true)
 			return
 		}
-		key := strings.ToLower(s)
-		now := time.Now()
 		shouldWake := false
 		a.mu.Lock()
 		if a.lastPeerWakeAt == nil {
@@ -263,17 +292,35 @@ func (a *MooAgent) enqueuePlayerChat(sender, body string) {
 		}
 		tb := a.toolbox
 		a.mu.Unlock()
-		if shouldWake && (tb == nil || !tb.HasActiveTask()) {
-			a.enqueueInput(fmt.Sprintf("[同伴Bot] %s：%s", s, body))
-		} else {
-			a.enqueueInputSilent(fmt.Sprintf("[同伴Bot] %s：%s", s, body))
-		}
+		wake := shouldWake && (tb == nil || !tb.HasActiveTask())
+		a.enqueueOrReplacePending(fmt.Sprintf("[同伴Bot] %s：", s), fmt.Sprintf("[同伴Bot] %s：%s", s, body), wake)
 		return
 	}
-	if a.shouldInterruptForGameChat(s, body) {
+
+	// Universal anti-hijack & anti-spam rule for ALL in-game public chat players (zero hardcoded names!):
+	// 1) Ordinary public chat NEVER interrupts in-progress go/dig/place/build; only explicit urgent+self-mention interrupts.
+	// 2) Rapid repeated messages from the same sender within cooldown fold in-place (keeping only the latest)
+	//    and queue silently so another chatty player/bot cannot spam-hijack our brain loop.
+	if urgent && mentionsSelf && a.shouldInterruptForGameChat(s, body) {
 		a.bumpChatSeq()
+		a.enqueueOrReplacePending(fmt.Sprintf("[游戏公屏] %s：", s), fmt.Sprintf("[游戏公屏] %s：%s", s, body), true)
+		return
 	}
-	a.enqueueInput(fmt.Sprintf("[游戏公屏] %s：%s", s, body))
+	shouldWake := false
+	a.mu.Lock()
+	if a.lastPeerWakeAt == nil {
+		a.lastPeerWakeAt = make(map[string]time.Time)
+	}
+	cooldown := time.Duration(policy.Get().Chat.PlayerWakeCooldownSec) * time.Second
+	if prev, ok := a.lastPeerWakeAt[key]; !ok || now.Sub(prev) >= cooldown {
+		a.lastPeerWakeAt[key] = now
+		shouldWake = true
+	}
+	tb := a.toolbox
+	a.mu.Unlock()
+	wake := shouldWake && (tb == nil || !tb.HasActiveTask())
+	prefix := fmt.Sprintf("[游戏公屏] %s：", s)
+	a.enqueueOrReplacePending(prefix, prefix+body, wake)
 }
 
 // shouldInterruptForGameChat rate-limits mid-action tool interruptions per sender so two
