@@ -1392,6 +1392,67 @@ func (ctl *Controller) step() {
 		return
 	}
 
+	// Elytra aerodynamic fall-flying tick (vanilla LivingEntity.travelFallFlying).
+	ctl.world.Mu.RLock()
+	fallFlying := ctl.world.FallFlying
+	chestSlot := ctl.world.Inv[6]
+	hasElytra := chestSlot.Count > 0 && chestSlot.Name == "elytra" && (432-chestSlot.Damage) > 1
+	slowFalling := ctl.world.Effects[world.EffectSlowFalling] > 0
+	ctl.world.Mu.RUnlock()
+	if fallFlying {
+		if onGround || inWater || inLava || !hasElytra {
+			ctl.world.Mu.Lock()
+			ctl.world.FallFlying = false
+			ctl.world.Mu.Unlock()
+		} else {
+			if tgt != nil {
+				dx, dy, dz := tgt.X-pos.X, tgt.Y-pos.Y, tgt.Z-pos.Z
+				horiz := math.Hypot(dx, dz)
+				if horiz > 1.0 {
+					desiredYaw := float32(-math.Atan2(dx, dz) * 180.0 / math.Pi)
+					yaw = stepAngleDeg(yaw, desiredYaw, 15.0)
+				}
+				// Gentle glide pitch: descend slightly (-2°..+12°) toward destination or pull up (-25°) when climbing.
+				desiredPitch := float32(6.0)
+				if dy > 4.0 && horiz > 8.0 {
+					desiredPitch = -22.0
+				} else if horiz < 12.0 && dy < -2.0 {
+					desiredPitch = 15.0
+				}
+				pitch = stepAngleDeg(pitch, desiredPitch, 8.0)
+			}
+			vel = StepElytraVelocity(vel, yaw, pitch, slowFalling)
+			hColl, _ := ctl.moveEntity(&pos, &vel, vel.X, vel.Y, vel.Z, &onGround, false)
+			if onGround || hColl {
+				ctl.world.Mu.Lock()
+				ctl.world.FallFlying = false
+				ctl.world.Mu.Unlock()
+			}
+			ctl.world.Mu.Lock()
+			ctl.world.X, ctl.world.Y, ctl.world.Z = pos.X, pos.Y, pos.Z
+			ctl.world.VX, ctl.world.VY, ctl.world.VZ = vel.X, vel.Y, vel.Z
+			ctl.world.Yaw, ctl.world.Pitch = yaw, pitch
+			ctl.world.OnGround = onGround
+			ctl.world.Mu.Unlock()
+			if ctl.client != nil {
+				var flags byte
+				if onGround {
+					flags |= 1
+				}
+				if hColl {
+					flags |= 2
+				}
+				_ = ctl.client.WritePacket(pk.Marshal(
+					proto.C2SPlayMovePlayerPosRot,
+					pk.Double(pos.X), pk.Double(pos.Y), pk.Double(pos.Z),
+					pk.Float(yaw), pk.Float(pitch), pk.Byte(flags),
+				))
+				_ = ctl.client.WritePacket(pk.Marshal(proto.C2SPlayClientTickEnd))
+			}
+			return
+		}
+	}
+
 	// Derive control inputs from target waypoint
 	var ctrl controlInput
 	ctl.mu.Lock()
@@ -1804,4 +1865,76 @@ func (ctl *Controller) step() {
 
 	// MC 26.4.1 resets receivedPositionThisTick ONLY on client_tick_end (0x0D).
 	_ = ctl.client.WritePacket(pk.Marshal(proto.C2SPlayClientTickEnd))
+}
+
+// StepElytraVelocity computes one 50ms tick of vanilla Java Edition LivingEntity.travelFallFlying
+// aerodynamic glide physics (gravity, pitch-lift conversion, dive acceleration, and air drag).
+func StepElytraVelocity(vel Vec3, yawDeg, pitchDeg float32, slowFalling bool) Vec3 {
+	gravity := 0.08
+	if slowFalling && vel.Y <= 0 {
+		gravity = 0.01
+	}
+	yawRad := float64(yawDeg) * math.Pi / 180.0
+	pitchRad := float64(pitchDeg) * math.Pi / 180.0
+
+	cosPitch := math.Cos(pitchRad)
+	lookX := -math.Sin(yawRad) * cosPitch
+	lookZ := math.Cos(yawRad) * cosPitch
+
+	lookHoriz := math.Hypot(lookX, lookZ)
+	velHoriz := math.Hypot(vel.X, vel.Z)
+	cos2 := cosPitch * cosPitch
+
+	vel.Y += gravity * (-1.0 + cos2*0.75)
+	if vel.Y < 0 && lookHoriz > 0 {
+		lift := vel.Y * -0.1 * cos2
+		vel.Y += lift
+		vel.X += lookX * lift / lookHoriz
+		vel.Z += lookZ * lift / lookHoriz
+	}
+	if pitchRad < 0 && lookHoriz > 0 {
+		climb := velHoriz * -math.Sin(pitchRad) * 0.04
+		vel.Y += climb * 3.2
+		vel.X -= lookX * climb / lookHoriz
+		vel.Z -= lookZ * climb / lookHoriz
+	}
+	if lookHoriz > 0 {
+		vel.X += (lookX/lookHoriz*velHoriz - vel.X) * 0.1
+		vel.Z += (lookZ/lookHoriz*velHoriz - vel.Z) * 0.1
+	}
+	vel.X *= 0.99
+	vel.Y *= 0.98
+	vel.Z *= 0.99
+	return vel
+}
+
+// StartElytraGlide sends MC 26.4.1 ServerboundPlayerCommand(START_FALL_FLYING=6) and enables
+// aerodynamic fall-flying in the 20Hz physics loop. Caller must be airborne with Elytra equipped.
+func (ctl *Controller) StartElytraGlide() bool {
+	if ctl == nil || ctl.world == nil {
+		return false
+	}
+	ctl.world.Mu.Lock()
+	eid := ctl.world.EntityID
+	chest := ctl.world.Inv[6]
+	if chest.Count <= 0 || chest.Name != "elytra" || (432-chest.Damage) <= 1 {
+		ctl.world.Mu.Unlock()
+		return false
+	}
+	ctl.world.FallFlying = true
+	ctl.world.Mu.Unlock()
+	if ctl.client != nil && eid != 0 {
+		_ = ctl.client.WritePacket(pk.Marshal(proto.C2SPlayPlayerCommand, pk.VarInt(eid), pk.VarInt(6), pk.VarInt(0)))
+	}
+	return true
+}
+
+// StopElytraGlide exits aerodynamic gliding mode cleanly.
+func (ctl *Controller) StopElytraGlide() {
+	if ctl == nil || ctl.world == nil {
+		return
+	}
+	ctl.world.Mu.Lock()
+	ctl.world.FallFlying = false
+	ctl.world.Mu.Unlock()
 }

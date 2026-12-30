@@ -85,6 +85,12 @@ func (tb *Toolbox) Use(ctx context.Context, args map[string]any) map[string]any 
 		return tb.useBreed(ctx, args)
 	case "barter":
 		return tb.useBarter(ctx, args)
+	case "fly":
+		return tb.useFly(ctx, args)
+	case "boat_trap":
+		return tb.useBoatTrap(ctx, args)
+	case "canopy":
+		return tb.useCanopy(ctx, args)
 	case "interact":
 		return tb.useInteract(ctx, args)
 	case "equip":
@@ -94,7 +100,7 @@ func (tb *Toolbox) Use(ctx context.Context, args map[string]any) map[string]any 
 	case "dismount":
 		return tb.useDismount()
 	default:
-		return map[string]any{"ok": false, "reason": "unknown_use:" + act, "hint": "支持的 action: eat, attack, sleep, chest, craft, smelt, trade, enchant, anvil, smith, brew, grind, stonecut, bundle, breed, barter, interact, equip, drop, dismount"}
+		return map[string]any{"ok": false, "reason": "unknown_use:" + act, "hint": "支持的 action: eat, attack, sleep, chest, craft, smelt, trade, enchant, anvil, smith, brew, grind, stonecut, bundle, breed, barter, fly, boat_trap, canopy, interact, equip, drop, dismount"}
 	}
 }
 
@@ -1091,9 +1097,11 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 	wanted := strings.ToLower(strArg(args, "target"))
 	reqItem := normalizeItemKeyword(strArg(args, "item"))
 	wantBow := reqItem == "bow"
-	wantMelee := reqItem != "" && reqItem != "bow"
+	wantCrossbow := reqItem == "crossbow"
+	wantMelee := reqItem != "" && reqItem != "bow" && reqItem != "crossbow"
 	bowSlot := tb.ensureInHotbar(func(n string) bool { return n == "bow" })
-	canShoot := bowSlot >= 0 && tb.hasArrowsInInv()
+	crossbowSlot := tb.ensureInHotbar(func(n string) bool { return n == "crossbow" })
+	canShoot := (bowSlot >= 0 || crossbowSlot >= 0) && tb.hasArrowsInInv()
 
 	// 1. Prefer melee-range target first; if none (or flying/distant), search full 3D 64-block ranged sphere!
 	target := tb.findNearestHostile(18, wanted)
@@ -1160,7 +1168,17 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 	initDist := dist3(target.X, target.Y, target.Z, px, py, pz)
 	// Wither becomes arrow-immune below 50% HP (Wither Armor phase).
 	witherShielded := target.TypeName == "wither" && tb.World.BossHealth("wither") >= 0 && tb.World.BossHealth("wither") < 0.5
-	if !witherShielded && shouldUseBowAttack(target.TypeName, initDist, target.Y-py, canShoot, wantBow, wantMelee) {
+	if !witherShielded && (wantCrossbow || (bowSlot < 0 && crossbowSlot >= 0 && shouldUseBowAttack(target.TypeName, initDist, target.Y-py, canShoot, true, wantMelee))) {
+		shots := int(numArg(args, "count", 2))
+		if shots < 1 {
+			shots = 1
+		}
+		if shots > 5 {
+			shots = 5
+		}
+		return tb.useCrossbowAttack(ctx, target, crossbowSlot, shots)
+	}
+	if !witherShielded && bowSlot >= 0 && shouldUseBowAttack(target.TypeName, initDist, target.Y-py, canShoot, wantBow, wantMelee) {
 		shots := int(numArg(args, "count", 3))
 		if shots < 1 {
 			shots = 1
@@ -1269,8 +1287,16 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		if d > 20 || math.Abs(ey-py) > 5 {
 			break
 		}
+		heldWeaponName := tb.World.HeldItem().Name
+		isSpear := proto.ItemHasTag(heldWeaponName, proto.ItemTagSpear)
+		isMace := heldWeaponName == "mace"
 		meleeApproach := 2.95
 		meleeSwingMax := 3.6
+		if isSpear {
+			// MC 1.21.11+ Spear extended reach & kinetic lunge spacing.
+			meleeApproach = 3.4
+			meleeSwingMax = 4.1
+		}
 		if target.TypeName == "ender_dragon" {
 			meleeApproach = 5.2
 			meleeSwingMax = 6.2
@@ -1331,7 +1357,39 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		useCrit := !isStaticNonLiving && !useWTap && onGnd && headroomOK &&
 			!world.IsLiquid(feetBlk) && !world.IsClimbable(feetBlk) && tb.Ctrl != nil
 
-		if useWTap {
+		if isMace && onGnd && !world.IsLiquid(feetBlk) && tb.Ctrl != nil {
+			// MC 1.21+ Mace Smash: prefer Wind Charge launch (>2.5m fall -> massive smash + 0 fall damage!) or jump-smash!
+			if wcSlot := tb.ensureInHotbar(func(n string) bool { return n == "wind_charge" }); wcSlot >= 0 && curHP >= 12 {
+				origSlot := tb.World.HeldSlot
+				tb.selectHotbar(wcSlot)
+				tb.Ctrl.LookAngles(tb.World.Yaw, 88.0)
+				tb.Ctrl.Jump(160 * time.Millisecond)
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(tb.World.Yaw), pk.Float(88.0)))
+				tb.selectHotbar(origSlot)
+				tb.Ctrl.LookAt(ex, ey+1.0, ez)
+				smashDeadline := time.Now().Add(700 * time.Millisecond)
+				for time.Now().Before(smashDeadline) && ctx.Err() == nil {
+					tb.World.Mu.RLock()
+					falling := !tb.World.OnGround && tb.World.VY < -0.15
+					tb.World.Mu.RUnlock()
+					if falling {
+						break
+					}
+					time.Sleep(35 * time.Millisecond)
+				}
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(target.ID)))
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+			} else {
+				useCrit = true
+				useWTap = false
+			}
+		}
+		if isSpear && !isMace {
+			// Spear kinetic momentum lunge benefits strongly from sprint approach (W-Tap).
+			useWTap = !isStaticNonLiving && !world.IsLiquid(feetBlk)
+		}
+		if !(isMace && onGnd && !world.IsLiquid(feetBlk) && tb.Ctrl != nil && !useCrit) {
+			if useWTap {
 			// W-Tap: brief START_SPRINTING right before attack for full vanilla sprint-knockback,
 			// then STOP_SPRINTING immediately so the next swing resets sprint-knockback too.
 			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerCommand, pk.VarInt(selfID), pk.VarInt(1), pk.VarInt(0)))
@@ -1357,6 +1415,7 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		} else {
 			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(target.ID)))
 			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+		}
 		}
 		tb.World.RecordSwing()
 		hits++

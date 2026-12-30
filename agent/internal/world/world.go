@@ -20,14 +20,15 @@ import (
 )
 
 type Slot struct {
-	ItemID    int32
-	Name      string
-	Count     int32
-	Damage    int32
-	Enchanted bool
-	HasComps  bool
-	Enchants  map[string]int
-	Potion    string
+	ItemID          int32
+	Name            string
+	Count           int32
+	Damage          int32
+	Enchanted       bool
+	HasComps        bool
+	Enchants        map[string]int
+	Potion          string
+	HasFireworkStar bool // true if minecraft:fireworks contains any explosion (lethal if used for Elytra boost!)
 }
 
 type Entity struct {
@@ -105,6 +106,7 @@ type World struct {
 	Air         int32 // 0..300 (300 = full air / 10 bubbles)
 	OnFire      bool
 	RidingID    int32 // Vehicle entity ID when riding horse/boat/minecart (0 = not riding)
+	FallFlying  bool  // True while actively gliding with Elytra (C2SPlayPlayerCommand START_FALL_FLYING=6)
 	RainLevel   float32
 	ThunderLvl  float32
 	Sleeping    bool
@@ -1966,6 +1968,50 @@ func skipMC2641DataComponent(r *bytes.Reader, compID int32, slot *Slot) bool {
 		}
 		return true
 
+	case 72: // minecraft:fireworks (VarInt flightDuration + VarInt explosionsCount + FireworkExplosion[])
+		var flightDur, expCnt pk.VarInt
+		if _, err := flightDur.ReadFrom(r); err != nil {
+			return false
+		}
+		if _, err := expCnt.ReadFrom(r); err != nil || expCnt < 0 || expCnt > 64 {
+			return false
+		}
+		if expCnt > 0 {
+			slot.HasFireworkStar = true
+		}
+		for i := 0; i < int(expCnt); i++ {
+			var shape, colCnt, fadeCnt pk.VarInt
+			if _, err := shape.ReadFrom(r); err != nil {
+				return false
+			}
+			if _, err := colCnt.ReadFrom(r); err != nil || colCnt < 0 || colCnt > 64 {
+				return false
+			}
+			for j := 0; j < int(colCnt); j++ {
+				var c pk.Int
+				if _, err := c.ReadFrom(r); err != nil {
+					return false
+				}
+			}
+			if _, err := fadeCnt.ReadFrom(r); err != nil || fadeCnt < 0 || fadeCnt > 64 {
+				return false
+			}
+			for j := 0; j < int(fadeCnt); j++ {
+				var c pk.Int
+				if _, err := c.ReadFrom(r); err != nil {
+					return false
+				}
+			}
+			var trail, twinkle pk.Boolean
+			if _, err := trail.ReadFrom(r); err != nil {
+				return false
+			}
+			if _, err := twinkle.ReadFrom(r); err != nil {
+				return false
+			}
+		}
+		return true
+
 	default:
 		return false
 	}
@@ -2953,13 +2999,14 @@ func (w *World) SyncInventoryFromSNBT(snbt string) {
 		comps := extractOwnSNBTComponents(obj)
 		ench := parseSNBTEnchants(comps)
 		next[winSlot] = Slot{
-			Name:      name,
-			Count:     int32(cnt),
-			Damage:    parseSNBTDamage(comps),
-			Enchanted: len(ench) > 0 || strings.Contains(comps, `"minecraft:enchantments"`),
-			HasComps:  comps != "" || strings.Contains(top, "components:"),
-			Enchants:  ench,
-			Potion:    parseSNBTPotion(comps),
+			Name:            name,
+			Count:           int32(cnt),
+			Damage:          parseSNBTDamage(comps),
+			Enchanted:       len(ench) > 0 || strings.Contains(comps, `"minecraft:enchantments"`),
+			HasComps:        comps != "" || strings.Contains(top, "components:"),
+			Enchants:        ench,
+			Potion:          parseSNBTPotion(comps),
+			HasFireworkStar: strings.Contains(comps, `"minecraft:fireworks"`) && strings.Contains(comps, "explosions:[{") ,
 		}
 	}
 	w.Inv = next
