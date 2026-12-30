@@ -96,3 +96,42 @@ func withForceDigOK(t *testing.T) bool {
 	ctx := withForceDig(t.Context())
 	return isForceDig(ctx) && !isForceDig(t.Context())
 }
+
+func TestPlanFocusCoherence(t *testing.T) {
+	cases := map[string]string{
+		"水边开垦并播种≥16格农田":           "farm",
+		"骨粉催熟收割并合成面包/烤食，非腐肉食物≥8": "farm",
+		"存冗余建材入近箱，背包压到≤24格":         "base",
+		"下矿找铁和钻石，掘进矿道":             "mine",
+		"砍原木16根":                   "wood",
+		"随便逛逛":                     "",
+	}
+	for text, want := range cases {
+		if got := classifyPlanFocus(text); got != want {
+			t.Fatalf("classifyPlanFocus(%q)=%q want %q", text, got, want)
+		}
+	}
+	// farming plan: no aimless gathering/wandering, upkeep still allowed.
+	if planAlignedGoal("farm", CruiseGoalCandidate{Kind: "explore"}) ||
+		planAlignedGoal("farm", CruiseGoalCandidate{Kind: "gather", Target: "iron_ore"}) ||
+		planAlignedGoal("farm", CruiseGoalCandidate{Kind: "gather", Target: "log"}) {
+		t.Fatalf("off-plan goals must be rejected under farm focus")
+	}
+	if !planAlignedGoal("farm", CruiseGoalCandidate{Kind: "eat"}) || !planAlignedGoal("farm", CruiseGoalCandidate{Kind: "stash"}) {
+		t.Fatalf("upkeep goals must always be allowed")
+	}
+	if !planAlignedGoal("mine", CruiseGoalCandidate{Kind: "gather", Target: "iron_ore"}) || !planAlignedGoal("survival", CruiseGoalCandidate{Kind: "explore"}) {
+		t.Fatalf("on-plan / no-plan goals must be allowed")
+	}
+	if got := filterGatherForFocus("build", []string{"iron_ore", "coal_ore", "log"}); len(got) != 1 || got[0] != "log" {
+		t.Fatalf("build focus should only gather logs, got %v", got)
+	}
+	tb := &Toolbox{Todos: NewTodoStore(filepath.Join(t.TempDir(), "todos.json"))}
+	tb.Todos.Replace([]TodoItem{{Text: "播种农田", Status: "in_progress"}})
+	if got := tb.resolveAutoFocus("survival"); got != "farm" {
+		t.Fatalf("resolveAutoFocus=%q want farm", got)
+	}
+	if got := tb.resolveAutoFocus("mine"); got != "mine" {
+		t.Fatalf("explicit focus must win, got %q", got)
+	}
+}

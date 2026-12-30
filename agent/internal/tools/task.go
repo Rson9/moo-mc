@@ -1395,7 +1395,10 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 	failedGoals := map[string]int{}
 	sessionDropped := make(map[string]time.Time)
 	var lastEscapeRewardAt time.Time
+	baseFocus := focus
 	for cycle := 0; cycle < 16; cycle++ {
+		// Plan coherence: re-derive focus from the committed plan every cycle.
+		focus = tb.resolveAutoFocus(baseFocus)
 		if ctx.Err() != nil {
 			return "completed", fmt.Sprintf("自主巡航结束（连续完成 %d 项生存动作）", actions), tb.diffInvSafe(beforeInv)
 		}
@@ -1584,6 +1587,10 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			"gather_ore":     hasNearOre,
 			"explore":        true,
 		}
+		// Plan alignment: open-ended gathering / wandering only when it serves the committed plan.
+		validNNMask["gather_ore"] = validNNMask["gather_ore"] && planAllowsGather(focus, "ore")
+		validNNMask["gather_wood"] = validNNMask["gather_wood"] && planAllowsGather(focus, "wood")
+		validNNMask["explore"] = validNNMask["explore"] && planAllowsExplore(focus)
 		var validMaskBits uint32
 		validList := make([]string, 0, len(nnGoalActionKinds))
 		for i, k := range nnGoalActionKinds {
@@ -1761,6 +1768,11 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 				"reward":      reward,
 				"dur_ms":      durMs,
 			})
+		}
+
+		if !lethalEmergency && !planAlignedGoal(focus, goal) {
+			tr.updateProgress(id, actions, 0, fmt.Sprintf("计划聚焦(%s)下无对口的本地动作，原地待命", focus))
+			return "completed", fmt.Sprintf("计划聚焦(%s)：本地小脑没有与当前计划一致的动作，已停手待命，交回大脑执行计划（本轮共 %d 项动作）", focus, actions), tb.diffInvSafe(beforeInv)
 		}
 
 		switch goal.Kind {
@@ -2018,6 +2030,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			gatherList = append(gatherList, "iron_ore", "coal_ore", "log")
 		}
 
+		gatherList = filterGatherForFocus(focus, gatherList)
 		gathered := false
 		gatheredKind := "gather_ore"
 		seenTgt := make(map[string]bool)
@@ -2068,7 +2081,10 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			continue
 		}
 
-		// Baseline exploration so character never stands idle
+		// Baseline exploration only when there is no committed plan to stay coherent with.
+		if !planAllowsExplore(focus) {
+			return "completed", fmt.Sprintf("计划聚焦(%s)：附近没有对口的目标，不乱跑，交回大脑（本轮共 %d 项动作）", focus, actions), tb.diffInvSafe(beforeInv)
+		}
 		tr.updateProgress(id, actions, 0, "巡航探索周边地形")
 		res := tb.runPhysicalStep(ctx, "go", map[string]any{"mode": "explore"})
 		if okv, _ := res["ok"].(bool); okv {

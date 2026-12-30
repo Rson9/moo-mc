@@ -73,6 +73,8 @@ type Toolbox struct {
 	openWinPos     [3]int
 	tempTablePos   *[3]int
 	placed         placedRegistry
+	// PlanHint returns the brain's current strategic plan text (stage/strategy/next step) for plan-coherent cruising.
+	PlanHint       func() string
 	homeCache      homeAnchorCache
 }
 

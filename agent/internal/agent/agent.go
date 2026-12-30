@@ -1112,6 +1112,17 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 		tb.OnAction,
 		a.Log,
 	)
+	tb.PlanHint = func() string {
+		if a.brain == nil {
+			return ""
+		}
+		st := a.brain.GetStrategyPlan()
+		hint := st.Stage + " " + st.Strategy
+		if len(st.NextSteps) > 0 {
+			hint += " " + st.NextSteps[0]
+		}
+		return hint
+	}
 	ctrl.SetBlockOps(tb.BlockOps())
 	ctrl.SetTickReflex(a.newTickReflex(tb))
 
