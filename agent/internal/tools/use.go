@@ -1555,41 +1555,49 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 		equipped = tb.World.HeldItem().Name
 	}
 
+	blockFallback := ""
 	if tgt := strArg(args, "target"); tgt != "" {
 		e := tb.findEntityByName(tgt, 14)
 		if e == nil {
-			return map[string]any{"ok": false, "reason": "entity_not_found", "hint": fmt.Sprintf("附近 14 格内没找到 %s", tgt)}
-		}
-		if mv := tb.Ctrl.Goto(ctx, e.X, e.Y, e.Z, 2.5, 0); mv.Reason == "interrupted_by_damage" {
-			return map[string]any{"ok": false, "reason": "interrupted_by_damage", "target": e.TypeName, "hint": "走近目标途中受到攻击，已中止。"}
-		}
-		tb.World.Mu.RLock()
-		if cur, ok := tb.World.Entities[e.ID]; ok {
-			cp := *cur
-			e = &cp
-		}
-		px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
-		tb.World.Mu.RUnlock()
-		if dist3(e.X, e.Y+0.8, e.Z, px, py+1.62, pz) > 4.6 {
-			return map[string]any{"ok": false, "reason": "too_far", "target": e.TypeName, "hint": "走不到目标实体身旁。"}
-		}
-		tb.Ctrl.LookAt(e.X, e.Y+1.0, e.Z)
-		time.Sleep(60 * time.Millisecond)
-		// MC 26.4.1 ServerboundInteractPacket: (entityId VarInt, hand VarInt, location LpVec3, usingSecondaryAction Bool)
-		_ = tb.Client.WritePacket(pk.Marshal(
-			proto.C2SPlayInteract,
-			pk.VarInt(e.ID),
-			pk.VarInt(0),
-			proto.LpVec3{X: 0, Y: 0.5, Z: 0},
-			pk.Boolean(false),
-		))
-		time.Sleep(300 * time.Millisecond)
-		return map[string]any{
-			"ok":      true,
-			"action":  "use_on_entity",
-			"target":  e.TypeName,
-			"item":    equipped,
-			"heldNow": tb.World.HeldItem().Name,
+			// If caller passed a block name in `target` (e.g. target="grass_block" with x,y,z or nearby block),
+			// gracefully route to block interaction instead of failing with entity_not_found!
+			if hasXYZ(args) || strArg(args, "block") != "" || len(tb.findBlocksByKeyword(tgt, 12, 1)) > 0 {
+				blockFallback = tgt
+			} else {
+				return map[string]any{"ok": false, "reason": "entity_not_found", "hint": fmt.Sprintf("附近 14 格内没找到 %s", tgt)}
+			}
+		} else {
+			if mv := tb.Ctrl.Goto(ctx, e.X, e.Y, e.Z, 2.5, 0); mv.Reason == "interrupted_by_damage" {
+				return map[string]any{"ok": false, "reason": "interrupted_by_damage", "target": e.TypeName, "hint": "走近目标途中受到攻击，已中止。"}
+			}
+			tb.World.Mu.RLock()
+			if cur, ok := tb.World.Entities[e.ID]; ok {
+				cp := *cur
+				e = &cp
+			}
+			px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+			tb.World.Mu.RUnlock()
+			if dist3(e.X, e.Y+0.8, e.Z, px, py+1.62, pz) > 4.6 {
+				return map[string]any{"ok": false, "reason": "too_far", "target": e.TypeName, "hint": "走不到目标实体身旁。"}
+			}
+			tb.Ctrl.LookAt(e.X, e.Y+1.0, e.Z)
+			time.Sleep(60 * time.Millisecond)
+			// MC 26.4.1 ServerboundInteractPacket: (entityId VarInt, hand VarInt, location LpVec3, usingSecondaryAction Bool)
+			_ = tb.Client.WritePacket(pk.Marshal(
+				proto.C2SPlayInteract,
+				pk.VarInt(e.ID),
+				pk.VarInt(0),
+				proto.LpVec3{X: 0, Y: 0.5, Z: 0},
+				pk.Boolean(false),
+			))
+			time.Sleep(300 * time.Millisecond)
+			return map[string]any{
+				"ok":      true,
+				"action":  "use_on_entity",
+				"target":  e.TypeName,
+				"item":    equipped,
+				"heldNow": tb.World.HeldItem().Name,
+			}
 		}
 	}
 
@@ -1619,6 +1627,13 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 		found := tb.findBlocksByKeyword(bkw, 12, 1)
 		if len(found) == 0 {
 			return map[string]any{"ok": false, "reason": "block_not_found", "hint": fmt.Sprintf("附近 12 格内没找到 %s", bkw)}
+		}
+		bx, by, bz = found[0][0], found[0][1], found[0][2]
+		hasBlock = true
+	} else if blockFallback != "" {
+		found := tb.findBlocksByKeyword(strings.ToLower(blockFallback), 12, 1)
+		if len(found) == 0 {
+			return map[string]any{"ok": false, "reason": "block_not_found", "hint": fmt.Sprintf("附近 12 格内没找到 %s", blockFallback)}
 		}
 		bx, by, bz = found[0][0], found[0][1], found[0][2]
 		hasBlock = true

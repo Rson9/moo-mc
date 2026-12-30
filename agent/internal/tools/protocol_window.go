@@ -121,20 +121,25 @@ func (tb *Toolbox) closeWindow(winID int32) {
 	}
 }
 
-// clickContainerSlot sends a real MC 26.4.1 ServerboundContainerClickPacket and waits briefly for state sync.
+// clickContainerSlot sends a real MC 26.4.1 ServerboundContainerClickPacket using the exact
+// window-scoped stateID (PlayerWindowStateID for winID==0, WindowStateID for open containers)
+// and waits briefly for the server's authoritative state sync.
 func (tb *Toolbox) clickContainerSlot(winID int32, slot int16, button int8, mode int32) {
-	tb.World.Mu.RLock()
-	stateID := tb.World.WindowStateID
-	tb.World.Mu.RUnlock()
+	readState := func() int32 {
+		tb.World.Mu.RLock()
+		defer tb.World.Mu.RUnlock()
+		if winID == 0 {
+			return tb.World.PlayerWindowStateID
+		}
+		return tb.World.WindowStateID
+	}
+	stateID := readState()
 
 	_ = tb.Client.WritePacket(buildContainerClickPacket(winID, stateID, slot, button, mode))
 
 	deadline := time.Now().Add(150 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		tb.World.Mu.RLock()
-		curState := tb.World.WindowStateID
-		tb.World.Mu.RUnlock()
-		if curState != stateID {
+		if readState() != stateID {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)

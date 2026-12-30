@@ -139,10 +139,11 @@ type World struct {
 	InvSynced bool
 
 	// Open non-player container
-	OpenWindowID    int32
-	OpenWindowType  int32
-	WindowStateID   int32
-	OpenSlotCount   int
+	OpenWindowID        int32
+	OpenWindowType      int32
+	WindowStateID       int32
+	PlayerWindowStateID int32
+	OpenSlotCount       int
 	OpenSlots       []Slot
 	OpenWindowProps map[int16]int16
 	MerchantOffers  []MerchantOffer
@@ -925,7 +926,12 @@ func (w *World) HandlePacket(p pk.Packet) {
 			return
 		}
 		w.Mu.Lock()
-		if (w.OpenWindowID > 0 && int32(winID) == w.OpenWindowID) || (w.OpenWindowID == 0 && winID == 0) {
+		if winID == 0 {
+			w.PlayerWindowStateID = int32(stateID)
+			if w.OpenWindowID == 0 {
+				w.WindowStateID = int32(stateID)
+			}
+		} else if w.OpenWindowID > 0 && int32(winID) == w.OpenWindowID {
 			w.WindowStateID = int32(stateID)
 		}
 		if winID == 0 && slotIdx >= 0 && int(slotIdx) < len(w.Inv) {
@@ -2045,7 +2051,12 @@ func (w *World) handleContainerSetContent(data []byte) {
 	}
 
 	w.Mu.Lock()
-	if int32(winID) == 0 || int32(winID) == w.OpenWindowID {
+	if int32(winID) == 0 {
+		w.PlayerWindowStateID = int32(stateID)
+		if w.OpenWindowID == 0 {
+			w.WindowStateID = int32(stateID)
+		}
+	} else if int32(winID) == w.OpenWindowID {
 		w.WindowStateID = int32(stateID)
 	}
 	if int32(winID) == 0 && len(decoded) > 0 {

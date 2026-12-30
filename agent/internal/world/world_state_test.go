@@ -614,11 +614,16 @@ func TestWorldPacketHandlers(t *testing.T) {
 	if w.HeldItem().Name != "diamond_sword" {
 		t.Errorf("HeldItem after SetPlayerInventory = %q, want diamond_sword", w.HeldItem().Name)
 	}
+	// Regression: player inventory (winID=0) stateID must NEVER be overwritten by opening/updating a container (winID>0).
+	w.HandlePacket(pk.Marshal(proto.S2CPlayContainerSetSlot, pk.VarInt(0), pk.VarInt(77), pk.Short(36), pk.VarInt(1), pk.VarInt(swordID)))
+	if w.PlayerWindowStateID != 77 {
+		t.Fatalf("expected PlayerWindowStateID=77, got %d", w.PlayerWindowStateID)
+	}
 	w.HandlePacket(pk.Marshal(proto.S2CPlayOpenScreen, pk.VarInt(3), pk.VarInt(2)))
 	w.HandlePacket(pk.Marshal(proto.S2CPlayContainerSetSlot, pk.VarInt(3), pk.VarInt(11), pk.Short(0), pk.VarInt(4), pk.VarInt(swordID)))
 	w.HandlePacket(pk.Marshal(proto.S2CPlayContainerSetData, pk.VarInt(3), pk.Short(0), pk.Short(200)))
-	if w.WindowStateID != 11 || w.OpenSlots[0].Count != 4 || w.OpenWindowProps[0] != 200 {
-		t.Errorf("open container state mismatch: state=%d slot0=%+v props=%v", w.WindowStateID, w.OpenSlots[0], w.OpenWindowProps)
+	if w.WindowStateID != 11 || w.PlayerWindowStateID != 77 || w.OpenSlots[0].Count != 4 || w.OpenWindowProps[0] != 200 {
+		t.Errorf("open container state mismatch: state=%d playerState=%d slot0=%+v props=%v", w.WindowStateID, w.PlayerWindowStateID, w.OpenSlots[0], w.OpenWindowProps)
 	}
 	w.HandlePacket(pk.Marshal(proto.S2CPlayContainerClose, pk.VarInt(3)))
 	if w.OpenWindowID != 0 || w.OpenSlots != nil {

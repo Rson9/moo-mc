@@ -1589,28 +1589,52 @@ func (tb *Toolbox) movePlayerSlot(srcIdx, dstIdx int) bool {
 		return true
 	}
 	if tb.Client != nil && srcIdx >= 5 && srcIdx <= 45 && dstIdx >= 5 && dstIdx <= 45 {
-		// 1-packet atomic hotbar swap (mode=SWAP, winID=0) when either slot is in hotbar (36..44).
-		if dstIdx >= 36 && dstIdx <= 44 {
-			tb.clickContainerSlot(0, int16(srcIdx), int8(dstIdx-36), clickModeSwap)
-			tb.syncInventoryNow()
-			return true
-		}
-		if srcIdx >= 36 && srcIdx <= 44 {
-			tb.clickContainerSlot(0, int16(dstIdx), int8(srcIdx-36), clickModeSwap)
-			tb.syncInventoryNow()
-			return true
-		}
-		// General 2-or-3-click pickup swap for any two non-hotbar slots (main inv / armor / offhand).
+		// Minecraft silently ignores winID=0 clicks while any container screen (chest/furnace/anvil) is open!
+		tb.closeActiveWindow()
 		tb.World.Mu.RLock()
-		dstOccupied := tb.World.Inv[dstIdx].Count > 0 && tb.World.Inv[dstIdx].Name != ""
+		expectedName := tb.World.Inv[srcIdx].Name
 		tb.World.Mu.RUnlock()
-		tb.clickContainerSlot(0, int16(srcIdx), 0, clickModePickup)
-		tb.clickContainerSlot(0, int16(dstIdx), 0, clickModePickup)
-		if dstOccupied {
+
+		execSwap := func() {
+			// 1-packet atomic hotbar swap (mode=SWAP, winID=0) when either slot is in hotbar (36..44).
+			if dstIdx >= 36 && dstIdx <= 44 {
+				tb.clickContainerSlot(0, int16(srcIdx), int8(dstIdx-36), clickModeSwap)
+				tb.syncInventoryNow()
+				return
+			}
+			if srcIdx >= 36 && srcIdx <= 44 {
+				tb.clickContainerSlot(0, int16(dstIdx), int8(srcIdx-36), clickModeSwap)
+				tb.syncInventoryNow()
+				return
+			}
+			// General 2-or-3-click pickup swap for any two non-hotbar slots (main inv / armor / offhand).
+			tb.World.Mu.RLock()
+			dstOccupied := tb.World.Inv[dstIdx].Count > 0 && tb.World.Inv[dstIdx].Name != ""
+			tb.World.Mu.RUnlock()
 			tb.clickContainerSlot(0, int16(srcIdx), 0, clickModePickup)
+			tb.clickContainerSlot(0, int16(dstIdx), 0, clickModePickup)
+			if dstOccupied {
+				tb.clickContainerSlot(0, int16(srcIdx), 0, clickModePickup)
+			}
+			tb.syncInventoryNow()
 		}
-		tb.syncInventoryNow()
-		return true
+
+		execSwap()
+		if expectedName == "" {
+			return true
+		}
+		tb.World.Mu.RLock()
+		landed := tb.World.Inv[dstIdx].Name == expectedName && tb.World.Inv[dstIdx].Count > 0
+		tb.World.Mu.RUnlock()
+		if !landed {
+			// If server resynced PlayerWindowStateID on mismatch, retry once with the fresh stateID.
+			time.Sleep(45 * time.Millisecond)
+			execSwap()
+			tb.World.Mu.RLock()
+			landed = tb.World.Inv[dstIdx].Name == expectedName && tb.World.Inv[dstIdx].Count > 0
+			tb.World.Mu.RUnlock()
+		}
+		return landed
 	}
 
 	if tb.RCON == nil || tb.RCON.Password == "" {
