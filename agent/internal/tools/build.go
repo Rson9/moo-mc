@@ -158,8 +158,13 @@ func expandBuildPositions(shape string, from, to [3]int) [][3]int {
 // and a diff-based retry pass so constructing walls/floors/shelters takes 1 tool call instead of 30+.
 func (tb *Toolbox) Build(ctx context.Context, args map[string]any) map[string]any {
 	shape := strings.ToLower(strArg(args, "shape"))
-	if shape == "house" {
+	switch shape {
+	case "house":
 		return tb.buildHouse(ctx, args)
+	case "farm":
+		return tb.buildFarm(ctx, args)
+	case "repair", "maintain":
+		return tb.RepairStructures(ctx, args)
 	}
 	item := normalizeItemKeyword(strArg(args, "item"))
 	if shape == "" {

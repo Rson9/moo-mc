@@ -182,3 +182,82 @@ func TestTillHeadroom(t *testing.T) {
 		t.Fatalf("hoe tillable classification wrong")
 	}
 }
+
+func TestPlanFarmLayout(t *testing.T) {
+	p, why := planFarm([3]int{0, 64, 0}, [3]int{8, 64, 8})
+	if why != "" {
+		t.Fatalf("plan error: %s", why)
+	}
+	if p.Water != [3]int{4, 64, 4} || len(p.Soil) != 80 {
+		t.Fatalf("water=%v soil=%d, want [4 64 4] / 80", p.Water, len(p.Soil))
+	}
+	for _, s := range p.Soil {
+		if s == p.Water {
+			t.Fatalf("water cell must not be soil")
+		}
+		if abs(s[0]-p.Water[0]) > 4 || abs(s[2]-p.Water[2]) > 4 {
+			t.Fatalf("soil %v outside hydration range", s)
+		}
+	}
+	// ring = perimeter of 11x11 (40 cells) minus 4 corners minus 1 gate.
+	if len(p.Ring) != 35 || len(p.Corners) != 4 {
+		t.Fatalf("ring=%d corners=%d", len(p.Ring), len(p.Corners))
+	}
+	if _, why := planFarm([3]int{0, 64, 0}, [3]int{9, 64, 9}); why == "" {
+		t.Fatalf("10x10 exceeds a single water source's reach and must be rejected")
+	}
+}
+
+func abs(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func TestStructureRegistryAndDiff(t *testing.T) {
+	w := newTestChunkWorld()
+	ch := w.Chunks[world.ChunkKey{X: 0, Z: 0}]
+	set := func(x, y, z int, n string) { ch.SetBlockState(x, y, z, blockStateID(n)) }
+	set(1, 64, 1, "oak_planks")
+	set(2, 64, 1, "oak_planks")
+	// (3,64,1) deliberately left as air -> damaged wall; (4,63,1) dirt where farmland is expected.
+	set(4, 63, 1, "dirt")
+	set(5, 63, 1, "farmland")
+	w.X, w.Y, w.Z = 2.5, 64, 2.5
+	dir := t.TempDir()
+	tb := &Toolbox{World: w, WorldMem: NewWorldMemoryStore(filepath.Join(dir, "world_memory.json"))}
+	tb.registerStructure(StructureRecord{ID: "house:test", Kind: "house", Dim: "overworld", Blocks: []StructBlock{
+		{Pos: [3]int{1, 64, 1}, Item: "oak_planks"},
+		{Pos: [3]int{2, 64, 1}, Item: "oak_planks"},
+		{Pos: [3]int{3, 64, 1}, Item: "oak_planks"},
+		{Pos: [3]int{4, 63, 1}, Kind: "till", Item: "farmland"},
+		{Pos: [3]int{5, 63, 1}, Kind: "till", Item: "farmland"},
+	}})
+	recs := tb.structureRecords("overworld")
+	if len(recs) != 1 {
+		t.Fatalf("records=%d", len(recs))
+	}
+	miss := tb.missingBlocks(recs[0])
+	if len(miss) != 2 {
+		t.Fatalf("missing=%v want 2 (air wall cell + untilled soil)", miss)
+	}
+	sts := tb.structureStatuses("overworld", 2.5, 64, 2.5, 64)
+	if len(sts) != 1 || sts[0].Missing != 2 || sts[0].Total != 5 {
+		t.Fatalf("status=%+v", sts)
+	}
+	// Reload from disk: registry must persist across restarts.
+	tb2 := &Toolbox{World: w, WorldMem: NewWorldMemoryStore(filepath.Join(dir, "world_memory.json"))}
+	if got := tb2.structureRecords("overworld"); len(got) != 1 || len(got[0].Blocks) != 5 {
+		t.Fatalf("persistence broken: %+v", got)
+	}
+	if !blockSatisfies("wall_torch", StructBlock{Item: "torch"}) || blockSatisfies("air", StructBlock{Item: "oak_planks"}) {
+		t.Fatalf("blockSatisfies wrong")
+	}
+	// Repair with nothing in the inventory reports missing materials instead of failing silently.
+	res := tb.RepairStructures(t.Context(), map[string]any{})
+	need, _ := res["need_materials"].(map[string]int)
+	if need["oak_planks"] != 1 || need["hoe"] != 1 {
+		t.Fatalf("repair result=%v", res)
+	}
+}

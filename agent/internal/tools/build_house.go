@@ -324,6 +324,9 @@ func (tb *Toolbox) buildHouse(ctx context.Context, args map[string]any) map[stri
 		steps = append(steps, houseStep{Label: "室内照明", Item: "torch", Positions: plan.Torches})
 	}
 
+	// Record the design so maintenance can diff it against the live world later (even if this call is resumed).
+	tb.registerStructure(plan.record(dim, opts))
+
 	deadline := time.Now().Add(maxBuildBudget)
 	summary := []map[string]any{}
 	totalPlaced, totalRemaining := 0, 0
@@ -449,4 +452,28 @@ func (tb *Toolbox) buildHouseChunk(ctx context.Context, sub map[string]any) map[
 		return map[string]any{"cleared": cleared, "remaining": failed}
 	}
 	return tb.Build(ctx, sub)
+}
+
+func (p housePlan) record(dim string, o houseOptions) StructureRecord {
+	rec := StructureRecord{ID: fmt.Sprintf("house:%d,%d,%d", p.MinX, p.FloorY, p.MinZ), Kind: "house", Dim: dim}
+	add := func(cells [][3]int, item, facing, half string) {
+		if item == "" {
+			return
+		}
+		for _, c := range cells {
+			rec.Blocks = append(rec.Blocks, StructBlock{Pos: c, Item: item, Facing: facing, Half: half})
+		}
+	}
+	add(p.Floor, o.FloorItem, "", "")
+	add(p.Walls, o.WallItem, "", "")
+	if o.WindowItem != "" {
+		add(p.Windows, o.WindowItem, "", "")
+	} else {
+		add(p.Windows, o.WallItem, "", "")
+	}
+	add(p.Roof, o.RoofItem, "", roofHalf(o.RoofItem))
+	if o.DoorItem != "" {
+		add([][3]int{p.Door}, o.DoorItem, p.DoorFacing, "")
+	}
+	return rec
 }

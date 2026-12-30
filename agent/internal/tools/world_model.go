@@ -21,6 +21,7 @@ type SemanticWorldModel struct {
 	Gear           GearReadinessModel `json:"gear"`
 	Storage        StorageHealthModel `json:"storage"`
 	GoalOptions    []GoalOption       `json:"goal_options,omitempty"`
+	Structures     []StructureStatus  `json:"structures,omitempty"`
 }
 
 type FarmHealthModel struct {
@@ -257,6 +258,7 @@ func (tb *Toolbox) ComputeSemanticWorldModel() SemanticWorldModel {
 		BedCount:        beds,
 		AutomationCount: autoBlocks,
 	}
+	m.Structures = tb.structureStatuses(normalizeDimName(dim), px, py, pz, 64)
 	m.GoalOptions = tb.EvaluateGoalOptions(m)
 	return m
 }

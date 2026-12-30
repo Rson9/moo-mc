@@ -2090,6 +2090,12 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			continue
 		}
 
+		// Maintenance: nothing else to do -> keep registered houses/farms healthy (holes, missing windows, trampled soil).
+		if (focus == "base" || focus == "build" || focus == "farm" || focus == "survival") && tb.maintainNearby(ctx) {
+			actions++
+			continue
+		}
+
 		// Baseline exploration only when there is no committed plan to stay coherent with.
 		if !planAllowsExplore(focus) {
 			return "completed", fmt.Sprintf("计划聚焦(%s)：附近没有对口的目标，不乱跑，交回大脑（本轮共 %d 项动作）", focus, actions), tb.diffInvSafe(beforeInv)

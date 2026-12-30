@@ -1,0 +1,399 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/minorcell/moo-mc/agent/internal/world"
+)
+
+// Structure registry + maintenance. Every designed build (house / farm) is recorded as a list of expected blocks.
+// Maintenance diffs the record against the live world and repairs what is missing (creeper holes, broken
+// windows, trampled farmland, dried-up water, gone torches) so structures stay healthy over time.
+
+type StructBlock struct {
+	Pos    [3]int `json:"p"`
+	Item   string `json:"i"`
+	Kind   string `json:"k,omitempty"` // "" = place item | "till" = hoe soil -> farmland | "water" = bucket source
+	Facing string `json:"f,omitempty"`
+	Half   string `json:"h,omitempty"`
+}
+
+type StructureRecord struct {
+	ID        string        `json:"id"`
+	Kind      string        `json:"kind"`
+	Dim       string        `json:"dim"`
+	CreatedAt int64         `json:"created_at"`
+	Blocks    []StructBlock `json:"blocks"`
+}
+
+type structureStore struct {
+	mu     sync.Mutex
+	loaded bool
+	path   string
+	recs   map[string]*StructureRecord
+}
+
+func (tb *Toolbox) structsLocked() *structureStore {
+	s := &tb.structs
+	if !s.loaded {
+		s.loaded = true
+		s.recs = map[string]*StructureRecord{}
+		if tb.WorldMem != nil && tb.WorldMem.filePath != "" {
+			s.path = filepath.Join(filepath.Dir(tb.WorldMem.filePath), "structures.json")
+			if raw, err := os.ReadFile(s.path); err == nil {
+				var list []*StructureRecord
+				if json.Unmarshal(raw, &list) == nil {
+					for _, r := range list {
+						if r != nil && r.ID != "" {
+							s.recs[r.ID] = r
+						}
+					}
+				}
+			}
+		}
+	}
+	return s
+}
+
+func (s *structureStore) saveLocked() {
+	if s.path == "" {
+		return
+	}
+	list := make([]*StructureRecord, 0, len(s.recs))
+	for _, r := range s.recs {
+		list = append(list, r)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
+	if raw, err := json.Marshal(list); err == nil {
+		_ = os.MkdirAll(filepath.Dir(s.path), 0755)
+		tmp := s.path + ".tmp"
+		if os.WriteFile(tmp, raw, 0644) == nil {
+			_ = os.Rename(tmp, s.path)
+		}
+	}
+}
+
+func (tb *Toolbox) registerStructure(rec StructureRecord) {
+	if tb == nil || rec.ID == "" || len(rec.Blocks) == 0 {
+		return
+	}
+	rec.CreatedAt = time.Now().Unix()
+	tb.structs.mu.Lock()
+	defer tb.structs.mu.Unlock()
+	s := tb.structsLocked()
+	s.recs[rec.ID] = &rec
+	s.saveLocked()
+}
+
+func (tb *Toolbox) structureRecords(dim string) []*StructureRecord {
+	tb.structs.mu.Lock()
+	defer tb.structs.mu.Unlock()
+	s := tb.structsLocked()
+	var out []*StructureRecord
+	for _, r := range s.recs {
+		if r.Dim == dim {
+			out = append(out, r)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// blockSatisfies reports whether the live block cur fulfils the expectation sb.
+func blockSatisfies(cur string, sb StructBlock) bool {
+	switch sb.Kind {
+	case "till":
+		return cur == "farmland"
+	case "water":
+		return cur == "water"
+	}
+	if sb.Item == "" {
+		return true
+	}
+	return cur == sb.Item || (strings.Contains(cur, sb.Item) && !world.IsAir(cur))
+}
+
+// missingBlocks lists expectations not met in loaded chunks (unloaded cells are skipped, never "repaired").
+func (tb *Toolbox) missingBlocks(rec *StructureRecord) []StructBlock {
+	var out []StructBlock
+	for _, sb := range rec.Blocks {
+		cur := tb.World.GetBlockName(sb.Pos[0], sb.Pos[1], sb.Pos[2])
+		if cur == "" {
+			continue
+		}
+		if !blockSatisfies(cur, sb) {
+			out = append(out, sb)
+		}
+	}
+	return out
+}
+
+func (r *StructureRecord) center() [3]int {
+	var sx, sy, sz int
+	for _, b := range r.Blocks {
+		sx += b.Pos[0]
+		sy += b.Pos[1]
+		sz += b.Pos[2]
+	}
+	n := len(r.Blocks)
+	if n == 0 {
+		return [3]int{}
+	}
+	return [3]int{sx / n, sy / n, sz / n}
+}
+
+// StructureStatus is the compact health summary exposed to the brains through the world model.
+type StructureStatus struct {
+	ID      string `json:"id"`
+	Kind    string `json:"kind"`
+	Total   int    `json:"total"`
+	Missing int    `json:"missing"`
+	DistM   int    `json:"dist_m"`
+}
+
+func (tb *Toolbox) structureStatuses(dim string, px, py, pz float64, within float64) []StructureStatus {
+	var out []StructureStatus
+	for _, r := range tb.structureRecords(dim) {
+		c := r.center()
+		d := dist3(float64(c[0]), float64(c[1]), float64(c[2]), px, py, pz)
+		if d > within {
+			continue
+		}
+		out = append(out, StructureStatus{ID: r.ID, Kind: r.Kind, Total: len(r.Blocks), Missing: len(tb.missingBlocks(r)), DistM: int(d)})
+	}
+	return out
+}
+
+// RepairStructures fixes missing blocks of registered structures near the player. Materials missing from the
+// inventory are reported rather than guessed. Resumable: call again to continue after a time-budget stop.
+func (tb *Toolbox) RepairStructures(ctx context.Context, args map[string]any) map[string]any {
+	dim := tb.World.DimName()
+	if dim == "" {
+		dim = "overworld"
+	}
+	radius := float64(intArg(args, "radius", 48))
+	onlyID := strArg(args, "id")
+	px, py, pz := tb.World.Pos()
+	deadline := time.Now().Add(maxBuildBudget)
+
+	type job struct {
+		rec     *StructureRecord
+		missing []StructBlock
+	}
+	var jobs []job
+	totalMissing := 0
+	for _, r := range tb.structureRecords(dim) {
+		if onlyID != "" && r.ID != onlyID {
+			continue
+		}
+		c := r.center()
+		if dist3(float64(c[0]), float64(c[1]), float64(c[2]), px, py, pz) > radius {
+			continue
+		}
+		if m := tb.missingBlocks(r); len(m) > 0 {
+			jobs = append(jobs, job{r, m})
+			totalMissing += len(m)
+		}
+	}
+	if len(jobs) == 0 {
+		return map[string]any{"ok": true, "shape": "repair", "missing": 0, "hint": "附近已登记的建筑/农田完好，无需维修。"}
+	}
+
+	inv := tb.World.InvSummary()
+	repaired, stillMissing := 0, 0
+	needMore := map[string]int{}
+	stopped := ""
+	for _, j := range jobs {
+		type gkey struct{ item, facing, half string }
+		groups := map[gkey][][3]int{}
+		var till, water [][3]int
+		for _, sb := range j.missing {
+			switch sb.Kind {
+			case "till":
+				till = append(till, sb.Pos)
+			case "water":
+				water = append(water, sb.Pos)
+			default:
+				k := gkey{sb.Item, sb.Facing, sb.Half}
+				groups[k] = append(groups[k], sb.Pos)
+			}
+		}
+		keys := make([]gkey, 0, len(groups))
+		for k := range groups {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(a, b int) bool { return keys[a].item < keys[b].item })
+		for _, k := range keys {
+			pos := groups[k]
+			have := inv[k.item]
+			if have < len(pos) {
+				needMore[k.item] += len(pos) - have
+				stillMissing += len(pos) - have
+				pos = pos[:have]
+			}
+			for i := 0; i < len(pos); i += houseChunk {
+				if ctx.Err() != nil {
+					stopped = "cancelled"
+					break
+				}
+				if time.Now().After(deadline) {
+					stopped = "time_budget"
+					break
+				}
+				end := min(i+houseChunk, len(pos))
+				raw := make([]any, 0, end-i)
+				for _, p := range pos[i:end] {
+					raw = append(raw, []any{float64(p[0]), float64(p[1]), float64(p[2])})
+				}
+				sub := map[string]any{"shape": "blocks", "blocks": raw, "item": k.item}
+				if k.facing != "" {
+					sub["facing"] = k.facing
+				}
+				if k.half != "" {
+					sub["half"] = k.half
+				}
+				res := tb.Build(ctx, sub)
+				if n, ok := res["placed"].(int); ok {
+					repaired += n
+				}
+				if r, _ := res["reason"].(string); r != "" && r != "time_budget" {
+					stopped = r
+					break
+				}
+			}
+			if stopped != "" {
+				break
+			}
+		}
+		if stopped == "" && len(water) > 0 && inv["water_bucket"] > 0 {
+			for _, wp := range water {
+				if tb.pourWaterAt(ctx, wp) {
+					repaired++
+				} else {
+					stillMissing++
+				}
+			}
+		} else if len(water) > 0 {
+			needMore["water_bucket"]++
+			stillMissing += len(water)
+		}
+		if stopped == "" && len(till) > 0 {
+			if hoe := pickInvItem(inv, "", func(n string) bool { return strings.HasSuffix(n, "_hoe") }); hoe != "" {
+				for _, tp := range till {
+					if ctx.Err() != nil || time.Now().After(deadline) {
+						stopped = "time_budget"
+						break
+					}
+					res := tb.Use(ctx, map[string]any{"action": "interact", "item": hoe, "x": float64(tp[0]), "y": float64(tp[1]), "z": float64(tp[2])})
+					if ok, _ := res["ok"].(bool); ok {
+						repaired++
+					} else {
+						stillMissing++
+					}
+				}
+			} else {
+				needMore["hoe"]++
+				stillMissing += len(till)
+			}
+		}
+		if stopped != "" {
+			break
+		}
+	}
+	tb.syncInventoryNow()
+	out := map[string]any{
+		"ok":        stopped == "" || stopped == "time_budget",
+		"shape":     "repair",
+		"missing":   totalMissing,
+		"repaired":  repaired,
+		"remaining": stillMissing,
+	}
+	if len(needMore) > 0 {
+		out["need_materials"] = needMore
+		out["hint"] = "部分方块缺材料，备齐 need_materials 后再次 build(shape=repair) 继续维修。"
+	}
+	if stopped != "" {
+		out["reason"] = stopped
+		if stopped == "time_budget" {
+			out["hint"] = "时间预算用尽，再次调用 build(shape=repair) 继续维修。"
+		}
+	}
+	return out
+}
+
+// pourWaterAt pours a water source into the (already dug) cell: aim at the block beneath it so the water lands in the cell.
+func (tb *Toolbox) pourWaterAt(ctx context.Context, p [3]int) bool {
+	cur := tb.World.GetBlockName(p[0], p[1], p[2])
+	if cur == "water" {
+		return true
+	}
+	if !world.IsAir(cur) && !world.IsReplaceable(cur) {
+		return false
+	}
+	px, py, pz := tb.World.Pos()
+	if dist3(float64(p[0])+0.5, float64(p[1])+0.5, float64(p[2])+0.5, px, py+1.62, pz) > 4.2 {
+		_ = tb.Ctrl.Goto(ctx, float64(p[0])+0.5, float64(p[1])+1, float64(p[2])+3.5, 2.5, 8*time.Second)
+	}
+	_ = tb.Use(ctx, map[string]any{"action": "interact", "item": "water_bucket", "x": float64(p[0]), "y": float64(p[1] - 1), "z": float64(p[2])})
+	for i := 0; i < 8; i++ {
+		if tb.World.GetBlockName(p[0], p[1], p[2]) == "water" {
+			return true
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return false
+}
+
+func (tb *Toolbox) distToNearestDamaged(dim string) (StructureStatus, bool) {
+	px, py, pz := tb.World.Pos()
+	best := StructureStatus{}
+	found := false
+	for _, st := range tb.structureStatuses(dim, px, py, pz, 64) {
+		if st.Missing > 0 && (!found || st.DistM < best.DistM) {
+			best, found = st, true
+		}
+	}
+	return best, found
+}
+
+// maintainNearby is the cruise-time maintenance hook: if a registered structure nearby is damaged, repair it
+// (rate limited). Returns true when it did work.
+func (tb *Toolbox) maintainNearby(ctx context.Context) bool {
+	tb.structs.mu.Lock()
+	if time.Since(tb.lastMaintainAt) < 90*time.Second {
+		tb.structs.mu.Unlock()
+		return false
+	}
+	tb.lastMaintainAt = time.Now()
+	tb.structs.mu.Unlock()
+	dim := tb.World.DimName()
+	if dim == "" {
+		dim = "overworld"
+	}
+	st, ok := tb.distToNearestDamaged(dim)
+	if !ok {
+		return false
+	}
+	res := tb.RepairStructures(ctx, map[string]any{"id": st.ID, "radius": float64(64)})
+	n, _ := res["repaired"].(int)
+	return n > 0
+}
+
+func describeStatuses(sts []StructureStatus) string {
+	var parts []string
+	for _, s := range sts {
+		parts = append(parts, fmt.Sprintf("%s 缺%d/%d(%dm)", s.ID, s.Missing, s.Total, s.DistM))
+	}
+	return strings.Join(parts, "; ")
+}
+
+var _ = math.Abs
