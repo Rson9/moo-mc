@@ -230,13 +230,81 @@
     poiEl.textContent = `记忆点 ${pois.length}`;
   }
 
+  const POI_KIND_BY_ENUM = ['', 'chest', 'workstation', 'bed', 'portal', 'village', 'farm', 'ore', 'milestone'];
+  const textDecoder = new TextDecoder('utf-8');
+
+  function decodeMapMemoryBin(buf) {
+    if (!buf || buf.byteLength < 28) return null;
+    const dv = new DataView(buf);
+    const u8 = new Uint8Array(buf);
+    // Magic "MMAP"
+    if (u8[0] !== 0x4d || u8[1] !== 0x4d || u8[2] !== 0x41 || u8[3] !== 0x50) return null;
+    let off = 6;
+    const dimEnum = dv.getUint8(off++);
+    off++; // pad
+    const px = dv.getInt32(off, true); off += 4;
+    const py = dv.getInt32(off, true); off += 4;
+    const pz = dv.getInt32(off, true); off += 4;
+    const yaw = dv.getFloat32(off, true); off += 4;
+
+    const nChunks = dv.getUint32(off, true); off += 4;
+    const visitedChunks = new Array(nChunks);
+    for (let i = 0; i < nChunks; i++) {
+      const cx = dv.getInt32(off, true); off += 4;
+      const cz = dv.getInt32(off, true); off += 4;
+      visitedChunks[i] = [cx, cz];
+    }
+
+    const nPOIs = dv.getUint16(off, true); off += 2;
+    const pois = new Array(nPOIs);
+    for (let i = 0; i < nPOIs; i++) {
+      const kind = POI_KIND_BY_ENUM[dv.getUint8(off++)] || '';
+      const x = dv.getInt32(off, true); off += 4;
+      const y = dv.getInt32(off, true); off += 4;
+      const z = dv.getInt32(off, true); off += 4;
+      pois[i] = { kind, pos: [x, y, z] };
+    }
+
+    const nMarks = dv.getUint16(off, true); off += 2;
+    const marks = new Array(nMarks);
+    for (let i = 0; i < nMarks; i++) {
+      const x = dv.getInt32(off, true); off += 4;
+      const y = dv.getInt32(off, true); off += 4;
+      const z = dv.getInt32(off, true); off += 4;
+      marks[i] = { pos: [x, y, z] };
+    }
+
+    const rStr = () => {
+      if (off + 2 > buf.byteLength) return '';
+      const n = dv.getUint16(off, true); off += 2;
+      if (n === 0 || off + n > buf.byteLength) return '';
+      const s = textDecoder.decode(u8.subarray(off, off + n));
+      off += n;
+      return s;
+    };
+    const stage = rStr();
+    const strategy = rStr();
+    const dims = ['overworld', 'the_nether', 'the_end'];
+    return {
+      dim: dims[dimEnum] || 'overworld',
+      pos: [px, py, pz],
+      yaw,
+      visitedChunks,
+      pois,
+      marks,
+      strategy: { stage, strategy },
+    };
+  }
+
   async function poll() {
+    if (document.hidden || collapsed) return;
     try {
       const res = await fetch('/api/map-memory', { cache: 'no-store' });
       if (!res.ok) return;
-      const data = await res.json();
+      const data = decodeMapMemoryBin(await res.arrayBuffer());
+      if (!data) return;
       drawMap(data);
-      const st = data && data.strategy;
+      const st = data.strategy;
       if (st && (st.stage || st.strategy)) {
         stratEl.style.display = 'block';
         stratEl.textContent = st.stage ? `🧠 ${st.stage}` : `🧠 ${st.strategy}`;
@@ -248,5 +316,5 @@
   }
 
   poll();
-  setInterval(poll, 3500);
+  setInterval(poll, 8000);
 })();

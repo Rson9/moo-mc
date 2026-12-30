@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
@@ -208,13 +207,52 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 }
 
 // handleMapMemory serves GET /api/map-memory for the dashboard's lightweight 2D exploration minimap.
+func mapDimEnum(dim string) byte {
+	switch dim {
+	case "the_nether":
+		return 1
+	case "the_end":
+		return 2
+	default:
+		return 0
+	}
+}
+
+func mapPOIKindEnum(kind string) byte {
+	switch kind {
+	case "chest":
+		return 1
+	case "workstation":
+		return 2
+	case "bed":
+		return 3
+	case "portal":
+		return 4
+	case "village":
+		return 5
+	case "farm":
+		return 6
+	case "ore":
+		return 7
+	case "milestone":
+		return 8
+	default:
+		return 0
+	}
+}
+
+// handleMapMemory returns compact zstd-compressed MMAP v1 binary (zero JSON):
+// Header: "MMAP"(4) + u16 ver(1) + u8 dimEnum + u8 pad + i32[3] pos + f32 yaw
+// Chunks: u32 n + n*(i32 cx, i32 cz)
+// POIs:   u16 n + n*(u8 kindEnum, i32 x, i32 y, i32 z)
+// Marks:  u16 n + n*(i32 x, i32 y, i32 z)
+// Meta:   str stage + str strategy
 func (a *MooAgent) handleMapMemory(rw http.ResponseWriter, r *http.Request) {
 	setCORS(rw)
 	if r.Method == http.MethodOptions {
 		rw.WriteHeader(http.StatusNoContent)
 		return
 	}
-	rw.Header().Set("Content-Type", "application/json")
 
 	a.mu.RLock()
 	w := a.world
@@ -241,15 +279,50 @@ func (a *MooAgent) handleMapMemory(rw http.ResponseWriter, r *http.Request) {
 	if a.worldMem != nil {
 		pois = a.worldMem.List(dim)
 	}
-	pubStrategy := a.brain.GetStrategyPlan()
-	pubStrategy.Model = ""
-	_ = json.NewEncoder(rw).Encode(map[string]any{
-		"dim":           dim,
-		"pos":           pos,
-		"yaw":           yaw,
-		"visitedChunks": visited,
-		"pois":          pois,
-		"marks":         a.marks.List(),
-		"strategy":      pubStrategy,
-	})
+	marks := a.marks.List()
+	st := a.brain.GetStrategyPlan()
+
+	bw := newBinWriter(32 + len(visited)*8 + len(pois)*13 + len(marks)*12 + len(st.Stage) + len(st.Strategy))
+	bw.b = append(bw.b, 'M', 'M', 'A', 'P')
+	bw.u16(1)
+	bw.u8(mapDimEnum(dim))
+	bw.u8(0)
+	bw.i32(int32(pos[0]))
+	bw.i32(int32(pos[1]))
+	bw.i32(int32(pos[2]))
+	bw.f32(yaw)
+
+	bw.u32(uint32(len(visited)))
+	for _, c := range visited {
+		bw.i32(c[0])
+		bw.i32(c[1])
+	}
+
+	nPOIs := len(pois)
+	if nPOIs > 65535 {
+		nPOIs = 65535
+	}
+	bw.u16(uint16(nPOIs))
+	for i := 0; i < nPOIs; i++ {
+		bw.u8(mapPOIKindEnum(pois[i].Kind))
+		bw.i32(int32(pois[i].Pos[0]))
+		bw.i32(int32(pois[i].Pos[1]))
+		bw.i32(int32(pois[i].Pos[2]))
+	}
+
+	nMarks := len(marks)
+	if nMarks > 65535 {
+		nMarks = 65535
+	}
+	bw.u16(uint16(nMarks))
+	for i := 0; i < nMarks; i++ {
+		bw.i32(int32(marks[i].Pos[0]))
+		bw.i32(int32(marks[i].Pos[1]))
+		bw.i32(int32(marks[i].Pos[2]))
+	}
+
+	bw.str(st.Stage)
+	bw.str(st.Strategy)
+
+	writeCompressedBin(rw, bw.b)
 }

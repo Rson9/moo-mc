@@ -12,7 +12,7 @@
       this.soundMap = null;
       this.loadingMap = false;
       this.ctx = null;
-      this.muted = false;
+      this.muted = true; // Default muted + lazy-loaded so first-paint uses ZERO audio bandwidth!
       this.dim = "overworld";
       this.bufferCache = new Map();
       this.pendingLoads = new Map();
@@ -26,20 +26,20 @@
     }
 
     _init() {
-      this._fetchMap();
+      // Lazy audio initialization: do NOT fetch sound_map.bin or BGM on page load while muted.
       const unlock = () => {
+        if (this.muted) return;
         this._ensureCtx();
         if (this.ctx && this.ctx.state === "suspended") {
           this.ctx.resume().catch(() => {});
         }
-        if (!this.bgmPlaying && !this.muted) {
+        if (!this.soundMap) this._fetchMap();
+        if (!this.bgmPlaying && this.soundMap) {
           this._scheduleBgm(2500);
         }
       };
       window.addEventListener("pointerdown", unlock, { passive: true });
       window.addEventListener("keydown", unlock, { passive: true });
-      // Attempt immediate autoplay (succeeds automatically in Chrome launched with --autoplay-policy=no-user-gesture-required)
-      setTimeout(unlock, 600);
     }
 
     _ensureCtx() {
@@ -58,11 +58,11 @@
       if (this.loadingMap || this.soundMap) return;
       this.loadingMap = true;
       try {
-        const res = await fetch("/mc-sounds/sound_map.json", { cache: "force-cache" });
+        const res = await fetch("/mc-sounds/sound_map.bin", { cache: "force-cache" });
         if (res.ok) {
-          this.soundMap = await res.json();
-          if (!this.muted) {
-            this._scheduleBgm(4000);
+          this.soundMap = this._decodeSoundMapBin(await res.arrayBuffer());
+          if (!this.muted && this.soundMap) {
+            this._scheduleBgm(2500);
           }
         }
       } catch (_) {
@@ -71,15 +71,47 @@
       }
     }
 
+    // Zero-JSON MSND v1 binary decoder: stores raw 20-byte SHA1 slices per sound event.
+    _decodeSoundMapBin(buf) {
+      if (!buf || buf.byteLength < 8) return null;
+      const dv = new DataView(buf);
+      const u8 = new Uint8Array(buf);
+      if (u8[0] !== 0x4d || u8[1] !== 0x53 || u8[2] !== 0x4e || u8[3] !== 0x44) return null;
+      const nEvents = dv.getUint16(6, true);
+      const td = new TextDecoder("utf-8");
+      const map = new Map();
+      let off = 8;
+      for (let i = 0; i < nEvents; i++) {
+        if (off + 3 > buf.byteLength) break;
+        const nameLen = u8[off++];
+        const nHashes = dv.getUint16(off, true); off += 2;
+        const name = td.decode(u8.subarray(off, off + nameLen));
+        off += nameLen;
+        const byteLen = nHashes * 20;
+        if (off + byteLen > buf.byteLength) break;
+        map.set(name, u8.subarray(off, off + byteLen));
+        off += byteLen;
+      }
+      return map;
+    }
+
     setMuted(muted) {
       this.muted = !!muted;
-      if (this.bgmEl) {
-        if (this.muted) {
+      if (this.muted) {
+        if (this.bgmEl) {
           this.bgmEl.pause();
           this.bgmPlaying = false;
-        } else {
-          this._scheduleBgm(1500);
         }
+        return;
+      }
+      this._ensureCtx();
+      if (this.ctx && this.ctx.state === "suspended") {
+        this.ctx.resume().catch(() => {});
+      }
+      if (!this.soundMap) {
+        this._fetchMap();
+      } else if (!this.bgmPlaying) {
+        this._scheduleBgm(1500);
       }
     }
 
@@ -98,9 +130,15 @@
     _pickHash(eventName) {
       if (!this.soundMap || !eventName) return null;
       const key = eventName.replace(/^minecraft:/, "");
-      const arr = this.soundMap[key];
-      if (!Array.isArray(arr) || arr.length === 0) return null;
-      return arr[Math.floor(Math.random() * arr.length)];
+      const raw = this.soundMap.get(key);
+      if (!raw || raw.length < 20) return null;
+      const count = (raw.length / 20) | 0;
+      const idx = Math.floor(Math.random() * count) * 20;
+      let hex = "";
+      for (let i = 0; i < 20; i++) {
+        hex += raw[idx + i].toString(16).padStart(2, "0");
+      }
+      return `${hex.slice(0, 2)}/${hex}`;
     }
 
     async _loadBuffer(hashPath) {

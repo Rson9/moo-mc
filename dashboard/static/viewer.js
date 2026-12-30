@@ -166,6 +166,8 @@ export class MooWebGLViewer {
     this.onChat = opts.onChat || (() => {});
     this.onDamage = opts.onDamage || (() => {});
     this.onSleepFade = opts.onSleepFade || (() => {});
+    this.onMeta = opts.onMeta || (() => {});
+    this.onLogs = opts.onLogs || (() => {});
     this.sleepFade = 0;
     this.sleepEyeOffset = 1.62;
     this.mode = "pov"; // "pov" | "third" | "follow" | "free"
@@ -758,7 +760,7 @@ export class MooWebGLViewer {
       side: THREE.FrontSide,
     });
 
-    this._connectSSE();
+    this._connectWS();
     this._animate();
   }
 
@@ -1031,18 +1033,237 @@ export class MooWebGLViewer {
     if (this.worker) this.worker.postMessage({ type: "paused", value: !!p });
   }
 
-  _connectSSE() {
-    if (this._es) {
-      this._es.close();
-      this._es = null;
+  _connectWS() {
+    if (this._ws) {
+      try { this._ws.close(); } catch (_) {}
+      this._ws = null;
     }
-    const es = new EventSource("/api/world/stream");
-    this._es = es;
-    es.onmessage = (ev) => {
-      try {
-        this._onWorldState(JSON.parse(ev.data));
-      } catch (_) {}
+    if (this._wsRetryTimer) {
+      clearTimeout(this._wsRetryTimer);
+      this._wsRetryTimer = null;
+    }
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(`${proto}//${location.host}/api/world/ws`);
+    ws.binaryType = "arraybuffer";
+    this._ws = ws;
+    ws.onopen = () => {
+      this._wsBackoffMs = 1000;
     };
+    ws.onmessage = (ev) => {
+      if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength < 2) return;
+      try {
+        this._handleWSBinary(ev.data);
+      } catch (err) {
+        console.error("[ws] binary decode error:", err);
+      }
+    };
+    ws.onclose = () => {
+      if (this._ws !== ws) return;
+      this._ws = null;
+      const delay = Math.min(6000, this._wsBackoffMs || 1000);
+      this._wsBackoffMs = Math.min(6000, Math.round(delay * 1.6));
+      this._wsRetryTimer = setTimeout(() => this._connectWS(), delay);
+    };
+    ws.onerror = () => {
+      try { ws.close(); } catch (_) {}
+    };
+  }
+
+  _handleWSBinary(buf) {
+    const dv = new DataView(buf);
+    const u8 = new Uint8Array(buf);
+    const td = this._textDecoder || (this._textDecoder = new TextDecoder("utf-8"));
+    let off = 0;
+    const rU8 = () => dv.getUint8(off++);
+    const rU16 = () => { const v = dv.getUint16(off, true); off += 2; return v; };
+    const rI16 = () => { const v = dv.getInt16(off, true); off += 2; return v; };
+    const rU32 = () => { const v = dv.getUint32(off, true); off += 4; return v; };
+    const rI32 = () => { const v = dv.getInt32(off, true); off += 4; return v; };
+    const rI64 = () => {
+      const lo = dv.getUint32(off, true);
+      const hi = dv.getInt32(off + 4, true);
+      off += 8;
+      return hi * 4294967296 + lo;
+    };
+    const rU64 = () => {
+      const lo = dv.getUint32(off, true);
+      const hi = dv.getUint32(off + 4, true);
+      off += 8;
+      return hi * 4294967296 + lo;
+    };
+    const rF32 = () => { const v = dv.getFloat32(off, true); off += 4; return v; };
+    const rF64 = () => { const v = dv.getFloat64(off, true); off += 8; return v; };
+    const rStr = () => {
+      const n = rU16();
+      if (n === 0) return "";
+      const s = td.decode(u8.subarray(off, off + n));
+      off += n;
+      return s;
+    };
+    const rSlot = () => {
+      const fl = rU8();
+      if ((fl & 1) === 0) return {};
+      const n = rStr();
+      const c = rU8();
+      const d = rU16();
+      const m = rU16();
+      return { n, c, d, m, e: (fl & 2) !== 0 };
+    };
+
+    const frameType = rU8();
+    if (frameType === 0x03) {
+      // MetaStatus frame (replaces /api/overview polling!)
+      const fl = rU8();
+      const tps = rF32();
+      const username = rStr();
+      const action = rStr();
+      const stage = rStr();
+      const strategy = rStr();
+      this.onMeta({
+        online: (fl & 1) !== 0,
+        tps: (fl & 2) !== 0 ? tps : null,
+        username,
+        action,
+        stage,
+        strategy,
+      });
+      return;
+    }
+
+    if (frameType === 0x02) {
+      // LogDelta frame (mode=0 snapshot, mode=1 incremental append)
+      const mode = rU8();
+      const count = rU16();
+      const levels = ["SYS", "ACT", "CHAT", "WARN"];
+      const entries = new Array(count);
+      for (let i = 0; i < count; i++) {
+        const tsMs = rI64();
+        const lvl = levels[rU8()] || "SYS";
+        const msg = rStr();
+        entries[i] = { tsMs, level: lvl, msg };
+      }
+      this.onLogs(mode, entries);
+      return;
+    }
+
+    if (frameType !== 0x01) return;
+
+    // 0x01 WorldState frame
+    const flags = rU16();
+    const s = {
+      online: (flags & (1 << 0)) !== 0,
+      inWater: (flags & (1 << 1)) !== 0,
+      sleeping: (flags & (1 << 2)) !== 0,
+      eating: (flags & (1 << 3)) !== 0,
+      ts: rI64(),
+      dayTime: rI64(),
+      x: rF64(),
+      y: rF64(),
+      z: rF64(),
+      yaw: rF32(),
+      pitch: rF32(),
+      hp: rF32(),
+      exp: rF32(),
+      rain: rF32(),
+      thunder: rF32(),
+      food: rI32(),
+      expLvl: rI32(),
+      air: rI32(),
+      swingSeq: rU32(),
+      heldSlot: rU8(),
+      dim: rStr(),
+      action: rStr(),
+      heldItem: rStr(),
+      sleepFacing: (flags & (1 << 2)) !== 0 ? rStr() : "",
+      dig: null,
+      effects: [],
+      inv: null,
+      entities: [],
+      chat: null,
+      sounds: null,
+      chunks: null,
+      dirty: null,
+    };
+
+    if (flags & (1 << 4)) {
+      s.dig = { x: rI32(), y: rI32(), z: rI32(), p: rF32() };
+    }
+    if (flags & (1 << 10)) {
+      const n = rU16();
+      s.effects = new Array(n);
+      for (let i = 0; i < n; i++) s.effects[i] = { n: rStr(), l: rI32() };
+    }
+    if (flags & (1 << 5)) {
+      const armorPts = rU16();
+      const hotbar = new Array(9);
+      for (let i = 0; i < 9; i++) hotbar[i] = rSlot();
+      const main = new Array(27);
+      for (let i = 0; i < 27; i++) main[i] = rSlot();
+      const armor = new Array(4);
+      for (let i = 0; i < 4; i++) armor[i] = rSlot();
+      const offhand = rSlot();
+      s.inv = { hotbar, main, armor, offhand, armorPts };
+    }
+    const nEnt = rU16();
+    s.entities = new Array(nEnt);
+    for (let i = 0; i < nEnt; i++) {
+      const id = rI32();
+      const ef = rU8();
+      const t = rStr();
+      const name = rStr();
+      const x = rF64();
+      const y = rF64();
+      const z = rF64();
+      const yaw = rF32();
+      const pitch = rF32();
+      const sleeping = (ef & 1) !== 0;
+      const sleepFacing = sleeping ? rStr() : "";
+      s.entities[i] = { id, t, name, x, y, z, yaw, pitch, sleeping, sleepFacing };
+    }
+    if (flags & (1 << 8)) {
+      const n = rU16();
+      const kinds = ["chat", "self", "sys"];
+      s.chat = new Array(n);
+      for (let i = 0; i < n; i++) {
+        const id = rU64();
+        const ts = rI64();
+        const kind = kinds[rU8()] || "chat";
+        const sender = rStr();
+        const text = rStr();
+        s.chat[i] = { id, ts, kind, sender, text };
+      }
+    }
+    if (flags & (1 << 9)) {
+      const n = rU16();
+      s.sounds = new Array(n);
+      for (let i = 0; i < n; i++) {
+        s.sounds[i] = { n: rStr(), x: rF32(), y: rF32(), z: rF32(), v: rF32(), p: rF32() };
+      }
+    }
+    if (flags & (1 << 6)) {
+      const n = rU16();
+      const chunks = {};
+      for (let i = 0; i < n; i++) {
+        const cx = rI32();
+        const cz = rI32();
+        const rev = rU32();
+        chunks[`${cx},${cz}`] = rev;
+      }
+      s.chunks = chunks;
+    }
+    if (flags & (1 << 7)) {
+      const n = rU16();
+      const dirty = new Array(n);
+      for (let i = 0; i < n; i++) {
+        const cx = rI32();
+        const sy = rI16();
+        const cz = rI32();
+        dirty[i] = `${cx},${sy},${cz}`;
+      }
+      s.dirty = dirty;
+    }
+
+    this._onWorldState(s);
   }
 
   _onWorldState(s) {

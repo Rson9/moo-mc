@@ -863,6 +863,9 @@
         <button id="tabView" class="tab-btn active" type="button">实时视角</button>
         <button id="tabLogs" class="tab-btn" type="button">运行日志</button>
       </div>
+      <button id="btnSound" class="top-icon-btn" type="button" title="开启/静音原版音效（默认静音以提速首屏）">
+        <span id="soundIcon">🔇</span><span class="btn-lbl" id="soundLbl">静音</span>
+      </button>
       <button id="btnAdmin" class="top-icon-btn" type="button" title="管理员配置面板">
         <span>⚙</span><span class="btn-lbl">Admin</span>
       </button>
@@ -947,7 +950,7 @@
   </section>
 
   <script type="module">
-    import { MooWebGLViewer } from "/viewer.js?v=20261230h";
+    import { MooWebGLViewer } from "/viewer.js?v=20261230i";
 
     const $mcChat = document.getElementById("mcChat");
     const $brandTitle = document.getElementById("brandTitle");
@@ -1379,6 +1382,8 @@
     const viewer = new MooWebGLViewer($camStage, {
       onHud: renderHud,
       onChat: appendGameChat,
+      onMeta: renderMeta,
+      onLogs: renderLogsDelta,
       onDamage: () => {
         $damageFlash.classList.add("hit");
         setTimeout(() => $damageFlash.classList.remove("hit"), 260);
@@ -1387,6 +1392,21 @@
         $sleepOverlay.style.opacity = (alpha * 0.82).toFixed(3);
       },
     });
+
+    const $btnSound = document.getElementById("btnSound");
+    const $soundIcon = document.getElementById("soundIcon");
+    const $soundLbl = document.getElementById("soundLbl");
+    let soundMuted = true;
+    viewer.sfxMuted = true;
+    if ($btnSound) {
+      $btnSound.addEventListener("click", () => {
+        soundMuted = !soundMuted;
+        viewer.sfxMuted = soundMuted;
+        if ($soundIcon) $soundIcon.textContent = soundMuted ? "🔇" : "🔊";
+        if ($soundLbl) $soundLbl.textContent = soundMuted ? "静音" : "声音";
+        if (window.MooMcAudio) window.MooMcAudio.setMuted(soundMuted);
+      });
+    }
 
     function toggleInv(forceState) {
       invOpen = typeof forceState === "boolean" ? forceState : !invOpen;
@@ -1480,58 +1500,57 @@
       viewer.setPlayerName(name);
     }
 
-    function renderOverview(data) {
-      const agent = data.agent || {};
-      const srv = data.server || {};
-      if (agent.username) applyPlayerIdentity(agent.username);
+    function buildLogRow(l) {
+      const row = document.createElement("div");
+      row.className = "log-row";
 
-      $lamp.src = agent.online ? "/mc/block/redstone_lamp_on.png" : "/mc/block/redstone_lamp.png";
-      const actText = "▶ " + (agent.currentAction || (agent.online ? "运行中" : "连接中..."));
+      const ts = document.createElement("span");
+      ts.className = "log-ts";
+      ts.textContent = formatLocalTime(l.tsMs || l.ts);
+
+      const lvl = document.createElement("span");
+      lvl.className = "mc-font log-lvl lvl-" + (l.level || "SYS");
+      lvl.textContent = l.level || "SYS";
+
+      const msg = document.createElement("span");
+      msg.className = "log-msg";
+      msg.textContent = l.msg || "";
+
+      row.appendChild(ts);
+      row.appendChild(lvl);
+      row.appendChild(msg);
+      return row;
+    }
+
+    function renderMeta(meta) {
+      if (!meta) return;
+      if (meta.username) applyPlayerIdentity(meta.username);
+      $lamp.src = meta.online ? "/mc/block/redstone_lamp_on.png" : "/mc/block/redstone_lamp.png";
+      const actText = "▶ " + (meta.action || (meta.online ? "运行中" : "连接中..."));
       $action.textContent = actText;
       $mobileAction.textContent = actText;
-      $tps.textContent = srv.tps != null ? Number(srv.tps).toFixed(1) + " TPS" : "-- TPS";
+      $tps.textContent = meta.tps != null ? Number(meta.tps).toFixed(1) + " TPS" : "-- TPS";
+    }
 
-      const logs = Array.isArray(data.logs) ? data.logs : [];
-      const key = logs.length ? `${logs.length}:${logs[logs.length - 1].ts}:${logs[logs.length - 1].msg}` : "0";
-      if (key === lastLogKey) return;
-      lastLogKey = key;
-
-      const frag = document.createDocumentFragment();
-      for (let i = logs.length - 1; i >= 0; i--) {
-        const l = logs[i];
-        const row = document.createElement("div");
-        row.className = "log-row";
-
-        const ts = document.createElement("span");
-        ts.className = "log-ts";
-        ts.textContent = formatLocalTime(l.ts);
-
-        const lvl = document.createElement("span");
-        lvl.className = "mc-font log-lvl lvl-" + (l.level || "SYS");
-        lvl.textContent = l.level || "SYS";
-
-        const msg = document.createElement("span");
-        msg.className = "log-msg";
-        msg.textContent = l.msg || "";
-
-        row.appendChild(ts);
-        row.appendChild(lvl);
-        row.appendChild(msg);
-        frag.appendChild(row);
+    function renderLogsDelta(mode, entries) {
+      if (!Array.isArray(entries)) return;
+      if (mode === 0) {
+        const frag = document.createDocumentFragment();
+        for (let i = entries.length - 1; i >= 0; i--) {
+          frag.appendChild(buildLogRow(entries[i]));
+        }
+        $logs.innerHTML = "";
+        $logs.appendChild(frag);
+        return;
       }
-      $logs.innerHTML = "";
-      $logs.appendChild(frag);
+      // Incremental append (mode=1): prepend newest entries at the top without rebuilding existing DOM!
+      for (let i = 0; i < entries.length; i++) {
+        $logs.insertBefore(buildLogRow(entries[i]), $logs.firstChild);
+      }
+      while ($logs.children.length > 120) {
+        $logs.removeChild($logs.lastChild);
+      }
     }
-
-    async function poll() {
-      try {
-        const res = await fetch("/api/overview", { cache: "no-store" });
-        if (res.ok) renderOverview(await res.json());
-      } catch (_) {}
-    }
-
-    poll();
-    setInterval(poll, 3000);
   </script>
   <style>
     .admin-backdrop {
@@ -1730,7 +1749,7 @@
     </div>
   </div>
   <script src="/admin.js?v=20261228a"></script>
-  <script src="/mc_audio.js?v=20261229a"></script>
-  <script src="/minimap.js?v=20261229a"></script>
+  <script src="/mc_audio.js?v=20261230i"></script>
+  <script src="/minimap.js?v=20261230i"></script>
 </body>
 </html>

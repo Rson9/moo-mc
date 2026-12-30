@@ -67,6 +67,8 @@ type Config struct {
 }
 
 type LogEntry struct {
+	ID    uint64 `json:"-"`
+	TSMs  int64  `json:"-"`
 	TS    string `json:"ts"`
 	Level string `json:"level"`
 	Msg   string `json:"msg"`
@@ -106,6 +108,7 @@ type MooAgent struct {
 	paused             bool
 	currentAction string
 	logs          []LogEntry
+	logSeq        uint64
 	gameChats     []GameChatMsg
 	gameChatSeq   uint64
 	pendingInputs []string
@@ -493,12 +496,16 @@ func (a *MooAgent) renderMilestones() string {
 
 func (a *MooAgent) Log(level, msg string) {
 	if pubLvl, pubMsg, ok := formatPublicLog(level, msg); ok {
+		now := time.Now().UTC()
+		a.mu.Lock()
+		a.logSeq++
 		entry := LogEntry{
-			TS:    time.Now().UTC().Format(time.RFC3339),
+			ID:    a.logSeq,
+			TSMs:  now.UnixMilli(),
+			TS:    now.Format(time.RFC3339),
 			Level: pubLvl,
 			Msg:   pubMsg,
 		}
-		a.mu.Lock()
 		a.logs = append(a.logs, entry)
 		if len(a.logs) > 150 {
 			a.logs = a.logs[len(a.logs)-150:]
@@ -509,6 +516,33 @@ func (a *MooAgent) Log(level, msg string) {
 		telemetry.Emit("reflex", map[string]any{"level": level, "msg": telemetry.TruncateRunes(msg, 300)})
 	}
 	log.Printf("[%s] %s", level, msg)
+}
+
+func (a *MooAgent) publicLogsSnapshot(limit int) ([]LogEntry, uint64) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	logs := a.logs
+	if limit > 0 && len(logs) > limit {
+		logs = logs[len(logs)-limit:]
+	}
+	cp := make([]LogEntry, len(logs))
+	copy(cp, logs)
+	return cp, a.logSeq
+}
+
+func (a *MooAgent) publicLogsSince(sinceID uint64) ([]LogEntry, uint64) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.logSeq <= sinceID || len(a.logs) == 0 {
+		return nil, a.logSeq
+	}
+	var out []LogEntry
+	for _, l := range a.logs {
+		if l.ID > sinceID {
+			out = append(out, l)
+		}
+	}
+	return out, a.logSeq
 }
 
 func (a *MooAgent) Run(ctx context.Context) {
@@ -1801,6 +1835,10 @@ func (a *MooAgent) startAPIServer(ctx context.Context) {
 	mux.HandleFunc("/api/stream", func(w http.ResponseWriter, r *http.Request) {
 		a.touchWebViewer()
 		a.handleMJPEGStream(ctx, w, r)
+	})
+	mux.HandleFunc("/api/world/ws", func(w http.ResponseWriter, r *http.Request) {
+		a.touchWebViewer()
+		a.handleWorldWS(ctx, w, r)
 	})
 	mux.HandleFunc("/api/world/stream", func(w http.ResponseWriter, r *http.Request) {
 		a.touchWebViewer()
