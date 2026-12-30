@@ -241,6 +241,8 @@ func (a *MooAgent) handleMapMemory(rw http.ResponseWriter, r *http.Request) {
 	if a.worldMem != nil {
 		pois = a.worldMem.List(dim)
 	}
+	pubStrategy := a.brain.GetStrategyPlan()
+	pubStrategy.Model = ""
 	_ = json.NewEncoder(rw).Encode(map[string]any{
 		"dim":           dim,
 		"pos":           pos,
@@ -248,6 +250,6 @@ func (a *MooAgent) handleMapMemory(rw http.ResponseWriter, r *http.Request) {
 		"visitedChunks": visited,
 		"pois":          pois,
 		"marks":         a.marks.List(),
-		"strategy":      a.brain.GetStrategyPlan(),
+		"strategy":      pubStrategy,
 	})
 }

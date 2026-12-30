@@ -492,17 +492,19 @@ func (a *MooAgent) renderMilestones() string {
 }
 
 func (a *MooAgent) Log(level, msg string) {
-	entry := LogEntry{
-		TS:    time.Now().UTC().Format(time.RFC3339),
-		Level: level,
-		Msg:   msg,
+	if pubLvl, pubMsg, ok := formatPublicLog(level, msg); ok {
+		entry := LogEntry{
+			TS:    time.Now().UTC().Format(time.RFC3339),
+			Level: pubLvl,
+			Msg:   pubMsg,
+		}
+		a.mu.Lock()
+		a.logs = append(a.logs, entry)
+		if len(a.logs) > 150 {
+			a.logs = a.logs[len(a.logs)-150:]
+		}
+		a.mu.Unlock()
 	}
-	a.mu.Lock()
-	a.logs = append(a.logs, entry)
-	if len(a.logs) > 150 {
-		a.logs = a.logs[len(a.logs)-150:]
-	}
-	a.mu.Unlock()
 	if strings.Contains(msg, "[REFLEX]") {
 		telemetry.Emit("reflex", map[string]any{"level": level, "msg": telemetry.TruncateRunes(msg, 300)})
 	}
@@ -1666,7 +1668,6 @@ func (a *MooAgent) snapshot() map[string]any {
 	online := a.online
 	paused := a.paused
 	action := a.currentAction
-	interval := a.cfg.ThinkIntervalSec
 	recent := make([]string, len(a.recentSummary))
 	copy(recent, a.recentSummary)
 	logs := a.logs
@@ -1742,28 +1743,29 @@ func (a *MooAgent) snapshot() map[string]any {
 		}
 	}
 
+	pubStrategy := a.brain.GetStrategyPlan()
+	pubStrategy.Model = "" // Never expose internal LLM model names on public endpoints.
+
 	return map[string]any{
 		"agent": map[string]any{
-			"online":           online,
-			"paused":           paused,
-			"username":         a.cfg.Username,
-			"thinkIntervalSec": interval,
-			"currentAction":    action,
-			"pos":              pos,
-			"gameMode":         gameMode,
-			"yaw":              yaw,
-			"pitch":            pitch,
-			"dimension":        dim,
-			"hp":               hp,
-			"food":             food,
-			"time":             timeStr,
-			"players":          players,
-			"hostiles":         hostiles,
-			"inv":              inv,
-			"recent":           recent,
+			"online":        online,
+			"paused":        paused,
+			"username":      a.cfg.Username,
+			"currentAction": action,
+			"pos":           pos,
+			"gameMode":      gameMode,
+			"yaw":           yaw,
+			"pitch":         pitch,
+			"dimension":     dim,
+			"hp":            hp,
+			"food":          food,
+			"time":          timeStr,
+			"players":       players,
+			"hostiles":      hostiles,
+			"inv":           inv,
+			"recent":        recent,
 		},
-		"brain":    a.brain.GetMetrics(),
-		"strategy": a.brain.GetStrategyPlan(),
+		"strategy": pubStrategy,
 		"server":   telem,
 		"marks":    a.marks.List(),
 		"logs":     logsCopy,
