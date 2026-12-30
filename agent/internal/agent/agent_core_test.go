@@ -594,11 +594,11 @@ func TestWorldStreamDTOAndChunkHandlers(t *testing.T) {
 		t.Fatalf("expected 400 when c and s missing, got %d", rrMissing.Code)
 	}
 
-	// Nil world chunks -> {"chunks":[]}.
+	// Nil world chunks -> empty MCHK v1 frame (0 chunks).
 	rrNilW := httptest.NewRecorder()
 	b.handleWorldChunks(rrNilW, httptest.NewRequest(http.MethodGet, "/api/world/chunks?c=0,0", nil))
-	if rrNilW.Code != http.StatusOK || strings.TrimSpace(rrNilW.Body.String()) != `{"chunks":[]}` {
-		t.Fatalf("unexpected nil-world chunks response: code=%d body=%s", rrNilW.Code, rrNilW.Body.String())
+	if rrNilW.Code != http.StatusOK || rrNilW.Header().Get("Content-Encoding") != "zstd" {
+		t.Fatalf("unexpected nil-world chunks response: code=%d enc=%q", rrNilW.Code, rrNilW.Header().Get("Content-Encoding"))
 	}
 
 	stone := testBlockID(t, "stone")
@@ -639,7 +639,7 @@ func TestWorldStreamDTOAndChunkHandlers(t *testing.T) {
 		t.Fatalf("unexpected worldStateDTO: %+v (chunkHash=%d invHash=%d seq=%d)", dto, chunkHash, invHash, latestSeq)
 	}
 
-	// Single-section ?s=0,4,0 with pure zstd compression.
+	// Single-section ?s=0,4,0 with pure binary MCHK v1 + zstd compression.
 	reqSec := httptest.NewRequest(http.MethodGet, "/api/world/chunks?s=0,4,0", nil)
 	rrSec := httptest.NewRecorder()
 	b.handleWorldChunks(rrSec, reqSec)
@@ -655,14 +655,17 @@ func TestWorldStreamDTOAndChunkHandlers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var secResp struct {
-		Chunks []chunkPayloadDTO `json:"chunks"`
+	if len(rawSec) < 26 || string(rawSec[0:4]) != "MCHK" {
+		t.Fatalf("expected MCHK v1 binary header, got len=%d magic=%q", len(rawSec), string(rawSec[:min(4, len(rawSec))]))
 	}
-	if err := json.Unmarshal(rawSec, &secResp); err != nil || len(secResp.Chunks) != 1 || len(secResp.Chunks[0].Sections) != 1 {
-		t.Fatalf("unexpected section payload: err=%v body=%s", err, string(rawSec))
+	if nChunks := int(rawSec[6]) | int(rawSec[7])<<8; nChunks != 1 {
+		t.Fatalf("expected 1 chunk in section frame, got %d", nChunks)
+	}
+	if nSecs := int(rawSec[24]) | int(rawSec[25])<<8; nSecs != 1 {
+		t.Fatalf("expected 1 section in ?s=0,4,0 frame, got %d", nSecs)
 	}
 
-	// Full chunk ?c=0,0 plus single-state section RLE encoding (zstd compressed + cached).
+	// Full chunk ?c=0,0 plus single-state section RLE encoding (MCHK v1 binary + zstd + cached).
 	w.Chunks[world.ChunkKey{X: 0, Z: 0}].Sections[10] = &world.Section{SingleState: uint16(stone)}
 	rrChunk := httptest.NewRecorder()
 	b.handleWorldChunks(rrChunk, httptest.NewRequest(http.MethodGet, "/api/world/chunks?c=0,0", nil))
@@ -673,13 +676,13 @@ func TestWorldStreamDTOAndChunkHandlers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var chunkResp struct {
-		Chunks []chunkPayloadDTO `json:"chunks"`
+	if len(rawChunk) < 26 || string(rawChunk[0:4]) != "MCHK" {
+		t.Fatalf("expected MCHK v1 binary header on full chunk, got len=%d", len(rawChunk))
 	}
-	if err := json.Unmarshal(rawChunk, &chunkResp); err != nil || len(chunkResp.Chunks) != 1 {
-		t.Fatalf("unexpected chunk response: err=%v body=%s", err, string(rawChunk))
+	if nChunks := int(rawChunk[6]) | int(rawChunk[7])<<8; nChunks != 1 {
+		t.Fatalf("expected 1 chunk in full chunk frame, got %d", nChunks)
 	}
-	if len(chunkResp.Chunks[0].Sections) < 2 {
-		t.Fatalf("expected at least 2 non-empty sections, got %+v", chunkResp.Chunks[0].Sections)
+	if nSecs := int(rawChunk[24]) | int(rawChunk[25])<<8; nSecs < 2 {
+		t.Fatalf("expected at least 2 non-empty sections in full chunk binary frame, got %d", nSecs)
 	}
 }

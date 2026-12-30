@@ -152,77 +152,108 @@ function buildSection(cx, sy, cz) {
   );
 }
 
-function ingestChunk(raw, singleSectionMode = false) {
-  if (!wasm) return;
-  const ikey = chunkIntKey(raw.cx, raw.cz);
-  const ch = chunks.get(ikey);
-  const prevSecs = ch ? ch.sections : null;
-
-  const rawStates = raw.states || [0];
-  const sLen = Math.min(4096, rawStates.length);
-  const targetSecs = singleSectionMode && prevSecs ? prevSecs : new Map();
-  const changedSYs = [];
-
-  for (const sec of raw.sections || []) {
-    const rawRle = sec.rle || [];
-    const rLen = Math.min(8192, rawRle.length);
-    const slot = wasm.allocSectionSlot();
-    if (slot < 0) continue;
-
-    const buf = wasm.memory.buffer;
-    const stDst = new Uint16Array(buf, wasm.getRleStatesPtr(), sLen);
-    for (let i = 0; i < sLen; i++) stDst[i] = rawStates[i] || 0;
-    const rleDst = new Uint16Array(buf, wasm.getRlePairsPtr(), rLen);
-    for (let i = 0; i < rLen; i++) rleDst[i] = rawRle[i] || 0;
-
-    const h = wasm.decodeRleIntoSlot(slot, sLen, rLen) >>> 0;
-    const oldSec = prevSecs ? prevSecs.get(sec.sy) : null;
-    if (oldSec && oldSec.hash === h) {
-      wasm.freeSectionSlot(slot);
-      targetSecs.set(sec.sy, oldSec);
-    } else {
-      if (oldSec) wasm.freeSectionSlot(oldSec.slot);
-      targetSecs.set(sec.sy, { slot, hash: h });
-      changedSYs.push(sec.sy);
-    }
+// Zero-JSON binary MCHK v1 parser: reads chunk palettes and RLE runs directly via DataView/Uint16Array
+// and copies straight into Zig WASM linear memory with zero intermediate JS objects!
+function ingestChunksBin(arrayBuf, singleSectionMode = false) {
+  if (!wasm || !arrayBuf || arrayBuf.byteLength < 8) return null;
+  const dv = new DataView(arrayBuf);
+  // Magic "MCHK" = 0x4D, 0x43, 0x48, 0x4B
+  if (dv.getUint8(0) !== 0x4d || dv.getUint8(1) !== 0x43 || dv.getUint8(2) !== 0x48 || dv.getUint8(3) !== 0x4b) {
+    return null;
   }
+  const numChunks = dv.getUint16(6, true);
+  let off = 8;
+  const returnedKeys = [];
 
-  if (!singleSectionMode && prevSecs) {
-    for (const [oldSY, oldRec] of prevSecs.entries()) {
-      if (!targetSecs.has(oldSY)) {
-        wasm.freeSectionSlot(oldRec.slot);
-        changedSYs.push(oldSY);
+  for (let c = 0; c < numChunks; c++) {
+    if (off + 18 > arrayBuf.byteLength) break;
+    const cx = dv.getInt32(off, true);
+    const cz = dv.getInt32(off + 4, true);
+    const rev = dv.getUint32(off + 8, true);
+    const nStates = dv.getUint16(off + 14, true);
+    const nSecs = dv.getUint16(off + 16, true);
+    off += 18;
+
+    const statesOff = off;
+    const sLen = Math.min(4096, nStates);
+    off += nStates * 2;
+    if (off > arrayBuf.byteLength) break;
+    const statesView = new Uint16Array(arrayBuf, statesOff, sLen);
+
+    const ikey = chunkIntKey(cx, cz);
+    const ch = chunks.get(ikey);
+    const prevSecs = ch ? ch.sections : null;
+    const targetSecs = singleSectionMode && prevSecs ? prevSecs : new Map();
+    const changedSYs = [];
+
+    for (let s = 0; s < nSecs; s++) {
+      if (off + 4 > arrayBuf.byteLength) break;
+      const sy = dv.getInt16(off, true);
+      const rleLen = dv.getUint16(off + 2, true);
+      off += 4;
+      const rleOff = off;
+      off += rleLen * 2;
+      if (off > arrayBuf.byteLength) break;
+
+      const rLen = Math.min(8192, rleLen);
+      const slot = wasm.allocSectionSlot();
+      if (slot < 0) continue;
+
+      const buf = wasm.memory.buffer;
+      new Uint16Array(buf, wasm.getRleStatesPtr(), sLen).set(statesView);
+      new Uint16Array(buf, wasm.getRlePairsPtr(), rLen).set(new Uint16Array(arrayBuf, rleOff, rLen));
+
+      const h = wasm.decodeRleIntoSlot(slot, sLen, rLen) >>> 0;
+      const oldSec = prevSecs ? prevSecs.get(sy) : null;
+      if (oldSec && oldSec.hash === h) {
+        wasm.freeSectionSlot(slot);
+        targetSecs.set(sy, oldSec);
+      } else {
+        if (oldSec) wasm.freeSectionSlot(oldSec.slot);
+        targetSecs.set(sy, { slot, hash: h });
+        changedSYs.push(sy);
+      }
+    }
+
+    if (!singleSectionMode && prevSecs) {
+      for (const [oldSY, oldRec] of prevSecs.entries()) {
+        if (!targetSecs.has(oldSY)) {
+          wasm.freeSectionSlot(oldRec.slot);
+          changedSYs.push(oldSY);
+        }
+      }
+    }
+
+    chunks.set(ikey, { cx, cz, rev, sections: targetSecs });
+    returnedKeys.push(`${cx},${cz}`);
+
+    const markDirtyIfOwned = (mcx, msy, mcz) => {
+      if (ownsSection(mcx, msy, mcz)) dirtySections.add(`${mcx},${msy},${mcz}`);
+    };
+    for (const sy of changedSYs) {
+      markDirtyIfOwned(cx, sy, cz);
+      if (targetSecs.has(sy + 1)) markDirtyIfOwned(cx, sy + 1, cz);
+      if (targetSecs.has(sy - 1)) markDirtyIfOwned(cx, sy - 1, cz);
+      for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const nch = chunks.get(chunkIntKey(cx + dx, cz + dz));
+        if (nch && nch.sections.has(sy)) markDirtyIfOwned(cx + dx, sy, cz + dz);
       }
     }
   }
-
-  chunks.set(ikey, { cx: raw.cx, cz: raw.cz, rev: raw.rev, sections: targetSecs });
-
-  const markDirtyIfOwned = (cx, sy, cz) => {
-    if (ownsSection(cx, sy, cz)) dirtySections.add(`${cx},${sy},${cz}`);
-  };
-  for (const sy of changedSYs) {
-    markDirtyIfOwned(raw.cx, sy, raw.cz);
-    if (targetSecs.has(sy + 1)) markDirtyIfOwned(raw.cx, sy + 1, raw.cz);
-    if (targetSecs.has(sy - 1)) markDirtyIfOwned(raw.cx, sy - 1, raw.cz);
-    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-      const nch = chunks.get(chunkIntKey(raw.cx + dx, raw.cz + dz));
-      if (nch && nch.sections.has(sy)) markDirtyIfOwned(raw.cx + dx, sy, raw.cz + dz);
-    }
-  }
+  return returnedKeys;
 }
 
 function broadcastToPeers(payload) {
   for (let i = 0; i < peerPorts.length; i++) peerPorts[i].postMessage(payload);
 }
 
-function fetchJsonWithTimeout(url, timeoutMs = 12000) {
+function fetchBinWithTimeout(url, timeoutMs = 12000) {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   return fetch(url, { credentials: "same-origin", signal: ac.signal })
     .then((res) => {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return res.json();
+      return res.arrayBuffer();
     })
     .finally(() => clearTimeout(timer));
 }
@@ -250,12 +281,12 @@ async function pumpLoop() {
           inFlight.add("s:" + k);
         }
         const reqEpoch = worldEpoch;
-        fetchJsonWithTimeout(`/api/world/chunks?s=${encodeURIComponent(batch.join(";"))}`)
-          .then((data) => {
+        fetchBinWithTimeout(`/api/world/chunks?s=${encodeURIComponent(batch.join(";"))}`)
+          .then((buf) => {
             if (reqEpoch !== worldEpoch) return;
-            if (data && Array.isArray(data.chunks) && data.chunks.length > 0) {
-              broadcastToPeers({ type: "ingest", single: true, chunks: data.chunks });
-              for (const ch of data.chunks) ingestChunk(ch, true);
+            if (buf && buf.byteLength >= 8) {
+              broadcastToPeers({ type: "ingestBin", single: true, buf });
+              ingestChunksBin(buf, true);
             }
           })
           .catch(() => {
@@ -283,15 +314,15 @@ async function pumpLoop() {
           inFlight.add("c:" + k);
         }
         const reqEpoch = worldEpoch;
-        fetchJsonWithTimeout(`/api/world/chunks?c=${encodeURIComponent(batch.join(";"))}`)
-          .then((data) => {
+        fetchBinWithTimeout(`/api/world/chunks?c=${encodeURIComponent(batch.join(";"))}`)
+          .then((buf) => {
             if (reqEpoch !== worldEpoch) return;
             const returned = new Set();
-            if (data && Array.isArray(data.chunks) && data.chunks.length > 0) {
-              broadcastToPeers({ type: "ingest", single: false, chunks: data.chunks });
-              for (const ch of data.chunks) {
-                returned.add(`${ch.cx},${ch.cz}`);
-                ingestChunk(ch, false);
+            if (buf && buf.byteLength >= 8) {
+              broadcastToPeers({ type: "ingestBin", single: false, buf });
+              const keys = ingestChunksBin(buf, false);
+              if (keys) {
+                for (const k of keys) returned.add(k);
               }
             }
             const missing = batch.filter((k) => !returned.has(k) && desiredRevs.has(k));
@@ -367,8 +398,8 @@ function pruneUnlisted(keepSet) {
 
 function handlePeerMessage(msg) {
   if (!msg) return;
-  if (msg.type === "ingest") {
-    for (const ch of msg.chunks) ingestChunk(ch, !!msg.single);
+  if (msg.type === "ingestBin") {
+    ingestChunksBin(msg.buf, !!msg.single);
   } else if (msg.type === "prune") {
     playerCX = msg.pcx;
     playerCZ = msg.pcz;

@@ -531,7 +531,7 @@ export class MooWebGLViewer {
 
     const workerReady = new Promise((resolve, reject) => {
       for (let i = 0; i < workerCount; i++) {
-        const w = new Worker("/mesher.worker.js?v=20261230g");
+        const w = new Worker("/mesher.worker.js?v=20261230h");
         w.onmessage = (ev) => {
           const msg = ev.data;
           if (!msg) return;

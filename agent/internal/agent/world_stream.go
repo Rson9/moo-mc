@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -23,16 +24,16 @@ var (
 	zstdEncoder     *zstd.Encoder
 
 	chunkPayloadCacheMu sync.RWMutex
-	chunkPayloadCache   = make(map[chunkCacheKey]chunkPayloadDTO, chunkPayloadCacheCap)
+	chunkPayloadCache   = make(map[chunkCacheKey][]byte, chunkPayloadCacheCap)
 	chunkCacheFIFO      = make([]chunkCacheKey, 0, chunkPayloadCacheCap)
 	chunkCacheHead      int
 )
 
-func putChunkCacheFIFO(key chunkCacheKey, dto chunkPayloadDTO) {
+func putChunkCacheFIFO(key chunkCacheKey, bin []byte) {
 	chunkPayloadCacheMu.Lock()
 	defer chunkPayloadCacheMu.Unlock()
 	if _, exists := chunkPayloadCache[key]; exists {
-		chunkPayloadCache[key] = dto
+		chunkPayloadCache[key] = bin
 		return
 	}
 	if len(chunkCacheFIFO) < chunkPayloadCacheCap {
@@ -43,7 +44,7 @@ func putChunkCacheFIFO(key chunkCacheKey, dto chunkPayloadDTO) {
 		chunkCacheFIFO[chunkCacheHead] = key
 		chunkCacheHead = (chunkCacheHead + 1) % chunkPayloadCacheCap
 	}
-	chunkPayloadCache[key] = dto
+	chunkPayloadCache[key] = bin
 }
 
 type chunkCacheKey struct {
@@ -61,24 +62,6 @@ func getZstdEncoder() *zstd.Encoder {
 		}
 	})
 	return zstdEncoder
-}
-
-func writeCompressedJSON(rw http.ResponseWriter, _ *http.Request, v any) {
-	rw.Header().Set("Content-Type", "application/json")
-	rw.Header().Set("Cache-Control", "no-store")
-
-	raw, err := json.Marshal(v)
-	if err != nil {
-		http.Error(rw, "encode error", http.StatusInternalServerError)
-		return
-	}
-	if enc := getZstdEncoder(); enc != nil {
-		compressed := enc.EncodeAll(raw, make([]byte, 0, len(raw)/3))
-		rw.Header().Set("Content-Encoding", "zstd")
-		_, _ = rw.Write(compressed)
-		return
-	}
-	_, _ = rw.Write(raw)
 }
 
 const (
@@ -169,20 +152,6 @@ type worldStateDTO struct {
 	Sounds   []worldSoundDTO   `json:"sounds,omitempty"`
 	Chunks   map[string]uint32 `json:"chunks,omitempty"`
 	Dirty    []string          `json:"dirty,omitempty"`
-}
-
-type chunkSectionDTO struct {
-	SY  int   `json:"sy"`  // section Y index (worldY = sy*16 + ly)
-	RLE []int `json:"rle"` // [paletteIdx, count, paletteIdx, count, ...]
-}
-
-type chunkPayloadDTO struct {
-	CX       int32             `json:"cx"`
-	CZ       int32             `json:"cz"`
-	Rev      uint32            `json:"rev"`
-	MinY     int               `json:"minY"`
-	States   []uint16          `json:"states"`
-	Sections []chunkSectionDTO `json:"sections"`
 }
 
 func armorDefensePoints(name string) int {
@@ -594,8 +563,37 @@ type rawChunkSnap struct {
 	sections []rawSectionSnap
 }
 
-// handleWorldChunks returns gzip-compressed, RLE-encoded chunk sections with raw MC 26.4.1
-// stateID palettes. Supports full chunks (?c=cx,cz;...) OR fine-grained single sections (?s=cx,sy,cz;...).
+func writeCompressedBin(rw http.ResponseWriter, raw []byte) {
+	rw.Header().Set("Content-Type", "application/octet-stream")
+	rw.Header().Set("Cache-Control", "no-store")
+	if enc := getZstdEncoder(); enc != nil {
+		compressed := enc.EncodeAll(raw, make([]byte, 0, len(raw)/3+16))
+		rw.Header().Set("Content-Encoding", "zstd")
+		_, _ = rw.Write(compressed)
+		return
+	}
+	_, _ = rw.Write(raw)
+}
+
+// buildMCHKFrame wraps encoded per-chunk binary blobs into a compact little-endian MCHK v1 frame:
+// Header (8B): "MCHK" + u16 version(1) + u16 numChunks, followed by each chunk blob.
+func buildMCHKFrame(chunks [][]byte) []byte {
+	total := 8
+	for _, c := range chunks {
+		total += len(c)
+	}
+	buf := make([]byte, 8, total)
+	copy(buf[0:4], "MCHK")
+	binary.LittleEndian.PutUint16(buf[4:6], 1)
+	binary.LittleEndian.PutUint16(buf[6:8], uint16(len(chunks)))
+	for _, c := range chunks {
+		buf = append(buf, c...)
+	}
+	return buf
+}
+
+// handleWorldChunks returns zstd-compressed, zero-JSON binary MCHK v1 RLE-encoded chunk sections
+// with raw MC 26.4.1 stateID palettes. Supports full chunks (?c=cx,cz;...) OR single sections (?s=cx,sy,cz;...).
 func (a *MooAgent) handleWorldChunks(rw http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		rw.WriteHeader(http.StatusMethodNotAllowed)
@@ -612,8 +610,7 @@ func (a *MooAgent) handleWorldChunks(rw http.ResponseWriter, r *http.Request) {
 	w := a.world
 	a.mu.RUnlock()
 	if w == nil {
-		rw.Header().Set("Content-Type", "application/json")
-		_, _ = rw.Write([]byte(`{"chunks":[]}`))
+		writeCompressedBin(rw, buildMCHKFrame(nil))
 		return
 	}
 
@@ -663,14 +660,11 @@ func (a *MooAgent) handleWorldChunks(rw http.ResponseWriter, r *http.Request) {
 		}
 		w.Mu.RUnlock()
 
-		out := make([]chunkPayloadDTO, 0, len(snaps))
+		out := make([][]byte, 0, len(snaps))
 		for _, snap := range snaps {
-			out = append(out, encodeChunkPayload(snap))
+			out = append(out, encodeChunkPayloadBin(snap))
 		}
-		resp := struct {
-			Chunks []chunkPayloadDTO `json:"chunks"`
-		}{Chunks: out}
-		writeCompressedJSON(rw, r, resp)
+		writeCompressedBin(rw, buildMCHKFrame(out))
 		return
 	}
 
@@ -696,12 +690,12 @@ func (a *MooAgent) handleWorldChunks(rw http.ResponseWriter, r *http.Request) {
 		coords = append(coords, reqCoord{cx: int32(cx), cz: int32(cz)})
 	}
 
-	// First check chunk revision under w.Mu.RLock and serve cached RLE payloads without copying blocks.
+	// First check chunk revision under w.Mu.RLock and serve pre-encoded binary blobs without copying blocks.
 	type needSnap struct {
 		key  chunkCacheKey
 		snap rawChunkSnap
 	}
-	out := make([]chunkPayloadDTO, 0, len(coords))
+	out := make([][]byte, 0, len(coords))
 	var misses []needSnap
 
 	w.Mu.RLock()
@@ -720,10 +714,10 @@ func (a *MooAgent) handleWorldChunks(rw http.ResponseWriter, r *http.Request) {
 		}
 		ck := chunkCacheKey{dim: dim, cx: ch.X, cz: ch.Z, rev: rev}
 		chunkPayloadCacheMu.RLock()
-		cachedDTO, hit := chunkPayloadCache[ck]
+		cachedBin, hit := chunkPayloadCache[ck]
 		chunkPayloadCacheMu.RUnlock()
 		if hit {
-			out = append(out, cachedDTO)
+			out = append(out, cachedBin)
 			continue
 		}
 		snap := rawChunkSnap{
@@ -760,49 +754,56 @@ func (a *MooAgent) handleWorldChunks(rw http.ResponseWriter, r *http.Request) {
 
 	if len(misses) > 0 {
 		for _, m := range misses {
-			dto := encodeChunkPayload(m.snap)
-			out = append(out, dto)
-			putChunkCacheFIFO(m.key, dto)
+			bin := encodeChunkPayloadBin(m.snap)
+			out = append(out, bin)
+			putChunkCacheFIFO(m.key, bin)
 		}
 	}
 
-	resp := struct {
-		Chunks []chunkPayloadDTO `json:"chunks"`
-	}{Chunks: out}
-	writeCompressedJSON(rw, r, resp)
+	writeCompressedBin(rw, buildMCHKFrame(out))
 }
 
-func encodeChunkPayload(snap rawChunkSnap) chunkPayloadDTO {
+// encodeChunkPayloadBin serializes one chunk directly into MCHK v1 little-endian binary:
+// [cx:i32][cz:i32][rev:u32][minY:i16][nStates:u16][nSections:u16]
+// [states: u16 * nStates]
+// repeat nSections: [sy:i16][rleLen:u16][rle: u16 * rleLen]
+func encodeChunkPayloadBin(snap rawChunkSnap) []byte {
 	states := []uint16{0}
-	stateToPal := map[uint16]int{0: 0}
+	stateToPal := map[uint16]uint16{0: 0}
 
-	resolveState := func(st uint16) int {
+	resolveState := func(st uint16) uint16 {
 		if idx, ok := stateToPal[st]; ok {
 			return idx
 		}
-		idx := len(states)
+		idx := uint16(len(states))
 		states = append(states, st)
 		stateToPal[st] = idx
 		return idx
 	}
 
-	sections := make([]chunkSectionDTO, 0, len(snap.sections))
+	type binSec struct {
+		sy  int16
+		rle []uint16
+	}
+	sections := make([]binSec, 0, len(snap.sections))
+	totalRLE := 0
 	for _, sec := range snap.sections {
 		if sec.blocks == nil {
 			palIdx := resolveState(sec.singleState)
 			if palIdx == 0 {
 				continue
 			}
-			sections = append(sections, chunkSectionDTO{
-				SY:  sec.sy,
-				RLE: []int{palIdx, world.BlocksPerSection},
+			sections = append(sections, binSec{
+				sy:  int16(sec.sy),
+				rle: []uint16{palIdx, world.BlocksPerSection},
 			})
+			totalRLE += 2
 			continue
 		}
 
-		rle := make([]int, 0, 256)
+		rle := make([]uint16, 0, 256)
 		curVal := resolveState(sec.blocks[0])
-		curRun := 1
+		var curRun uint16 = 1
 		nonEmpty := curVal != 0
 		for i := 1; i < len(sec.blocks); i++ {
 			v := resolveState(sec.blocks[i])
@@ -821,18 +822,34 @@ func encodeChunkPayload(snap rawChunkSnap) chunkPayloadDTO {
 			continue
 		}
 		rle = append(rle, curVal, curRun)
-		sections = append(sections, chunkSectionDTO{
-			SY:  sec.sy,
-			RLE: rle,
+		sections = append(sections, binSec{
+			sy:  int16(sec.sy),
+			rle: rle,
 		})
+		totalRLE += len(rle)
 	}
 
-	return chunkPayloadDTO{
-		CX:       snap.cx,
-		CZ:       snap.cz,
-		Rev:      snap.rev,
-		MinY:     snap.minY,
-		States:   states,
-		Sections: sections,
+	size := 18 + len(states)*2 + len(sections)*4 + totalRLE*2
+	buf := make([]byte, size)
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(snap.cx))
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(snap.cz))
+	binary.LittleEndian.PutUint32(buf[8:12], snap.rev)
+	binary.LittleEndian.PutUint16(buf[12:14], uint16(int16(snap.minY)))
+	binary.LittleEndian.PutUint16(buf[14:16], uint16(len(states)))
+	binary.LittleEndian.PutUint16(buf[16:18], uint16(len(sections)))
+	off := 18
+	for _, st := range states {
+		binary.LittleEndian.PutUint16(buf[off:off+2], st)
+		off += 2
 	}
+	for _, sec := range sections {
+		binary.LittleEndian.PutUint16(buf[off:off+2], uint16(sec.sy))
+		binary.LittleEndian.PutUint16(buf[off+2:off+4], uint16(len(sec.rle)))
+		off += 4
+		for _, v := range sec.rle {
+			binary.LittleEndian.PutUint16(buf[off:off+2], v)
+			off += 2
+		}
+	}
+	return buf
 }
