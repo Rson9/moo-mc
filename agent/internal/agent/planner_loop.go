@@ -240,9 +240,11 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 			intervalMin = pp.IntervalMin
 		}
 		wait := time.Duration(intervalMin) * time.Minute
+		startupPass := false
 		if firstDelay > 0 {
 			wait = firstDelay
 			firstDelay = 0
+			startupPass = true
 		}
 		timer := time.NewTimer(wait)
 		wakeReason := "periodic"
@@ -252,6 +254,9 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 			timer.Stop()
 			return
 		case <-timer.C:
+			if startupPass {
+				wakeReason = "startup"
+			}
 		case r := <-a.plannerWakeCh:
 			timer.Stop()
 			if r != "" {
@@ -281,8 +286,10 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 		// (even if companion players logged off and hasActivePresence is false!).
 		curTurnSeq := a.brainTurnSeq.Load()
 		if !a.shouldRunPeriodicPlanner(wakeReason, curTurnSeq, lastPlannedTurnSeq, tb.World) {
+			a.Log("SYS", fmt.Sprintf("[PLANNER] 跳过本轮(%s)：turnSeq=%d last=%d", wakeReason, curTurnSeq, lastPlannedTurnSeq))
 			continue
 		}
+		a.Log("SYS", fmt.Sprintf("[PLANNER] 开始复盘(%s)：turnSeq=%d", wakeReason, curTurnSeq))
 
 		if a.worldMem != nil {
 			a.worldMem.ScanLoadedChunks(tb.World)
@@ -308,11 +315,13 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 			diagSinceMs = waterlineMs
 		}
 
+		snapStart := time.Now()
 		diagStats := telemetry.QueryRecentStats(diagSinceMs, snapDim)
 		snap := a.buildStrategicSnapshot(tb, diagStats.Summary)
 		if snap == "" {
 			continue
 		}
+		a.Log("SYS", fmt.Sprintf("[PLANNER] 快照构建完成 %d字符(耗时%dms)，请求慢脑模型", len([]rune(snap)), time.Since(snapStart).Milliseconds()))
 		lastRunAt = time.Now()
 		lastPlannedTurnSeq = curTurnSeq
 
@@ -367,7 +376,6 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 			strings.HasPrefix(wakeReason, "milestone_") ||
 			strings.HasPrefix(wakeReason, "milestone:")
 		if plan.ResetTodos {
-			severe, reason := diagStats.SevereAnomaly()
 			inCooldown := lastResetAtMs > 0 && (commitNowMs-lastResetAtMs) < resetCooldownMs
 			deathReview := wakeReason == "death"
 			switch {
@@ -375,14 +383,12 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 				// A death is review evidence, not a reset button: keep long-horizon project todos.
 				plan.ResetTodos = false
 				a.Log("SYS", "[PLANNER] 死亡触发复盘：保留在建待办，仅更新战略与经验（不推进水位线）")
-			case !milestoneOverride && (!severe || inCooldown):
-				a.Log("SYS", fmt.Sprintf("[PLANNER] 慢脑请求重置待办但未达硬熔断阈值(severe=%v, cooldown=%v)，仅更新战略不清空当前待办", severe, inCooldown))
+			case inCooldown && !milestoneOverride:
+				a.Log("SYS", fmt.Sprintf("[PLANNER] 慢脑请求重置待办但距上次重置不足%d分钟，仅更新战略不清空当前待办", policy.Get().Planner.ResetCooldownMin))
 				plan.ResetTodos = false
 			default:
-				if milestoneOverride && !severe {
-					reason = "macro_milestone_shift"
-				}
-				a.Log("SYS", fmt.Sprintf("[PLANNER] 放行重置待办(%s)并推进持久化水位线", reason))
+				// Non-death slow-brain reviews may reset stale todos when the planner explicitly decides so from evidence.
+				a.Log("SYS", fmt.Sprintf("[PLANNER] 慢脑基于复盘放行重置待办(trigger=%s)并推进持久化水位线", wakeReason))
 			}
 		}
 
