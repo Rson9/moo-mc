@@ -613,11 +613,11 @@ func (a *MooAgent) runReflexTick(
 	hasCloseCreeper := false
 	for i := range nearbyHostiles {
 		e := &nearbyHostiles[i]
-		d := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
+		d, ax, ay, az := motion.EyeToAABB(px, py+1.62, pz, motion.EntityHitbox(e))
 		if e.TypeName == "creeper" && d <= 5.0 {
 			hasCloseCreeper = true
 		}
-		los := eng.RaycastLOS(px, py+1.62, pz, int(math.Floor(e.X)), int(math.Floor(e.Y+1.0)), int(math.Floor(e.Z)))
+		los := eng.RaycastLOS(px, py+1.62, pz, int(math.Floor(ax)), int(math.Floor(ay)), int(math.Floor(az)))
 		if los.Clear {
 			if d <= 9.0 {
 				visibleCloseCount++
@@ -1184,7 +1184,8 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 		var nearCreeper *world.Entity
 		bestCreeperDist := 4.2
 		var driveByHostile *world.Entity
-		bestDriveByDist := 3.2
+		var driveByAim motion.Vec3
+		bestDriveByDist := 3.0
 		var nearbyEndermen []world.Entity
 		seenProj := make(map[int32]bool, len(prevProjPos))
 
@@ -1255,11 +1256,12 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 				nearCreeper = &cp
 			}
 			if !usingMainHand && w.IsHostileEntityLocked(e, now) && e.TypeName != "creeper" && e.TypeName != "creaking" {
-				hd := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
-				if hd < bestDriveByDist {
+				hd, ax, ay, az := motion.EyeToAABB(px, eyeY, pz, motion.EntityHitbox(e))
+				if hd <= bestDriveByDist {
 					bestDriveByDist = hd
 					cp := *e
 					driveByHostile = &cp
+					driveByAim = motion.Vec3{X: ax, Y: ay, Z: az}
 				}
 			}
 		}
@@ -1491,6 +1493,12 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 				if eqCD := meleeCooldownForItem(equipped); eqCD > driveByCD && now.Sub(lastDriveByAt) < eqCD {
 					// Switched to a slower weapon (e.g. axe); wait for full charge on next tick.
 				} else {
+					dx, dy, dz := driveByAim.X-px, driveByAim.Y-eyeY, driveByAim.Z-pz
+					horiz := math.Hypot(dx, dz)
+					w.Mu.Lock()
+					w.Yaw = float32(-math.Atan2(dx, dz) * 180.0 / math.Pi)
+					w.Pitch = float32(-math.Atan2(dy, horiz) * 180.0 / math.Pi)
+					w.Mu.Unlock()
 					_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(driveByHostile.ID)))
 					_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
 					w.RecordSwing()

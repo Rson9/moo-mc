@@ -580,8 +580,8 @@ func (tb *Toolbox) AutoDropLowestClutter(maxWeight float64) (droppedItem string,
 		time.Sleep(20 * time.Millisecond)
 	}
 	if !confirmed {
-		// Fallback: move into hotbar & drop via C2SPlayPlayerAction(actionDropAllItems).
-		res := tb.useDropSingle(map[string]any{"item": victim.Name, "count": float64(victim.Count)})
+		// Fallback: drop via dropPreparedItem.
+		res := tb.dropPreparedItem(map[string]any{"item": victim.Name, "count": float64(victim.Count)})
 		if okv, _ := res["ok"].(bool); okv {
 			tb.World.Mu.RLock()
 			cur := tb.World.Inv[victim.SlotIdx]

@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -120,7 +121,7 @@ func (tb *Toolbox) Use(ctx context.Context, args map[string]any) map[string]any 
 	case "equip":
 		return tb.useEquip(args)
 	case "drop":
-		return tb.useDrop(args)
+		return tb.useDrop(ctx, args)
 	case "dismount":
 		return tb.useDismount()
 	default:
@@ -1109,7 +1110,26 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 	wantMelee := reqItem != "" && reqItem != "bow" && reqItem != "crossbow"
 	bowSlot := tb.ensureInHotbar(func(n string) bool { return n == "bow" })
 	crossbowSlot := tb.ensureInHotbar(func(n string) bool { return n == "crossbow" })
-	canShoot := (bowSlot >= 0 || crossbowSlot >= 0) && tb.hasArrowsInInv()
+	hasArrows := tb.hasArrowsInInv()
+	// Fail-fast on explicit ranged weapon request when weapon or ammunition is missing (never silently
+	// mutate into melee and return a contradictory "out_of_melee_reach: please use a bow" hint!).
+	if wantBow {
+		if bowSlot < 0 {
+			return map[string]any{"ok": false, "reason": "no_weapon", "item": "bow", "hint": "背包里没有弓（bow），请改用近战武器或先制作弓。"}
+		}
+		if !hasArrows {
+			return map[string]any{"ok": false, "reason": "no_arrows", "item": "bow", "hint": "背包里没有箭矢（arrow），无法使用弓远程射击；请改用近战武器贴近攻击或先补充箭矢。"}
+		}
+	}
+	if wantCrossbow {
+		if crossbowSlot < 0 {
+			return map[string]any{"ok": false, "reason": "no_weapon", "item": "crossbow", "hint": "背包里没有弩（crossbow），请改用近战武器或先获取弩。"}
+		}
+		if !hasArrows {
+			return map[string]any{"ok": false, "reason": "no_arrows", "item": "crossbow", "hint": "背包里没有箭矢（arrow），无法给弩装填射击；请改用近战武器或先补充箭矢。"}
+		}
+	}
+	canShoot := (bowSlot >= 0 || crossbowSlot >= 0) && hasArrows
 
 	// 1. Prefer melee-range target first; if none (or flying/distant), search full 3D 64-block ranged sphere!
 	target := tb.findNearestHostile(18, wanted)
@@ -1289,35 +1309,58 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		if time.Since(lastHitAt) >= 4500*time.Millisecond {
 			break
 		}
-		d := dist3(ex, ey, ez, px, py, pz)
+		tb.World.Mu.RLock()
+		onGndNow := tb.World.OnGround
+		sneakNow := tb.World.Sneaking
+		tb.World.Mu.RUnlock()
+		eyeH := 1.62
+		if sneakNow {
+			eyeH = 1.27
+		}
+		d, aimX, aimY, aimZ := motion.EyeToAABB(px, py+eyeH, pz, motion.EntityHitbox(e))
 		lastDist = d
 		lastTargetPos = [3]int{int(math.Floor(ex)), int(math.Floor(ey)), int(math.Floor(ez))}
-		if d > 20 || math.Abs(ey-py) > 5 {
+		if d > 20 || math.Abs(ey-py) > 6.5 {
 			break
 		}
 		heldWeaponName := tb.World.HeldItem().Name
 		isSpear := proto.ItemHasTag(heldWeaponName, proto.ItemTagSpear)
 		isMace := heldWeaponName == "mace"
-		meleeApproach := 2.95
-		meleeSwingMax := 3.6
+		// Vanilla entity_interaction_range = 3.0m measured from player eye to target entity AABB!
+		meleeApproach := 2.75
+		meleeSwingMax := 3.05
 		if isSpear {
-			// MC 1.21.11+ Spear extended reach & kinetic lunge spacing.
-			meleeApproach = 3.4
-			meleeSwingMax = 4.1
+			meleeApproach = 3.25
+			meleeSwingMax = 3.65
 		}
 		if target.TypeName == "ender_dragon" {
-			meleeApproach = 5.2
-			meleeSwingMax = 6.2
+			meleeApproach = 4.8
+			meleeSwingMax = 5.8
 		}
-		if d > meleeApproach {
-			// Stop at the outer edge of player's 3.0m reach (2.7m) instead of walking into the mob's 1.5m bite range!
-			stopRange := meleeApproach - 0.25
-			if stopRange < 2.2 {
-				stopRange = 2.2
+		ix0, iy0, iz0 := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
+		canJumpSlashOverhead := onGndNow && ey >= py+2.0 && d <= meleeSwingMax+1.05 &&
+			world.IsPassable(tb.World.GetBlockName(ix0, iy0+2, iz0))
+		if d > meleeApproach && !canJumpSlashOverhead {
+			if !onGndNow {
+				// Wait briefly to land instead of running 4,000 Hz A* queries mid-air.
+				landWait := time.Now().Add(350 * time.Millisecond)
+				for time.Now().Before(landWait) && ctx.Err() == nil {
+					tb.World.Mu.RLock()
+					og := tb.World.OnGround
+					tb.World.Mu.RUnlock()
+					if og {
+						break
+					}
+					time.Sleep(25 * time.Millisecond)
+				}
+			}
+			prevDist := d
+			stopRange := meleeApproach - 0.2
+			if stopRange < 2.0 {
+				stopRange = 2.0
 			}
 			mv := tb.Ctrl.Goto(ctx, ex, ey, ez, stopRange, 2500*time.Millisecond)
 			lastMoveBlocked = !mv.OK && mv.Reason != "interrupted_by_damage"
-			// Re-read live entity & self position after Goto before swinging!
 			tb.World.Mu.RLock()
 			e, exists = tb.World.Entities[target.ID]
 			if exists {
@@ -1328,15 +1371,19 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 			if !exists {
 				break
 			}
-			d = dist3(ex, ey, ez, px, py, pz)
+			d, aimX, aimY, aimZ = motion.EyeToAABB(px, py+eyeH, pz, motion.EntityHitbox(e))
 			lastDist = d
 			lastTargetPos = [3]int{int(math.Floor(ex)), int(math.Floor(ey)), int(math.Floor(ez))}
+			// Monotonic progress contract: never spin a dead Goto loop when unreachable terrain blocked approach!
+			if d > meleeSwingMax && lastMoveBlocked && d >= prevDist-0.4 {
+				break
+			}
 		}
-		if d > meleeSwingMax {
-			continue
+		if d > meleeSwingMax && !canJumpSlashOverhead {
+			break
 		}
 		lastMoveBlocked = false
-		tb.Ctrl.LookAt(ex, ey+1.0, ez)
+		tb.Ctrl.LookAt(aimX, aimY, aimZ)
 
 		// Release any active offhand shield cleanly BEFORE swinging (vanilla suppresses attacks while blocking!).
 		tb.World.Mu.Lock()
@@ -1361,9 +1408,9 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		feetBlk := tb.World.GetBlockName(ix, iy, iz)
 		headroomOK := world.IsPassable(tb.World.GetBlockName(ix, iy+2, iz))
 
-		useWTap := !isStaticNonLiving && (target.TypeName == "creeper" || nearbyHostileCnt >= 2 || curHP < 12 || d <= 2.4 || !headroomOK)
-		useCrit := !isStaticNonLiving && !useWTap && onGnd && headroomOK &&
-			!world.IsLiquid(feetBlk) && !world.IsClimbable(feetBlk) && tb.Ctrl != nil
+		useWTap := !isStaticNonLiving && !canJumpSlashOverhead && (target.TypeName == "creeper" || nearbyHostileCnt >= 2 || curHP < 12 || d <= 2.1 || !headroomOK)
+		useCrit := (!isStaticNonLiving && !useWTap && onGnd && headroomOK &&
+			!world.IsLiquid(feetBlk) && !world.IsClimbable(feetBlk) && tb.Ctrl != nil) || canJumpSlashOverhead
 
 		if isMace && onGnd && !world.IsLiquid(feetBlk) && tb.Ctrl != nil {
 			// MC 1.21+ Mace Smash: prefer Wind Charge launch (>2.5m fall -> massive smash + 0 fall damage!) or jump-smash!
@@ -2530,18 +2577,269 @@ func (tb *Toolbox) useEquipSingle(args map[string]any) map[string]any {
 	return out
 }
 
-func (tb *Toolbox) useDrop(args map[string]any) map[string]any {
+type dropRecipient struct {
+	hasRecipient bool
+	entityID     int32
+	name         string
+	x, y, z      float64
+}
+
+func mentionsTeammateDelivery(desc string) bool {
+	dl := strings.ToLower(desc)
+	for _, kw := range []string{"队友", "同伴", "丢给", "分给", "交给", "留给", "送给", "放到队友", "给moo"} {
+		if strings.Contains(dl, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func (tb *Toolbox) resolveDropRecipient(args map[string]any) (rec dropRecipient, errOut map[string]any) {
+	if tb.World == nil {
+		return rec, nil
+	}
+	px, py, pz := tb.World.Pos()
+	targetArg := strings.TrimSpace(strArg(args, "target"))
+	desc := strArg(args, "description")
+
+	playerDisplayName := func(e *world.Entity) string {
+		if e == nil {
+			return ""
+		}
+		if e.PlayerName != "" {
+			return e.PlayerName
+		}
+		if tb.World != nil {
+			if n := tb.World.Players[e.UUID]; n != "" {
+				return n
+			}
+		}
+		return ""
+	}
+
+	findNearestPlayer := func(matchName string, refX, refY, refZ, maxDist float64) (*world.Entity, string) {
+		tb.World.Mu.RLock()
+		defer tb.World.Mu.RUnlock()
+		var best *world.Entity
+		var bestName string
+		bestD := maxDist
+		ml := strings.ToLower(matchName)
+		for _, e := range tb.World.Entities {
+			if e == nil || e.ID == tb.World.EntityID || e.TypeName != "player" {
+				continue
+			}
+			pName := playerDisplayName(e)
+			if ml != "" && ml != "player" && ml != "teammate" && ml != "队友" &&
+				!strings.EqualFold(pName, matchName) && fmt.Sprintf("entity:%d", e.ID) != ml {
+				continue
+			}
+			d := dist3(e.X, e.Y, e.Z, refX, refY, refZ)
+			if d <= bestD {
+				cp := *e
+				best = &cp
+				bestName = pName
+				if bestName == "" {
+					bestName = "player"
+				}
+				bestD = d
+			}
+		}
+		return best, bestName
+	}
+
+	if targetArg != "" {
+		if p, pName := findNearestPlayer(targetArg, px, py, pz, 96.0); p != nil {
+			return dropRecipient{hasRecipient: true, entityID: p.ID, name: pName, x: p.X, y: p.Y, z: p.Z}, nil
+		}
+		if e := tb.findEntityByName(targetArg, 48.0); e != nil {
+			return dropRecipient{hasRecipient: true, entityID: e.ID, name: e.TypeName, x: e.X, y: e.Y, z: e.Z}, nil
+		}
+		return rec, map[string]any{
+			"ok":     false,
+			"reason": "recipient_not_nearby",
+			"target": targetArg,
+			"hint":   fmt.Sprintf("附近可见范围内未找到 %s，请先汇合到同一位置再当面丢物品。", targetArg),
+		}
+	}
+
+	if hasXYZ(args) {
+		tx := numArg(args, "x", px) + 0.5
+		ty := numArg(args, "y", py)
+		tz := numArg(args, "z", pz) + 0.5
+		if p, pName := findNearestPlayer("", tx, ty, tz, 3.5); p != nil {
+			return dropRecipient{hasRecipient: true, entityID: p.ID, name: pName, x: p.X, y: p.Y, z: p.Z}, nil
+		}
+		return dropRecipient{hasRecipient: true, name: "target_pos", x: tx, y: ty, z: tz}, nil
+	}
+
+	// Detect implicit teammate delivery (e.g. description="把面包丢给moo" / "给队友留口粮") so food is never tossed behind our own back!
+	tb.World.Mu.RLock()
+	var namedPlayer *world.Entity
+	var namedStr string
+	dl := strings.ToLower(desc)
+	for _, e := range tb.World.Entities {
+		if e == nil || e.ID == tb.World.EntityID || e.TypeName != "player" {
+			continue
+		}
+		pName := playerDisplayName(e)
+		if pName != "" && strings.Contains(dl, strings.ToLower(pName)) {
+			cp := *e
+			namedPlayer = &cp
+			namedStr = pName
+			break
+		}
+	}
+	tb.World.Mu.RUnlock()
+	if namedPlayer != nil {
+		return dropRecipient{hasRecipient: true, entityID: namedPlayer.ID, name: namedStr, x: namedPlayer.X, y: namedPlayer.Y, z: namedPlayer.Z}, nil
+	}
+	if mentionsTeammateDelivery(desc) {
+		if p, pName := findNearestPlayer("", px, py, pz, 64.0); p != nil {
+			return dropRecipient{hasRecipient: true, entityID: p.ID, name: pName, x: p.X, y: p.Y, z: p.Z}, nil
+		}
+		return rec, map[string]any{
+			"ok":     false,
+			"reason": "recipient_not_nearby",
+			"hint":   "附近 64 格内没有队友实体，原地丢弃对方拿不到；请先汇合到同一位置再当面丢物品。",
+		}
+	}
+	return rec, nil
+}
+
+// solveDropAimToTarget searches throw pitches along the yaw toward (rx, ry, rz) using 3D ItemEntity
+// trajectory simulation so the thrown item settles right inside the recipient's pickup magnet (<=1.85m).
+func (tb *Toolbox) solveDropAimToTarget(px, py, pz, eyeH, rx, ry, rz float64) (yaw, pitch float32, land motion.Vec3, ok bool) {
+	dx, dz := rx-px, rz-pz
+	horiz := math.Hypot(dx, dz)
+	if horiz < 0.08 {
+		yaw = tb.World.Yaw
+	} else {
+		yaw = float32(-math.Atan2(dx, dz) * 180.0 / math.Pi)
+	}
+	bestDist := math.Inf(1)
+	for deg := -24.0; deg <= 48.0; deg += 6.0 {
+		p := float32(deg)
+		pt, safe := motion.SimulateItemDrop3D(tb.World, px, py, pz, eyeH, yaw, p)
+		if !safe {
+			continue
+		}
+		hErr := math.Hypot(pt.X-rx, pt.Z-rz)
+		vErr := math.Abs(pt.Y - ry)
+		d := hErr + vErr*0.8
+		if hErr <= 1.85 && vErr <= 1.9 && d < bestDist {
+			bestDist = d
+			pitch = p
+			land = pt
+			ok = true
+		}
+	}
+	return yaw, pitch, land, ok
+}
+
+func (tb *Toolbox) prepareDropAim(ctx context.Context, rec dropRecipient) (landedAt *[3]int, errOut map[string]any) {
+	if tb.Ctrl == nil || tb.World == nil {
+		return nil, nil
+	}
+	tb.World.Mu.RLock()
+	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+	sneak := tb.World.Sneaking
+	tb.World.Mu.RUnlock()
+	eyeH := 1.62
+	if sneak {
+		eyeH = 1.27
+	}
+
+	if rec.hasRecipient {
+		yaw, pitch, land, ok := tb.solveDropAimToTarget(px, py, pz, eyeH, rec.x, rec.y, rec.z)
+		if !ok {
+			// Walk within 2.0m throw range of the recipient first!
+			mv := tb.Ctrl.Goto(ctx, rec.x, rec.y, rec.z, 2.0, 8*time.Second)
+			if mv.Reason == "interrupted_by_damage" {
+				return nil, map[string]any{"ok": false, "reason": "interrupted_by_damage", "hint": "走近丢物品目标途中受到攻击，已中止。"}
+			}
+			tb.World.Mu.RLock()
+			px, py, pz = tb.World.X, tb.World.Y, tb.World.Z
+			if rec.entityID != 0 {
+				if live, exists := tb.World.Entities[rec.entityID]; exists && live != nil {
+					rec.x, rec.y, rec.z = live.X, live.Y, live.Z
+				}
+			}
+			tb.World.Mu.RUnlock()
+			yaw, pitch, land, ok = tb.solveDropAimToTarget(px, py, pz, eyeH, rec.x, rec.y, rec.z)
+		}
+		if !ok {
+			return nil, map[string]any{
+				"ok":           false,
+				"reason":       "recipient_unreachable",
+				"recipient":    rec.name,
+				"recipientPos": [3]int{int(math.Floor(rec.x)), int(math.Floor(rec.y)), int(math.Floor(rec.z))},
+				"hint":         "当前与目标隔着楼板或地形无法走近（物品抛投仅约 2.5 格），原地丢弃会落在你自己脚下对方捡不到；请先下楼/汇合到同一层 2.5 格无遮挡距离内再丢。",
+			}
+		}
+		tb.Ctrl.Stop()
+		tb.Ctrl.LookAnglesFast(yaw, pitch)
+		time.Sleep(55 * time.Millisecond)
+		lp := [3]int{int(math.Floor(land.X)), int(math.Floor(land.Y)), int(math.Floor(land.Z))}
+		return &lp, nil
+	}
+
+	// Discard mode (no recipient): pick the safest dry horizontal throw trajectory via SimulateItemDrop3D.
+	bestYaw := tb.World.Yaw
+	bestScore := math.Inf(-1)
+	var bestLand motion.Vec3
+	hasBest := false
+	for deg := 0.0; deg < 360.0; deg += 45.0 {
+		candYaw := float32(deg)
+		pt, safe := motion.SimulateItemDrop3D(tb.World, px, py, pz, eyeH, candYaw, -8.5)
+		if !safe {
+			continue
+		}
+		d := math.Hypot(pt.X-px, pt.Z-pz) - math.Abs(pt.Y-py)*0.6
+		if d > bestScore {
+			bestScore = d
+			bestYaw = candYaw
+			bestLand = pt
+			hasBest = true
+		}
+	}
+	tb.Ctrl.Stop()
+	if hasBest {
+		tb.Ctrl.LookAnglesFast(bestYaw, -8.5)
+		time.Sleep(50 * time.Millisecond)
+		lp := [3]int{int(math.Floor(bestLand.X)), int(math.Floor(bestLand.Y)), int(math.Floor(bestLand.Z))}
+		return &lp, nil
+	}
+	tb.aimForDrop()
+	return nil, nil
+}
+
+func (tb *Toolbox) useDrop(ctx context.Context, args map[string]any) map[string]any {
+	tb.closeActiveWindow()
+	rec, errOut := tb.resolveDropRecipient(args)
+	if errOut != nil {
+		return errOut
+	}
+	landedAt, errOut := tb.prepareDropAim(ctx, rec)
+	if errOut != nil {
+		return errOut
+	}
+
 	if batch := parseBatchItems(args); len(batch) > 0 {
 		var dropped []map[string]any
 		var failed []map[string]any
+		defaultBatchCnt := 64
+		if rec.hasRecipient {
+			// When handing items to a teammate, bare item strings default to 1 rather than dumping our whole food stack!
+			defaultBatchCnt = 1
+		}
 		for _, spec := range batch {
 			sub := map[string]any{"item": spec.Item}
 			if spec.HasCount {
 				sub["count"] = float64(spec.Count)
 			} else {
-				sub["count"] = float64(64)
+				sub["count"] = float64(defaultBatchCnt)
 			}
-			r := tb.useDropSingle(sub)
+			r := tb.dropPreparedItem(sub)
 			if r["ok"] == true {
 				dropped = append(dropped, map[string]any{"item": r["dropped"], "count": r["count"]})
 			} else {
@@ -2549,12 +2847,27 @@ func (tb *Toolbox) useDrop(args map[string]any) map[string]any {
 			}
 		}
 		out := map[string]any{"ok": len(dropped) > 0, "dropped": dropped}
+		if rec.hasRecipient {
+			out["recipient"] = rec.name
+		}
+		if landedAt != nil {
+			out["dropPos"] = *landedAt
+		}
 		if len(failed) > 0 {
 			out["failed"] = failed
 		}
 		return out
 	}
-	return tb.useDropSingle(args)
+	res := tb.dropPreparedItem(args)
+	if res["ok"] == true {
+		if rec.hasRecipient {
+			res["recipient"] = rec.name
+		}
+		if landedAt != nil {
+			res["dropPos"] = *landedAt
+		}
+	}
+	return res
 }
 
 // aimForDrop turns toward the safest dry, open horizontal direction (avoiding water, lava,
@@ -2608,51 +2921,80 @@ func (tb *Toolbox) pickBestDropDir(bx, by, bz int) (int, int) {
 	return bestDX, bestDZ
 }
 
-func (tb *Toolbox) useDropSingle(args map[string]any) map[string]any {
-	if kw := normalizeItemKeyword(strArg(args, "item")); kw != "" {
+// throwSlotPacket emits vanilla C2SPlayContainerClick(mode=4 THROW) from any player inventory slot (9..44),
+// throwing along the player's current (Yaw, Pitch) even when all 37 inventory+hotbar slots are 100% full!
+func (tb *Toolbox) throwSlotPacket(srcIdx int, dropEntireSlot bool) {
+	if tb.Client == nil || tb.World == nil {
+		return
+	}
+	tb.World.Mu.RLock()
+	stateID := tb.World.PlayerWindowStateID
+	tb.World.Mu.RUnlock()
+	btn := byte(0)
+	if dropEntireSlot {
+		btn = 1
+	}
+	var buf bytes.Buffer
+	_, _ = pk.VarInt(0).WriteTo(&buf)            // window_id = 0 (player inventory)
+	_, _ = pk.VarInt(stateID).WriteTo(&buf)      // state_id
+	_, _ = pk.Short(int16(srcIdx)).WriteTo(&buf) // slot
+	_, _ = pk.Byte(btn).WriteTo(&buf)            // 0 = throw 1 item, 1 = throw full slot stack
+	_, _ = pk.VarInt(4).WriteTo(&buf)            // mode 4 = ClickType.THROW
+	_, _ = pk.VarInt(0).WriteTo(&buf)            // changed_slots len = 0
+	_, _ = pk.Boolean(false).WriteTo(&buf)       // carried_item = empty
+	_ = tb.Client.WritePacket(pk.Packet{ID: proto.C2SPlayContainerClick, Data: buf.Bytes()})
+}
+
+func (tb *Toolbox) dropPreparedItem(args map[string]any) map[string]any {
+	kw := normalizeItemKeyword(strArg(args, "item"))
+	if kw != "" {
 		tb.syncInventoryNow()
-		// Always drop the LOWEST-quality matching stack (unenchanted / most-worn first)
-		// so dropping duplicates never throws away enchanted gear!
+		// Always drop the LOWEST-quality matching stack (unenchanted / most-worn first).
 		worstIdx := tb.findWorstPlayerSlotByKeyword(kw)
 		if worstIdx < 0 {
 			return map[string]any{"ok": false, "reason": "no_item", "hint": fmt.Sprintf("背包里没有 %s", kw)}
 		}
-		slot := -1
-		if worstIdx >= 36 && worstIdx <= 44 {
-			slot = worstIdx - 36
+		tb.World.Mu.RLock()
+		sl := tb.World.Inv[worstIdx]
+		heldIdx := 36 + int(tb.World.HeldSlot)
+		tb.World.Mu.RUnlock()
+		cnt := int(numArg(args, "count", 1))
+		if cnt < 1 {
+			cnt = 1
+		}
+		if cnt > int(sl.Count) {
+			cnt = int(sl.Count)
+		}
+		if worstIdx == heldIdx && tb.Client != nil {
+			if cnt >= int(sl.Count) {
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionDropAllItems), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+			} else {
+				for i := 0; i < cnt; i++ {
+					_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionDropItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+				}
+			}
 		} else {
-			dstIdx := 44
-			tb.World.Mu.RLock()
-			for i := 36; i <= 44; i++ {
-				if tb.World.Inv[i].Count == 0 || tb.World.Inv[i].Name == "" {
-					dstIdx = i
-					break
+			if cnt >= int(sl.Count) {
+				tb.throwSlotPacket(worstIdx, true)
+			} else {
+				for i := 0; i < cnt; i++ {
+					tb.throwSlotPacket(worstIdx, false)
 				}
 			}
-			tb.World.Mu.RUnlock()
-			if tb.movePlayerSlot(worstIdx, dstIdx) {
-				slot = dstIdx - 36
-			}
 		}
-		if slot < 0 {
-			// Fallback when all 37 slots (including offhand) are full and target is in main inventory:
-			// directly clear that inventory slot via RCON so a full inventory can never deadlock drop.
-			srcIdx := worstIdx
-			tb.World.Mu.RLock()
-			sl := tb.World.Inv[srcIdx]
-			tb.World.Mu.RUnlock()
-			slotName := playerInvSlotName(srcIdx)
-			if tb.RCON != nil && tb.RCON.Password != "" && slotName != "" && sl.Count > 0 {
-				if _, err := tb.RCON.ExecBatch([]string{fmt.Sprintf("item replace entity %s %s with air", tb.Username, slotName)}); err == nil {
-					tb.markDropped(sl.Name)
-					tb.syncInventoryNow()
-					return map[string]any{"ok": true, "dropped": sl.Name, "count": int(sl.Count)}
-				}
-			}
-			return map[string]any{"ok": false, "reason": "inv_full_swap_failed", "hint": fmt.Sprintf("背包已满无法将 %s 换入快捷栏丢弃。", kw)}
+		tb.World.Mu.Lock()
+		if tb.World.Inv[worstIdx].Count <= int32(cnt) {
+			tb.World.Inv[worstIdx] = world.Slot{}
+		} else {
+			tb.World.Inv[worstIdx].Count -= int32(cnt)
 		}
-		tb.selectHotbar(slot)
+		tb.World.Mu.Unlock()
+		tb.markDropped(sl.Name)
+		time.Sleep(120 * time.Millisecond)
+		tb.syncInventoryNow()
+		return map[string]any{"ok": true, "dropped": sl.Name, "count": cnt}
 	}
+
 	held := tb.World.HeldItem()
 	if held.Count <= 0 || held.Name == "" {
 		return map[string]any{"ok": false, "reason": "empty_hand", "hint": "手里没有可丢弃的物品。"}
@@ -2664,16 +3006,17 @@ func (tb *Toolbox) useDropSingle(args map[string]any) map[string]any {
 	if cnt > int(held.Count) {
 		cnt = int(held.Count)
 	}
-	tb.aimForDrop()
-	if cnt >= int(held.Count) {
-		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionDropAllItems), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
-	} else {
-		for i := 0; i < cnt; i++ {
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionDropItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+	if tb.Client != nil {
+		if cnt >= int(held.Count) {
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionDropAllItems), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+		} else {
+			for i := 0; i < cnt; i++ {
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(actionDropItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+			}
 		}
 	}
 	tb.markDropped(held.Name)
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(120 * time.Millisecond)
 	tb.syncInventoryNow()
 	return map[string]any{"ok": true, "dropped": held.Name, "count": cnt}
 }

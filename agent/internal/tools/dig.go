@@ -503,7 +503,7 @@ func (tb *Toolbox) digBlockAtInner(ctx context.Context, bx, by, bz int) (string,
 		return "", "immature_crop"
 	}
 	if !isForceDig(ctx) {
-		if why := tb.structureProtection(bx, by, bz, blk); why != "" {
+		if why := tb.structureProtectionCtx(ctx, bx, by, bz, blk); why != "" {
 			return "", why
 		}
 	}
@@ -716,6 +716,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 	}
 
 	if positions := parseBatchPositions(args); len(positions) > 0 {
+		ctx = withExplicitCoordDig(ctx)
 		px, py, pz := tb.World.Pos()
 		sortBatchDigPositions(positions, px, py, pz)
 		// Universal GOAP tool check BEFORE batch digging: find the hardest/tool-requiring block
@@ -794,6 +795,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 	}
 
 	if hasXYZ(args) {
+		ctx = withExplicitCoordDig(ctx)
 		tb.closeActiveWindow()
 		bx, by, bz := int(math.Floor(numArg(args, "x", 0))), int(math.Floor(numArg(args, "y", 0))), int(math.Floor(numArg(args, "z", 0)))
 		// GOAP prerequisite check: if target block requires a tool (or stronger tier) and we carry raw materials,

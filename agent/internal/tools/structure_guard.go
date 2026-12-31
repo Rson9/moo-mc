@@ -23,6 +23,7 @@ import (
 //     are off-limits unless the caller explicitly forces the dig (deliberate demolition / landscaping).
 
 type forceDigKey struct{}
+type explicitCoordDigKey struct{}
 
 // withForceDig marks ctx as a deliberate demolition so structure protection is bypassed.
 func withForceDig(ctx context.Context) context.Context {
@@ -31,6 +32,18 @@ func withForceDig(ctx context.Context) context.Context {
 
 func isForceDig(ctx context.Context) bool {
 	v, _ := ctx.Value(forceDigKey{}).(bool)
+	return v
+}
+
+func withExplicitCoordDig(ctx context.Context) context.Context {
+	return context.WithValue(ctx, explicitCoordDigKey{}, true)
+}
+
+func isExplicitCoordDig(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(explicitCoordDigKey{}).(bool)
 	return v
 }
 
@@ -317,13 +330,27 @@ func (tb *Toolbox) hasStructuralNeighbor(dim string, x, y, z int) bool {
 	return false
 }
 
+func (tb *Toolbox) isRegisteredStructureBlock(dim string, x, y, z int) bool {
+	for _, r := range tb.structureRecords(dim) {
+		for _, sb := range r.Blocks {
+			if sb.Pos[0] == x && sb.Pos[1] == y && sb.Pos[2] == z {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // structureProtection returns a non-empty reason when breaking (x,y,z) would damage a structure or the
 // terrain around the base. blk is the current block name at that position.
 func (tb *Toolbox) structureProtection(x, y, z int, blk string) string {
+	return tb.structureProtectionCtx(context.Background(), x, y, z, blk)
+}
+
+func (tb *Toolbox) structureProtectionCtx(ctx context.Context, x, y, z int, blk string) string {
 	if tb == nil || tb.World == nil || blk == "" || world.IsAir(blk) || world.IsLiquid(blk) {
 		return ""
 	}
-	// Harvestable crops & vegetation are NEVER structural blocks, even if planted via build(shape=farm).
 	if isHarvestableCropOrPlant(blk) {
 		return ""
 	}
@@ -334,18 +361,22 @@ func (tb *Toolbox) structureProtection(x, y, z int, blk string) string {
 	if blk == "farmland" {
 		return "protected_farmland"
 	}
-	if isStructuralBlock(blk) || tb.isPlacedBlock(dim, x, y, z) {
+	// Designed builds (build tool / structures.json) and essential interactive utilities (beds, containers, workstations)
+	// are protected everywhere unless force=true.
+	if tb.isPlacedBlock(dim, x, y, z) || tb.isRegisteredStructureBlock(dim, x, y, z) ||
+		world.IsContainer(blk) || world.IsFurnace(blk) || world.IsWorkstation(blk) ||
+		proto.BlockHasTag(blk, proto.BlockTagBed) {
 		return "protected_structure"
 	}
-	// Plants, crops, torches and other non-colliding blocks are never "structure": harvesting a wheat field
-	// next to the base must keep working.
-	if world.IsPassable(blk) {
+	inHome := tb.WorldMem != nil && tb.inHomeZone(dim, x, y, z)
+	// Architectural palette blocks are protected inside home/village zones and during automatic gathering/pathfinding,
+	// while explicit coordinate breaching in wild expeditions (e.g. clearing a blocking purpur_block in the End) is allowed.
+	if isStructuralBlock(blk) && (inHome || !isExplicitCoordDig(ctx)) {
+		return "protected_structure"
+	}
+	if world.IsPassable(blk) || !inHome {
 		return ""
 	}
-	if tb.WorldMem == nil || !tb.inHomeZone(dim, x, y, z) {
-		return ""
-	}
-	// Around the base: keep the grass/dirt surface cover and anything holding up / hugging a structure.
 	if isTerrainSurfaceCover(blk) {
 		if above := tb.World.GetBlockName(x, y+1, z); above == "" || world.IsPassable(above) {
 			return "protected_home_terrain"

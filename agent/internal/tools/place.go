@@ -125,20 +125,17 @@ func isNonBlockingEntityType(t string) bool {
 }
 
 func (tb *Toolbox) findBlockingEntity(tx, ty, tz int) (*world.Entity, bool) {
+	blockBB := motion.AABB{
+		MinX: float64(tx), MinY: float64(ty), MinZ: float64(tz),
+		MaxX: float64(tx + 1), MaxY: float64(ty + 1), MaxZ: float64(tz + 1),
+	}
 	tb.World.Mu.RLock()
 	defer tb.World.Mu.RUnlock()
 	for _, e := range tb.World.Entities {
-		if e.ID == tb.World.EntityID || isNonBlockingEntityType(e.TypeName) {
+		if e == nil || e.ID == tb.World.EntityID || isNonBlockingEntityType(e.TypeName) {
 			continue
 		}
-		hw, eh := 0.35, 1.8
-		if ep, ok := proto.EntityProps(e.TypeName); ok && ep.Width > 0 && ep.Height > 0 {
-			hw = float64(ep.Width) * 0.5
-			eh = float64(ep.Height)
-		}
-		if float64(tx) < e.X+hw && float64(tx+1) > e.X-hw &&
-			float64(ty) < e.Y+eh && float64(ty+1) > e.Y &&
-			float64(tz) < e.Z+hw && float64(tz+1) > e.Z-hw {
+		if blockBB.Intersects(motion.EntityHitbox(e)) {
 			cp := *e
 			return &cp, true
 		}
@@ -238,21 +235,8 @@ func (tb *Toolbox) hasPillarHeadroom(px float64, ty int, pz float64) bool {
 	if tb == nil || tb.World == nil {
 		return false
 	}
-	minX := int(math.Floor(px - 0.299))
-	maxX := int(math.Floor(px + 0.299))
-	minZ := int(math.Floor(pz - 0.299))
-	maxZ := int(math.Floor(pz + 0.299))
-	for by := ty + 1; by <= ty+2; by++ {
-		for bz := minZ; bz <= maxZ; bz++ {
-			for bx := minX; bx <= maxX; bx++ {
-				blk := tb.World.GetBlockName(bx, by, bz)
-				if !world.IsPassable(blk) || world.IsDamageHazard(blk) {
-					return false
-				}
-			}
-		}
-	}
-	return true
+	ok, _ := motion.PlayerFitsAt(tb.World, px, float64(ty+1), pz, false)
+	return ok
 }
 
 func (tb *Toolbox) tryStepClearOfTarget(ctx context.Context, tx, ty, tz int, px, py, pz float64) (float64, float64, float64, bool) {
@@ -558,23 +542,14 @@ func (tb *Toolbox) placeBurstOpts(ctx context.Context, itemKw string, positions 
 		time.Sleep(15 * time.Millisecond)
 	}
 
-	var newlyPlaced [][3]int
 	perDur := time.Since(burstStart) / time.Duration(max(1, len(fired)))
 	for _, fe := range fired {
 		if cur := tb.World.GetBlockName(fe.pos[0], fe.pos[1], fe.pos[2]); cur != fe.prevBlk {
 			placed = append(placed, fe.pos)
-			newlyPlaced = append(newlyPlaced, fe.pos)
 			tb.emitBlockOp("place", cur, fe.pos, true, "", opCtx, perDur)
 		} else {
 			missed = append(missed, fe.pos)
 		}
-	}
-	if len(newlyPlaced) > 0 && tb.World != nil {
-		dim := tb.World.DimName()
-		if dim == "" {
-			dim = "overworld"
-		}
-		tb.markPlaced(dim, newlyPlaced)
 	}
 	return placed, missed
 }
@@ -1033,13 +1008,6 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 					}
 					time.Sleep(15 * time.Millisecond)
 				}
-			}
-			if tb.World != nil {
-				dim := tb.World.DimName()
-				if dim == "" {
-					dim = "overworld"
-				}
-				tb.markPlaced(dim, [][3]int{{tx, ty, tz}})
 			}
 			tb.emitBlockOp("place", cur, [3]int{tx, ty, tz}, true, "", opCtx, time.Since(placeStart))
 			spx, spy, spz := tb.World.Pos()

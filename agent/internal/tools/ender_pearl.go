@@ -7,6 +7,7 @@ import (
 	"time"
 
 	pk "github.com/Tnze/go-mc/net/packet"
+	"github.com/minorcell/moo-mc/agent/internal/motion"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
@@ -204,31 +205,7 @@ func isPearlLandingHazard(name string) bool {
 }
 
 func isSafeStandingSpace(w *world.World, standX, standY, standZ float64) (bool, string) {
-	bx := int(math.Floor(standX))
-	by := int(math.Floor(standY + 0.03))
-	bz := int(math.Floor(standZ))
-	floorBlk := w.GetBlockName(bx, int(math.Floor(standY-0.08)), bz)
-	if isPearlLandingHazard(floorBlk) {
-		return false, "hazard_floor:" + floorBlk
-	}
-	for dy := 0; dy <= 1; dy++ {
-		st := w.GetBlockState(bx, by+dy, bz)
-		nm := proto.BlockNameByState(st)
-		if isPearlLandingHazard(nm) {
-			return false, "hazard_body:" + nm
-		}
-		bMin, bMax, solid := pearlBlockYBounds(st)
-		if !solid {
-			continue
-		}
-		blkLo := float64(by+dy) + bMin
-		blkHi := float64(by+dy) + bMax
-		// Player standing body spans [standY, standY + 1.79].
-		if blkHi > standY+0.05 && blkLo < standY+1.78 {
-			return false, "suffocation:" + nm
-		}
-	}
-	return true, ""
+	return motion.PlayerFitsAt(w, standX, standY, standZ, false)
 }
 
 // simulateEnderPearl3D marches a thrown Ender Pearl through loaded 3D chunk voxels in w
@@ -299,8 +276,21 @@ func simulateEnderPearl3D(w *world.World, eyeX, eyeY, eyeZ float64, yawDeg, pitc
 					return res
 				}
 
-				// 3. Side-face wall impact: safe ONLY if there is a solid ledge or safe water within <=2.6 blocks below prevPos!
-				outBX, outBZ := int(math.Floor(prevX)), int(math.Floor(prevZ))
+				// 3. Side-face wall impact: vanilla teleports feet onto the hit face (nx, ny, nz), so nudge 0.31m
+				// back along the approach vector and require full 0.6x1.8 AABB clearance + solid ledge within <=2.6m!
+				stepDX, stepDZ := prevX-nx, prevZ-nz
+				stepNorm := math.Hypot(stepDX, stepDZ)
+				standX, standZ := prevX, prevZ
+				if stepNorm > 1e-5 {
+					standX = nx + (stepDX/stepNorm)*(motion.PlayerHalfWidth+0.02)
+					standZ = nz + (stepDZ/stepNorm)*(motion.PlayerHalfWidth+0.02)
+				}
+				// Verify the immediate impact height itself doesn't embed into an overhead soffit/wall before dropping to ledge.
+				if okImpact, whyImpact := isSafeStandingSpace(w, standX, prevY, standZ); !okImpact {
+					res.UnsafeWhy = whyImpact
+					return res
+				}
+				outBX, outBZ := int(math.Floor(standX)), int(math.Floor(standZ))
 				checkStartY := int(math.Floor(prevY))
 				foundLedge := false
 				for fy := checkStartY; fy >= checkStartY-3; fy-- {
@@ -312,7 +302,7 @@ func simulateEnderPearl3D(w *world.World, eyeX, eyeY, eyeZ float64, yawDeg, pitc
 					if fName == "water" {
 						drop := prevY - float64(fy+1)
 						if drop <= 3.0 {
-							res.StandX, res.StandY, res.StandZ = float64(outBX)+0.5, float64(fy+1), float64(outBZ)+0.5
+							res.StandX, res.StandY, res.StandZ = standX, float64(fy+1), standZ
 							res.DropDist = math.Max(0, drop)
 							foundLedge = true
 							break
@@ -324,7 +314,7 @@ func simulateEnderPearl3D(w *world.World, eyeX, eyeY, eyeZ float64, yawDeg, pitc
 						ledgeY := float64(fy) + fMax
 						drop := prevY - ledgeY
 						if drop >= -0.3 && drop <= 2.6 {
-							res.StandX, res.StandY, res.StandZ = float64(outBX)+0.5, ledgeY, float64(outBZ)+0.5
+							res.StandX, res.StandY, res.StandZ = standX, ledgeY, standZ
 							res.DropDist = math.Max(0, drop)
 							foundLedge = true
 						}

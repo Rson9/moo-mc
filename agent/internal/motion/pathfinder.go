@@ -648,18 +648,41 @@ func isScaffoldReplaceable(w *world.World, b blockInfo, allowLava bool) bool {
 	return true
 }
 
-// canCrouchUnder reports whether a 1.5m sneaking player standing at standY can walk cleanly
-// underneath blockB (e.g. top half-slab at +0.5, closed top trapdoor at +0.8125).
-func (m *Movements) canCrouchUnder(standY float64, b blockInfo) bool {
+// ceilingClearance evaluates true vertical headroom from standY up to block b's bottom collision surface:
+//   - >= PlayerHeight (1.8m): clears standing with needSneak=false
+//   - >= PlayerSneakHeight (1.5m): clears crouching with needSneak=true (e.g. top half-slab, standing on bottom slab/stair)
+func (m *Movements) ceilingClearance(standY float64, b blockInfo) (clears bool, needSneak bool) {
+	if b.safe {
+		return true, false
+	}
 	if m.w == nil || !m.w.HasChunkAt(b.pos.X, b.pos.Z) || isBlockToAvoid(b.name) || b.liquid {
-		return false
+		return false, false
 	}
 	st := m.w.GetBlockState(b.pos.X, b.pos.Y, b.pos.Z)
-	minY, _, solid := blockCollisionBounds(proto.BlockNameByState(st), proto.BlockFlagsByState(st))
-	if !solid || minY < 0.5 {
-		return false
+	nm := proto.BlockNameByState(st)
+	fl := proto.BlockFlagsByState(st)
+	minY, _, solid := blockCollisionBounds(nm, fl)
+	if !solid {
+		return true, false
 	}
-	return (float64(b.pos.Y)+minY)-standY >= PlayerSneakHeight-1e-4
+	// Upside-down stairs (half=top) have a 0.5m upper base across half the cell, giving 1.5m crouch clearance on the open half.
+	if proto.BlockHasTag(nm, proto.BlockTagStairs) && fl&proto.BlockFlagHalfTop != 0 {
+		minY = 0.5
+	}
+	gap := (float64(b.pos.Y) + minY) - standY
+	if gap >= PlayerHeight-1e-4 {
+		return true, false
+	}
+	if gap >= PlayerSneakHeight-1e-4 {
+		return true, true
+	}
+	return false, false
+}
+
+// canCrouchUnder reports whether a 1.5m sneaking player standing at standY can walk cleanly underneath b.
+func (m *Movements) canCrouchUnder(standY float64, b blockInfo) bool {
+	clears, sneak := m.ceilingClearance(standY, b)
+	return clears && sneak
 }
 
 // getMoveForward mirrors Movements.getMoveForward in lib/movements.js.
@@ -699,9 +722,18 @@ func (m *Movements) getMoveForward(node BlockPos, dir [2]int, neighbors *[]Move)
 	if len(toBreak) == 0 && blockC.height > standY {
 		standY = blockC.height
 	}
-	if !blockB.safe && !blockB.openable && !blockC.liquid && m.canCrouchUnder(standY, blockB) {
-		needSneak = true
-		cost += 0.6
+	if !blockB.openable && !blockC.liquid {
+		if clears, sneak := m.ceilingClearance(standY, blockB); clears {
+			if sneak {
+				needSneak = true
+				cost += 0.6
+			}
+		} else {
+			cost += m.passOrOpen(blockB, &toPlace, &toBreak)
+			if cost > 100 {
+				return
+			}
+		}
 	} else {
 		cost += m.passOrOpen(blockB, &toPlace, &toBreak)
 		if cost > 100 {
@@ -772,17 +804,52 @@ func (m *Movements) getMoveJumpUp(node BlockPos, dir [2]int, neighbors *[]Move) 
 		cost += 35.0
 	}
 
-	cost += m.safeOrBreak(blockA, &toBreak)
-	if cost > 100 {
-		return
+	needSneak := false
+	isAutoStepUp := !placedStep && (stepTopH-baseH <= StepHeight ||
+		(proto.BlockHasTag(blockC.name, proto.BlockTagStairs) &&
+			proto.BlockFlagsByState(m.w.GetBlockState(blockC.pos.X, blockC.pos.Y, blockC.pos.Z))&proto.BlockFlagHalfTop == 0))
+	if isAutoStepUp {
+		// Auto-stepping onto a 0.5m slab or directional stair lower-step does not require a full 1.25m jump arc above node!
+		if clears, sneak := m.ceilingClearance(baseH+0.5, blockA); clears {
+			if sneak {
+				needSneak = true
+				cost += 0.4
+			}
+		} else {
+			cost += m.safeOrBreak(blockA, &toBreak)
+			if cost > 100 {
+				return
+			}
+		}
+	} else if clears, sneak := m.ceilingClearance(baseH+1.0, blockA); clears && !sneak {
+		// High top-slab/trapdoor above start node still gives full jump clearance.
+	} else {
+		cost += m.safeOrBreak(blockA, &toBreak)
+		if cost > 100 {
+			return
+		}
 	}
 	cost += m.passOrOpen(blockB, &toPlace, &toBreak)
 	if cost > 100 {
 		return
 	}
-	cost += m.passOrOpen(blockH, &toPlace, &toBreak)
-	if cost > 100 {
-		return
+	if !blockH.openable {
+		if clears, sneak := m.ceilingClearance(stepTopH, blockH); clears {
+			if sneak {
+				needSneak = true
+				cost += 0.6
+			}
+		} else {
+			cost += m.passOrOpen(blockH, &toPlace, &toBreak)
+			if cost > 100 {
+				return
+			}
+		}
+	} else {
+		cost += m.passOrOpen(blockH, &toPlace, &toBreak)
+		if cost > 100 {
+			return
+		}
 	}
 
 	if m.getBlock(node, 0, 0, 0).liquid {
@@ -794,11 +861,12 @@ func (m *Movements) getMoveJumpUp(node BlockPos, dir [2]int, neighbors *[]Move) 
 		cost:    cost,
 		toBreak: toBreak,
 		toPlace: toPlace,
+		sneak:   needSneak,
 	})
 }
 
 // getMoveDiagonal mirrors Movements.getMoveDiagonal in lib/movements.js,
-// requiring both adjacent corner columns to be clear so the 0.6-wide player AABB never clips.
+// allowing diagonal step-up onto stairs/slabs (e.g. End City spiral staircases) when corner clearance holds.
 func (m *Movements) getMoveDiagonal(node BlockPos, dir [2]int, neighbors *[]Move) {
 	// Never cut diagonally into or out of a door / fence-gate / trapdoor cell:
 	// their 0.1875 leaf and doorframe require cardinal alignment.
@@ -808,14 +876,16 @@ func (m *Movements) getMoveDiagonal(node BlockPos, dir [2]int, neighbors *[]Move
 	}
 	cost := math.Sqrt2
 
+	y := 0
 	blockC := m.getBlock(node, dir[0], 0, dir[1])
 	if blockC.physical {
-		// Mirror upstream mineflayer-pathfinder lib/movements.js:
-		// A diagonal jump can clip the corner of the raised block (or cut across a stairwell opening).
-		// Use the cardinal jump instead, where the executor can approach it head-on.
-		return
+		// Allow diagonal +1 step-up ONLY onto stairs or bottom slabs (auto-stepped via StepHeight=0.6 without sharp full-cube corner snag).
+		isSteppable := world.IsSlab(blockC.name) || proto.BlockHasTag(blockC.name, proto.BlockTagStairs)
+		if !isSteppable {
+			return
+		}
+		y = 1
 	}
-	y := 0
 	dstBlk := m.getBlock(node, dir[0], y, dir[1])
 	if isPortalShapeBlock(dstBlk.name) {
 		return
