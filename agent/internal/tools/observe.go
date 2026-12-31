@@ -408,7 +408,7 @@ func (tb *Toolbox) observeScan(args map[string]any) map[string]any {
 	}
 	isDistantLandmark := func(t string) bool {
 		switch t {
-		case "end_crystal", "ender_dragon", "wither", "ghast", "phantom", "warden", "elder_guardian":
+		case "end_crystal", "ender_dragon", "wither", "ghast", "phantom", "warden", "elder_guardian", "item_frame", "glow_item_frame", "shulker":
 			return true
 		}
 		return false
@@ -1086,6 +1086,82 @@ func (tb *Toolbox) observeMatch(args map[string]any) map[string]any {
 		}
 	}
 
+	nearArg := strArg(args, "near")
+	isKnownEntityQuery := func(raw string) bool {
+		q := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(raw), "minecraft:"))
+		switch q {
+		case "item_frame", "glow_item_frame", "armor_stand", "painting", "end_crystal",
+			"boat", "chest_boat", "minecart", "chest_minecart", "hopper_minecart", "shulker", "villager":
+			return true
+		}
+		return false
+	}
+	entityQuery := ""
+	if isKnownEntityQuery(volArg) && floorArg == "" {
+		entityQuery = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(volArg), "minecraft:"))
+	} else if isKnownEntityQuery(nearArg) && volArg == "" && floorArg == "" {
+		entityQuery = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(nearArg), "minecraft:"))
+	}
+	if entityQuery != "" {
+		limit := int(numArg(args, "limit", 8))
+		if limit <= 0 {
+			limit = 8
+		}
+		type entCand struct {
+			Box      [6]int  `json:"box"`
+			Dist     float64 `json:"dist"`
+			Entity   string  `json:"entity"`
+			EntityID int32   `json:"entity_id"`
+			Item     string  `json:"item,omitempty"`
+		}
+		var matched []entCand
+		tb.World.Mu.RLock()
+		px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+		for _, e := range tb.World.Entities {
+			if e == nil || e.ID == tb.World.EntityID {
+				continue
+			}
+			et := strings.ToLower(e.TypeName)
+			if et != entityQuery && !(entityQuery == "item_frame" && et == "glow_item_frame") {
+				continue
+			}
+			ex, ey, ez := int(math.Floor(e.X)), int(math.Floor(e.Y)), int(math.Floor(e.Z))
+			if ex < scope.MinX || ex > scope.MaxX || ey < scope.MinY || ey > scope.MaxY || ez < scope.MinZ || ez > scope.MaxZ {
+				continue
+			}
+			d := math.Sqrt((e.X-px)*(e.X-px) + (e.Y-py)*(e.Y-py) + (e.Z-pz)*(e.Z-pz))
+			matched = append(matched, entCand{
+				Box:      [6]int{ex, ey, ez, ex, ey, ez},
+				Dist:     math.Round(d*10) / 10,
+				Entity:   e.TypeName,
+				EntityID: e.ID,
+				Item:     e.ItemName,
+			})
+		}
+		tb.World.Mu.RUnlock()
+		sort.Slice(matched, func(i, j int) bool { return matched[i].Dist < matched[j].Dist })
+		totalEnt := len(matched)
+		if len(matched) > limit {
+			matched = matched[:limit]
+		}
+		res := map[string]any{
+			"ok":         true,
+			"mode":       "match",
+			"scope":      scope.Array(),
+			"entity":     entityQuery,
+			"total":      totalEnt,
+			"candidates": matched,
+		}
+		cx := float64(scope.MinX+scope.MaxX) * 0.5
+		cy := float64(scope.MinY+scope.MaxY) * 0.5
+		cz := float64(scope.MinZ+scope.MaxZ) * 0.5
+		scopeDist := math.Sqrt((cx-px)*(cx-px) + (cy-py)*(cy-py) + (cz-pz)*(cz-pz))
+		if totalEnt == 0 && scopeDist > 48 {
+			res["entity_tracking_note"] = fmt.Sprintf("%s 在 Minecraft 中属于实体（非方块），服务端仅在距离玩家约 48~64 格内同步实体（当前窗口中心距你 %.0f 格）；请先靠近到 48 格内再扫描实体。", entityQuery, scopeDist)
+		}
+		return res
+	}
+
 	vis := spatial.BuildVisibilityMask(tb.World, scope, tb.selfEyeCell())
 	req := spatial.MatchRequest{
 		Scope:       scope,
@@ -1095,7 +1171,7 @@ func (tb *Toolbox) observeMatch(args map[string]any) map[string]any {
 		Volume:      volArg,
 		Sky:         skyPtr,
 		Reachable:   boolArg(args, "reachable", false),
-		NearBlock:   strArg(args, "near"),
+		NearBlock:   nearArg,
 		NearDist:    int(numArg(args, "near_dist", 4)),
 		NotNearBlk:  strArg(args, "not_near"),
 		NotNearDist: int(numArg(args, "not_near_dist", 4)),

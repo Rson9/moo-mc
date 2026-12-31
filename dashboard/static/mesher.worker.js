@@ -14,6 +14,7 @@ const desiredRevs = new Map();
 const pendingFetchChunks = new Set();
 const pendingFetchSections = new Set();
 const inFlight = new Set();
+const activeControllers = new Set();
 const dirtySections = new Set();
 
 let playerCX = 0;
@@ -253,15 +254,27 @@ function broadcastToPeers(payload) {
   for (let i = 0; i < peerPorts.length; i++) peerPorts[i].postMessage(payload);
 }
 
-function fetchBinWithTimeout(url, timeoutMs = 12000) {
+function abortAllInFlight() {
+  for (const ac of Array.from(activeControllers)) {
+    try { ac.abort(); } catch (_) {}
+  }
+  activeControllers.clear();
+  inFlight.clear();
+}
+
+function fetchBinWithTimeout(url, timeoutMs = 25000) {
   const ac = new AbortController();
+  activeControllers.add(ac);
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   return fetch(url, { credentials: "same-origin", signal: ac.signal })
     .then((res) => {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return res.arrayBuffer();
     })
-    .finally(() => clearTimeout(timer));
+    .finally(() => {
+      clearTimeout(timer);
+      activeControllers.delete(ac);
+    });
 }
 
 async function pumpLoop() {
@@ -280,8 +293,8 @@ async function pumpLoop() {
         }
       }
 
-      if (now >= fetchBackoffUntil && pendingFetchSections.size > 0 && inFlight.size < 48) {
-        const batch = Array.from(pendingFetchSections).slice(0, 16);
+      if (now >= fetchBackoffUntil && pendingFetchSections.size > 0 && inFlight.size < 16) {
+        const batch = Array.from(pendingFetchSections).slice(0, 12);
         for (const k of batch) {
           pendingFetchSections.delete(k);
           inFlight.add("s:" + k);
@@ -297,7 +310,7 @@ async function pumpLoop() {
           })
           .catch(() => {
             if (reqEpoch !== worldEpoch) return;
-            fetchBackoffUntil = Date.now() + 1200;
+            fetchBackoffUntil = Date.now() + 800;
             for (const k of batch) {
               const [cx, , cz] = k.split(",");
               if (desiredRevs.has(`${cx},${cz}`)) pendingFetchSections.add(k);
@@ -308,13 +321,15 @@ async function pumpLoop() {
           });
       }
 
-      while (now >= fetchBackoffUntil && pendingFetchChunks.size > 0 && inFlight.size < 48) {
+      // Stream nearest chunks in right-sized 6-chunk batches (max 12 chunks = 2 concurrent HTTP/2 streams)
+      // so cross-border links never accumulate 1.5MB+ TCP Send-Q bufferbloat or hit 12s timeout abort loops!
+      while (now >= fetchBackoffUntil && pendingFetchChunks.size > 0 && inFlight.size < 12) {
         const list = Array.from(pendingFetchChunks).sort((a, b) => {
           const [ax, az] = a.split(",").map(Number);
           const [bx, bz] = b.split(",").map(Number);
           return (ax - playerCX) ** 2 + (az - playerCZ) ** 2 - ((bx - playerCX) ** 2 + (bz - playerCZ) ** 2);
         });
-        const batch = list.slice(0, 16);
+        const batch = list.slice(0, 6);
         for (const k of batch) {
           pendingFetchChunks.delete(k);
           inFlight.add("c:" + k);
@@ -343,7 +358,7 @@ async function pumpLoop() {
           })
           .catch(() => {
             if (reqEpoch !== worldEpoch) return;
-            fetchBackoffUntil = Date.now() + 1200;
+            fetchBackoffUntil = Date.now() + 800;
             for (const k of batch) {
               if (desiredRevs.has(k)) pendingFetchChunks.add(k);
             }
@@ -361,13 +376,15 @@ async function pumpLoop() {
         const [bx, , bz] = b.split(",").map(Number);
         return (ax - playerCX) ** 2 + (az - playerCZ) ** 2 - ((bx - playerCX) ** 2 + (bz - playerCZ) ** 2);
       });
-      const count = Math.min(16, list.length);
-      for (let i = 0; i < count; i++) {
+      let built = 0;
+      for (let i = 0; i < list.length && built < 16; i++) {
         const sk = list[i];
         dirtySections.delete(sk);
         const [cx, sy, cz] = sk.split(",").map(Number);
+        if (!chunks.has(chunkIntKey(cx, cz))) continue;
         try {
           buildSection(cx, sy, cz);
+          built++;
         } catch (err) {
           console.error("[mesher] buildSection failed:", sk, err);
         }
@@ -435,16 +452,23 @@ self.onmessage = (ev) => {
     paused = !!msg.value;
   } else if (msg.type === "clear") {
     worldEpoch++;
+    abortAllInFlight();
     chunks.clear();
     if (wasm) wasm.resetSectionPool();
     desiredRevs.clear();
     pendingFetchChunks.clear();
     pendingFetchSections.clear();
-    inFlight.clear();
     dirtySections.clear();
   } else if (msg.type === "sync" && workerId === 0) {
+    const jumpedFar = Math.abs(msg.pcx - playerCX) > 8 || Math.abs(msg.pcz - playerCZ) > 8;
     playerCX = msg.pcx;
     playerCZ = msg.pcz;
+    if (jumpedFar && msg.chunks) {
+      worldEpoch++;
+      abortAllInFlight();
+      pendingFetchChunks.clear();
+      pendingFetchSections.clear();
+    }
     if (msg.chunks) {
       desiredRevs.clear();
       const keepKeys = [];
@@ -455,6 +479,9 @@ self.onmessage = (ev) => {
         if (!chunks.has(chunkIntKey(cx, cz)) && !inFlight.has("c:" + key)) {
           pendingFetchChunks.add(key);
         }
+      }
+      for (const k of Array.from(pendingFetchChunks)) {
+        if (!desiredRevs.has(k)) pendingFetchChunks.delete(k);
       }
       broadcastToPeers({ type: "prune", pcx: msg.pcx, pcz: msg.pcz, keepKeys });
       pruneUnlisted(desiredRevs);

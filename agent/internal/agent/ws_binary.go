@@ -388,9 +388,19 @@ func (a *MooAgent) handleWorldWS(ctx context.Context, rw http.ResponseWriter, r 
 		}
 	}()
 
+	var nextAllowedWorldEmit time.Time
 	writeBin := func(payload []byte) bool {
-		_ = conn.SetWriteDeadline(time.Now().Add(8 * time.Second))
-		return conn.WriteMessage(websocket.BinaryMessage, payload) == nil
+		t0 := time.Now()
+		_ = conn.SetWriteDeadline(t0.Add(8 * time.Second))
+		err := conn.WriteMessage(websocket.BinaryMessage, payload)
+		if dur := time.Since(t0); dur > 35*time.Millisecond {
+			backoff := dur * 2
+			if backoff > 250*time.Millisecond {
+				backoff = 250 * time.Millisecond
+			}
+			nextAllowedWorldEmit = time.Now().Add(backoff)
+		}
+		return err == nil
 	}
 
 	var (
@@ -443,6 +453,9 @@ func (a *MooAgent) handleWorldWS(ctx context.Context, rw http.ResponseWriter, r 
 	}
 
 	emitWorld := func(force bool) bool {
+		if !force && !nextAllowedWorldEmit.IsZero() && time.Now().Before(nextAllowedWorldEmit) {
+			return true
+		}
 		dto, chunkHash, invHash, latestSeq := a.buildWorldStateDTO(force, force, lastDirtySeq)
 		chunksChanged := force || chunkHash != lastChunkHash
 		invChanged := force || invHash != lastInvHash

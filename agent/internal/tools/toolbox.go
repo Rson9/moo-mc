@@ -67,12 +67,14 @@ type Toolbox struct {
 	failedBlocks   map[[3]int]failedBlockEntry
 	fullChestMu    sync.Mutex
 	fullChests     map[[3]int]time.Time
-	reflexKillMu   sync.Mutex
-	reflexKills    []reflexKillEntry
-	chatCooldownMu sync.Mutex
-	lastChatAt     time.Time
-	lastChatText   string
-	openWinID      int32
+	reflexKillMu       sync.Mutex
+	reflexKills        []reflexKillEntry
+	chatCooldownMu     sync.Mutex
+	lastChatAt         time.Time
+	lastChatText       string
+	lastChatInboundSeq uint64
+	inboundChatSeq     atomic.Uint64
+	openWinID          int32
 	openWinPos     [3]int
 	tempTablePos   *[3]int
 	placed         placedRegistry
@@ -2423,6 +2425,13 @@ func splitChatChunks(raw string, maxUnits, maxParts int) []string {
 	return out
 }
 
+// NoteInboundChat marks that a real player/peer/IM message arrived so sendChat allows a prompt reply.
+func (tb *Toolbox) NoteInboundChat() {
+	if tb != nil {
+		tb.inboundChatSeq.Add(1)
+	}
+}
+
 func (tb *Toolbox) sendChat(raw string) map[string]any {
 	if tb.Client == nil {
 		return map[string]any{"ok": false, "reason": "disconnected"}
@@ -2432,24 +2441,29 @@ func (tb *Toolbox) sendChat(raw string) map[string]any {
 		return map[string]any{"ok": false, "reason": "empty"}
 	}
 	joined := strings.Join(chunks, " ")
-	// Anti-chatter throttle: enforce configurable outbound chat cooldown (default 60s)
-	// so the agent focuses on gameplay instead of nonstop back-and-forth chatter.
-	// Only explicit urgent alerts ("⚠️") bypass cooldown.
+	// Anti-chatter throttle: enforce configurable outbound chat cooldown (default 60s) for unsolicited monologues,
+	// while allowing natural 8s replies whenever a teammate/player spoke since our last outbound message.
 	isUrgentOut := strings.Contains(joined, "⚠️")
 	cooldownSec := policy.Get().Chat.OutboundChatCooldownSec
+	curInbound := tb.inboundChatSeq.Load()
 	tb.chatCooldownMu.Lock()
 	sinceLast := time.Since(tb.lastChatAt)
 	sameText := strings.TrimSpace(joined) == strings.TrimSpace(tb.lastChatText)
-	if !tb.lastChatAt.IsZero() && ((sameText && sinceLast < 90*time.Second) || (!isUrgentOut && cooldownSec > 0 && sinceLast < time.Duration(cooldownSec)*time.Second)) {
+	effCooldown := time.Duration(cooldownSec) * time.Second
+	if curInbound > tb.lastChatInboundSeq && effCooldown > 8*time.Second {
+		effCooldown = 8 * time.Second
+	}
+	if !tb.lastChatAt.IsZero() && ((sameText && sinceLast < 90*time.Second) || (!isUrgentOut && effCooldown > 0 && sinceLast < effCooldown)) {
 		tb.chatCooldownMu.Unlock()
 		return map[string]any{
 			"ok":     false,
 			"reason": "chat_cooldown",
-			"hint":   fmt.Sprintf("距离上次公屏发言不足 %d 秒，无需频繁聊天；请专注建造/经营/探险，有重大进展再发。", cooldownSec),
+			"hint":   fmt.Sprintf("距离上次公屏发言不足 %.0f 秒，无需频繁聊天；请专注建造/经营/探险，有重大进展再发。", effCooldown.Seconds()),
 		}
 	}
 	tb.lastChatAt = time.Now()
 	tb.lastChatText = joined
+	tb.lastChatInboundSeq = curInbound
 	tb.chatCooldownMu.Unlock()
 
 	for i, chunk := range chunks {

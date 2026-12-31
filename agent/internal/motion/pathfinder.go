@@ -2452,6 +2452,17 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 				if (goalPos != nil && rangeDist > 0 && distToGoal <= rangeDist) || goal.IsEnd(floored) {
 					return GotoResult{OK: true, Arrived: true, Moved: movedRounded, Pos: posInt}
 				}
+				// Guard against 1-node partial-path spin (e.g. target block directly beneath feet):
+				// never jump back into A* replanning with zero sleep when popping the final waypoint didn't reach goal.
+				stuckReplans++
+				if stuckReplans >= 3 {
+					return GotoResult{OK: movedRounded >= 0.75, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "no_path"}
+				}
+				select {
+				case <-ctx.Done():
+					return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "cancelled"}
+				case <-time.After(60 * time.Millisecond):
+				}
 				continue
 			}
 			nextPoint = path[0]

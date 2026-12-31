@@ -185,6 +185,7 @@ export class MooWebGLViewer {
     this.sectionEmitters = new Map(); // "cx,sy,cz" -> Float32Array of torch/lava world coords
     this.solidMasks = new Map();    // "cx,sy,cz" -> Uint8Array(512)
     this.uploadQueue = [];
+    this.uploadMap = new Map(); // "cx,sy,cz" -> latest pending message (O(1) deduplication!)
     this.lastDim = "";
     this.lastCamSecKey = "";
     this.occlusionDirty = true;
@@ -293,8 +294,10 @@ export class MooWebGLViewer {
     } catch (_) {}
     const isMobile = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent || "");
     const memGB = navigator.deviceMemory || 8;
-    if (isMobile || memGB <= 4) return "high";
-    return "ultra";
+    if (isMobile || memGB <= 2) return "low";
+    // Default to crisp 60fps "high" (1.5x DPR + 1024 shadow, direct WebGL render without heavy 4x MSAA HalfFloat HDR Bloom);
+    // "ultra" remains 1-click selectable in topbar and persisted in localStorage.
+    return "high";
   }
 
   _initThree() {
@@ -825,8 +828,8 @@ export class MooWebGLViewer {
     const isMobile = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent || "");
     if (isMobile || memGB <= 2 || cores <= 2) return 1;
     if (memGB <= 4 || cores <= 4) return 2;
-    // Scale gracefully with available cores while leaving headroom for main thread + GPU compositor
-    return Math.min(8, Math.max(2, Math.floor(cores / 2)));
+    // Cap at 3 workers: avoids 7x chunk ArrayBuffer structured-clone & 8x WASM RLE decode storms on 16-core PCs
+    return Math.min(3, Math.max(2, Math.floor(cores / 3)));
   }
 
   async _initAtlasAndWorker() {
@@ -838,7 +841,7 @@ export class MooWebGLViewer {
 
     const workerReady = new Promise((resolve, reject) => {
       for (let i = 0; i < workerCount; i++) {
-        const w = new Worker("/mesher.worker.js?v=20261230h");
+        const w = new Worker("/mesher.worker.js?v=20261231b");
         w.onmessage = (ev) => {
           const msg = ev.data;
           if (!msg) return;
@@ -850,7 +853,11 @@ export class MooWebGLViewer {
           } else if (msg.type === "error") {
             reject(new Error(msg.message));
           } else if (msg.type === "sectionMesh" || msg.type === "sectionRemove") {
-            this.uploadQueue.push(msg);
+            const key = `${msg.cx},${msg.sy},${msg.cz}`;
+            if (!this.uploadMap.has(key)) {
+              this.uploadQueue.push(key);
+            }
+            this.uploadMap.set(key, msg);
           }
         };
         workers.push(w);
@@ -1908,6 +1915,7 @@ export class MooWebGLViewer {
     this.sectionEmitters.clear();
     this.solidMasks.clear();
     this.uploadQueue.length = 0;
+    this.uploadMap.clear();
     this.occlusionDirty = true;
     this.shadowDirty = true;
   }
@@ -1928,15 +1936,23 @@ export class MooWebGLViewer {
     }
   }
 
-  // Smooth 60fps-safe upload budget: cap main-thread GPU buffer upload to 3.5ms per frame!
+  // Smooth 60fps-safe upload budget: deduplicate section updates & cap GPU buffer upload to 3.0ms per frame!
   _drainUploadQueue() {
     const startMs = performance.now();
+    const pCX = this.curPose.ready ? (Math.floor(this.curPose.x) >> 4) : null;
+    const pCZ = this.curPose.ready ? (Math.floor(this.curPose.z) >> 4) : null;
     let budget = this.uploadQueue.length > 32 ? 5 : 3;
     while (budget > 0 && this.uploadQueue.length > 0) {
-      if (budget < 3 && performance.now() - startMs > 3.5) break;
-      const msg = this.uploadQueue.shift();
-      const key = `${msg.cx},${msg.sy},${msg.cz}`;
+      if (budget < 3 && performance.now() - startMs > 3.0) break;
+      const key = this.uploadQueue.shift();
+      const msg = this.uploadMap.get(key);
+      if (!msg) continue;
+      this.uploadMap.delete(key);
       if (msg.type === "sectionRemove") {
+        this._removeSection(key);
+        continue;
+      }
+      if (pCX !== null && (Math.abs(msg.cx - pCX) > 6 || Math.abs(msg.cz - pCZ) > 6)) {
         this._removeSection(key);
         continue;
       }

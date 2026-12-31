@@ -467,27 +467,46 @@ func (a *MooAgent) handleMapMemory(rw http.ResponseWriter, r *http.Request) {
 	pos := [3]int{0, 64, 0}
 	var yaw float32
 	var visited [][2]int32
+	totalVisited := 0
 	if w != nil {
 		dim = w.DimName()
 		w.Mu.RLock()
 		pos = [3]int{int(math.Floor(w.X)), int(math.Floor(w.Y)), int(math.Floor(w.Z))}
 		yaw = w.Yaw
+		pcx := int32(pos[0] >> 4)
+		pcz := int32(pos[2] >> 4)
 		if vm := w.VisitedChunks[dim]; len(vm) > 0 {
-			visited = make([][2]int32, 0, len(vm))
+			totalVisited = len(vm)
+			// Minimap canvas displays ±111 blocks (±7 chunks); cull to ±14 chunks around player
+			// to shrink payload by 98% (~98KB -> ~1KB) while appending exact total counts at tail.
+			visited = make([][2]int32, 0, 256)
 			for ck := range vm {
-				visited = append(visited, [2]int32{ck.X, ck.Z})
+				dx := ck.X - pcx
+				dz := ck.Z - pcz
+				if dx >= -14 && dx <= 14 && dz >= -14 && dz <= 14 {
+					visited = append(visited, [2]int32{ck.X, ck.Z})
+				}
 			}
 		}
 		w.Mu.RUnlock()
 	}
-	var pois []tools.POI
+	var allPOIs, pois []tools.POI
 	if a.worldMem != nil {
-		pois = a.worldMem.List(dim)
+		allPOIs = a.worldMem.List(dim)
+		pois = make([]tools.POI, 0, 128)
+		for _, p := range allPOIs {
+			dx := p.Pos[0] - pos[0]
+			dz := p.Pos[2] - pos[2]
+			if dx >= -256 && dx <= 256 && dz >= -256 && dz <= 256 {
+				pois = append(pois, p)
+			}
+		}
 	}
+	totalPOIs := len(allPOIs)
 	marks := a.marks.List()
 	st := a.brain.GetStrategyPlan()
 
-	bw := newBinWriter(32 + len(visited)*8 + len(pois)*13 + len(marks)*12 + len(st.Stage) + len(st.Strategy))
+	bw := newBinWriter(40 + len(visited)*8 + len(pois)*13 + len(marks)*12 + len(st.Stage) + len(st.Strategy))
 	bw.b = append(bw.b, 'M', 'M', 'A', 'P')
 	bw.u16(1)
 	bw.u8(mapDimEnum(dim))
@@ -528,6 +547,8 @@ func (a *MooAgent) handleMapMemory(rw http.ResponseWriter, r *http.Request) {
 
 	bw.str(st.Stage)
 	bw.str(st.Strategy)
+	bw.u32(uint32(totalVisited))
+	bw.u32(uint32(totalPOIs))
 
 	writeCompressedBin(rw, bw.b)
 }

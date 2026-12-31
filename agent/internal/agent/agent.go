@@ -383,6 +383,12 @@ func (a *MooAgent) enqueuePlayerChat(sender, body string) {
 
 	key := strings.ToLower(s)
 	now := time.Now()
+	a.mu.RLock()
+	curTB := a.toolbox
+	a.mu.RUnlock()
+	if curTB != nil {
+		curTB.NoteInboundChat()
+	}
 	if isPeer {
 		// Peer bot chatter NEVER interrupts active go/dig/place/build unless explicit urgent/SOS mentioning us.
 		if urgent && mentionsSelf && a.shouldInterruptForGameChat(s, body) {
@@ -523,7 +529,11 @@ func (a *MooAgent) bumpChatSeq() {
 func (a *MooAgent) enqueueIMMessage(platform, userID, chatID, chatType, displayName, body string) {
 	a.mu.Lock()
 	a.lastIMAt = time.Now()
+	curTB := a.toolbox
 	a.mu.Unlock()
+	if curTB != nil {
+		curTB.NoteInboundChat()
+	}
 	a.contacts.RecordInbound(userID, chatID, chatType, displayName)
 	scope := platform + "私聊"
 	if chatType == "group" {

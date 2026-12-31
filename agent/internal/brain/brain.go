@@ -361,39 +361,10 @@ type chatResult struct {
 func (b *Brain) chat(ctx context.Context, messages []Message, toolDefs []tools.ToolDef, toolChoice string, maxTokens int, timeout time.Duration) (*chatResult, error) {
 	b.mu.Lock()
 	model := b.cfg.Model
-	effort := b.cfg.ReasoningEffort
-	trailingFails := 0
-	for i := len(b.recentOutcomes) - 1; i >= 0 && !b.recentOutcomes[i].OK; i-- {
-		trailingFails++
-	}
-	eff := escalateEffort(effort, trailingFails)
+	eff := b.cfg.ReasoningEffort
 	b.lastEffort = eff
 	b.mu.Unlock()
 	return b.chatWithModel(ctx, model, eff, messages, toolDefs, toolChoice, maxTokens, timeout)
-}
-
-// escalateEffort implements adaptive thinking for the tactical (fast) brain: routine continuation turns run at the
-// configured (cheap) effort, but when the last tool calls keep failing the model is "stuck" and deserves deeper
-// reasoning: +1 level after 2 consecutive failures, +2 after 4 (capped at high).
-func escalateEffort(base string, trailingFails int) string {
-	levels := []string{"none", "minimal", "low", "medium", "high"}
-	idx := -1
-	for i, l := range levels {
-		if l == strings.ToLower(strings.TrimSpace(base)) {
-			idx = i
-		}
-	}
-	if idx < 0 || trailingFails < 2 {
-		return base
-	}
-	bump := 1
-	if trailingFails >= 4 {
-		bump = 2
-	}
-	if idx+bump > len(levels)-1 {
-		return levels[len(levels)-1]
-	}
-	return levels[idx+bump]
 }
 
 func (b *Brain) chatWithModel(ctx context.Context, model, effort string, messages []Message, toolDefs []tools.ToolDef, toolChoice string, maxTokens int, timeout time.Duration) (*chatResult, error) {
@@ -1588,9 +1559,11 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 				// World state changed: invalidate stale failed go/place duplicate-call history immediately!
 				b.recentOutcomes = nil
 			}
-			b.recentOutcomes = append(b.recentOutcomes, toolOutcome{Sig: sig, Pos: newPos, OutHash: outHash, OK: outOK})
-			if len(b.recentOutcomes) > 10 {
-				b.recentOutcomes = b.recentOutcomes[len(b.recentOutcomes)-10:]
+			if fn != "chat" {
+				b.recentOutcomes = append(b.recentOutcomes, toolOutcome{Sig: sig, Pos: newPos, OutHash: outHash, OK: outOK})
+				if len(b.recentOutcomes) > 10 {
+					b.recentOutcomes = b.recentOutcomes[len(b.recentOutcomes)-10:]
+				}
 			}
 			b.mu.Unlock()
 		}

@@ -226,8 +226,10 @@
     ctx.font = 'bold 9px monospace';
     ctx.fillText('N', cx - 3, 10);
 
-    titleEl.textContent = `MAP · ${chunks.length}C`;
-    poiEl.textContent = `记忆点 ${pois.length}`;
+    const totalC = Number.isFinite(data.totalChunks) ? data.totalChunks : chunks.length;
+    const totalP = Number.isFinite(data.totalPOIs) ? data.totalPOIs : pois.length;
+    titleEl.textContent = `MAP · ${totalC}C`;
+    poiEl.textContent = `记忆点 ${totalP}`;
   }
 
   const POI_KIND_BY_ENUM = ['', 'chest', 'workstation', 'bed', 'portal', 'village', 'farm', 'ore', 'milestone'];
@@ -284,6 +286,12 @@
     };
     const stage = rStr();
     const strategy = rStr();
+    let totalChunks = visitedChunks.length;
+    let totalPOIs = pois.length;
+    if (off + 8 <= buf.byteLength) {
+      totalChunks = dv.getUint32(off, true); off += 4;
+      totalPOIs = dv.getUint32(off, true); off += 4;
+    }
     const dims = ['overworld', 'the_nether', 'the_end'];
     return {
       dim: dims[dimEnum] || 'overworld',
@@ -292,6 +300,8 @@
       visitedChunks,
       pois,
       marks,
+      totalChunks,
+      totalPOIs,
       strategy: { stage, strategy },
     };
   }
