@@ -107,6 +107,12 @@ func (a *MooAgent) buildStrategicSnapshot(tb *tools.Toolbox, diagSummary string)
 	if ms := strings.TrimSpace(a.renderMilestones()); ms != "" {
 		sb.WriteString("\n【成长里程碑】\n" + ms + "\n")
 	}
+	if wd := strings.TrimSpace(telemetry.WorldDigest()); wd != "" {
+		sb.WriteString("\n【世界累计复盘（本世界全程，不受重置窗口影响）】\n" + wd + "\n")
+	}
+	if dd := strings.TrimSpace(telemetry.RecentDeathsDigest(5)); dd != "" {
+		sb.WriteString("\n【最近死亡复盘】\n" + dd + "\n")
+	}
 	if wm := strings.TrimSpace(a.renderWorldMemory()); wm != "" {
 		sb.WriteString("\n【已知设施、矿脉与箱子记忆】\n" + wm + "\n")
 	}
@@ -116,9 +122,14 @@ func (a *MooAgent) buildStrategicSnapshot(tb *tools.Toolbox, diagSummary string)
 	if td := strings.TrimSpace(a.todos.RenderForPrompt()); td != "" {
 		sb.WriteString("\n【当前待办】\n" + td + "\n")
 	}
-	if lessons := telemetry.RecallLessons(dim+" "+wmSummary, 5); len(lessons) > 0 {
+	if lessons := telemetry.RecallLessonsWithRecent(dim+" "+wmSummary, 5); len(lessons) > 0 {
+		ids := make([]int64, 0, len(lessons))
+		for _, l := range lessons {
+			ids = append(ids, l.ID)
+		}
+		telemetry.RecordLessonUse(ids)
 		if formatted := telemetry.FormatLessons(lessons); formatted != "" {
-			sb.WriteString("\n【已沉淀经验库】\n" + formatted + "\n")
+			sb.WriteString("\n【已沉淀经验库（可维护，带 #id）】\n" + formatted + "\n")
 		}
 	}
 	if strings.TrimSpace(diagSummary) != "" {
@@ -129,7 +140,7 @@ func (a *MooAgent) buildStrategicSnapshot(tb *tools.Toolbox, diagSummary string)
 		sb.WriteString("\n【最近行动小结】\n" + strings.Join(a.recentSummary, "\n") + "\n")
 	}
 	a.mu.RUnlock()
-	return telemetry.TruncateRunes(sb.String(), 6000)
+	return telemetry.TruncateRunes(sb.String(), 9000)
 }
 
 // TriggerSlowBrain increments the macro phaseEpoch, immediately cancels any stale in-flight
@@ -358,10 +369,16 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 		if plan.ResetTodos {
 			severe, reason := diagStats.SevereAnomaly()
 			inCooldown := lastResetAtMs > 0 && (commitNowMs-lastResetAtMs) < resetCooldownMs
-			if !milestoneOverride && (!severe || inCooldown) {
+			deathReview := wakeReason == "death"
+			switch {
+			case deathReview && !milestoneOverride:
+				// A death is review evidence, not a reset button: keep long-horizon project todos.
+				plan.ResetTodos = false
+				a.Log("SYS", "[PLANNER] 死亡触发复盘：保留在建待办，仅更新战略与经验（不推进水位线）")
+			case !milestoneOverride && (!severe || inCooldown):
 				a.Log("SYS", fmt.Sprintf("[PLANNER] 慢脑请求重置待办但未达硬熔断阈值(severe=%v, cooldown=%v)，仅更新战略不清空当前待办", severe, inCooldown))
 				plan.ResetTodos = false
-			} else {
+			default:
 				if milestoneOverride && !severe {
 					reason = "macro_milestone_shift"
 				}
@@ -380,7 +397,13 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 		plan.WaterlineMs = waterlineMs
 		plan.LastResetAtMs = lastResetAtMs
 
-		// Save persistent lesson ONLY after optimistic CAS check succeeds (never from discarded stale plans!).
+		// Apply lesson maintenance and save new lesson ONLY after optimistic CAS check succeeds
+		// (never from discarded stale plans!).
+		if len(plan.LessonUpdates) > 0 {
+			if n := telemetry.ApplyLessonUpdates(plan.LessonUpdates); n > 0 {
+				a.Log("SYS", fmt.Sprintf("[PLANNER] 慢脑修订/删除经验 %d 条", n))
+			}
+		}
 		if plan.Lesson != "" {
 			telemetry.SaveLesson(plan.Stage, plan.Lesson, plan.Stage, "planner")
 		}

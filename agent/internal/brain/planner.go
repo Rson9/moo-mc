@@ -16,16 +16,17 @@ import (
 // StrategicPlan is produced asynchronously by the slow-brain strategic planner
 // to guide the fast-brain execution model without stalling real-time gameplay.
 type StrategicPlan struct {
-	Stage         string   `json:"stage"`
-	Strategy      string   `json:"strategy"`
-	DoneCriteria  string   `json:"done_criteria,omitempty"`
-	NextSteps     []string `json:"next_steps"`
-	Lesson        string   `json:"lesson,omitempty"`
-	ResetTodos    bool     `json:"reset_todos,omitempty"`
-	WaterlineMs   int64    `json:"waterline_ms,omitempty"`
-	LastResetAtMs int64    `json:"last_reset_at_ms,omitempty"`
-	UpdatedAt     string   `json:"updated_at"`
-	Model         string   `json:"model,omitempty"`
+	Stage         string                   `json:"stage"`
+	Strategy      string                   `json:"strategy"`
+	DoneCriteria  string                   `json:"done_criteria,omitempty"`
+	NextSteps     []string                 `json:"next_steps"`
+	Lesson        string                   `json:"lesson,omitempty"`
+	ResetTodos    bool                     `json:"reset_todos,omitempty"`
+	LessonUpdates []telemetry.LessonUpdate `json:"lesson_updates,omitempty"`
+	WaterlineMs   int64                    `json:"waterline_ms,omitempty"`
+	LastResetAtMs int64                    `json:"last_reset_at_ms,omitempty"`
+	UpdatedAt     string                   `json:"updated_at"`
+	Model         string                   `json:"model,omitempty"`
 }
 
 const strategicPlannerPrompt = `你是 Minecraft 原版生存自主玩家的战略规划脑（第 3 脑 / 慢脑）。
@@ -41,10 +42,11 @@ const strategicPlannerPrompt = `你是 Minecraft 原版生存自主玩家的战�
    - 远古残骸（下界 Y=15）有 **100% 空气暴露惩罚**，必须人工掘进或爆破开采；绿宝石优先靠村民交易（制箭师木棍/农作物）而非挖山地矿；下界铺桥必须用抗爆>=4.2方块（圆石/黑石/玄武岩），最后 1 张下界合金模板必先留钻复制。
 3. 严守持久里程碑事实：已完成的世界里程碑绝不重复返工。
 4. 为当前项目设定清晰的、可客观验证的验收条件（done_criteria），让快脑围绕验收条件连贯推进，不被公屏闲聊或其他玩家带偏。
-5. "reset_todos" 默认必须为 false！仅在出现严重死循环（当前窗口满足遥测硬熔断条件，或待办与已完成里程碑冲突）时才设为 true。
-6. 若近期遥测暴露了可泛化的游戏机制教训或工程经验，在 "lesson" 字段用 1 句话总结（无新教训则留空），系统会自动沉淀进长期经验库。
-7. 严格输出纯 JSON，不要 markdown 代码块或额外解释，格式：
-{"stage":"4~12字阶段名","strategy":"1~2句具体战略指导（<=90字）","done_criteria":"可观测的项目完成验收条件（<=60字）","reset_todos":false,"next_steps":["可执行步骤1","步骤2","步骤3","步骤4"],"lesson":"可选：1句可复用经验，无则空串"}`
+5. "reset_todos" 默认必须为 false！死亡是复盘输入，不是重置开关：不要因为死亡/回城补装就清空正在推进的长期项目待办（建房、床/重生点、装备线、农田等），除非待办与当前装备/背包事实直接矛盾。只有里程碑切换，或非死亡类的真实停滞（观察循环、空间空转、同格自放自挖、同工具连续失败）才设为 true。
+6. 你还会看到【世界累计复盘】与【最近死亡复盘】：结合死亡频率/死因/死前背包价值、工具护甲与工位重造次数、挖掘成功率与失败主因、LLM/工具耗时占比、背包价值曲线来判断真正瓶颈，而不只看当下状态。把跨事件规律写进 strategy 或 lesson（写明触发情境 → 判断/做法），并据此调整 next_steps。
+7. 经验库可维护：已沉淀经验库每条带 #id 与引用次数。若旧经验与复盘事实矛盾、过时或需要合并改写，用 "lesson_updates" 修改或删除（action 用 "replace" 或 "delete"，附 evidence 说明依据）；不要重复追加同一句；只有新增经验才用 "lesson" 字段（1 句话，无则空串）。
+8. 严格输出纯 JSON，不要 markdown 代码块或额外解释，格式：
+{"stage":"4~12字阶段名","strategy":"1~2句具体战略指导（<=90字）","done_criteria":"可观测的项目完成验收条件（<=60字）","reset_todos":false,"next_steps":["可执行步骤1","步骤2","步骤3","步骤4"],"lesson":"可选：新增1句可复用经验，无则空串","lesson_updates":[{"id":12,"action":"replace","topic":"可选主题","lesson":"修订后的经验","tags":"可选标签","evidence":"来自复盘的事实依据"}]}`
 
 func (b *Brain) loadStrategy() {
 	if b.cfg.StrategyPath == "" {
@@ -167,12 +169,13 @@ func (b *Brain) EvaluateStrategicPlan(ctx context.Context, snapshotText, planner
 
 	cleaned := extractJSONObject(res.Content)
 	var parsed struct {
-		Stage        string   `json:"stage"`
-		Strategy     string   `json:"strategy"`
-		DoneCriteria string   `json:"done_criteria"`
-		NextSteps    []string `json:"next_steps"`
-		Lesson       string   `json:"lesson"`
-		ResetTodos   bool     `json:"reset_todos"`
+		Stage         string                   `json:"stage"`
+		Strategy      string                   `json:"strategy"`
+		DoneCriteria  string                   `json:"done_criteria"`
+		NextSteps     []string                 `json:"next_steps"`
+		Lesson        string                   `json:"lesson"`
+		LessonUpdates []telemetry.LessonUpdate `json:"lesson_updates"`
+		ResetTodos    bool                     `json:"reset_todos"`
 	}
 	if err := json.Unmarshal([]byte(cleaned), &parsed); err != nil {
 		errMsg := fmt.Sprintf("planner json parse: %v (finish=%s, comp_tok=%d, raw=%q)", err, res.FinishReason, res.Usage.CompletionTokens, truncateRunes(res.Content, 160))
@@ -204,15 +207,43 @@ func (b *Brain) EvaluateStrategicPlan(ctx context.Context, snapshotText, planner
 		})
 		return StrategicPlan{}, fmt.Errorf("planner returned empty strategy")
 	}
+	var lessonUpdates []telemetry.LessonUpdate
+	for _, u := range parsed.LessonUpdates {
+		if u.ID <= 0 {
+			continue
+		}
+		act := strings.ToLower(strings.TrimSpace(u.Action))
+		switch act {
+		case "delete", "remove", "drop", "archive":
+			act = "delete"
+		case "", "replace", "update", "merge", "rewrite":
+			act = "replace"
+		default:
+			continue
+		}
+		u.Action = act
+		u.Topic = truncateRunes(strings.TrimSpace(u.Topic), 40)
+		u.Lesson = truncateRunes(strings.TrimSpace(u.Lesson), 240)
+		u.Tags = truncateRunes(strings.TrimSpace(u.Tags), 80)
+		u.Evidence = truncateRunes(strings.TrimSpace(u.Evidence), 200)
+		if act == "replace" && u.Lesson == "" {
+			continue
+		}
+		lessonUpdates = append(lessonUpdates, u)
+		if len(lessonUpdates) >= 5 {
+			break
+		}
+	}
 	plan := StrategicPlan{
-		Stage:        truncateRunes(parsed.Stage, 24),
-		Strategy:     truncateRunes(parsed.Strategy, 120),
-		DoneCriteria: truncateRunes(strings.TrimSpace(parsed.DoneCriteria), 90),
-		NextSteps:    steps,
-		Lesson:       truncateRunes(strings.TrimSpace(parsed.Lesson), 160),
-		ResetTodos:   parsed.ResetTodos,
-		UpdatedAt:    time.Now().UTC().Format(time.RFC3339),
-		Model:        model,
+		Stage:         truncateRunes(parsed.Stage, 24),
+		Strategy:      truncateRunes(parsed.Strategy, 120),
+		DoneCriteria:  truncateRunes(strings.TrimSpace(parsed.DoneCriteria), 90),
+		NextSteps:     steps,
+		Lesson:        truncateRunes(strings.TrimSpace(parsed.Lesson), 160),
+		LessonUpdates: lessonUpdates,
+		ResetTodos:    parsed.ResetTodos,
+		UpdatedAt:     time.Now().UTC().Format(time.RFC3339),
+		Model:         model,
 	}
 	telemetry.Emit("planner_run", map[string]any{
 		"model": model, "effort": effort, "ok": true,

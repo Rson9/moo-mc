@@ -1650,7 +1650,12 @@ func (tb *Toolbox) Mark(args map[string]any) map[string]any {
 				poiHits = append(poiHits, entry)
 			}
 		}
-		lessonHits := telemetry.RecallLessons(q, 4)
+		lessonHits := telemetry.RecallLessonsWithRecent(q, 4)
+		hitIDs := make([]int64, 0, len(lessonHits))
+		for _, l := range lessonHits {
+			hitIDs = append(hitIDs, l.ID)
+		}
+		telemetry.RecordLessonUse(hitIDs)
 		out := map[string]any{
 			"ok":      true,
 			"query":   q,

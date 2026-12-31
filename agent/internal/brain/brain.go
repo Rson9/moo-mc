@@ -967,12 +967,17 @@ func (b *Brain) compactIfNeeded(ctx context.Context, _ int) {
 	if milestoneFn != nil {
 		milestones = milestoneFn()
 	}
-	if lessons := telemetry.RecallLessons(b.GetStrategyPlan().Stage+" "+activeTodos, 4); len(lessons) > 0 {
+	if lessons := telemetry.RecallLessonsWithRecent(b.GetStrategyPlan().Stage+" "+activeTodos, 4); len(lessons) > 0 {
+		ids := make([]int64, 0, len(lessons))
+		for _, l := range lessons {
+			ids = append(ids, l.ID)
+		}
+		telemetry.RecordLessonUse(ids)
 		if formatted := telemetry.FormatLessons(lessons); formatted != "" {
 			if savedMarks != "" {
-				savedMarks += "\n【已沉淀经验】\n" + formatted
+				savedMarks += "\n【已沉淀经验（可维护）】\n" + formatted
 			} else {
-				savedMarks = "【已沉淀经验】\n" + formatted
+				savedMarks = "【已沉淀经验（可维护）】\n" + formatted
 			}
 		}
 	}

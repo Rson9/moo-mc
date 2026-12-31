@@ -801,6 +801,8 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			}
 		}
 		invAtDeath := w.Inv
+		dayTimeAtDeath := w.DayTime
+		foodAtDeath := w.Food
 		w.Mu.Unlock()
 		cleanDeathDim := strings.TrimPrefix(deathDim, "minecraft:")
 		if cleanDeathDim == "" {
@@ -830,6 +832,31 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 		if lossMin > 0 && a.worldMem != nil {
 			a.worldMem.RecordDeath(site)
 		}
+		// Emit a rich post-mortem record so the slow brain can review deaths across time:
+		// what was worn, what was lost, and the conditions at the moment of death.
+		armorNames := make([]string, 0, 5)
+		for _, idx := range []int{5, 6, 7, 8, 45} {
+			if sl := invAtDeath[idx]; sl.Count > 0 && sl.Name != "" {
+				armorNames = append(armorNames, sl.Name)
+			}
+		}
+		tMod := dayTimeAtDeath % 24000
+		if tMod < 0 {
+			tMod += 24000
+		}
+		nightAtDeath := tMod >= 13000 && tMod <= 23000
+		telemetry.Emit("death_postmortem", map[string]any{
+			"cause":          reason,
+			"dim":            cleanDeathDim,
+			"pos":            [3]int{int(math.Floor(deathX)), int(math.Floor(deathY)), int(math.Floor(deathZ))},
+			"night":          nightAtDeath,
+			"food":           foodAtDeath,
+			"hostile_nearby": hostileNearby,
+			"death_loop":     deathLoop,
+			"armor":          armorNames,
+			"loss_items":     lossItems,
+			"loss_min":       lossMin,
+		})
 		if deathDim == "" {
 			deathDim = "minecraft:overworld"
 		} else if !strings.Contains(deathDim, ":") {

@@ -365,7 +365,11 @@ CREATE TABLE IF NOT EXISTS lessons (
 	lesson TEXT NOT NULL,
 	tags TEXT NOT NULL DEFAULT '',
 	source TEXT NOT NULL DEFAULT 'agent',
-	hits INTEGER NOT NULL DEFAULT 0
+	hits INTEGER NOT NULL DEFAULT 0,
+	updated_ms INTEGER NOT NULL DEFAULT 0,
+	used_count INTEGER NOT NULL DEFAULT 0,
+	last_used_ms INTEGER NOT NULL DEFAULT 0,
+	evidence TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_lessons_ts ON lessons(ts_ms);
 
@@ -526,6 +530,10 @@ func Init(dir string) {
 	}
 	addColumnIfMissing(db, "auto_steps", "focus", "TEXT NOT NULL DEFAULT ''")
 	addColumnIfMissing(db, "brain_turns", "effort", "TEXT NOT NULL DEFAULT ''")
+	addColumnIfMissing(db, "lessons", "updated_ms", "INTEGER NOT NULL DEFAULT 0")
+	addColumnIfMissing(db, "lessons", "used_count", "INTEGER NOT NULL DEFAULT 0")
+	addColumnIfMissing(db, "lessons", "last_used_ms", "INTEGER NOT NULL DEFAULT 0")
+	addColumnIfMissing(db, "lessons", "evidence", "TEXT NOT NULL DEFAULT ''")
 	for _, pc := range [][2]string{
 		{"vec_chunks", "INTEGER NOT NULL DEFAULT 0"},
 		{"vec_bytes", "INTEGER NOT NULL DEFAULT 0"},
@@ -658,9 +666,8 @@ func isCropOrSeedBlock(name string) bool {
 // (thresholds dynamically loaded from policy.Get().Planner so they can be hot-tuned via config.json).
 func (s RecentStats) SevereAnomaly() (bool, string) {
 	p := policy.Get().Planner
-	if s.Deaths >= int64(p.AnomalyDeaths) {
-		return true, fmt.Sprintf("deaths=%d", s.Deaths)
-	}
+	// Deaths are review input, not a hard todo-reset trigger: the slow brain keeps long-horizon
+	// project todos across deaths and decides adjustments from the world/death digest instead.
 	if s.PFStuck+s.PFNoPath >= int64(p.AnomalyPathFails) {
 		return true, fmt.Sprintf("stuck=%d,no_path=%d", s.PFStuck, s.PFNoPath)
 	}
