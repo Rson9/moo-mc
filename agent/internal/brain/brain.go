@@ -1294,13 +1294,15 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 		return "", false, err
 	}
 
-	// Guard against truncated tool JSON when finish_reason == "length"
-	if res.FinishReason == "length" && len(res.ToolCalls) > 0 {
-		for _, tc := range res.ToolCalls {
-			var js map[string]any
-			if json.Unmarshal([]byte(tc.Function.Arguments), &js) != nil {
+	// Filter out hallucinated tool names or truncated/invalid JSON arguments against canonical
+	// DefinitionsFor(hasRCON) BEFORE recording telemetry or building assistantMsg.
+	if len(res.ToolCalls) > 0 {
+		res.ToolCalls = filterValidToolCalls(res.ToolCalls, tools.DefinitionsFor(hasRCON))
+		if len(res.ToolCalls) == 0 {
+			if res.FinishReason == "length" {
 				return "", false, fmt.Errorf("LLM response truncated mid-tool-call (finish_reason=length)")
 			}
+			return "", false, fmt.Errorf("LLM returned no valid tool calls")
 		}
 	}
 
@@ -1401,19 +1403,6 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 			Description string `json:"description"`
 		}
 		_ = json.Unmarshal([]byte(raw), &meta)
-
-		// Reject hallucinated / malformed tool names before writing fake tool names into tool_calls telemetry.
-		if !tools.IsKnownToolName(fn) {
-			out := fmt.Sprintf(`{"ok":false,"reason":"unknown_tool","tool":%q,"hint":"不存在该工具名，请只调用已声明的标准工具（observe/go/dig/place/use/mark/todo/build/timer/cmd/chat/im/wiki/task）。"}`, fn)
-			b.log("WARN", fmt.Sprintf("拦截未知工具名 (%s)", fn))
-			stepMsgs = append(stepMsgs, Message{
-				Role:       "tool",
-				ToolCallID: tc.ID,
-				Name:       fn,
-				Content:    out,
-			})
-			continue
-		}
 
 		emitAbortedToolCall := func(reason, aborted, out string) {
 			dimSnap := "overworld"
@@ -1706,6 +1695,32 @@ func normalizedToolSig(name, rawArgs string) string {
 	delete(m, "description")
 	b, _ := json.Marshal(m)
 	return name + ":" + string(b)
+}
+
+func filterValidToolCalls(calls []ToolCall, toolDefs []tools.ToolDef) []ToolCall {
+	if len(calls) == 0 {
+		return nil
+	}
+	allowed := make(map[string]bool, len(toolDefs))
+	for _, td := range toolDefs {
+		allowed[td.Function.Name] = true
+	}
+	out := make([]ToolCall, 0, len(calls))
+	for _, tc := range calls {
+		if !allowed[tc.Function.Name] {
+			continue
+		}
+		raw := tc.Function.Arguments
+		if raw == "" {
+			raw = "{}"
+		}
+		var js map[string]any
+		if json.Unmarshal([]byte(raw), &js) != nil || js == nil {
+			continue
+		}
+		out = append(out, tc)
+	}
+	return out
 }
 
 func (b *Brain) effortUsed() string {

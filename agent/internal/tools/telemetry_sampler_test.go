@@ -54,7 +54,4 @@ func TestSampleMotionVectorSkipsSameDimTeleportAndRecordsNormalWalk(t *testing.T
 	if cnt != 1 || maxSpd > 5.0 {
 		t.Fatalf("expected exactly 1 normal walk motion_vector (teleport skipped), got cnt=%d maxSpd=%.2f", cnt, maxSpd)
 	}
-	if !IsKnownToolName("observe") || IsKnownToolName("observ") || IsKnownToolName("read_placeholder</arg>") {
-		t.Fatal("unexpected IsKnownToolName validation result")
-	}
 }
