@@ -165,10 +165,16 @@ func DialAndJoin(ctx context.Context, addr, username string, handlers Handlers, 
 }
 
 func (c *Client) Close() error {
+	if c == nil || c.conn == nil {
+		return nil
+	}
 	return c.conn.Close()
 }
 
 func (c *Client) WritePacket(p pk.Packet) error {
+	if c == nil || c.conn == nil {
+		return fmt.Errorf("client not connected")
+	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	return c.conn.WritePacket(p)
@@ -287,12 +293,12 @@ func (c *Client) configure() error {
 		pk.String("zh_cn"),
 		pk.Byte(6),           // view distance (6 chunks = 96 blocks radius, halves chunk RAM)
 		pk.VarInt(0),         // chat mode: enabled
-		pk.Boolean(true),    // chat colors
+		pk.Boolean(true),     // chat colors
 		pk.UnsignedByte(127), // displayed skin parts
-		pk.VarInt(1),        // main hand: right
-		pk.Boolean(false),   // enable text filtering
-		pk.Boolean(true),    // allow server listings
-		pk.VarInt(0),        // particle status: all
+		pk.VarInt(1),         // main hand: right
+		pk.Boolean(false),    // enable text filtering
+		pk.Boolean(true),     // allow server listings
+		pk.VarInt(0),         // particle status: all
 	)); err != nil {
 		return fmt.Errorf("send client_information: %w", err)
 	}

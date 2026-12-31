@@ -64,10 +64,11 @@ func (tb *Toolbox) stepBesideTillTarget(ctx context.Context, bx, by, bz int) {
 		pz+0.32 > float64(bz) && pz-0.32 < float64(bz+1) &&
 		math.Abs(py-float64(by+1)) < 0.9
 	belowSoilTop := py < float64(by)+0.5
+	horizDist := math.Hypot(float64(bx)+0.5-px, float64(bz)+0.5-pz)
 	under := tb.World.GetBlockName(int(math.Floor(px)), int(math.Floor(py-0.45)), int(math.Floor(pz)))
 	inWater := under == "water" || under == "bubble_column" ||
 		tb.World.GetBlockName(int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))) == "water"
-	if !overTile && !inWater && !belowSoilTop {
+	if !overTile && !inWater && !belowSoilTop && horizDist <= 1.85 {
 		return
 	}
 	type standCand struct {
@@ -81,7 +82,7 @@ func (tb *Toolbox) stepBesideTillTarget(ctx context.Context, bx, by, bz int) {
 				continue
 			}
 			hd := math.Hypot(float64(dx), float64(dz))
-			if hd > 2.6 {
+			if hd > 2.2 {
 				continue
 			}
 			for dy := 1; dy <= 2; dy++ {
@@ -89,9 +90,12 @@ func (tb *Toolbox) stepBesideTillTarget(ctx context.Context, bx, by, bz int) {
 				if !tb.isSafeStand(sx, sy, sz) {
 					continue
 				}
-				sc := math.Hypot(float64(sx)+0.5-px, float64(sz)+0.5-pz) + 0.3*hd
+				sc := math.Hypot(float64(sx)+0.5-px, float64(sz)+0.5-pz) + 0.75*hd
 				if tb.World.GetBlockName(sx, sy-1, sz) == "farmland" {
 					sc += 2.5 // prefer log border / grass over stepping onto another farmland tile
+				}
+				if isAnyCropBlock(tb.World.GetBlockName(sx, sy, sz)) {
+					sc += 1.5 // prefer standing outside planted crop stalks for unobstructed aim
 				}
 				cands = append(cands, standCand{pos: [3]int{sx, sy, sz}, score: sc})
 			}

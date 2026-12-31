@@ -400,16 +400,18 @@ func (tb *Toolbox) PlaceBurst(ctx context.Context, itemKw string, positions [][3
 		hz := float64(sup.refZ) + float64(sup.cz)
 		tb.Ctrl.LookAtFast(hx, hy, hz)
 
-		_ = tb.Client.WritePacket(pk.Marshal(
-			proto.C2SPlayUseItemOn,
-			pk.VarInt(0),
-			pk.Long(world.EncodeBlockPos(sup.refX, sup.refY, sup.refZ)),
-			pk.VarInt(sup.face),
-			pk.Float(sup.cx), pk.Float(sup.cy), pk.Float(sup.cz),
-			pk.Boolean(false), pk.Boolean(false),
-			pk.VarInt(tb.Ctrl.NextSeq()),
-		))
-		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+		if tb.Client != nil {
+			_ = tb.Client.WritePacket(pk.Marshal(
+				proto.C2SPlayUseItemOn,
+				pk.VarInt(0),
+				pk.Long(world.EncodeBlockPos(sup.refX, sup.refY, sup.refZ)),
+				pk.VarInt(sup.face),
+				pk.Float(sup.cx), pk.Float(sup.cy), pk.Float(sup.cz),
+				pk.Boolean(false), pk.Boolean(false),
+				pk.VarInt(tb.Ctrl.NextSeq()),
+			))
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+		}
 		tb.World.RecordSwing()
 		virtualSolid[p] = true
 		fired = append(fired, firedEntry{pos: p, prevBlk: prevBlk})
@@ -671,10 +673,14 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 			tb.Ctrl.SetSneak(true)
 			defer tb.Ctrl.SetSneak(false)
 		}
-		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerInput, pk.UnsignedByte(0x20)))
+		if tb.Client != nil {
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerInput, pk.UnsignedByte(0x20)))
+		}
 		time.Sleep(60 * time.Millisecond)
 		defer func() {
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerInput, pk.UnsignedByte(0x00)))
+			if tb.Client != nil {
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerInput, pk.UnsignedByte(0x00)))
+			}
 		}()
 	}
 
@@ -754,16 +760,18 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 		}
 	}
 
-	_ = tb.Client.WritePacket(pk.Marshal(
-		proto.C2SPlayUseItemOn,
-		pk.VarInt(0),
-		pk.Long(world.EncodeBlockPos(sup.refX, sup.refY, sup.refZ)),
-		pk.VarInt(sup.face),
-		pk.Float(sup.cx), pk.Float(sup.cy), pk.Float(sup.cz),
-		pk.Boolean(false), pk.Boolean(false),
-		pk.VarInt(tb.Ctrl.NextSeq()),
-	))
-	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+	if tb.Client != nil {
+		_ = tb.Client.WritePacket(pk.Marshal(
+			proto.C2SPlayUseItemOn,
+			pk.VarInt(0),
+			pk.Long(world.EncodeBlockPos(sup.refX, sup.refY, sup.refZ)),
+			pk.VarInt(sup.face),
+			pk.Float(sup.cx), pk.Float(sup.cy), pk.Float(sup.cz),
+			pk.Boolean(false), pk.Boolean(false),
+			pk.VarInt(tb.Ctrl.NextSeq()),
+		))
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+	}
 	tb.World.RecordSwing()
 
 	usedFacing, fdx, fdz := yawToCardinal(finalYaw)

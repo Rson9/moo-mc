@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -120,6 +121,9 @@ type MooAgent struct {
 	triggerCh             chan struct{}
 	plannerWakeCh         chan string
 	phaseEpoch            atomic.Uint64
+	brainTurnSeq          atomic.Uint64
+	mutexStallHits        atomic.Int32
+	onFatalStall          func(reason string)
 	plannerMu             sync.Mutex
 	plannerCancel         context.CancelFunc
 	lastIMAt              time.Time
@@ -1162,6 +1166,7 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 	a.onlineSince = time.Now()
 	a.offlineSince = time.Time{}
 	a.lastBrainOKAt = time.Now()
+	a.mutexStallHits.Store(0)
 	a.currentAction = "已进服就绪"
 	a.mu.Unlock()
 	if a.alerter != nil {
@@ -1437,6 +1442,7 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 		a.consecutiveLLMErrs = 0
 		curModel := a.cfg.Model
 		a.mu.Unlock()
+		a.brainTurnSeq.Add(1)
 		if a.alerter != nil {
 			a.alerter.Resolve("llm_quota", "LLM 调用已恢复正常", fmt.Sprintf("当前模型: %s", curModel))
 			a.alerter.Resolve("llm_error", "LLM 调用已恢复正常", fmt.Sprintf("当前模型: %s", curModel))
@@ -1846,37 +1852,100 @@ func (a *MooAgent) watchdogLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 		}
-		if a.alerter == nil || !a.alerter.Enabled() {
-			continue
-		}
-		a.mu.RLock()
-		online := a.online
-		paused := a.paused
-		apiKey := a.cfg.APIKey
-		model := a.cfg.Model
-		act := a.currentAction
-		lastOK := a.lastBrainOKAt
-		idleUntil := a.idleSleepingUntil
-		offlineSince := a.offlineSince
-		w := a.world
-		a.mu.RUnlock()
+		a.checkWatchdogOnce(time.Now())
+	}
+}
 
-		now := time.Now()
-		if !online && !offlineSince.IsZero() && now.Sub(offlineSince) >= 3*time.Minute {
-			a.alerter.Trigger("mc_offline", "MC 服务器连接持续断开",
-				fmt.Sprintf("目标服务器: %s\n已持续离线: %v\n当前状态: %s", a.cfg.MCAddr, now.Sub(offlineSince).Round(time.Second), act))
+func dumpAllGoroutineStacks() string {
+	buf := make([]byte, 256*1024)
+	n := runtime.Stack(buf, true)
+	return string(buf[:n])
+}
+
+func tryAcquireWorldRLock(w *world.World) bool {
+	if w == nil {
+		return false
+	}
+	for i := 0; i < 4; i++ {
+		if w.Mu.TryRLock() {
+			return true
 		}
-		isIdleSleeping := !idleUntil.IsZero() && now.Before(idleUntil.Add(30*time.Second))
-		if online && !paused && !isIdleSleeping && apiKey != "" && !lastOK.IsZero() && now.Sub(lastOK) >= 5*time.Minute {
-			stateDesc := "未知"
-			if w != nil {
-				w.Mu.RLock()
-				stateDesc = fmt.Sprintf("HP=%.0f Food=%d Pos=[%.0f,%.0f,%.0f] Dim=%s", w.Health, w.Food, w.X, w.Y, w.Z, w.Dimension)
-				w.Mu.RUnlock()
+		time.Sleep(15 * time.Millisecond)
+	}
+	return false
+}
+
+func (a *MooAgent) triggerFatalStall(reason, detail string) {
+	stacks := dumpAllGoroutineStacks()
+	log.Printf("[WATCHDOG] FATAL STALL (%s): %s\n%s", reason, detail, stacks)
+	a.Log("ERR", fmt.Sprintf("[WATCHDOG] 检测到进程级卡死(%s): %s，主动退出交由守护进程恢复", reason, detail))
+	if a.alerter != nil && a.alerter.Enabled() {
+		a.alerter.Trigger("agent_fatal_stall", "Agent 死锁或严重卡死已触发自愈重启", detail)
+	}
+	if a.onFatalStall != nil {
+		a.onFatalStall(reason)
+		return
+	}
+	os.Exit(2)
+}
+
+func (a *MooAgent) checkWatchdogOnce(now time.Time) {
+	a.mu.RLock()
+	online := a.online
+	paused := a.paused
+	apiKey := a.cfg.APIKey
+	model := a.cfg.Model
+	act := a.currentAction
+	lastOK := a.lastBrainOKAt
+	idleUntil := a.idleSleepingUntil
+	offlineSince := a.offlineSince
+	mcAddr := a.cfg.MCAddr
+	w := a.world
+	a.mu.RUnlock()
+
+	alerterOn := a.alerter != nil && a.alerter.Enabled()
+	if !online && !offlineSince.IsZero() && now.Sub(offlineSince) >= 3*time.Minute {
+		if alerterOn {
+			a.alerter.Trigger("mc_offline", "MC 服务器连接持续断开",
+				fmt.Sprintf("目标服务器: %s\n已持续离线: %v\n当前状态: %s", mcAddr, now.Sub(offlineSince).Round(time.Second), act))
+		}
+	}
+
+	// Non-blocking World.Mu liveness probe: never call blocking w.Mu.RLock() inside watchdogLoop,
+	// otherwise a w.Mu deadlock freezes the watchdog itself!
+	stateDesc := "未知"
+	if online && w != nil {
+		if tryAcquireWorldRLock(w) {
+			a.mutexStallHits.Store(0)
+			stateDesc = fmt.Sprintf("HP=%.0f Food=%d Pos=[%.0f,%.0f,%.0f] Dim=%s", w.Health, w.Food, w.X, w.Y, w.Z, w.Dimension)
+			w.Mu.RUnlock()
+		} else {
+			stateDesc = "World.Mu 锁死无响应"
+			if hits := a.mutexStallHits.Add(1); hits >= 2 {
+				a.triggerFatalStall("world_mutex_deadlock",
+					fmt.Sprintf("World.Mu 连续 %d 次心跳无法获取读锁，当前动作: %s", hits, act))
+				return
 			}
-			a.alerter.Trigger("agent_stall", "Agent 思考停滞超过 5 分钟",
-				fmt.Sprintf("已停滞时长: %v\n当前模型: %s\n卡住动作: %s\n世界状态: %s\n\n可能原因：某工具执行卡住、网络挂起或模型接口无响应。",
-					now.Sub(lastOK).Round(time.Second), model, act, stateDesc))
+		}
+	} else {
+		a.mutexStallHits.Store(0)
+	}
+
+	isIdleSleeping := !idleUntil.IsZero() && now.Before(idleUntil.Add(30*time.Second))
+	if online && !paused && !isIdleSleeping && apiKey != "" && !lastOK.IsZero() {
+		stallDur := now.Sub(lastOK)
+		if stallDur >= 10*time.Minute {
+			a.triggerFatalStall("agent_stall_timeout",
+				fmt.Sprintf("思考循环已停滞 %v (模型=%s, 动作=%s, 状态=%s)", stallDur.Round(time.Second), model, act, stateDesc))
+			return
+		}
+		if stallDur >= 5*time.Minute {
+			a.Log("WARN", fmt.Sprintf("[WATCHDOG] Agent 思考停滞已达 %v (动作=%s, 状态=%s)", stallDur.Round(time.Second), act, stateDesc))
+			if alerterOn {
+				a.alerter.Trigger("agent_stall", "Agent 思考停滞超过 5 分钟",
+					fmt.Sprintf("已停滞时长: %v\n当前模型: %s\n卡住动作: %s\n世界状态: %s\n\n可能原因：某工具执行卡住、网络挂起或模型接口无响应。",
+						stallDur.Round(time.Second), model, act, stateDesc))
+			}
 		}
 	}
 }

@@ -132,6 +132,13 @@ func (tb *Toolbox) buildFarm(ctx context.Context, args map[string]any) map[strin
 	}
 	waterPresent := proto.IsWaterSource(tb.World.GetBlockState(plan.Water[0], plan.Water[1], plan.Water[2]))
 	items.Bucket = inv["water_bucket"] > 0
+	if !waterPresent && !items.Bucket && inv["bucket"] > 0 {
+		if src, ok := tb.findNearbyWaterSource(14); ok {
+			_ = tb.Use(ctx, map[string]any{"action": "interact", "item": "bucket", "x": float64(src[0]), "y": float64(src[1]), "z": float64(src[2])})
+			inv = tb.World.InvSummary()
+			items.Bucket = inv["water_bucket"] > 0
+		}
+	}
 
 	// Never build on top of existing structures.
 	for x := plan.MinX - 1; x <= plan.MaxX+1; x++ {
@@ -153,7 +160,11 @@ func (tb *Toolbox) buildFarm(ctx context.Context, args map[string]any) map[strin
 		missing = append(missing, "种子(wheat_seeds 等)")
 	}
 	if !waterPresent && !items.Bucket {
-		missing = append(missing, "水桶(water_bucket)")
+		if inv["bucket"] > 0 {
+			missing = append(missing, "满水桶(water_bucket，当前背包只有空桶 bucket；需先找静止水源 level=0 舀满，流动水无法舀取)")
+		} else {
+			missing = append(missing, "水桶(water_bucket)")
+		}
 	}
 	if len(missing) > 0 {
 		return map[string]any{"ok": false, "reason": "insufficient_materials", "missing": missing,
@@ -273,7 +284,7 @@ func (tb *Toolbox) buildFarm(ctx context.Context, args map[string]any) map[strin
 		}
 		return soil[i][2] > soil[j][2]
 	})
-	tilled, soilTotal := 0, len(soil)
+	tilled, newlyTilled, consecTillFail, soilTotal := 0, 0, 0, len(soil)
 	for _, s := range soil {
 		if r := stopped(); r != "" {
 			break
@@ -283,10 +294,17 @@ func (tb *Toolbox) buildFarm(ctx context.Context, args map[string]any) map[strin
 			tilled++
 			continue
 		}
+		if consecTillFail >= 4 && newlyTilled == 0 {
+			break
+		}
 		tb.gotoNearBlock(ctx, s)
 		res := tb.Use(ctx, map[string]any{"action": "interact", "item": items.Hoe, "x": float64(s[0]), "y": float64(s[1]), "z": float64(s[2])})
 		if ok, _ := res["ok"].(bool); ok && tb.World.GetBlockName(s[0], s[1], s[2]) == "farmland" {
 			tilled++
+			newlyTilled++
+			consecTillFail = 0
+		} else {
+			consecTillFail++
 		}
 	}
 	note("耕地", tilled, soilTotal)
@@ -348,28 +366,69 @@ func (tb *Toolbox) buildFarm(ctx context.Context, args map[string]any) map[strin
 	}
 	tb.syncInventoryNow()
 
-	telemetry.Emit("struct_event", map[string]any{"kind": "farm_build", "sid": plan.record(dim, items).ID, "skind": "farm", "total": soilTotal, "done": tilled, "remaining": soilTotal - tilled, "detail": fmt.Sprintf("planted=%d/%d", planted, len(plantCells)), "dur_ms": time.Since(deadline.Add(-maxBuildBudget)).Milliseconds()})
+	telemetry.Emit("struct_event", map[string]any{"kind": "farm_build", "sid": plan.record(dim, items).ID, "skind": "farm", "total": soilTotal, "done": tilled, "remaining": soilTotal - tilled, "detail": fmt.Sprintf("newly_tilled=%d planted=%d/%d", newlyTilled, planted, len(plantCells)), "dur_ms": time.Since(deadline.Add(-maxBuildBudget)).Milliseconds()})
 	out := map[string]any{
-		"ok":        true,
-		"shape":     "farm",
-		"footprint": fmt.Sprintf("%dx%d", plan.MaxX-plan.MinX+1, plan.MaxZ-plan.MinZ+1),
-		"floor_y":   plan.FloorY,
-		"water":     plan.Water,
-		"tilled":    tilled,
-		"planted":   planted,
-		"steps":     phases,
+		"ok":           true,
+		"shape":        "farm",
+		"footprint":    fmt.Sprintf("%dx%d", plan.MaxX-plan.MinX+1, plan.MaxZ-plan.MinZ+1),
+		"floor_y":      plan.FloorY,
+		"water":        plan.Water,
+		"tilled":       tilled,
+		"newly_tilled": newlyTilled,
+		"planted":      planted,
+		"steps":        phases,
 	}
 	if r := stopped(); r != "" {
 		out["reason"] = r
-		if r == "time_budget" {
+		if r == "time_budget" && (newlyTilled > 0 || planted > 0) {
 			out["hint"] = "本次时间预算用尽；用相同参数再次调用 build(shape=farm) 即可从断点继续（已完成的格子自动跳过）。"
 		} else {
 			out["ok"] = false
+			if r == "time_budget" {
+				out["reason"] = "till_stalled"
+				out["hint"] = "本次未成功新开垦任何耕地，请停止在原地重复 build(shape=farm)，检查地块受保护状态或换一块平坦草地。"
+			}
 		}
+	} else if tilled < soilTotal && newlyTilled == 0 && planted == 0 {
+		out["ok"] = false
+		out["reason"] = "till_stalled"
+		out["hint"] = fmt.Sprintf("连续尝试后本轮新开垦 0 格（总计 %d/%d 格），请勿继续重复调用 build(shape=farm)，优先收割现有耕地或另选空地。", tilled, soilTotal)
 	} else if tilled < soilTotal {
-		out["hint"] = fmt.Sprintf("还有 %d 格没耕成功（多为上方被占/不是草泥地），再次 build(shape=farm) 重试或检查地形。", soilTotal-tilled)
+		out["hint"] = fmt.Sprintf("本次新开垦 %d 格，还有 %d 格未耕（多为上方被占/不是草泥地），可检查障碍后再补耕。", newlyTilled, soilTotal-tilled)
 	}
 	return out
+}
+
+// findNearbyWaterSource scans within radius blocks for a still water source block (fluid level == 0)
+// that an empty bucket can actually scoop into a water_bucket.
+func (tb *Toolbox) findNearbyWaterSource(radius int) ([3]int, bool) {
+	if tb == nil || tb.World == nil {
+		return [3]int{}, false
+	}
+	px, py, pz := tb.World.Pos()
+	cx, cy, cz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
+	best := [3]int{}
+	bestDist := math.MaxFloat64
+	found := false
+	tb.World.Mu.RLock()
+	for dx := -radius; dx <= radius; dx++ {
+		for dz := -radius; dz <= radius; dz++ {
+			for dy := -5; dy <= 4; dy++ {
+				bx, by, bz := cx+dx, cy+dy, cz+dz
+				if !proto.IsWaterSource(tb.World.GetBlockStateLocked(bx, by, bz)) {
+					continue
+				}
+				d := float64(dx*dx + dy*dy + dz*dz)
+				if d < bestDist {
+					bestDist = d
+					best = [3]int{bx, by, bz}
+					found = true
+				}
+			}
+		}
+	}
+	tb.World.Mu.RUnlock()
+	return best, found
 }
 
 // gotoNearBlock walks to within comfortable reach of p (best effort).

@@ -19,8 +19,7 @@ func isLiquidItem(name string) bool {
 		// powder_snow_bucket is a SolidBucketItem (placed via C2SPlayUseItemOn); milk_bucket is drinkable.
 		return false
 	}
-	return name == "bucket" || strings.HasSuffix(name, "_bucket") ||
-		name == "glass_bottle" || name == "fishing_rod"
+	return name == "bucket" || strings.HasSuffix(name, "_bucket") || name == "glass_bottle"
 }
 
 // isBlockTransformerItem uses MC 26.4.1 generated item component + block_transformer metadata
@@ -1409,32 +1408,32 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		}
 		if !(isMace && onGnd && !world.IsLiquid(feetBlk) && tb.Ctrl != nil && !useCrit) {
 			if useWTap {
-			// W-Tap: brief START_SPRINTING right before attack for full vanilla sprint-knockback,
-			// then STOP_SPRINTING immediately so the next swing resets sprint-knockback too.
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerCommand, pk.VarInt(selfID), pk.VarInt(1), pk.VarInt(0)))
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(target.ID)))
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerCommand, pk.VarInt(selfID), pk.VarInt(2), pk.VarInt(0)))
-		} else if useCrit {
-			// Ensure not sprinting (vanilla forbids crits while sprinting), jump, wait until descending (VY < 0), then strike!
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerCommand, pk.VarInt(selfID), pk.VarInt(2), pk.VarInt(0)))
-			tb.Ctrl.Jump(140 * time.Millisecond)
-			critDeadline := time.Now().Add(260 * time.Millisecond)
-			for time.Now().Before(critDeadline) && ctx.Err() == nil {
-				tb.World.Mu.RLock()
-				falling := !tb.World.OnGround && tb.World.VY < -0.04
-				tb.World.Mu.RUnlock()
-				if falling {
-					break
+				// W-Tap: brief START_SPRINTING right before attack for full vanilla sprint-knockback,
+				// then STOP_SPRINTING immediately so the next swing resets sprint-knockback too.
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerCommand, pk.VarInt(selfID), pk.VarInt(1), pk.VarInt(0)))
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(target.ID)))
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerCommand, pk.VarInt(selfID), pk.VarInt(2), pk.VarInt(0)))
+			} else if useCrit {
+				// Ensure not sprinting (vanilla forbids crits while sprinting), jump, wait until descending (VY < 0), then strike!
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerCommand, pk.VarInt(selfID), pk.VarInt(2), pk.VarInt(0)))
+				tb.Ctrl.Jump(140 * time.Millisecond)
+				critDeadline := time.Now().Add(260 * time.Millisecond)
+				for time.Now().Before(critDeadline) && ctx.Err() == nil {
+					tb.World.Mu.RLock()
+					falling := !tb.World.OnGround && tb.World.VY < -0.04
+					tb.World.Mu.RUnlock()
+					if falling {
+						break
+					}
+					time.Sleep(25 * time.Millisecond)
 				}
-				time.Sleep(25 * time.Millisecond)
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(target.ID)))
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+			} else {
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(target.ID)))
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
 			}
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(target.ID)))
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
-		} else {
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(target.ID)))
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
-		}
 		}
 		tb.World.RecordSwing()
 		hits++
@@ -1863,7 +1862,35 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 
 	if hasBlock {
 		tb.closeActiveWindow()
-		if mv := tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by+1), float64(bz)+0.5, 2.4, 0); mv.Reason == "interrupted_by_damage" {
+		held := equipped
+		if held == "" {
+			held = tb.World.HeldItem().Name
+		}
+		// Route fishing_rod with target water coordinates directly to the bobber bite state machine
+		// instead of treating it as a 400ms one-shot block click!
+		if held == "fishing_rod" || itemKw == "fishing_rod" {
+			px, py, pz := tb.World.Pos()
+			if dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py+1.62, pz) > 6.5 {
+				if mv := tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by+1), float64(bz)+0.5, 4.2, 8*time.Second); mv.Reason == "interrupted_by_damage" {
+					return map[string]any{"ok": false, "reason": "interrupted_by_damage", "pos": [3]int{bx, by, bz}, "hint": "走近水面途中受到攻击，已中止。"}
+				}
+			}
+			tb.Ctrl.LookAt(float64(bx)+0.5, float64(by)+0.6, float64(bz)+0.5)
+			time.Sleep(65 * time.Millisecond)
+			return tb.useFishingRod(ctx)
+		}
+
+		isHoe := proto.ItemHasTag(held, proto.ItemTagHoe) || proto.ItemHasTag(itemKw, proto.ItemTagHoe)
+		// Auto-snap off-by-one y+1 air coordinates onto the tillable soil directly below (e.g. y=70 air over y=69 grass_block).
+		if isHoe && world.IsAir(tb.World.GetBlockName(bx, by, bz)) && isHoeTillable(tb.World.GetBlockName(bx, by-1, bz)) {
+			by--
+		}
+
+		approachRange := 2.4
+		if isHoe {
+			approachRange = 1.75
+		}
+		if mv := tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by+1), float64(bz)+0.5, approachRange, 0); mv.Reason == "interrupted_by_damage" {
 			return map[string]any{"ok": false, "reason": "interrupted_by_damage", "pos": [3]int{bx, by, bz}, "hint": "走近方块途中受到攻击，已中止。"}
 		}
 		px, py, pz := tb.World.Pos()
@@ -1871,9 +1898,18 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 			return map[string]any{"ok": false, "reason": "too_far", "pos": [3]int{bx, by, bz}, "hint": "距离方块太远够不到。"}
 		}
 		fresh := tb.World.GetBlockName(bx, by, bz)
-		held := equipped
 		if held == "" {
 			held = tb.World.HeldItem().Name
+		}
+		if world.IsAir(fresh) && !isLiquidItem(held) {
+			return map[string]any{
+				"ok":     false,
+				"reason": "target_is_air",
+				"block":  "air",
+				"pos":    [3]int{bx, by, bz},
+				"item":   equipped,
+				"hint":   fmt.Sprintf("目标坐标 [%d,%d,%d] 是空气而非实体方块（若要耕地或交互地面，请传地面土块本身的 y 坐标）。", bx, by, bz),
+			}
 		}
 		if fresh == "iron_door" || fresh == "iron_trapdoor" {
 			return map[string]any{
@@ -1902,7 +1938,7 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 		}
 		// Tilling needs AIR directly above the soil (vanilla BlockTransformer hoe.json) and the player not standing
 		// right on top of the tile being converted to 0.9375-high farmland or bobbing in an irrigation trench.
-		isHoe := proto.ItemHasTag(held, proto.ItemTagHoe) || proto.ItemHasTag(itemKw, proto.ItemTagHoe)
+		isHoe = proto.ItemHasTag(held, proto.ItemTagHoe) || proto.ItemHasTag(itemKw, proto.ItemTagHoe)
 		if isHoe && isHoeTillable(fresh) {
 			tb.stepBesideTillTarget(ctx, bx, by, bz)
 			if reason, hint := tb.prepareTillSpot(ctx, bx, by, bz); reason != "" {
@@ -2047,8 +2083,13 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 		aimY := float64(by) + 0.5
 		hitY := float32(0.5)
 		if !isBlockSwitch {
-			aimY = float64(by) + 1.0
-			hitY = 1.0
+			if fresh == "dirt_path" || fresh == "farmland" {
+				aimY = float64(by) + 0.9375
+				hitY = 0.9375
+			} else {
+				aimY = float64(by) + 1.0
+				hitY = 1.0
+			}
 		}
 		syncAimAndSend := func(face int32, cx, cy, cz float32) {
 			hx := float64(bx) + float64(cx)
@@ -2120,7 +2161,7 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 				tb.World.HeldSlot = equipSlot
 				tb.World.Mu.Unlock()
 				time.Sleep(55 * time.Millisecond)
-				rFace, rcx, rcy, rcz := int32(1), float32(0.5), float32(0.5), float32(0.5)
+				rFace, rcx, rcy, rcz := int32(1), float32(0.5), hitY, float32(0.5)
 				epx, _, epz := tb.World.Pos()
 				type sideOpt struct {
 					face       int32
@@ -2159,7 +2200,13 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 		if fresh == "composter" && blockChanged && !itemChanged && tb.Ctrl != nil {
 			_ = tb.collectNearbyDrops(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 5.5, 2, preDrops)
 		}
-		if equipped != "" && !blockChanged && !itemChanged && equipped != "compass" {
+		isInteractiveStation := isBlockSwitch || world.IsContainer(fresh) || world.IsFurnace(fresh) ||
+			fresh == "crafting_table" || fresh == "enchanting_table" || fresh == "anvil" ||
+			fresh == "chipped_anvil" || fresh == "damaged_anvil" || fresh == "grindstone" ||
+			fresh == "smithing_table" || fresh == "stonecutter" || fresh == "loom" ||
+			fresh == "cartography_table" || fresh == "brewing_stand" || fresh == "beacon" ||
+			proto.BlockHasTag(fresh, proto.BlockTagSign|proto.BlockTagBed)
+		if !blockChanged && !itemChanged && ((equipped != "" && equipped != "compass") || !isInteractiveStation) {
 			return map[string]any{
 				"ok":        false,
 				"reason":    "no_effect",
@@ -2168,7 +2215,7 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 				"pos":       [3]int{bx, by, bz},
 				"item":      equipped,
 				"heldCount": heldAfter.Count,
-				"hint":      "服务端未产生任何方块状态或物品消耗变化（该物品可能无法作用于此方块，或方块已达上限）。",
+				"hint":      "服务端未产生任何方块状态或物品消耗变化（该物品可能无法作用于此方块，或空手对普通地形右键无效）。",
 			}
 		}
 		res := map[string]any{

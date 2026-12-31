@@ -1675,7 +1675,9 @@ func (tb *Toolbox) selectHotbar(slot int) {
 	}
 	tb.World.HeldSlot = slot
 	tb.World.Mu.Unlock()
-	_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlaySetCarriedItem, pk.Short(slot)))
+	if tb.Client != nil {
+		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlaySetCarriedItem, pk.Short(slot)))
+	}
 }
 
 // syncInventoryNow fetches live Inventory & equipment SNBT from the server in a single RCON batch.

@@ -12,6 +12,7 @@ import (
 	"github.com/minorcell/moo-mc/agent/internal/policy"
 	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 	"github.com/minorcell/moo-mc/agent/internal/tools"
+	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
 func (a *MooAgent) renderWorldMemory() string {
@@ -152,6 +153,23 @@ func (a *MooAgent) TriggerSlowBrain(reason string) {
 	}
 }
 
+// shouldRunPeriodicPlanner gates periodic Slow-Brain evaluations under idleThrottle:
+// macro events (dim_change, death, milestone) always run; periodic evaluations also run
+// whenever Fast Brain has executed at least 1 new turn since our last strategic pass,
+// preventing Slow-Brain starvation when companion players disconnect.
+func (a *MooAgent) shouldRunPeriodicPlanner(wakeReason string, curTurnSeq, lastPlannedTurnSeq uint64, w *world.World) bool {
+	if wakeReason != "periodic" {
+		return true
+	}
+	if !a.idleThrottleEnabled() {
+		return true
+	}
+	if curTurnSeq > lastPlannedTurnSeq {
+		return true
+	}
+	return a.hasActivePresence(w)
+}
+
 // strategicPlannerLoop runs asynchronously in the background (Brain #3 / Slow Brain):
 //   - Wakes on BOTH periodic interval (default 8m) AND macro watermark events (dimension switch,
 //     death/respawn, milestone discovery), preempting any stale in-flight LLM call immediately.
@@ -197,10 +215,11 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 	firstDelay := 15 * time.Second
 	prevStrat := a.brain.GetStrategyPlan()
 	var (
-		waterlineMs     int64 = prevStrat.WaterlineMs
-		lastResetAtMs   int64 = prevStrat.LastResetAtMs
-		lastObservedDim string
-		lastRunAt       time.Time
+		waterlineMs        int64  = prevStrat.WaterlineMs
+		lastResetAtMs      int64  = prevStrat.LastResetAtMs
+		lastPlannedTurnSeq uint64 = a.brainTurnSeq.Load()
+		lastObservedDim    string
+		lastRunAt          time.Time
 	)
 	for {
 		pp := policy.Get().Planner
@@ -247,8 +266,11 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 		if paused || apiKey == "" || tb == nil || tb.World == nil {
 			continue
 		}
-		// Never drop critical macro-event wakeups (death / dim_change / milestone) under idle throttle!
-		if wakeReason == "periodic" && a.idleThrottleEnabled() && !a.hasActivePresence(tb.World) {
+		// Never drop critical macro-event wakeups (death / dim_change / milestone), and NEVER skip
+		// periodic strategic supervision when Fast Brain has executed new turns since our last pass
+		// (even if companion players logged off and hasActivePresence is false!).
+		curTurnSeq := a.brainTurnSeq.Load()
+		if !a.shouldRunPeriodicPlanner(wakeReason, curTurnSeq, lastPlannedTurnSeq, tb.World) {
 			continue
 		}
 
@@ -282,6 +304,7 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 			continue
 		}
 		lastRunAt = time.Now()
+		lastPlannedTurnSeq = curTurnSeq
 
 		// Cancellable per-pass context so macro events preempt stale in-flight Slow Brain calls immediately.
 		planCtx, cancelPlan := context.WithCancel(ctx)

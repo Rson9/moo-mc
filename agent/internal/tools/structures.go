@@ -295,16 +295,25 @@ func (tb *Toolbox) RepairStructures(ctx context.Context, args map[string]any) ma
 		}
 		if stopped == "" && len(till) > 0 {
 			if hoe := pickInvItem(inv, "", func(n string) bool { return strings.HasSuffix(n, "_hoe") }); hoe != "" {
-				for _, tp := range till {
+				tillRepaired, consecFail := 0, 0
+				for idx, tp := range till {
 					if ctx.Err() != nil || time.Now().After(deadline) {
 						stopped = "time_budget"
+						stillMissing += len(till) - idx
+						break
+					}
+					if consecFail >= 3 && tillRepaired == 0 {
+						stillMissing += len(till) - idx
 						break
 					}
 					res := tb.Use(ctx, map[string]any{"action": "interact", "item": hoe, "x": float64(tp[0]), "y": float64(tp[1]), "z": float64(tp[2])})
-					if ok, _ := res["ok"].(bool); ok {
+					if ok, _ := res["ok"].(bool); ok && tb.World.GetBlockName(tp[0], tp[1], tp[2]) == "farmland" {
 						repaired++
+						tillRepaired++
+						consecFail = 0
 					} else {
 						stillMissing++
+						consecFail++
 					}
 				}
 			} else {
@@ -318,8 +327,12 @@ func (tb *Toolbox) RepairStructures(ctx context.Context, args map[string]any) ma
 	}
 	tb.syncInventoryNow()
 	telemetry.Emit("struct_event", map[string]any{"kind": "repair", "sid": onlyID, "total": len(jobs), "missing": totalMissing, "done": repaired, "remaining": stillMissing, "dur_ms": time.Since(deadline.Add(-maxBuildBudget)).Milliseconds(), "detail": stopped})
+	okOut := stopped == "" || (stopped == "time_budget" && repaired > 0)
+	if totalMissing > 0 && repaired == 0 {
+		okOut = false
+	}
 	out := map[string]any{
-		"ok":        stopped == "" || stopped == "time_budget",
+		"ok":        okOut,
 		"shape":     "repair",
 		"missing":   totalMissing,
 		"repaired":  repaired,
@@ -327,20 +340,26 @@ func (tb *Toolbox) RepairStructures(ctx context.Context, args map[string]any) ma
 	}
 	if len(needMore) > 0 {
 		out["need_materials"] = needMore
+		if !okOut && stopped == "" {
+			out["reason"] = "insufficient_materials"
+		}
 		out["hint"] = "部分方块缺材料，备齐 need_materials 后再次 build(shape=repair) 继续维修。"
+	} else if !okOut && stopped == "" {
+		out["reason"] = "repair_stalled"
+		out["hint"] = "本次维修未能恢复任何缺失方块（如耕地无法翻耕或位置受阻），请检查现场障碍，勿连续空转重试。"
 	}
 	if stopped != "" {
 		out["reason"] = stopped
-		if stopped == "time_budget" {
+		if stopped == "time_budget" && repaired > 0 {
 			out["hint"] = "时间预算用尽，再次调用 build(shape=repair) 继续维修。"
 		}
 	}
 	return out
 }
 
-// pourWaterAt pours a water source into the (already dug) 1x1 cell p by standing right on an adjacent rim
-// block so the downward BucketItem.use() eye-ray cleanly hits the bottom floor (p[0], p[1]-1, p[2]) top face
-// instead of clipping the rim lip and spilling floating water onto p[1]+1.
+// pourWaterAt pours a water source into the (already dug) 1x1 cell p by ensuring a solid basin floor beneath p
+// (so water never drains into a hollow cave below) and standing right on an adjacent rim block so the downward
+// BucketItem.use() eye-ray cleanly hits the bottom floor (p[0], p[1]-1, p[2]) top face.
 func (tb *Toolbox) pourWaterAt(ctx context.Context, p [3]int) bool {
 	st := tb.World.GetBlockState(p[0], p[1], p[2])
 	if proto.IsWaterSource(st) {
@@ -349,6 +368,15 @@ func (tb *Toolbox) pourWaterAt(ctx context.Context, p [3]int) bool {
 	cur := proto.BlockNameByState(st)
 	if !world.IsAir(cur) && !world.IsReplaceable(cur) {
 		return false
+	}
+	if below := tb.World.GetBlockName(p[0], p[1]-1, p[2]); !world.IsSolid(below) {
+		plugItem := pickInvItem(tb.World.InvSummary(), "", func(n string) bool {
+			return n == "dirt" || n == "cobblestone" || n == "stone" || n == "cobbled_deepslate"
+		})
+		if plugItem != "" {
+			tb.gotoNearBlock(ctx, [3]int{p[0], p[1] - 1, p[2]})
+			_ = tb.Place(ctx, map[string]any{"item": plugItem, "x": float64(p[0]), "y": float64(p[1] - 1), "z": float64(p[2]), "_no_move": true})
+		}
 	}
 	px, py, pz := tb.World.Pos()
 	// Stand directly adjacent to the pit (horiz dist <= 1.5m, not 3+ blocks away) so eye ray clears the pit rim!
@@ -370,7 +398,17 @@ func (tb *Toolbox) pourWaterAt(ctx context.Context, p [3]int) bool {
 	if foundEdge && (horizToPit > 1.55 || horizToPit < 0.55 || math.Abs(py-float64(p[1]+1)) > 0.6) {
 		_ = tb.Ctrl.Goto(ctx, float64(bestEdge[0])+0.5, float64(bestEdge[1]), float64(bestEdge[2])+0.5, 0.45, 8*time.Second)
 	}
-	_ = tb.Use(ctx, map[string]any{"action": "interact", "item": "water_bucket", "x": float64(p[0]), "y": float64(p[1] - 1), "z": float64(p[2])})
+	clickTarget := [3]int{p[0], p[1] - 1, p[2]}
+	if !world.IsSolid(tb.World.GetBlockName(clickTarget[0], clickTarget[1], clickTarget[2])) {
+		for _, off := range [][3]int{{1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}} {
+			nb := [3]int{p[0] + off[0], p[1] + off[1], p[2] + off[2]}
+			if world.IsSolid(tb.World.GetBlockName(nb[0], nb[1], nb[2])) {
+				clickTarget = nb
+				break
+			}
+		}
+	}
+	_ = tb.Use(ctx, map[string]any{"action": "interact", "item": "water_bucket", "x": float64(clickTarget[0]), "y": float64(clickTarget[1]), "z": float64(clickTarget[2])})
 	for i := 0; i < 8; i++ {
 		if proto.IsWaterSource(tb.World.GetBlockState(p[0], p[1], p[2])) {
 			return true

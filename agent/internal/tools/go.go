@@ -115,8 +115,12 @@ func (tb *Toolbox) BlockOps() *motion.BlockOps {
 			if blk == "" || world.IsPassable(blk) {
 				return 0
 			}
-			// Never tunnel through structures / base terrain when walking around is possible.
+			// Never tunnel through structures / base terrain or dig out our own standing support over an abyss/lava.
 			if tb.structureProtection(x, y, z, blk) != "" {
+				return protectedBreak
+			}
+			px, py, pz := tb.World.Pos()
+			if tb.isUnsafeUnderfootDig(px, py, pz, x, y, z) {
 				return protectedBreak
 			}
 			// Estimate ticks using best hotbar/held tool for this block.
