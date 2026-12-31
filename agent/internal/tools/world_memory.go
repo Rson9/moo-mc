@@ -1,11 +1,8 @@
 package tools
 
 import (
-	"encoding/json"
 	"fmt"
 	"math"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -26,6 +23,7 @@ type POI struct {
 	Kind        string         `json:"kind"` // chest | workstation | bed | portal | village | spawner | farm | ore
 	Block       string         `json:"block"`
 	Pos         [3]int         `json:"pos"`
+	Inspected   bool           `json:"inspected,omitempty"`
 	Vec         [4]int         `json:"vec,omitempty"`
 	Items       map[string]int `json:"items,omitempty"`
 	UpdatedAt   int64          `json:"updated_at"`
@@ -48,22 +46,24 @@ type PeerStatus struct {
 	UpdatedAt int64             `json:"updated_at"`
 }
 
-// PalaceLocus groups nearby facilities within ~36m into a single Memory Palace room/anchor
-// so dozens of scattered chests, workstations, beds, and farms collapse into one structured summary.
+// PalaceLocus groups nearby facilities within ~36m XZ and <=16m vertical Y into a single 3D Memory Palace room/anchor
+// so high-altitude End Ships (Y=135) never collapse into ground towers (Y=93), while explicitly surfacing uninspected treasure chests.
 type PalaceLocus struct {
-	Dim           string   `json:"dim"`
-	Center        [3]int   `json:"center"`
-	DistM         int      `json:"dist_m"`
-	Chests        int      `json:"chests"`
-	ChestPos      [3]int   `json:"chest_pos,omitempty"`
-	Workstations  []string `json:"workstations,omitempty"`
-	Beds          int      `json:"beds,omitempty"`
-	Portals       []string `json:"portals,omitempty"`
-	FarmPos       *[3]int  `json:"farm_pos,omitempty"`
-	FarmVec       [4]int   `json:"farm_vec,omitempty"`
-	FarmStatus    string   `json:"farm_status,omitempty"`
-	FarmUpdatedAt int64    `json:"farm_updated_at,omitempty"`
-	TopStock      []string `json:"top_stock,omitempty"`
+	Dim               string   `json:"dim"`
+	Center            [3]int   `json:"center"`
+	DistM             int      `json:"dist_m"`
+	Chests            int      `json:"chests"`
+	ChestPos          [3]int   `json:"chest_pos,omitempty"`
+	UninspectedChests int      `json:"uninspected_chests,omitempty"`
+	UninspectedPos    [3]int   `json:"uninspected_pos,omitempty"`
+	Workstations      []string `json:"workstations,omitempty"`
+	Beds              int      `json:"beds,omitempty"`
+	Portals           []string `json:"portals,omitempty"`
+	FarmPos           *[3]int  `json:"farm_pos,omitempty"`
+	FarmVec           [4]int   `json:"farm_vec,omitempty"`
+	FarmStatus        string   `json:"farm_status,omitempty"`
+	FarmUpdatedAt     int64    `json:"farm_updated_at,omitempty"`
+	TopStock          []string `json:"top_stock,omitempty"`
 }
 
 type ChestStockHit struct {
@@ -110,14 +110,16 @@ type worldMemoryFile struct {
 	Peers map[string]PeerStatus `json:"peers,omitempty"`
 }
 
-// WorldMemoryStore persists automatically discovered POIs, chest contents, teammate pegs, and durable world facts across sessions.
+// WorldMemoryStore persists automatically discovered POIs, inverted chest item indexes, teammate pegs,
+// and durable world facts in SQLite WAL (state.db) with synchronized O(1) in-memory secondary indexes.
 type WorldMemoryStore struct {
 	mu            sync.RWMutex
-	filePath      string
+	sdb           *StateDB
 	pois          map[string]POI
+	byDim         map[string]map[string]struct{} // dim -> poiKey set
+	itemIndex     map[string]map[string]int      // lower(item) -> poiKey -> count
 	facts         map[string]WorldFact
 	peers         map[string]PeerStatus
-	dirty         bool
 	OnMilestone   func(key string)
 	revMu         sync.Mutex
 	scannedRev    map[string]map[world.ChunkKey]uint32
@@ -125,60 +127,230 @@ type WorldMemoryStore struct {
 	ChunksSkipped atomic.Int64
 }
 
-func NewWorldMemoryStore(filePath string) *WorldMemoryStore {
-	if filePath == "" {
-		filePath = "/tmp/moo-agent-world-memory.json"
-	}
+func NewWorldMemoryStore(pathOrDir string) *WorldMemoryStore {
+	sdb := OpenStateDB(pathOrDir)
 	wm := &WorldMemoryStore{
-		filePath: filePath,
-		pois:     make(map[string]POI),
-		facts:    make(map[string]WorldFact),
-		peers:    make(map[string]PeerStatus),
+		sdb:       sdb,
+		pois:      make(map[string]POI),
+		byDim:     make(map[string]map[string]struct{}),
+		itemIndex: make(map[string]map[string]int),
+		facts:     make(map[string]WorldFact),
+		peers:     make(map[string]PeerStatus),
 	}
-	// Drop legacy noisy/untracked POIs from disk on load if their block is no longer tracked.
-	if raw, err := os.ReadFile(filePath); err == nil {
-		var f worldMemoryFile
-		if json.Unmarshal(raw, &f) == nil {
-			for _, p := range f.POIs {
-				if k, _ := classifyPOIBlock(p.Block); k == "" && len(p.Items) == 0 {
-					wm.dirty = true
-					continue
-				}
-				if p.Key == "" {
-					p.Key = poiKey(p.Dim, p.Pos)
-				}
-				// Migrate legacy mis-classified POIs (spawners were once stored as "village").
-				if k, _ := classifyPOIBlock(p.Block); k != "" && k != p.Kind && p.Kind == "village" {
-					p.Kind = k
-					wm.dirty = true
-				}
-				wm.pois[p.Key] = p
-			}
-			for k, fact := range f.Facts {
-				if k != "" && fact.Value != "" {
-					if fact.Key == "" {
-						fact.Key = k
-					}
-					wm.facts[k] = fact
+	wm.loadFromDBLocked()
+	wm.coalesceFarmPatchesLocked()
+	wm.pruneLocked()
+	return wm
+}
+
+func (wm *WorldMemoryStore) putMemLocked(p POI) {
+	p.Dim = normalizeDimName(p.Dim)
+	if p.Key == "" {
+		p.Key = poiKey(p.Dim, p.Pos)
+	}
+	if old, existed := wm.pois[p.Key]; existed && len(old.Items) > 0 {
+		for item := range old.Items {
+			li := strings.ToLower(item)
+			if m := wm.itemIndex[li]; m != nil {
+				delete(m, p.Key)
+				if len(m) == 0 {
+					delete(wm.itemIndex, li)
 				}
 			}
-			for k, peer := range f.Peers {
-				nk := strings.ToLower(strings.TrimSpace(k))
-				if nk == "" {
-					nk = strings.ToLower(strings.TrimSpace(peer.Name))
-				}
-				if nk != "" {
-					if peer.Name == "" {
-						peer.Name = k
-					}
-					wm.peers[nk] = peer
-				}
-			}
-			wm.coalesceFarmPatchesLocked()
-			wm.pruneLocked()
 		}
 	}
-	return wm
+	wm.pois[p.Key] = p
+	dm := wm.byDim[p.Dim]
+	if dm == nil {
+		dm = make(map[string]struct{})
+		wm.byDim[p.Dim] = dm
+	}
+	dm[p.Key] = struct{}{}
+	for item, cnt := range p.Items {
+		if cnt <= 0 || item == "" {
+			continue
+		}
+		li := strings.ToLower(item)
+		im := wm.itemIndex[li]
+		if im == nil {
+			im = make(map[string]int)
+			wm.itemIndex[li] = im
+		}
+		im[p.Key] = cnt
+	}
+}
+
+func (wm *WorldMemoryStore) delMemLocked(k string) (POI, bool) {
+	old, ok := wm.pois[k]
+	if !ok {
+		return POI{}, false
+	}
+	delete(wm.pois, k)
+	if dm := wm.byDim[old.Dim]; dm != nil {
+		delete(dm, k)
+	}
+	for item := range old.Items {
+		li := strings.ToLower(item)
+		if im := wm.itemIndex[li]; im != nil {
+			delete(im, k)
+			if len(im) == 0 {
+				delete(wm.itemIndex, li)
+			}
+		}
+	}
+	return old, true
+}
+
+func (wm *WorldMemoryStore) loadFromDBLocked() {
+	if wm.sdb == nil || wm.sdb.db == nil {
+		return
+	}
+	db := wm.sdb.db
+	itemsByKey := make(map[string]map[string]int)
+	if irows, err := db.Query(`SELECT dim, x, y, z, item, count FROM poi_items WHERE count > 0`); err == nil {
+		for irows.Next() {
+			var dim, item string
+			var x, y, z, cnt int
+			if irows.Scan(&dim, &x, &y, &z, &item, &cnt) == nil && item != "" && cnt > 0 {
+				k := poiKey(dim, [3]int{x, y, z})
+				m := itemsByKey[k]
+				if m == nil {
+					m = make(map[string]int)
+					itemsByKey[k] = m
+				}
+				m[item] = cnt
+			}
+		}
+		irows.Close()
+	}
+
+	var dropPos [][4]any
+	if rows, err := db.Query(`SELECT dim, x, y, z, kind, block, inspected, v0, v1, v2, v3, updated_at, last_used_at, access_count FROM pois`); err == nil {
+		for rows.Next() {
+			var p POI
+			var insp int
+			if rows.Scan(&p.Dim, &p.Pos[0], &p.Pos[1], &p.Pos[2], &p.Kind, &p.Block, &insp,
+				&p.Vec[0], &p.Vec[1], &p.Vec[2], &p.Vec[3], &p.UpdatedAt, &p.LastUsedAt, &p.AccessCount) != nil {
+				continue
+			}
+			p.Dim = normalizeDimName(p.Dim)
+			p.Key = poiKey(p.Dim, p.Pos)
+			p.Inspected = insp != 0
+			p.Items = itemsByKey[p.Key]
+			if len(p.Items) > 0 {
+				p.Inspected = true
+			}
+			if k, _ := classifyPOIBlock(p.Block); k == "" && len(p.Items) == 0 {
+				dropPos = append(dropPos, [4]any{p.Dim, p.Pos[0], p.Pos[1], p.Pos[2]})
+				continue
+			} else if k != "" && k != p.Kind && p.Kind == "village" {
+				p.Kind = k
+			}
+			wm.putMemLocked(p)
+		}
+		rows.Close()
+	}
+	for _, dp := range dropPos {
+		_, _ = db.Exec(`DELETE FROM pois WHERE dim=? AND x=? AND y=? AND z=?`, dp[0], dp[1], dp[2], dp[3])
+	}
+
+	if frows, err := db.Query(`SELECT key, value, detail, updated_at FROM world_facts`); err == nil {
+		for frows.Next() {
+			var f WorldFact
+			if frows.Scan(&f.Key, &f.Value, &f.Detail, &f.UpdatedAt) == nil && f.Key != "" {
+				wm.facts[f.Key] = f
+			}
+		}
+		frows.Close()
+	}
+
+	if prows, err := db.Query(`SELECT key, name, dim, x, y, z, has_pos, held_item, food_tag, ready, intent, last_chat, updated_at FROM peers`); err == nil {
+		for prows.Next() {
+			var k, foodTag string
+			var p PeerStatus
+			var hasPos, ready int
+			if prows.Scan(&k, &p.Name, &p.Dim, &p.Pos[0], &p.Pos[1], &p.Pos[2], &hasPos, &p.HeldItem, &foodTag, &ready, &p.Intent, &p.LastChat, &p.UpdatedAt) == nil && k != "" {
+				p.HasPos = hasPos != 0
+				p.Ready = ready != 0
+				if foodTag != "" {
+					p.Tags = map[string]string{"food": foodTag}
+				}
+				if p.Name == "" {
+					p.Name = k
+				}
+				wm.peers[k] = p
+			}
+		}
+		prows.Close()
+	}
+}
+
+func (wm *WorldMemoryStore) dbUpsertPOIsLocked(upserts []POI, deletes []POI, syncItems bool) {
+	if wm.sdb == nil || wm.sdb.db == nil || (len(upserts) == 0 && len(deletes) == 0) {
+		return
+	}
+	tx, err := wm.sdb.db.Begin()
+	if err != nil {
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for _, d := range deletes {
+		_, _ = tx.Exec(`DELETE FROM pois WHERE dim=? AND x=? AND y=? AND z=?`, d.Dim, d.Pos[0], d.Pos[1], d.Pos[2])
+		_, _ = tx.Exec(`DELETE FROM poi_items WHERE dim=? AND x=? AND y=? AND z=?`, d.Dim, d.Pos[0], d.Pos[1], d.Pos[2])
+	}
+	if len(upserts) > 0 {
+		stmt, err := tx.Prepare(`INSERT OR REPLACE INTO pois (dim, x, y, z, kind, block, inspected, v0, v1, v2, v3, updated_at, last_used_at, access_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return
+		}
+		defer stmt.Close()
+		for _, p := range upserts {
+			insp := 0
+			if p.Inspected {
+				insp = 1
+			}
+			if _, err := stmt.Exec(p.Dim, p.Pos[0], p.Pos[1], p.Pos[2], p.Kind, p.Block, insp, p.Vec[0], p.Vec[1], p.Vec[2], p.Vec[3], p.UpdatedAt, p.LastUsedAt, p.AccessCount); err != nil {
+				return
+			}
+			if syncItems {
+				_, _ = tx.Exec(`DELETE FROM poi_items WHERE dim=? AND x=? AND y=? AND z=?`, p.Dim, p.Pos[0], p.Pos[1], p.Pos[2])
+				for item, cnt := range p.Items {
+					if cnt > 0 && item != "" {
+						_, _ = tx.Exec(`INSERT INTO poi_items (dim, x, y, z, item, count) VALUES (?, ?, ?, ?, ?, ?)`, p.Dim, p.Pos[0], p.Pos[1], p.Pos[2], item, cnt)
+					}
+				}
+			}
+		}
+	}
+	_ = tx.Commit()
+}
+
+func (wm *WorldMemoryStore) dbUpsertFactLocked(f WorldFact) {
+	if wm.sdb == nil || wm.sdb.db == nil || f.Key == "" {
+		return
+	}
+	_, _ = wm.sdb.db.Exec(`INSERT OR REPLACE INTO world_facts (key, value, detail, updated_at) VALUES (?, ?, ?, ?)`,
+		f.Key, f.Value, f.Detail, f.UpdatedAt)
+}
+
+func (wm *WorldMemoryStore) dbUpsertPeerLocked(nk string, p PeerStatus) {
+	if wm.sdb == nil || wm.sdb.db == nil || nk == "" {
+		return
+	}
+	hasPos, ready := 0, 0
+	if p.HasPos {
+		hasPos = 1
+	}
+	if p.Ready {
+		ready = 1
+	}
+	foodTag := ""
+	if p.Tags != nil {
+		foodTag = p.Tags["food"]
+	}
+	_, _ = wm.sdb.db.Exec(`INSERT OR REPLACE INTO peers (key, name, dim, x, y, z, has_pos, held_item, food_tag, ready, intent, last_chat, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		nk, p.Name, p.Dim, p.Pos[0], p.Pos[1], p.Pos[2], hasPos, p.HeldItem, foodTag, ready, p.Intent, p.LastChat, p.UpdatedAt)
 }
 
 // SetFact persists a durable world-state fact on the World-State Blackboard.
@@ -197,14 +369,14 @@ func (wm *WorldMemoryStore) SetFact(key, value, detail string) {
 	if prev, ok := wm.facts[k]; ok && prev.Value == v && prev.Detail == d {
 		return
 	}
-	wm.facts[k] = WorldFact{
+	f := WorldFact{
 		Key:       k,
 		Value:     v,
 		Detail:    d,
 		UpdatedAt: time.Now().Unix(),
 	}
-	wm.dirty = true
-	wm.persistLocked()
+	wm.facts[k] = f
+	wm.dbUpsertFactLocked(f)
 }
 
 // GetFact returns a durable fact from the World-State Blackboard.
@@ -316,43 +488,14 @@ func poiPriority(kind string) int {
 	}
 }
 
-func (wm *WorldMemoryStore) persistLocked() {
-	if wm == nil || !wm.dirty || wm.filePath == "" {
-		return
-	}
-	list := make([]POI, 0, len(wm.pois))
-	for _, p := range wm.pois {
-		list = append(list, p)
-	}
-	sort.Slice(list, func(i, j int) bool {
-		if list[i].Dim != list[j].Dim {
-			return list[i].Dim < list[j].Dim
-		}
-		if list[i].Kind != list[j].Kind {
-			return list[i].Kind < list[j].Kind
-		}
-		return list[i].Key < list[j].Key
-	})
-	raw, err := json.MarshalIndent(worldMemoryFile{POIs: list, Facts: wm.facts, Peers: wm.peers}, "", "  ")
-	if err != nil {
-		return
-	}
-	_ = os.MkdirAll(filepath.Dir(wm.filePath), 0755)
-	tmp := wm.filePath + ".tmp"
-	if os.WriteFile(tmp, raw, 0644) == nil {
-		if os.Rename(tmp, wm.filePath) == nil {
-			wm.dirty = false
-		}
-	}
-}
-
 func (wm *WorldMemoryStore) pruneLocked() {
 	// Keep all high-value facilities (portal, milestone, bed, chest, workstation, village) unbounded,
-	// while capping noisy transient terrain POIs (ore, farm) by recency so world_memory.json stays compact.
+	// while capping noisy transient terrain POIs (ore, farm) by recency.
 	caps := map[string]int{
 		"ore":  180,
 		"farm": 120,
 	}
+	var deleted []POI
 	for kind, limit := range caps {
 		var entries []POI
 		for _, p := range wm.pois {
@@ -370,13 +513,17 @@ func (wm *WorldMemoryStore) pruneLocked() {
 			return entries[i].Key < entries[j].Key
 		})
 		for _, evict := range entries[limit:] {
-			delete(wm.pois, evict.Key)
-			wm.dirty = true
+			if old, ok := wm.delMemLocked(evict.Key); ok {
+				deleted = append(deleted, old)
+			}
 		}
+	}
+	if len(deleted) > 0 {
+		wm.dbUpsertPOIsLocked(nil, deleted, false)
 	}
 }
 
-// RecordChestContents updates the remembered contents of a chest/barrel/shulker and persists to disk.
+// RecordChestContents updates the remembered contents of a chest/barrel/shulker in SQLite poi_items inverted index.
 func (wm *WorldMemoryStore) RecordChestContents(dim string, pos [3]int, block string, items map[string]int) {
 	if wm == nil {
 		return
@@ -395,19 +542,20 @@ func (wm *WorldMemoryStore) RecordChestContents(dim string, pos [3]int, block st
 	now := time.Now().Unix()
 	wm.mu.Lock()
 	prev := wm.pois[k]
-	wm.pois[k] = POI{
+	updated := POI{
 		Key:         k,
 		Dim:         d,
 		Kind:        "chest",
 		Block:       block,
 		Pos:         pos,
+		Inspected:   true,
 		Items:       copied,
 		UpdatedAt:   now,
 		LastUsedAt:  now,
 		AccessCount: prev.AccessCount + 1,
 	}
-	wm.dirty = true
-	wm.persistLocked()
+	wm.putMemLocked(updated)
+	wm.dbUpsertPOIsLocked([]POI{updated}, nil, true)
 	wm.mu.Unlock()
 }
 
@@ -542,10 +690,8 @@ func (wm *WorldMemoryStore) ScanLoadedChunks(w *world.World) int {
 	// Only re-validate existing POIs in loaded chunks whose revision changed (or wasn't verified yet).
 	wm.mu.RLock()
 	var staleKeys []string
-	for k, p := range wm.pois {
-		if p.Dim != dim {
-			continue
-		}
+	for k := range wm.byDim[dim] {
+		p := wm.pois[k]
 		ck := world.ChunkKey{X: int32(p.Pos[0] >> 4), Z: int32(p.Pos[2] >> 4)}
 		if !loadedSet[ck] {
 			continue
@@ -607,38 +753,45 @@ func (wm *WorldMemoryStore) ScanLoadedChunks(w *world.World) int {
 	now := time.Now().Unix()
 	added := 0
 	var newMilestones []string
+	var deletedPOIs []POI
+	var upsertedPOIs []POI
+	var upsertedFacts []WorldFact
 	wm.mu.Lock()
 	for _, sk := range staleKeys {
-		delete(wm.pois, sk)
-		wm.dirty = true
+		if old, ok := wm.delMemLocked(sk); ok {
+			deletedPOIs = append(deletedPOIs, old)
+		}
 	}
 	for _, d := range discovered {
 		// Automatically record high-signal world milestones on the persistent blackboard.
 		switch d.block {
 		case "dragon_egg":
 			_, seenBefore := wm.facts["ender_dragon_slain"]
-			wm.facts["dragon_egg_seen"] = WorldFact{
+			f1 := WorldFact{
 				Key: "dragon_egg_seen", Value: "true",
 				Detail:    fmt.Sprintf("%s@[%d,%d,%d]", dim, d.pos[0], d.pos[1], d.pos[2]),
 				UpdatedAt: now,
 			}
-			wm.facts["ender_dragon_slain"] = WorldFact{
+			f2 := WorldFact{
 				Key: "ender_dragon_slain", Value: "true",
 				Detail:    fmt.Sprintf("已见龙蛋于%s@[%d,%d,%d]，无需再刷珍珠/找要塞打龙", dim, d.pos[0], d.pos[1], d.pos[2]),
 				UpdatedAt: now,
 			}
-			wm.dirty = true
+			wm.facts["dragon_egg_seen"] = f1
+			wm.facts["ender_dragon_slain"] = f2
+			upsertedFacts = append(upsertedFacts, f1, f2)
 			if !seenBefore {
 				newMilestones = append(newMilestones, "ender_dragon_slain")
 			}
 		case "end_portal":
 			_, seenBefore := wm.facts["end_portal_active"]
-			wm.facts["end_portal_active"] = WorldFact{
+			f := WorldFact{
 				Key: "end_portal_active", Value: "true",
 				Detail:    fmt.Sprintf("%s@[%d,%d,%d]", dim, d.pos[0], d.pos[1], d.pos[2]),
 				UpdatedAt: now,
 			}
-			wm.dirty = true
+			wm.facts["end_portal_active"] = f
+			upsertedFacts = append(upsertedFacts, f)
 			if !seenBefore {
 				newMilestones = append(newMilestones, "end_portal_active")
 			}
@@ -649,8 +802,8 @@ func (wm *WorldMemoryStore) ScanLoadedChunks(w *world.World) int {
 				existing.Block = d.block
 				existing.Kind = d.kind
 				existing.UpdatedAt = now
-				wm.pois[k] = existing
-				wm.dirty = true
+				wm.putMemLocked(existing)
+				upsertedPOIs = append(upsertedPOIs, existing)
 			}
 			continue
 		}
@@ -663,8 +816,9 @@ func (wm *WorldMemoryStore) ScanLoadedChunks(w *world.World) int {
 			clusterRadiusSq = 24 * 24
 		}
 		clustered := false
-		for _, existing := range wm.pois {
-			if existing.Dim != dim || existing.Kind != d.kind || existing.Block != d.block {
+		for ek := range wm.byDim[dim] {
+			existing := wm.pois[ek]
+			if existing.Kind != d.kind || existing.Block != d.block {
 				continue
 			}
 			if d.perChunk && d.kind != "farm" && int32(existing.Pos[0]>>4) == d.chunkKey[0] && int32(existing.Pos[2]>>4) == d.chunkKey[1] {
@@ -682,7 +836,7 @@ func (wm *WorldMemoryStore) ScanLoadedChunks(w *world.World) int {
 		if clustered {
 			continue
 		}
-		wm.pois[k] = POI{
+		np := POI{
 			Key:       k,
 			Dim:       dim,
 			Kind:      d.kind,
@@ -690,22 +844,28 @@ func (wm *WorldMemoryStore) ScanLoadedChunks(w *world.World) int {
 			Pos:       d.pos,
 			UpdatedAt: now,
 		}
-		wm.dirty = true
+		wm.putMemLocked(np)
+		upsertedPOIs = append(upsertedPOIs, np)
 		added++
 	}
 	if dim == "the_nether" {
 		if _, exists := wm.facts["entered_nether"]; !exists {
-			wm.facts["entered_nether"] = WorldFact{Key: "entered_nether", Value: "true", UpdatedAt: now}
-			wm.dirty = true
+			f := WorldFact{Key: "entered_nether", Value: "true", UpdatedAt: now}
+			wm.facts["entered_nether"] = f
+			upsertedFacts = append(upsertedFacts, f)
 		}
 	} else if dim == "the_end" {
 		if _, exists := wm.facts["entered_end"]; !exists {
-			wm.facts["entered_end"] = WorldFact{Key: "entered_end", Value: "true", UpdatedAt: now}
-			wm.dirty = true
+			f := WorldFact{Key: "entered_end", Value: "true", UpdatedAt: now}
+			wm.facts["entered_end"] = f
+			upsertedFacts = append(upsertedFacts, f)
 		}
 	}
+	wm.dbUpsertPOIsLocked(upsertedPOIs, deletedPOIs, false)
+	for _, f := range upsertedFacts {
+		wm.dbUpsertFactLocked(f)
+	}
 	wm.pruneLocked()
-	wm.persistLocked()
 	cb := wm.OnMilestone
 	wm.mu.Unlock()
 	if cb != nil {
@@ -735,10 +895,8 @@ func (wm *WorldMemoryStore) FindNearestFiltered(dim string, px, py, pz float64, 
 
 	wm.mu.RLock()
 	defer wm.mu.RUnlock()
-	for _, p := range wm.pois {
-		if p.Dim != d {
-			continue
-		}
+	for k := range wm.byDim[d] {
+		p := wm.pois[k]
 		if kind != "" && p.Kind != kind {
 			continue
 		}
@@ -761,7 +919,8 @@ func (wm *WorldMemoryStore) FindNearestFiltered(dim string, px, py, pz float64, 
 	return best, found
 }
 
-// FindChestWithItem returns the nearest remembered chest that contains an item matching kw.
+// FindChestWithItem returns the nearest remembered chest that contains an item matching kw,
+// consulting the inverted itemIndex instead of scanning all POIs.
 func (wm *WorldMemoryStore) FindChestWithItem(dim string, px, py, pz float64, kw string) (POI, int, bool) {
 	if wm == nil || strings.TrimSpace(kw) == "" {
 		return POI{}, 0, false
@@ -774,17 +933,19 @@ func (wm *WorldMemoryStore) FindChestWithItem(dim string, px, py, pz float64, kw
 
 	wm.mu.RLock()
 	defer wm.mu.RUnlock()
-	for _, p := range wm.pois {
-		if p.Dim != d || p.Kind != "chest" || len(p.Items) == 0 {
-			continue
-		}
-		cnt := 0
-		for name, n := range p.Items {
-			if n > 0 && matchesItemKeyword(name, kw) {
-				cnt += n
+	candidateCounts := make(map[string]int)
+	for itemName, byChest := range wm.itemIndex {
+		if matchesItemKeyword(itemName, kw) {
+			for pk, n := range byChest {
+				if n > 0 {
+					candidateCounts[pk] += n
+				}
 			}
 		}
-		if cnt <= 0 {
+	}
+	for pk, cnt := range candidateCounts {
+		p, ok := wm.pois[pk]
+		if !ok || p.Dim != d || p.Kind != "chest" || cnt <= 0 {
 			continue
 		}
 		dist := dist3(px, py, pz, float64(p.Pos[0])+0.5, float64(p.Pos[1])+0.5, float64(p.Pos[2])+0.5)
@@ -805,15 +966,17 @@ func (wm *WorldMemoryStore) List(dim string) []POI {
 	}
 	wm.mu.RLock()
 	defer wm.mu.RUnlock()
-	filter := ""
 	if dim != "" {
-		filter = normalizeDimName(dim)
+		filter := normalizeDimName(dim)
+		keys := wm.byDim[filter]
+		out := make([]POI, 0, len(keys))
+		for k := range keys {
+			out = append(out, wm.pois[k])
+		}
+		return out
 	}
 	out := make([]POI, 0, len(wm.pois))
 	for _, p := range wm.pois {
-		if filter != "" && p.Dim != filter {
-			continue
-		}
 		out = append(out, p)
 	}
 	return out
@@ -830,34 +993,42 @@ func expandMemoryQuery(query string) []string {
 		return r == ' ' || r == ',' || r == '，' || r == '、' || r == '/' || r == ';' || r == '；'
 	})
 	alias := map[string][]string{
-		"箱":   {"chest", "barrel"},
-		"箱子":  {"chest", "barrel"},
-		"存":   {"chest", "barrel"},
-		"炉":   {"furnace", "blast_furnace", "smoker"},
-		"熔炉":  {"furnace", "blast_furnace", "smoker"},
-		"烧":   {"furnace", "blast_furnace", "smoker"},
-		"工作台": {"crafting_table"},
-		"合成":  {"crafting_table"},
-		"床":   {"bed"},
-		"睡":   {"bed"},
-		"传送门": {"portal", "nether_portal", "end_portal"},
-		"地狱门": {"nether_portal", "portal"},
-		"下界":  {"nether_portal", "portal"},
-		"农田":  {"farmland", "farm"},
-		"种田":  {"farmland", "farm"},
-		"麦":   {"farmland", "wheat"},
-		"铁":   {"iron"},
-		"钻":   {"diamond"},
-		"钻石":  {"diamond"},
-		"金":   {"gold"},
-		"煤":   {"coal"},
-		"木":   {"log", "planks"},
-		"肉":   {"beef", "porkchop", "mutton", "chicken", "cooked"},
-		"食":   {"cooked", "bread", "beef", "porkchop", "apple", "wheat"},
-		"村":   {"bell", "village"},
-		"附魔":  {"enchanting_table"},
-		"铁砧":  {"anvil"},
-		"矿":   {"ore", "ancient_debris"},
+		"箱":      {"chest", "barrel"},
+		"箱子":     {"chest", "barrel"},
+		"存":      {"chest", "barrel"},
+		"炉":      {"furnace", "blast_furnace", "smoker"},
+		"熔炉":     {"furnace", "blast_furnace", "smoker"},
+		"烧":      {"furnace", "blast_furnace", "smoker"},
+		"工作台":    {"crafting_table"},
+		"合成":     {"crafting_table"},
+		"床":      {"bed"},
+		"睡":      {"bed"},
+		"传送门":    {"portal", "nether_portal", "end_portal"},
+		"地狱门":    {"nether_portal", "portal"},
+		"下界":     {"nether_portal", "portal"},
+		"农田":     {"farmland", "farm"},
+		"种田":     {"farmland", "farm"},
+		"麦":      {"farmland", "wheat"},
+		"铁":      {"iron"},
+		"钻":      {"diamond"},
+		"钻石":     {"diamond"},
+		"金":      {"gold"},
+		"煤":      {"coal"},
+		"木":      {"log", "planks"},
+		"肉":      {"beef", "porkchop", "mutton", "chicken", "cooked"},
+		"食":      {"cooked", "bread", "beef", "porkchop", "apple", "wheat"},
+		"村":      {"bell", "village"},
+		"附魔":     {"enchanting_table"},
+		"铁砧":     {"anvil"},
+		"矿":      {"ore", "ancient_debris"},
+		"鞘翅":     {"brewing_stand", "chest", "ender_chest", "shulker_box"},
+		"elytra": {"brewing_stand", "chest", "ender_chest", "shulker_box"},
+		"末地船":    {"brewing_stand", "chest", "ender_chest"},
+		"ship":   {"brewing_stand", "chest", "ender_chest"},
+		"末地城":    {"brewing_stand", "chest", "ender_chest", "shulker_box"},
+		"宝库":     {"brewing_stand", "chest", "ender_chest"},
+		"药":      {"brewing_stand", "blaze_powder", "nether_wart", "glass_bottle"},
+		"酿造":     {"brewing_stand", "blaze_powder", "nether_wart"},
 	}
 	seen := map[string]bool{}
 	var out []string
@@ -962,18 +1133,19 @@ func (wm *WorldMemoryStore) Recall(dim string, px, py, pz float64, query string,
 	out := make([]POI, 0, len(hits))
 	if len(hits) > 0 {
 		wm.mu.Lock()
+		var touched []POI
 		for _, h := range hits {
 			if cur, ok := wm.pois[h.poi.Key]; ok {
 				cur.AccessCount++
 				cur.LastUsedAt = now
 				wm.pois[h.poi.Key] = cur
-				wm.dirty = true
+				touched = append(touched, cur)
 				out = append(out, cur)
 			} else {
 				out = append(out, h.poi)
 			}
 		}
-		wm.persistLocked()
+		wm.dbUpsertPOIsLocked(touched, nil, false)
 		wm.mu.Unlock()
 	}
 	return out
@@ -1046,6 +1218,16 @@ func formatPOILine(p POI, px, py, pz float64) string {
 		st := farmStatusFromVec(p.Vec, p.UpdatedAt, time.Now().Unix())
 		line += fmt.Sprintf(" 状态:%s[耕:%d, 种:%d, 熟:%d]", st, p.Vec[0], p.Vec[1], p.Vec[2])
 	}
+	if p.Kind == "chest" {
+		if !p.Inspected && len(p.Items) == 0 {
+			line += " [未开荒]"
+			return line
+		}
+		if p.Inspected && len(p.Items) == 0 {
+			line += " [已搜空]"
+			return line
+		}
+	}
 	if len(p.Items) > 0 {
 		type kv struct {
 			k   string
@@ -1097,8 +1279,8 @@ func (wm *WorldMemoryStore) RecallContextual(dim string, px, py, pz float64, con
 		linesUsed++
 	}
 
-	// 2. Top clustered Palace Rooms (Loci) in current dimension so base facilities stay unified at any distance.
-	loci := wm.SummarizeLoci(dim, px, py, pz, 2)
+	// 2. Top 3D-clustered Palace Rooms (Loci) in current dimension so vertical layers (e.g. Y=135 End Ship vs Y=93 tower) stay distinct.
+	loci := wm.SummarizeLoci(dim, px, py, pz, 3)
 	for _, loc := range loci {
 		if linesUsed >= maxLines-2 {
 			break
@@ -1120,8 +1302,13 @@ func (wm *WorldMemoryStore) RecallContextual(dim string, px, py, pz float64, con
 	}
 	cueParts = append(cueParts, "portal")
 
-	tokens := expandMemoryQuery(strings.Join(cueParts, " "))
+	cueJoined := strings.Join(cueParts, " ")
+	cueLow := strings.ToLower(cueJoined)
+	tokens := expandMemoryQuery(cueJoined)
 	d := normalizeDimName(dim)
+	wantExpeditionLoot := d == "the_end" || d == "the_nether" ||
+		strings.Contains(cueLow, "鞘翅") || strings.Contains(cueLow, "elytra") ||
+		strings.Contains(cueLow, "末地船") || strings.Contains(cueLow, "宝")
 
 	type scored struct {
 		poi   POI
@@ -1129,12 +1316,20 @@ func (wm *WorldMemoryStore) RecallContextual(dim string, px, py, pz float64, con
 	}
 	wm.mu.RLock()
 	var list []scored
-	for _, p := range wm.pois {
-		if p.Dim != d {
-			continue
+	for k := range wm.byDim[d] {
+		p := wm.pois[k]
+		if p.Kind == "chest" && p.Inspected && len(p.Items) == 0 {
+			continue // skip already-emptied chests
 		}
 		dist := dist3(px, py, pz, float64(p.Pos[0])+0.5, float64(p.Pos[1])+0.5, float64(p.Pos[2])+0.5)
 		sc := poiMatchScore(p, tokens, dist)
+		if wantExpeditionLoot {
+			if p.Kind == "chest" && !p.Inspected {
+				sc += 52.0 - dist*0.08
+			} else if p.Block == "brewing_stand" {
+				sc += 58.0 - dist*0.08
+			}
+		}
 		if dist <= 28 && (p.Kind == "chest" || p.Kind == "workstation" || p.Kind == "portal" || p.Kind == "bed" || p.Kind == "farm") {
 			sc += 20 - dist*0.4
 		}
@@ -1173,8 +1368,9 @@ func (wm *WorldMemoryStore) RenderForPrompt(dim string, px, py, pz float64, maxL
 	}
 	wm.mu.RLock()
 	var list []scored
-	for _, p := range wm.pois {
-		if p.Dim != d {
+	for k := range wm.byDim[d] {
+		p := wm.pois[k]
+		if p.Kind == "chest" && p.Inspected && len(p.Items) == 0 {
 			continue
 		}
 		dist := dist3(px, py, pz, float64(p.Pos[0])+0.5, float64(p.Pos[1])+0.5, float64(p.Pos[2])+0.5)
@@ -1185,13 +1381,17 @@ func (wm *WorldMemoryStore) RenderForPrompt(dim string, px, py, pz float64, maxL
 		return ""
 	}
 	sort.Slice(list, func(i, j int) bool {
-		si := float64(list[i].prio) + math.Log1p(float64(list[i].poi.AccessCount))*8.0 - list[i].dist*0.4
-		sj := float64(list[j].prio) + math.Log1p(float64(list[j].poi.AccessCount))*8.0 - list[j].dist*0.4
+		si := float64(list[i].prio) + math.Log1p(float64(list[i].poi.AccessCount))*8.0 - list[i].dist*0.25
+		sj := float64(list[j].prio) + math.Log1p(float64(list[j].poi.AccessCount))*8.0 - list[j].dist*0.25
 		if len(list[i].poi.Items) > 0 {
 			si += 18
+		} else if list[i].poi.Kind == "chest" && !list[i].poi.Inspected {
+			si += 26
 		}
 		if len(list[j].poi.Items) > 0 {
 			sj += 18
+		} else if list[j].poi.Kind == "chest" && !list[j].poi.Inspected {
+			sj += 26
 		}
 		return si > sj
 	})
@@ -1221,6 +1421,8 @@ func (wm *WorldMemoryStore) coalesceFarmPatchesLocked() {
 		return farms[i].UpdatedAt > farms[j].UpdatedAt
 	})
 	var kept []POI
+	var updated []POI
+	var deleted []POI
 	for _, f := range farms {
 		merged := false
 		for i := range kept {
@@ -1236,9 +1438,11 @@ func (wm *WorldMemoryStore) coalesceFarmPatchesLocked() {
 				if f.UpdatedAt > kept[i].UpdatedAt {
 					kept[i].UpdatedAt = f.UpdatedAt
 				}
-				wm.pois[kept[i].Key] = kept[i]
-				delete(wm.pois, f.Key)
-				wm.dirty = true
+				wm.putMemLocked(kept[i])
+				updated = append(updated, kept[i])
+				if old, ok := wm.delMemLocked(f.Key); ok {
+					deleted = append(deleted, old)
+				}
 				merged = true
 				break
 			}
@@ -1246,6 +1450,9 @@ func (wm *WorldMemoryStore) coalesceFarmPatchesLocked() {
 		if !merged {
 			kept = append(kept, f)
 		}
+	}
+	if len(updated) > 0 || len(deleted) > 0 {
+		wm.dbUpsertPOIsLocked(updated, deleted, false)
 	}
 }
 
@@ -1263,15 +1470,16 @@ func (wm *WorldMemoryStore) UpdateLocalFarmVector(dim string, cx, cy, cz, farmla
 	defer wm.mu.Unlock()
 
 	if farmland <= 0 {
-		for k, p := range wm.pois {
-			if p.Dim != d || p.Kind != "farm" {
+		for k := range wm.byDim[d] {
+			p := wm.pois[k]
+			if p.Kind != "farm" {
 				continue
 			}
 			dx, dy, dz := p.Pos[0]-cx, p.Pos[1]-cy, p.Pos[2]-cz
 			if dx >= -10 && dx <= 10 && dz >= -10 && dz <= 10 && dy >= -4 && dy <= 4 {
-				delete(wm.pois, k)
-				wm.dirty = true
-				wm.persistLocked()
+				if old, ok := wm.delMemLocked(k); ok {
+					wm.dbUpsertPOIsLocked(nil, []POI{old}, false)
+				}
 				return
 			}
 		}
@@ -1281,8 +1489,9 @@ func (wm *WorldMemoryStore) UpdateLocalFarmVector(dim string, cx, cy, cz, farmla
 	newVec := [4]int{farmland, growing, mature, hydrated}
 	bestKey := ""
 	bestDistSq := 28*28 + 1
-	for k, p := range wm.pois {
-		if p.Dim != d || p.Kind != "farm" {
+	for k := range wm.byDim[d] {
+		p := wm.pois[k]
+		if p.Kind != "farm" {
 			continue
 		}
 		dx, dz := p.Pos[0]-cx, p.Pos[2]-cz
@@ -1308,19 +1517,18 @@ func (wm *WorldMemoryStore) UpdateLocalFarmVector(dim string, cx, cy, cz, farmla
 		vecChanged := cur.Vec != newVec
 		cur.Vec = newVec
 		cur.UpdatedAt = now
-		wm.pois[bestKey] = cur
+		wm.putMemLocked(cur)
 		if vecChanged || now-cur.LastUsedAt >= 60 {
 			cur.LastUsedAt = now
-			wm.pois[bestKey] = cur
-			wm.dirty = true
-			wm.persistLocked()
+			wm.putMemLocked(cur)
+			wm.dbUpsertPOIsLocked([]POI{cur}, nil, false)
 		}
 		return
 	}
 
 	pos := [3]int{cx, cy, cz}
 	k := poiKey(d, pos)
-	wm.pois[k] = POI{
+	np := POI{
 		Key:        k,
 		Dim:        d,
 		Kind:       "farm",
@@ -1330,8 +1538,8 @@ func (wm *WorldMemoryStore) UpdateLocalFarmVector(dim string, cx, cy, cz, farmla
 		UpdatedAt:  now,
 		LastUsedAt: now,
 	}
-	wm.dirty = true
-	wm.persistLocked()
+	wm.putMemLocked(np)
+	wm.dbUpsertPOIsLocked([]POI{np}, nil, false)
 }
 
 // BestFarmPatch returns the highest-salience remembered farm patch vector in dim,
@@ -1469,13 +1677,10 @@ func (wm *WorldMemoryStore) ObserveVisiblePeers(w *world.World, selfName string)
 		wm.peers[nk] = cur
 		dx, dz := prevPos[0]-sp.pos[0], prevPos[2]-sp.pos[2]
 		if prevDim != dim || prevItem != cur.HeldItem || dx*dx+dz*dz >= 64 || now-prevUpd >= 60 {
-			needPersist = true
+			wm.dbUpsertPeerLocked(nk, cur)
 		}
 	}
-	if needPersist {
-		wm.dirty = true
-		wm.persistLocked()
-	}
+	_ = needPersist
 	wm.mu.Unlock()
 }
 
@@ -1543,8 +1748,7 @@ func (wm *WorldMemoryStore) ObservePeerChat(sender, fallbackDim, text string) {
 	cur.LastChat = string(r)
 	cur.UpdatedAt = now
 	wm.peers[nk] = cur
-	wm.dirty = true
-	wm.persistLocked()
+	wm.dbUpsertPeerLocked(nk, cur)
 	wm.mu.Unlock()
 }
 
@@ -1613,7 +1817,8 @@ func (wm *WorldMemoryStore) FormatPeersForPrompt() string {
 	return strings.Join(parts, "; ")
 }
 
-// SummarizeLoci folds scattered base POIs within ~36m into unified Memory Palace rooms (Loci).
+// SummarizeLoci folds nearby facilities within ~36m XZ AND <=16m vertical Y into unified 3D Memory Palace rooms (Loci),
+// keeping high-altitude End Ships (Y=135) separate from ground towers (Y=93) and surfacing uninspected treasure chests.
 func (wm *WorldMemoryStore) SummarizeLoci(dim string, px, py, pz float64, maxRooms int) []PalaceLocus {
 	if wm == nil {
 		return nil
@@ -1625,9 +1830,11 @@ func (wm *WorldMemoryStore) SummarizeLoci(dim string, px, py, pz float64, maxRoo
 	now := time.Now().Unix()
 
 	wm.mu.RLock()
-	var pois []POI
-	for _, p := range wm.pois {
-		if p.Dim == d && p.Kind != "ore" {
+	keys := wm.byDim[d]
+	pois := make([]POI, 0, len(keys))
+	for k := range keys {
+		p := wm.pois[k]
+		if p.Kind != "ore" {
 			pois = append(pois, p)
 		}
 	}
@@ -1647,6 +1854,8 @@ func (wm *WorldMemoryStore) SummarizeLoci(dim string, px, py, pz float64, maxRoo
 		sumX, sumY, sumZ, cnt int
 		chests                int
 		chestPos              [3]int
+		uninspected           int
+		uninspectedPos        [3]int
 		wsSet                 map[string]bool
 		portalSet             map[string]bool
 		beds                  int
@@ -1660,7 +1869,11 @@ func (wm *WorldMemoryStore) SummarizeLoci(dim string, px, py, pz float64, maxRoo
 		var target *roomAcc
 		bestD2 := 36*36 + 1
 		for _, rm := range rooms {
-			cx, cz := rm.sumX/rm.cnt, rm.sumZ/rm.cnt
+			cx, cy, cz := rm.sumX/rm.cnt, rm.sumY/rm.cnt, rm.sumZ/rm.cnt
+			dy := p.Pos[1] - cy
+			if dy < -16 || dy > 16 {
+				continue
+			}
 			dx, dz := p.Pos[0]-cx, p.Pos[2]-cz
 			d2 := dx*dx + dz*dz
 			if d2 <= 36*36 && d2 < bestD2 {
@@ -1682,7 +1895,13 @@ func (wm *WorldMemoryStore) SummarizeLoci(dim string, px, py, pz float64, maxRoo
 		target.cnt++
 		switch p.Kind {
 		case "chest":
-			if target.chests == 0 {
+			if !p.Inspected && len(p.Items) == 0 {
+				if target.uninspected == 0 {
+					target.uninspectedPos = p.Pos
+				}
+				target.uninspected++
+			}
+			if target.chests == 0 || (len(p.Items) > 0 && len(target.stock) == 0) {
 				target.chestPos = p.Pos
 			}
 			target.chests++
@@ -1719,8 +1938,12 @@ func (wm *WorldMemoryStore) SummarizeLoci(dim string, px, py, pz float64, maxRoo
 		center := [3]int{rm.sumX / rm.cnt, rm.sumY / rm.cnt, rm.sumZ / rm.cnt}
 		dist := dist3(px, py, pz, float64(center[0])+0.5, float64(center[1])+0.5, float64(center[2])+0.5)
 		var wsList, portalList []string
+		hasRareWS := false
 		for k := range rm.wsSet {
 			wsList = append(wsList, k)
+			if k == "brewing_stand" || k == "enchanting_table" || k == "smithing_table" || k == "anvil" {
+				hasRareWS = true
+			}
 		}
 		sort.Strings(wsList)
 		for k := range rm.portalSet {
@@ -1749,15 +1972,17 @@ func (wm *WorldMemoryStore) SummarizeLoci(dim string, px, py, pz float64, maxRoo
 		}
 
 		loc := PalaceLocus{
-			Dim:          d,
-			Center:       center,
-			DistM:        int(math.Round(dist)),
-			Chests:       rm.chests,
-			ChestPos:     rm.chestPos,
-			Workstations: wsList,
-			Beds:         rm.beds,
-			Portals:      portalList,
-			TopStock:     topStock,
+			Dim:               d,
+			Center:            center,
+			DistM:             int(math.Round(dist)),
+			Chests:            rm.chests,
+			ChestPos:          rm.chestPos,
+			UninspectedChests: rm.uninspected,
+			UninspectedPos:    rm.uninspectedPos,
+			Workstations:      wsList,
+			Beds:              rm.beds,
+			Portals:           portalList,
+			TopStock:          topStock,
 		}
 		if rm.farmPos != nil {
 			loc.FarmPos = rm.farmPos
@@ -1765,11 +1990,15 @@ func (wm *WorldMemoryStore) SummarizeLoci(dim string, px, py, pz float64, maxRoo
 			loc.FarmUpdatedAt = rm.farmUpdatedAt
 			loc.FarmStatus = farmStatusFromVec(rm.farmVec, rm.farmUpdatedAt, now)
 		}
-		richness := float64(rm.chests*14 + len(wsList)*12 + rm.beds*15 + len(portalList)*20)
+		inspectedChests := rm.chests - rm.uninspected
+		richness := float64(inspectedChests*12 + rm.uninspected*30 + len(wsList)*14 + rm.beds*15 + len(portalList)*20)
+		if hasRareWS {
+			richness += 26
+		}
 		if rm.farmPos != nil {
 			richness += 20 + float64(rm.farmVec[0])
 		}
-		out = append(out, scoredLocus{loc: loc, score: richness - dist*0.15})
+		out = append(out, scoredLocus{loc: loc, score: richness - dist*0.12})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].score > out[j].score })
 	if len(out) > maxRooms {
@@ -1784,8 +2013,13 @@ func (wm *WorldMemoryStore) SummarizeLoci(dim string, px, py, pz float64, maxRoo
 
 func formatPalaceLocusLine(loc PalaceLocus) string {
 	var segs []string
-	if loc.Chests > 0 {
-		s := fmt.Sprintf("箱×%d@[%d,%d,%d]", loc.Chests, loc.ChestPos[0], loc.ChestPos[1], loc.ChestPos[2])
+	if loc.UninspectedChests > 0 {
+		segs = append(segs, fmt.Sprintf("未开箱×%d@[%d,%d,%d]",
+			loc.UninspectedChests, loc.UninspectedPos[0], loc.UninspectedPos[1], loc.UninspectedPos[2]))
+	}
+	inspected := loc.Chests - loc.UninspectedChests
+	if inspected > 0 {
+		s := fmt.Sprintf("箱×%d@[%d,%d,%d]", inspected, loc.ChestPos[0], loc.ChestPos[1], loc.ChestPos[2])
 		if len(loc.TopStock) > 0 {
 			s += "(" + strings.Join(loc.TopStock, ",") + ")"
 		}
@@ -1882,6 +2116,9 @@ func (wm *WorldMemoryStore) RecallFourTuple(dim string, px, py, pz float64, inv 
 	now := time.Now().Unix()
 	wantFarm := strings.Contains(qLower, "farm") || strings.Contains(qLower, "农田") || strings.Contains(qLower, "田") ||
 		strings.Contains(qLower, "food") || strings.Contains(qLower, "食") || strings.Contains(qLower, "粮") || strings.Contains(qLower, "麦")
+	wantUninspectedLoot := strings.Contains(qLower, "鞘翅") || strings.Contains(qLower, "elytra") ||
+		strings.Contains(qLower, "末地船") || strings.Contains(qLower, "ship") ||
+		strings.Contains(qLower, "宝") || strings.Contains(qLower, "箱") || strings.Contains(qLower, "chest")
 
 	type cHit struct {
 		hit   ChestStockHit
@@ -1895,38 +2132,65 @@ func (wm *WorldMemoryStore) RecallFourTuple(dim string, px, py, pz float64, inv 
 	var patchHits []pHit
 
 	wm.mu.RLock()
-	for _, p := range wm.pois {
+	// 3. Inverted item -> chest lookup via wm.itemIndex (O(matching_items) instead of O(all_pois * items)).
+	matchedByChest := make(map[string]map[string]int)
+	qtyByChest := make(map[string]int)
+	for itemName, byChest := range wm.itemIndex {
+		if !itemMatchesQuerySemantic(itemName, qLower, tokens) {
+			continue
+		}
+		for pk, cnt := range byChest {
+			if cnt <= 0 {
+				continue
+			}
+			m := matchedByChest[pk]
+			if m == nil {
+				m = make(map[string]int)
+				matchedByChest[pk] = m
+			}
+			m[itemName] = cnt
+			qtyByChest[pk] += cnt
+		}
+	}
+	for pk, matched := range matchedByChest {
+		p, ok := wm.pois[pk]
+		if !ok {
+			continue
+		}
 		dist := dist3(px, py, pz, float64(p.Pos[0])+0.5, float64(p.Pos[1])+0.5, float64(p.Pos[2])+0.5)
 		dimPenalty := 0.0
 		if p.Dim != d {
 			dimPenalty = 25.0
 		}
-		if p.Kind == "chest" && len(p.Items) > 0 {
-			matched := make(map[string]int)
-			totalQty := 0
-			for item, cnt := range p.Items {
-				if cnt > 0 && itemMatchesQuerySemantic(item, qLower, tokens) {
-					matched[item] = cnt
-					totalQty += cnt
-				}
+		chestHits = append(chestHits, cHit{
+			hit: ChestStockHit{
+				Dim:     p.Dim,
+				Block:   p.Block,
+				Pos:     p.Pos,
+				DistM:   int(math.Round(dist)),
+				Matched: matched,
+			},
+			score: 60.0 + math.Min(float64(qtyByChest[pk]), 40.0) - dist*0.15 - dimPenalty,
+		})
+	}
+
+	// 4. Patches: workstations, portals, farms, ores, and uninspected treasure chests.
+	for _, p := range wm.pois {
+		if p.Kind == "chest" {
+			if p.Inspected || len(p.Items) > 0 || !wantUninspectedLoot {
+				continue
 			}
-			if len(matched) > 0 {
-				chestHits = append(chestHits, cHit{
-					hit: ChestStockHit{
-						Dim:     p.Dim,
-						Block:   p.Block,
-						Pos:     p.Pos,
-						DistM:   int(math.Round(dist)),
-						Matched: matched,
-					},
-					score: 60.0 + math.Min(float64(totalQty), 40.0) - dist*0.15 - dimPenalty,
-				})
-			}
-			continue
+		}
+		dist := dist3(px, py, pz, float64(p.Pos[0])+0.5, float64(p.Pos[1])+0.5, float64(p.Pos[2])+0.5)
+		dimPenalty := 0.0
+		if p.Dim != d {
+			dimPenalty = 25.0
 		}
 		sc := poiMatchScore(p, tokens, dist) - dimPenalty
 		if p.Kind == "farm" && wantFarm && sc <= 0 {
 			sc = 50.0 - dist*0.15 - dimPenalty
+		} else if p.Kind == "chest" && !p.Inspected && wantUninspectedLoot {
+			sc = 65.0 - dist*0.10 - dimPenalty
 		}
 		if sc > 0 {
 			ph := PatchHit{
@@ -1944,6 +2208,8 @@ func (wm *WorldMemoryStore) RecallFourTuple(dim string, px, py, pz float64, inv 
 				}
 				ph.Vec = v
 				ph.Status = farmStatusFromVec(v, p.UpdatedAt, now)
+			} else if p.Kind == "chest" && !p.Inspected {
+				ph.Status = "uninspected"
 			}
 			patchHits = append(patchHits, pHit{hit: ph, score: sc})
 		}

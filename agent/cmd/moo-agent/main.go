@@ -161,7 +161,7 @@ func runProbe(ctx context.Context, addr, username, authPass string) {
 	}()
 
 	time.Sleep(3 * time.Second)
-	tb := &tools.Toolbox{Client: client, World: w, Ctrl: ctrl, Marks: tools.NewMarkStore("/tmp/moo-probe-marks.json"), Username: username}
+	tb := &tools.Toolbox{Client: client, World: w, Ctrl: ctrl, Marks: tools.NewMarkStore("/tmp/moo-probe-state.db"), Username: username}
 	obs := tb.Observe(16)
 	rawObs, _ := json.Marshal(obs)
 	log.Printf("[PROBE OBSERVE] chunks=%d parseErrs=%d obs=%s", w.ChunksLoaded, w.ChunkParseErrors, string(rawObs))

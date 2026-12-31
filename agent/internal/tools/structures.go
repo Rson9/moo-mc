@@ -2,11 +2,8 @@ package tools
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"math"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -40,7 +37,7 @@ type StructureRecord struct {
 type structureStore struct {
 	mu     sync.Mutex
 	loaded bool
-	path   string
+	sdb    *StateDB
 	recs   map[string]*StructureRecord
 }
 
@@ -49,16 +46,31 @@ func (tb *Toolbox) structsLocked() *structureStore {
 	if !s.loaded {
 		s.loaded = true
 		s.recs = map[string]*StructureRecord{}
-		if tb.WorldMem != nil && tb.WorldMem.filePath != "" {
-			s.path = filepath.Join(filepath.Dir(tb.WorldMem.filePath), "structures.json")
-			if raw, err := os.ReadFile(s.path); err == nil {
-				var list []*StructureRecord
-				if json.Unmarshal(raw, &list) == nil {
-					for _, r := range list {
-						if r != nil && r.ID != "" {
+		if tb.WorldMem != nil && tb.WorldMem.sdb != nil {
+			s.sdb = tb.WorldMem.sdb
+			if s.sdb.db != nil {
+				rows, err := s.sdb.db.Query(`SELECT id, kind, dim, created_at FROM structures`)
+				if err == nil {
+					for rows.Next() {
+						r := &StructureRecord{}
+						if rows.Scan(&r.ID, &r.Kind, &r.Dim, &r.CreatedAt) == nil && r.ID != "" {
 							s.recs[r.ID] = r
 						}
 					}
+					rows.Close()
+				}
+				brows, err := s.sdb.db.Query(`SELECT struct_id, x, y, z, item, kind, facing, half FROM structure_blocks ORDER BY struct_id ASC, idx ASC`)
+				if err == nil {
+					for brows.Next() {
+						var sid string
+						var sb StructBlock
+						if brows.Scan(&sid, &sb.Pos[0], &sb.Pos[1], &sb.Pos[2], &sb.Item, &sb.Kind, &sb.Facing, &sb.Half) == nil {
+							if rec := s.recs[sid]; rec != nil {
+								rec.Blocks = append(rec.Blocks, sb)
+							}
+						}
+					}
+					brows.Close()
 				}
 			}
 		}
@@ -66,34 +78,45 @@ func (tb *Toolbox) structsLocked() *structureStore {
 	return s
 }
 
-func (s *structureStore) saveLocked() {
-	if s.path == "" {
+func (s *structureStore) upsertRecordLocked(rec *StructureRecord) {
+	if s.sdb == nil || s.sdb.db == nil || rec == nil || rec.ID == "" {
 		return
 	}
-	list := make([]*StructureRecord, 0, len(s.recs))
-	for _, r := range s.recs {
-		list = append(list, r)
+	tx, err := s.sdb.db.Begin()
+	if err != nil {
+		return
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
-	if raw, err := json.Marshal(list); err == nil {
-		_ = os.MkdirAll(filepath.Dir(s.path), 0755)
-		tmp := s.path + ".tmp"
-		if os.WriteFile(tmp, raw, 0644) == nil {
-			_ = os.Rename(tmp, s.path)
+	defer func() { _ = tx.Rollback() }()
+	dim := normalizeDimName(rec.Dim)
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO structures (id, kind, dim, created_at) VALUES (?, ?, ?, ?)`,
+		rec.ID, rec.Kind, dim, rec.CreatedAt); err != nil {
+		return
+	}
+	_, _ = tx.Exec(`DELETE FROM structure_blocks WHERE struct_id = ?`, rec.ID)
+	stmt, err := tx.Prepare(`INSERT INTO structure_blocks (struct_id, idx, dim, x, y, z, item, kind, facing, half) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return
+	}
+	defer stmt.Close()
+	for idx, b := range rec.Blocks {
+		if _, err := stmt.Exec(rec.ID, idx, dim, b.Pos[0], b.Pos[1], b.Pos[2], b.Item, b.Kind, b.Facing, b.Half); err != nil {
+			return
 		}
 	}
+	_ = tx.Commit()
 }
 
 func (tb *Toolbox) registerStructure(rec StructureRecord) {
 	if tb == nil || rec.ID == "" || len(rec.Blocks) == 0 {
 		return
 	}
+	rec.Dim = normalizeDimName(rec.Dim)
 	rec.CreatedAt = time.Now().Unix()
 	tb.structs.mu.Lock()
 	defer tb.structs.mu.Unlock()
 	s := tb.structsLocked()
 	s.recs[rec.ID] = &rec
-	s.saveLocked()
+	s.upsertRecordLocked(&rec)
 	telemetry.Emit("struct_event", map[string]any{"kind": "designed", "sid": rec.ID, "skind": rec.Kind, "total": len(rec.Blocks)})
 }
 

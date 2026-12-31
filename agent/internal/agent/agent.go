@@ -559,13 +559,14 @@ func New(cfg Config) *MooAgent {
 	cfg.IdleThrottle = true
 	telemetry.Init(dataDir)
 	telemetry.Emit("lifecycle", map[string]any{"kind": "boot", "username": cfg.Username, "model": cfg.Model, "detail": "build=" + telemetry.BuildVersion()})
+	statePath := filepath.Join(dataDir, "state.db")
 	a := &MooAgent{
 		cfg:           cfg,
 		rcon:          rcon.NewFromEnv(),
-		marks:         tools.NewMarkStore(filepath.Join(dataDir, "marks.json")),
-		worldMem:      tools.NewWorldMemoryStore(filepath.Join(dataDir, "world_memory.json")),
+		marks:         tools.NewMarkStore(statePath),
+		worldMem:      tools.NewWorldMemoryStore(statePath),
 		mapVec:        mapvec.NewStore(filepath.Join(dataDir, "map_vectors.bin")),
-		todos:         tools.NewTodoStore(filepath.Join(dataDir, "todos.json")),
+		todos:         tools.NewTodoStore(statePath),
 		contacts:      tools.NewContactStore(filepath.Join(dataDir, "contacts.json")),
 		currentAction: "初始化中",
 		telemetry:     rcon.Telemetry{Production: []rcon.ProductionItem{}},
@@ -1124,7 +1125,7 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 		imBackend = a.discord
 	}
 	ctrl := motion.NewController(client, w)
-	w.LoadVisitedChunks(filepath.Join(a.cfg.DataDir, "visited_chunks.json"))
+	w.LoadVisitedChunks(filepath.Join(a.cfg.DataDir, "visited_chunks.bin"))
 	defer w.SaveVisitedChunks()
 	timers := tools.NewTimerStore(func(label string) {
 		a.Log("SYS", "[TIMER] 定时提醒触发: "+label)

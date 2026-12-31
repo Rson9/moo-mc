@@ -2,6 +2,7 @@ package world
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -89,16 +90,74 @@ func (w *World) VisitedChunkCount() int {
 	return len(w.VisitedChunks[dim])
 }
 
-// LoadVisitedChunks loads persisted visited chunks from disk and records the save path.
+const visitedChunksMagic = "MVCK\x01"
+
+// LoadVisitedChunks loads persisted visited chunks from compact binary disk storage (8 B/chunk)
+// and transparently migrates + removes legacy visited_chunks.json on first boot.
 func (w *World) LoadVisitedChunks(path string) {
+	binPath := path
+	if strings.HasSuffix(strings.ToLower(binPath), ".json") {
+		binPath = strings.TrimSuffix(binPath, filepath.Ext(binPath)) + ".bin"
+	}
 	w.Mu.Lock()
-	w.visitedPath = path
+	w.visitedPath = binPath
 	if w.VisitedChunks == nil {
 		w.VisitedChunks = make(map[string]map[ChunkKey]bool)
 	}
 	w.Mu.Unlock()
 
-	raw, err := os.ReadFile(path)
+	if raw, err := os.ReadFile(binPath); err == nil && len(raw) >= 7 && string(raw[:5]) == visitedChunksMagic {
+		off := 5
+		dimCnt := int(binary.LittleEndian.Uint16(raw[off : off+2]))
+		off += 2
+		parsed := make(map[string][]ChunkKey, dimCnt)
+		ok := true
+		for i := 0; i < dimCnt; i++ {
+			if off+2 > len(raw) {
+				ok = false
+				break
+			}
+			dLen := int(binary.LittleEndian.Uint16(raw[off : off+2]))
+			off += 2
+			if off+dLen+4 > len(raw) {
+				ok = false
+				break
+			}
+			dim := string(raw[off : off+dLen])
+			off += dLen
+			n := int(binary.LittleEndian.Uint32(raw[off : off+4]))
+			off += 4
+			if off+n*8 > len(raw) {
+				ok = false
+				break
+			}
+			cks := make([]ChunkKey, n)
+			for j := 0; j < n; j++ {
+				cx := int32(binary.LittleEndian.Uint32(raw[off : off+4]))
+				cz := int32(binary.LittleEndian.Uint32(raw[off+4 : off+8]))
+				off += 8
+				cks[j] = ChunkKey{X: cx, Z: cz}
+			}
+			parsed[dim] = cks
+		}
+		if ok {
+			w.Mu.Lock()
+			for dim, cks := range parsed {
+				if w.VisitedChunks[dim] == nil {
+					w.VisitedChunks[dim] = make(map[ChunkKey]bool, len(cks))
+				}
+				for _, ck := range cks {
+					w.VisitedChunks[dim][ck] = true
+				}
+			}
+			w.Mu.Unlock()
+			return
+		}
+	}
+
+	// Legacy one-time migration from visited_chunks.json -> visited_chunks.bin.
+	legacyJSON := filepath.Join(filepath.Dir(binPath), "visited_chunks.json")
+	raw, err := os.ReadFile(legacyJSON)
 	if err != nil {
 		return
 	}
@@ -107,7 +166,6 @@ func (w *World) LoadVisitedChunks(path string) {
 		return
 	}
 	w.Mu.Lock()
-	defer w.Mu.Unlock()
 	for dim, coords := range data {
 		if w.VisitedChunks[dim] == nil {
 			w.VisitedChunks[dim] = make(map[ChunkKey]bool, len(coords))
@@ -116,9 +174,13 @@ func (w *World) LoadVisitedChunks(path string) {
 			w.VisitedChunks[dim][ChunkKey{X: c[0], Z: c[1]}] = true
 		}
 	}
+	w.visitedDirty = true
+	w.Mu.Unlock()
+	w.SaveVisitedChunks()
+	_ = os.Remove(legacyJSON)
 }
 
-// SaveVisitedChunks persists visited chunks if modified since the last save.
+// SaveVisitedChunks persists visited chunks in compact binary format (8 bytes per chunk coordinate).
 func (w *World) SaveVisitedChunks() {
 	w.Mu.Lock()
 	if !w.visitedDirty || w.visitedPath == "" {
@@ -126,23 +188,46 @@ func (w *World) SaveVisitedChunks() {
 		return
 	}
 	path := w.visitedPath
-	out := make(map[string][][2]int32, len(w.VisitedChunks))
+	type dimSnap struct {
+		dim string
+		cks []ChunkKey
+	}
+	snaps := make([]dimSnap, 0, len(w.VisitedChunks))
+	totalBytes := 7
 	for dim, m := range w.VisitedChunks {
-		arr := make([][2]int32, 0, len(m))
+		arr := make([]ChunkKey, 0, len(m))
 		for k := range m {
-			arr = append(arr, [2]int32{k.X, k.Z})
+			arr = append(arr, k)
 		}
-		out[dim] = arr
+		snaps = append(snaps, dimSnap{dim: dim, cks: arr})
+		totalBytes += 2 + len(dim) + 4 + len(arr)*8
 	}
 	w.visitedDirty = false
 	w.Mu.Unlock()
 
-	raw, err := json.Marshal(out)
-	if err != nil {
-		return
+	sort.Slice(snaps, func(i, j int) bool { return snaps[i].dim < snaps[j].dim })
+	buf := make([]byte, 0, totalBytes)
+	buf = append(buf, visitedChunksMagic...)
+	var tmp8 [8]byte
+	binary.LittleEndian.PutUint16(tmp8[:2], uint16(len(snaps)))
+	buf = append(buf, tmp8[:2]...)
+	for _, ds := range snaps {
+		binary.LittleEndian.PutUint16(tmp8[:2], uint16(len(ds.dim)))
+		buf = append(buf, tmp8[:2]...)
+		buf = append(buf, ds.dim...)
+		binary.LittleEndian.PutUint32(tmp8[:4], uint32(len(ds.cks)))
+		buf = append(buf, tmp8[:4]...)
+		for _, ck := range ds.cks {
+			binary.LittleEndian.PutUint32(tmp8[:4], uint32(ck.X))
+			binary.LittleEndian.PutUint32(tmp8[4:8], uint32(ck.Z))
+			buf = append(buf, tmp8[:8]...)
+		}
 	}
 	_ = os.MkdirAll(filepath.Dir(path), 0755)
-	_ = os.WriteFile(path, raw, 0644)
+	tmp := path + ".tmp"
+	if os.WriteFile(tmp, buf, 0644) == nil {
+		_ = os.Rename(tmp, path)
+	}
 }
 
 // ToolMaxDurability returns vanilla max durability for tools/weapons/armor (0 if not damageable).

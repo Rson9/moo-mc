@@ -2,9 +2,6 @@ package tools
 
 import (
 	"context"
-	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -134,63 +131,34 @@ type placedKey struct {
 type placedRegistry struct {
 	mu     sync.Mutex
 	loaded bool
-	path   string
+	sdb    *StateDB
 	set    map[placedKey]struct{}
-	dirty  int
 }
 
 const maxPlacedRegistry = 40000
-
-func (tb *Toolbox) placedFile() string {
-	if tb.WorldMem != nil && tb.WorldMem.filePath != "" {
-		return filepath.Join(filepath.Dir(tb.WorldMem.filePath), "placed_blocks.json")
-	}
-	return ""
-}
 
 func (tb *Toolbox) placedLocked() *placedRegistry {
 	r := &tb.placed
 	if !r.loaded {
 		r.loaded = true
 		r.set = make(map[placedKey]struct{})
-		r.path = tb.placedFile()
-		if r.path != "" {
-			if raw, err := os.ReadFile(r.path); err == nil {
-				var rows []struct {
-					Dim string `json:"dim"`
-					Pos [3]int `json:"pos"`
-				}
-				if json.Unmarshal(raw, &rows) == nil {
-					for _, row := range rows {
-						r.set[placedKey{row.Dim, row.Pos[0], row.Pos[1], row.Pos[2]}] = struct{}{}
+		if tb.WorldMem != nil && tb.WorldMem.sdb != nil {
+			r.sdb = tb.WorldMem.sdb
+			if r.sdb.db != nil {
+				rows, err := r.sdb.db.Query(`SELECT dim, x, y, z FROM placed_blocks`)
+				if err == nil {
+					for rows.Next() {
+						var k placedKey
+						if rows.Scan(&k.dim, &k.x, &k.y, &k.z) == nil {
+							r.set[k] = struct{}{}
+						}
 					}
+					rows.Close()
 				}
 			}
 		}
 	}
 	return r
-}
-
-func (r *placedRegistry) saveLocked() {
-	if r.path == "" {
-		return
-	}
-	type row struct {
-		Dim string `json:"dim"`
-		Pos [3]int `json:"pos"`
-	}
-	rows := make([]row, 0, len(r.set))
-	for k := range r.set {
-		rows = append(rows, row{k.dim, [3]int{k.x, k.y, k.z}})
-	}
-	if raw, err := json.Marshal(rows); err == nil {
-		_ = os.MkdirAll(filepath.Dir(r.path), 0755)
-		tmp := r.path + ".tmp"
-		if os.WriteFile(tmp, raw, 0644) == nil {
-			_ = os.Rename(tmp, r.path)
-		}
-	}
-	r.dirty = 0
 }
 
 func isHarvestableCropOrPlant(blk string) bool {
@@ -225,39 +193,58 @@ func (tb *Toolbox) markPlaced(dim string, ps [][3]int) {
 	if len(filtered) == 0 {
 		return
 	}
+	d := normalizeDimName(dim)
 	tb.placed.mu.Lock()
 	defer tb.placed.mu.Unlock()
 	r := tb.placedLocked()
+	var added [][3]int
 	for _, p := range filtered {
 		if len(r.set) >= maxPlacedRegistry {
 			break
 		}
-		r.set[placedKey{dim, p[0], p[1], p[2]}] = struct{}{}
+		k := placedKey{d, p[0], p[1], p[2]}
+		if _, exists := r.set[k]; !exists {
+			r.set[k] = struct{}{}
+			added = append(added, p)
+		}
 	}
-	r.saveLocked()
+	if len(added) > 0 && r.sdb != nil && r.sdb.db != nil {
+		if tx, err := r.sdb.db.Begin(); err == nil {
+			if stmt, err := tx.Prepare(`INSERT OR IGNORE INTO placed_blocks (dim, x, y, z) VALUES (?, ?, ?, ?)`); err == nil {
+				for _, p := range added {
+					_, _ = stmt.Exec(d, p[0], p[1], p[2])
+				}
+				stmt.Close()
+				_ = tx.Commit()
+			} else {
+				_ = tx.Rollback()
+			}
+		}
+	}
 }
 
 func (tb *Toolbox) unmarkPlaced(dim string, x, y, z int) {
 	if tb == nil {
 		return
 	}
+	d := normalizeDimName(dim)
 	tb.placed.mu.Lock()
 	defer tb.placed.mu.Unlock()
 	r := tb.placedLocked()
-	k := placedKey{dim, x, y, z}
+	k := placedKey{d, x, y, z}
 	if _, ok := r.set[k]; ok {
 		delete(r.set, k)
-		r.dirty++
-		if r.dirty >= 8 {
-			r.saveLocked()
+		if r.sdb != nil && r.sdb.db != nil {
+			_, _ = r.sdb.db.Exec(`DELETE FROM placed_blocks WHERE dim = ? AND x = ? AND y = ? AND z = ?`, d, x, y, z)
 		}
 	}
 }
 
 func (tb *Toolbox) isPlacedBlock(dim string, x, y, z int) bool {
+	d := normalizeDimName(dim)
 	tb.placed.mu.Lock()
 	defer tb.placed.mu.Unlock()
-	_, ok := tb.placedLocked().set[placedKey{dim, x, y, z}]
+	_, ok := tb.placedLocked().set[placedKey{d, x, y, z}]
 	return ok
 }
 

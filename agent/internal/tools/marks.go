@@ -1,10 +1,7 @@
 package tools
 
 import (
-	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 )
@@ -18,36 +15,45 @@ type Mark struct {
 }
 
 type MarkStore struct {
-	mu       sync.RWMutex
-	filePath string
-	items    []Mark
+	mu    sync.RWMutex
+	sdb   *StateDB
+	items []Mark
 }
 
-func NewMarkStore(filePath string) *MarkStore {
-	if filePath == "" {
-		filePath = "/tmp/moo-agent-marks.json"
-	}
-	ms := &MarkStore{filePath: filePath}
-	if raw, err := os.ReadFile(filePath); err == nil {
-		var list []Mark
-		if json.Unmarshal(raw, &list) == nil {
-			if len(list) > MarkLimit {
-				list = list[:MarkLimit]
+func NewMarkStore(pathOrDir string) *MarkStore {
+	sdb := OpenStateDB(pathOrDir)
+	ms := &MarkStore{sdb: sdb}
+	if sdb != nil && sdb.db != nil {
+		rows, err := sdb.db.Query(`SELECT name, x, y, z, note FROM marks ORDER BY ord ASC, name ASC`)
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var m Mark
+				if rows.Scan(&m.Name, &m.Pos[0], &m.Pos[1], &m.Pos[2], &m.Note) == nil {
+					ms.items = append(ms.items, m)
+					if len(ms.items) >= MarkLimit {
+						break
+					}
+				}
 			}
-			ms.items = list
 		}
 	}
 	return ms
 }
 
-func (ms *MarkStore) persistLocked() {
-	if raw, err := json.MarshalIndent(ms.items, "", "  "); err == nil {
-		_ = os.MkdirAll(filepath.Dir(ms.filePath), 0755)
-		tmp := ms.filePath + ".tmp"
-		if os.WriteFile(tmp, raw, 0644) == nil {
-			_ = os.Rename(tmp, ms.filePath)
-		}
+func (ms *MarkStore) upsertDBLocked(m Mark, ord int) {
+	if ms.sdb == nil || ms.sdb.db == nil {
+		return
 	}
+	_, _ = ms.sdb.db.Exec(`INSERT OR REPLACE INTO marks (name, x, y, z, note, ord) VALUES (?, ?, ?, ?, ?, ?)`,
+		m.Name, m.Pos[0], m.Pos[1], m.Pos[2], m.Note, ord)
+}
+
+func (ms *MarkStore) deleteDBLocked(name string) {
+	if ms.sdb == nil || ms.sdb.db == nil {
+		return
+	}
+	_, _ = ms.sdb.db.Exec(`DELETE FROM marks WHERE name = ?`, name)
 }
 
 func (ms *MarkStore) List() []Mark {
@@ -76,7 +82,7 @@ func (ms *MarkStore) Save(name string, pos [3]int, note string) map[string]any {
 	for i := range ms.items {
 		if ms.items[i].Name == name {
 			ms.items[i] = entry
-			ms.persistLocked()
+			ms.upsertDBLocked(entry, i)
 			return map[string]any{"ok": true, "saved": entry, "count": len(ms.items)}
 		}
 	}
@@ -88,7 +94,7 @@ func (ms *MarkStore) Save(name string, pos [3]int, note string) map[string]any {
 		}
 	}
 	ms.items = append(ms.items, entry)
-	ms.persistLocked()
+	ms.upsertDBLocked(entry, len(ms.items)-1)
 	return map[string]any{"ok": true, "saved": entry, "count": len(ms.items)}
 }
 
@@ -98,7 +104,7 @@ func (ms *MarkStore) Remove(name string) map[string]any {
 	for i := range ms.items {
 		if ms.items[i].Name == name {
 			ms.items = append(ms.items[:i], ms.items[i+1:]...)
-			ms.persistLocked()
+			ms.deleteDBLocked(name)
 			return map[string]any{"ok": true, "deleted": name, "count": len(ms.items)}
 		}
 	}

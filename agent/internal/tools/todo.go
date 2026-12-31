@@ -1,10 +1,7 @@
 package tools
 
 import (
-	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 )
@@ -26,36 +23,46 @@ func isValidTodoStatus(s string) bool {
 }
 
 type TodoStore struct {
-	mu       sync.RWMutex
-	filePath string
-	items    []TodoItem
+	mu    sync.RWMutex
+	sdb   *StateDB
+	items []TodoItem
 }
 
-func NewTodoStore(filePath string) *TodoStore {
-	if filePath == "" {
-		filePath = "/tmp/moo-agent-todos.json"
-	}
-	ts := &TodoStore{filePath: filePath}
-	if raw, err := os.ReadFile(filePath); err == nil {
-		var list []TodoItem
-		if json.Unmarshal(raw, &list) == nil {
-			if len(list) > TodoLimit {
-				list = list[:TodoLimit]
+func NewTodoStore(pathOrDir string) *TodoStore {
+	sdb := OpenStateDB(pathOrDir)
+	ts := &TodoStore{sdb: sdb}
+	if sdb != nil && sdb.db != nil {
+		rows, err := sdb.db.Query(`SELECT text, status FROM todos ORDER BY idx ASC`)
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var it TodoItem
+				if rows.Scan(&it.Text, &it.Status) == nil {
+					ts.items = append(ts.items, it)
+					if len(ts.items) >= TodoLimit {
+						break
+					}
+				}
 			}
-			ts.items = list
 		}
 	}
 	return ts
 }
 
 func (ts *TodoStore) persistLocked() {
-	if raw, err := json.MarshalIndent(ts.items, "", "  "); err == nil {
-		_ = os.MkdirAll(filepath.Dir(ts.filePath), 0755)
-		tmp := ts.filePath + ".tmp"
-		if os.WriteFile(tmp, raw, 0644) == nil {
-			_ = os.Rename(tmp, ts.filePath)
-		}
+	if ts.sdb == nil || ts.sdb.db == nil {
+		return
 	}
+	tx, err := ts.sdb.db.Begin()
+	if err != nil {
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	_, _ = tx.Exec(`DELETE FROM todos`)
+	for i, it := range ts.items {
+		_, _ = tx.Exec(`INSERT INTO todos (idx, text, status) VALUES (?, ?, ?)`, i, it.Text, it.Status)
+	}
+	_ = tx.Commit()
 }
 
 func (ts *TodoStore) List() []TodoItem {
