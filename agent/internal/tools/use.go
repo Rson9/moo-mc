@@ -1824,19 +1824,7 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 
 	// Handle aimed ender_pearl throw BEFORE hasBlock takes ownership of hasXYZ(args)!
 	if (equipped == "ender_pearl" || (equipped == "" && tb.World.HeldItem().Name == "ender_pearl")) && hasXYZ(args) {
-		tx := numArg(args, "x", 0) + 0.5
-		ty := numArg(args, "y", 0) + 0.5
-		tz := numArg(args, "z", 0) + 0.5
-		px, py, pz := tb.World.Pos()
-		yaw, pitch := calcBowAngles(px, py+1.62, pz, tx, ty, tz)
-		tb.Ctrl.LookAngles(yaw, pitch)
-		time.Sleep(60 * time.Millisecond)
-		tb.World.Mu.RLock()
-		fyaw, fpitch := tb.World.Yaw, tb.World.Pitch
-		tb.World.Mu.RUnlock()
-		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(fyaw), pk.Float(fpitch)))
-		time.Sleep(450 * time.Millisecond)
-		return map[string]any{"ok": true, "action": "throw_ender_pearl", "targetPos": [3]int{int(math.Floor(tx)), int(math.Floor(ty)), int(math.Floor(tz))}}
+		return tb.throwEnderPearlAimed(ctx, args)
 	}
 
 	var bx, by, bz int
@@ -2249,19 +2237,7 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 			return tb.throwSplashPotion(args)
 		}
 		if held == "ender_pearl" && hasXYZ(args) {
-			tx := numArg(args, "x", 0) + 0.5
-			ty := numArg(args, "y", 0) + 0.5
-			tz := numArg(args, "z", 0) + 0.5
-			px, py, pz := tb.World.Pos()
-			yaw, pitch := calcBowAngles(px, py+1.62, pz, tx, ty, tz)
-			tb.Ctrl.LookAngles(yaw, pitch)
-			time.Sleep(60 * time.Millisecond)
-			tb.World.Mu.RLock()
-			fyaw, fpitch := tb.World.Yaw, tb.World.Pitch
-			tb.World.Mu.RUnlock()
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(fyaw), pk.Float(fpitch)))
-			time.Sleep(450 * time.Millisecond)
-			return map[string]any{"ok": true, "action": "throw_ender_pearl", "targetPos": [3]int{int(math.Floor(tx)), int(math.Floor(ty)), int(math.Floor(tz))}}
+			return tb.throwEnderPearlAimed(ctx, args)
 		}
 		if dur := drinkDuration(held); dur > 0 {
 			return tb.drinkHeldItem(ctx, held, dur)

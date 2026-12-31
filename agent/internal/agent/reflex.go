@@ -1631,28 +1631,7 @@ func findPearlRescueTarget(w *world.World, px, py, pz float64) (float64, float64
 
 // calcPearlAngles computes vanilla ender-pearl launch (yaw, pitch) for v0=1.5, g=0.03.
 func calcPearlAngles(eyeX, eyeY, eyeZ, tx, ty, tz float64) (float32, float32) {
-	dx, dy, dz := tx-eyeX, ty-eyeY, tz-eyeZ
-	horiz := math.Hypot(dx, dz)
-	yaw := float32(math.Atan2(-dx, dz) * 180.0 / math.Pi)
-	if horiz < 0.5 {
-		return yaw, -45
-	}
-	const v, g = 1.5, 0.03
-	v2 := v * v
-	disc := v2*v2 - g*(g*horiz*horiz+2*dy*v2)
-	var angleRad float64
-	if disc >= 0 {
-		angleRad = math.Atan((v2 - math.Sqrt(disc)) / (g * horiz))
-	} else {
-		angleRad = math.Pi / 4.0
-	}
-	pitch := float32(-angleRad * 180.0 / math.Pi)
-	if pitch < -85 {
-		pitch = -85
-	} else if pitch > 85 {
-		pitch = 85
-	}
-	return yaw, pitch
+	return tools.CalcPearlAngles(eyeX, eyeY, eyeZ, tx, ty, tz)
 }
 
 // shouldAvoidEndermanGaze reports whether the player's current look vector is pointed
