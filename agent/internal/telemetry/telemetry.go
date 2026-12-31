@@ -682,19 +682,6 @@ func (s RecentStats) SevereAnomaly() (bool, string) {
 	return false, ""
 }
 
-// SummarizeRecent queries telemetry.db over the last `window` without dimension filtering.
-func SummarizeRecent(window time.Duration) string {
-	if window <= 0 {
-		return ""
-	}
-	return QueryRecentStats(time.Now().Add(-window).UnixMilli(), "").Summary
-}
-
-// SummarizeSince queries telemetry.db strictly AFTER `sinceMs` and scoped to `curDim`.
-func SummarizeSince(sinceMs int64, curDim string) string {
-	return QueryRecentStats(sinceMs, curDim).Summary
-}
-
 // QueryRecentStats queries telemetry.db (read-only WAL snapshot) strictly AFTER `sinceMs`
 // (persisted waterline) and scoped to `curDim` for dimension-sensitive failure signals,
 // returning both structured counters for Go hard-gating and a compact summary for Slow Brain.

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"image/jpeg"
 	"image/png"
 	"math"
 	"runtime"
@@ -956,31 +955,6 @@ func RenderAerial(w *world.World) ([]byte, error) {
 	img := renderAerialImage(w, 1280, 720, true)
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, img); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
-}
-
-// RenderIso aliases RenderAerial so existing callers get the upgraded true 3D aerial view.
-func RenderIso(w *world.World) ([]byte, error) {
-	return RenderAerial(w)
-}
-
-// RenderPOVJPEG renders a fast 640x360 JPEG frame for live MJPEG video streaming.
-func RenderPOVJPEG(w *world.World) ([]byte, error) {
-	img := renderPOVImage(w, 640, 360, true)
-	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 78}); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
-}
-
-// RenderIsoJPEG renders a fast 640x360 JPEG 3D aerial frame for live MJPEG video streaming.
-func RenderIsoJPEG(w *world.World) ([]byte, error) {
-	img := renderAerialImage(w, 640, 360, false)
-	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 82}); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil

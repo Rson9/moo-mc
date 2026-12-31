@@ -959,29 +959,6 @@ func (wm *WorldMemoryStore) FindChestWithItem(dim string, px, py, pz float64, kw
 	return best, bestCnt, found
 }
 
-// List returns all remembered POIs in the given dimension (or all if dim == "").
-func (wm *WorldMemoryStore) List(dim string) []POI {
-	if wm == nil {
-		return nil
-	}
-	wm.mu.RLock()
-	defer wm.mu.RUnlock()
-	if dim != "" {
-		filter := normalizeDimName(dim)
-		keys := wm.byDim[filter]
-		out := make([]POI, 0, len(keys))
-		for k := range keys {
-			out = append(out, wm.pois[k])
-		}
-		return out
-	}
-	out := make([]POI, 0, len(wm.pois))
-	for _, p := range wm.pois {
-		out = append(out, p)
-	}
-	return out
-}
-
 // expandMemoryQuery maps common Chinese/English survival cues into canonical search tokens
 // so associative recall matches both block types and stored chest items naturally.
 func expandMemoryQuery(query string) []string {

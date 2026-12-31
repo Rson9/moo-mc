@@ -181,13 +181,6 @@ func OpenStateDB(pathOrDir string) *StateDB {
 	return s
 }
 
-func (s *StateDB) Dir() string {
-	if s == nil {
-		return ""
-	}
-	return s.dir
-}
-
 func (s *StateDB) migrateLegacyJSONFiles() {
 	if s == nil || s.db == nil || s.dir == "" {
 		return

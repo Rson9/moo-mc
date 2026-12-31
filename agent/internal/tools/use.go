@@ -724,12 +724,6 @@ func solveBowElevation(targetHoriz, targetDY float64, highArc bool) (float64, bo
 	return 0.5 * (lo + hi), true
 }
 
-// calcBowAngles computes exact Minecraft (yaw, pitch) in degrees for a full-draw bow arrow
-// using vanilla arrow physics (v0 = 3.0 blocks/tick, drag = 0.99/tick, gravity = 0.05 blocks/tick^2).
-func calcBowAngles(eyeX, eyeY, eyeZ, targetX, targetY, targetZ float64) (yaw, pitch float32) {
-	return calcBowAnglesArc(eyeX, eyeY, eyeZ, targetX, targetY, targetZ, false)
-}
-
 func calcBowAnglesArc(eyeX, eyeY, eyeZ, targetX, targetY, targetZ float64, highArc bool) (yaw, pitch float32) {
 	dx := targetX - eyeX
 	dy := targetY - eyeY

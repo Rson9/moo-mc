@@ -2,7 +2,6 @@ package tools
 
 import (
 	"context"
-	"fmt"
 	"math"
 	"sort"
 	"strings"
@@ -451,37 +450,6 @@ func (tb *Toolbox) distToNearestDamaged(dim string) (StructureStatus, bool) {
 		}
 	}
 	return best, found
-}
-
-// maintainNearby is the cruise-time maintenance hook: if a registered structure nearby is damaged, repair it
-// (rate limited). Returns true when it did work.
-func (tb *Toolbox) maintainNearby(ctx context.Context) bool {
-	tb.structs.mu.Lock()
-	if time.Since(tb.lastMaintainAt) < 90*time.Second {
-		tb.structs.mu.Unlock()
-		return false
-	}
-	tb.lastMaintainAt = time.Now()
-	tb.structs.mu.Unlock()
-	dim := tb.World.DimName()
-	if dim == "" {
-		dim = "overworld"
-	}
-	st, ok := tb.distToNearestDamaged(dim)
-	if !ok {
-		return false
-	}
-	res := tb.RepairStructures(ctx, map[string]any{"id": st.ID, "radius": float64(64)})
-	n, _ := res["repaired"].(int)
-	return n > 0
-}
-
-func describeStatuses(sts []StructureStatus) string {
-	var parts []string
-	for _, s := range sts {
-		parts = append(parts, fmt.Sprintf("%s 缺%d/%d(%dm)", s.ID, s.Missing, s.Total, s.DistM))
-	}
-	return strings.Join(parts, "; ")
 }
 
 var _ = math.Abs

@@ -131,25 +131,6 @@ func CollectWorldColliders(w *world.World, queryBB AABB) []blockCollider {
 	return out
 }
 
-// PointHitsCollider reports whether 3D point (x, y, z) lies inside any solid vanilla VoxelShape collider in w.
-func PointHitsCollider(w *world.World, x, y, z float64) (hit bool, blockName string, blockPos [3]int, col AABB) {
-	if w == nil {
-		return false, "", [3]int{}, AABB{}
-	}
-	probe := AABB{MinX: x - 1e-4, MinY: y - 1e-4, MinZ: z - 1e-4, MaxX: x + 1e-4, MaxY: y + 1e-4, MaxZ: z + 1e-4}
-	for _, c := range CollectWorldColliders(w, probe) {
-		if x >= c.bb.MinX && x <= c.bb.MaxX && y >= c.bb.MinY && y <= c.bb.MaxY && z >= c.bb.MinZ && z <= c.bb.MaxZ {
-			nm := w.GetBlockName(c.bx, c.by, c.bz)
-			if nm == "ladder" {
-				// Projectiles and dropped items pass through ladders in vanilla MC (empty ProjectileCollisionShape).
-				continue
-			}
-			return true, nm, [3]int{c.bx, c.by, c.bz}, c.bb
-		}
-	}
-	return false, "", [3]int{}, AABB{}
-}
-
 // PlayerFitsAt checks whether the full 0.6x1.8 (or 0.6x1.5 sneaking) player AABB fits at (x, y, z)
 // without intersecting any solid VoxelShape collider (ignoring ladders) or lethal hazard block.
 func PlayerFitsAt(w *world.World, x, y, z float64, sneak bool) (ok bool, reason string) {

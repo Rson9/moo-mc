@@ -299,33 +299,6 @@ type Stats struct {
 	AvgBytes float64
 }
 
-func (s *Store) Stats() []Stats {
-	if s == nil {
-		return nil
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	var out []Stats
-	for dim, m := range s.dims {
-		st := Stats{Dim: dim, Chunks: len(m)}
-		for _, r := range m {
-			st.Bytes += len(r.data)
-			if st.Oldest == 0 || r.seen < st.Oldest {
-				st.Oldest = r.seen
-			}
-			if r.seen > st.Newest {
-				st.Newest = r.seen
-			}
-		}
-		if st.Chunks > 0 {
-			st.AvgBytes = math.Round(float64(st.Bytes)*10/float64(st.Chunks)) / 10
-		}
-		out = append(out, st)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Dim < out[j].Dim })
-	return out
-}
-
 // Totals returns aggregate (chunkCount, payloadBytes) across all dimensions in O(dims).
 func (s *Store) Totals() (chunks int, bytes int) {
 	if s == nil {

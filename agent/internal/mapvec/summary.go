@@ -432,8 +432,3 @@ func (s Summary) At(lx, lz int) (Leaf, bool) {
 	}
 	return Leaf{}, false
 }
-
-// MeanY decodes Feat[FeatMeanY] back to approximate world Y coordinate.
-func (s Summary) MeanY() int {
-	return (int(s.Feat[FeatMeanY])*384)/255 - 64
-}

@@ -269,12 +269,6 @@ func (b *Brain) saveMemoryLocked() {
 	}
 }
 
-func (b *Brain) SetMaxContextTokens(n int) {
-	b.mu.Lock()
-	b.cfg.MaxContextTokens = n
-	b.mu.Unlock()
-}
-
 func (b *Brain) ClearHistory() {
 	b.mu.Lock()
 	b.history = nil
@@ -293,38 +287,6 @@ func (b *Brain) ClearRecentToolSigs() {
 func (b *Brain) log(level, msg string) {
 	if b.cfg.OnLog != nil {
 		b.cfg.OnLog(level, msg)
-	}
-}
-
-func (b *Brain) GetMetrics() map[string]any {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.resetIfNewDayLocked()
-	avg := 0
-	if b.callCountToday > 0 {
-		avg = int(math.Round(float64(b.dailyTokens) / float64(b.callCountToday)))
-	}
-	cacheRate := 0
-	if b.dailyPromptTokens > 0 {
-		cacheRate = int(math.Round(float64(b.dailyCachedTokens) * 100.0 / float64(b.dailyPromptTokens)))
-	}
-	counts := make(map[string]int, len(b.actionCounts))
-	for k, v := range b.actionCounts {
-		counts[k] = v
-	}
-	hist := make([]HistoryEntry, len(b.callHistory))
-	copy(hist, b.callHistory)
-	return map[string]any{
-		"model":            b.cfg.Model,
-		"dailyTokens":      b.dailyTokens,
-		"dailyTokenLimit":  b.cfg.MaxContextTokens,
-		"lastPromptTokens": b.lastPromptTokens,
-		"maxContextTokens": b.cfg.MaxContextTokens,
-		"callCountToday":   b.callCountToday,
-		"avgTokens":        avg,
-		"cacheRate":        cacheRate,
-		"actionCounts":     counts,
-		"history":          hist,
 	}
 }
 

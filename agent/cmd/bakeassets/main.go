@@ -95,15 +95,6 @@ type bakedModel struct {
 	rawFaces [][]float64
 }
 
-type outputBundle struct {
-	AtlasCols  int           `json:"atlasCols"`
-	AtlasRows  int           `json:"atlasRows"`
-	WhiteTile  int           `json:"whiteTile"`
-	StateModel []int         `json:"stateModel"`
-	Faces      [][]float64   `json:"faces"`
-	Models     []*bakedModel `json:"models"`
-}
-
 type blockPropMeta struct {
 	FullCube      bool `json:"fullCube"`
 	CanOcclude    bool `json:"canOcclude"`
@@ -640,38 +631,6 @@ func blockTintHex(block string, tintIdx *int) int {
 		// Plains grass / fern / sugar_cane / stem tint
 		return 0x7cbd56
 	}
-}
-
-func classifyAlpha(block string) int {
-	if block == "water" || block == "bubble_column" || strings.HasSuffix(block, "_stained_glass") ||
-		strings.HasSuffix(block, "_stained_glass_pane") || block == "ice" || block == "frosted_ice" ||
-		block == "brittle_ice" || block == "slime_block" || block == "honey_block" ||
-		block == "nether_portal" || block == "tinted_glass" {
-		return 2
-	}
-	if block == "glass" || block == "glass_pane" || block == "iron_bars" || block == "copper_bars" ||
-		strings.HasSuffix(block, "_leaves") || strings.HasSuffix(block, "_door") ||
-		strings.HasSuffix(block, "_trapdoor") || strings.HasSuffix(block, "_sapling") ||
-		strings.Contains(block, "grass") || strings.Contains(block, "fern") ||
-		strings.Contains(block, "torch") || strings.Contains(block, "lantern") ||
-		strings.Contains(block, "rail") || strings.Contains(block, "tulip") ||
-		strings.Contains(block, "orchid") || strings.Contains(block, "daisy") ||
-		strings.Contains(block, "bush") || strings.Contains(block, "vine") ||
-		strings.Contains(block, "mushroom") || strings.Contains(block, "coral") ||
-		strings.Contains(block, "amethyst") || strings.Contains(block, "campfire") ||
-		block == "sugar_cane" || block == "wheat" || block == "carrots" || block == "potatoes" ||
-		block == "beetroots" || block == "dandelion" || block == "poppy" || block == "cornflower" ||
-		block == "allium" || block == "azure_bluet" || block == "lily_of_the_valley" ||
-		block == "sunflower" || block == "lilac" || block == "peony" || block == "rose_bush" ||
-		block == "ladder" || block == "scaffolding" || block == "cobweb" || block == "chain" ||
-		block == "bamboo" || block == "cactus" || block == "kelp" || block == "kelp_plant" ||
-		block == "seagrass" || block == "tall_seagrass" || block == "lily_pad" || block == "fire" ||
-		block == "soul_fire" || block == "spawner" || block == "brewing_stand" || block == "hopper" ||
-		block == "redstone_wire" || block == "repeater" || block == "comparator" ||
-		block == "melon_stem" || block == "pumpkin_stem" || block == "sweet_berry_bush" {
-		return 1
-	}
-	return 0
 }
 
 func blockEmissive(block string, props map[string]string) int {

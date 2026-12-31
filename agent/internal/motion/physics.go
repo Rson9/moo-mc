@@ -86,16 +86,6 @@ func (b *AABB) Contract(x, y, z float64) *AABB {
 	return b
 }
 
-func (b *AABB) Expand(x, y, z float64) *AABB {
-	b.MinX -= x
-	b.MinY -= y
-	b.MinZ -= z
-	b.MaxX += x
-	b.MaxY += y
-	b.MaxZ += z
-	return b
-}
-
 func (b *AABB) Offset(x, y, z float64) *AABB {
 	b.MinX += x
 	b.MinY += y
@@ -176,7 +166,6 @@ type Controller struct {
 	lastSprintSent bool
 	seq            int32
 	tickNum        int64
-	paused         bool
 	tempPaused     bool
 	inGotoWalk     bool
 	frozen         bool
@@ -498,12 +487,6 @@ func (ctl *Controller) SetSneak(sneak bool) {
 	ctl.mu.Unlock()
 }
 
-func (ctl *Controller) SetFrozen(f bool) {
-	ctl.mu.Lock()
-	ctl.frozen = f
-	ctl.mu.Unlock()
-}
-
 // OnServerPosition synchronizes controller physics state after a server teleport/position packet.
 func (ctl *Controller) OnServerPosition(x, y, z float64, yaw, pitch float32) {
 	now := time.Now()
@@ -644,11 +627,6 @@ func (ctl *Controller) Run(ctx context.Context) {
 			ctl.step()
 		}
 	}
-}
-
-// Step advances the physics simulation by one 50ms Minecraft tick.
-func (ctl *Controller) Step() {
-	ctl.step()
 }
 
 // Jump triggers a single in-place vertical jump (used for vanilla pillar-up block placement).

@@ -217,15 +217,6 @@ func isUrgentPeerMessage(body string) bool {
 	return false
 }
 
-func (a *MooAgent) enqueueInputSilent(text string) {
-	a.mu.Lock()
-	a.pendingInputs = append(a.pendingInputs, text)
-	if len(a.pendingInputs) > 20 {
-		a.pendingInputs = a.pendingInputs[len(a.pendingInputs)-20:]
-	}
-	a.mu.Unlock()
-}
-
 // classifyPendingInput partitions queued event strings into three semantically distinct channels:
 //   - operator: external human operator directives (Discord / Feishu / IM / Livestream / Admin)
 //   - ambient:  passive overheard in-game speech from equal players in the Minecraft world
@@ -2010,7 +2001,6 @@ func (a *MooAgent) startAPIServer(ctx context.Context) {
 	mux.HandleFunc("/api/admin/config", a.handleAdminConfig)
 	mux.HandleFunc("/api/admin/alert-test", a.handleAdminAlertTest)
 	mux.HandleFunc("/api/admin/danmaku", a.handleAdminDanmaku)
-	mux.HandleFunc("/api/map-memory", a.handleMapMemory)
 	mux.HandleFunc("/api/world/ws", func(w http.ResponseWriter, r *http.Request) {
 		a.touchWebViewer()
 		a.handleWorldWS(ctx, w, r)

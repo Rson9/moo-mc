@@ -174,22 +174,6 @@ func lethalHazardReason(w *world.World, activeTool string) string {
 	return ""
 }
 
-func hasBowAndArrows(tb *tools.Toolbox) bool {
-	if tb == nil || tb.World == nil {
-		return false
-	}
-	inv := tb.World.InvSummary()
-	if inv["bow"] <= 0 {
-		return false
-	}
-	for name, cnt := range inv {
-		if cnt > 0 && proto.ItemHasTag(name, proto.ItemTagArrow) {
-			return true
-		}
-	}
-	return false
-}
-
 func hasCombatWeapon(tb *tools.Toolbox) bool {
 	if tb == nil || tb.World == nil {
 		return false

@@ -429,31 +429,6 @@ func (w *World) handleBossEvent(data []byte) {
 	}
 }
 
-// extractTextComponentPlain extracts readable ASCII/UTF-8 text from an anonymous NBT text component payload.
-func extractTextComponentPlain(data []byte) string {
-	// Fast safe scan: find printable string chunks inside NBT compound/string without crashing on binary tags.
-	if len(data) < 3 {
-		return ""
-	}
-	// Tag_String = 0x08: [0x08][u16 len][bytes]
-	if data[0] == 0x08 && len(data) >= 3 {
-		n := int(data[1])<<8 | int(data[2])
-		if n > 0 && 3+n <= len(data) {
-			return strings.TrimSpace(string(data[3 : 3+n]))
-		}
-	}
-	// Search for "text" key inside NBT compound: [0x08][0x00 0x04]"text"[u16 len][bytes]
-	needle := []byte{0x08, 0x00, 0x04, 't', 'e', 'x', 't'}
-	if idx := bytes.Index(data, needle); idx >= 0 && idx+len(needle)+2 <= len(data) {
-		off := idx + len(needle)
-		n := int(data[off])<<8 | int(data[off+1])
-		if n > 0 && off+2+n <= len(data) {
-			return strings.TrimSpace(string(data[off+2 : off+2+n]))
-		}
-	}
-	return ""
-}
-
 // ParseSNBTSlotDetail extracts a human-readable enchant/potion/durability detail string
 // (e.g. "shield[mending:1,unbreaking:3]") from a single MC 26.4.1 SNBT item compound.
 func ParseSNBTSlotDetail(name string, snbtObj string) string {

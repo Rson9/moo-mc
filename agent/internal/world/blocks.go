@@ -141,22 +141,6 @@ func IsSlab(name string) bool {
 	return proto.BlockHasTag(name, proto.BlockTagSlab)
 }
 
-func IsStair(name string) bool {
-	return proto.BlockHasTag(name, proto.BlockTagStairs)
-}
-
-// BlockHeight returns the exact vanilla MC 26.4.1 default collision height of a block in [0, 1.5].
-// Passable blocks (air, liquids, flora, torches, carpets, etc.) return 0.
-func BlockHeight(name string) float64 {
-	if IsPassable(name) {
-		return 0
-	}
-	if p, ok := proto.BlockProps(name); ok && p.HasCollision && !p.EmptyShape {
-		return float64(p.MaxY)
-	}
-	return 1.0
-}
-
 // IsReplaceable reports whether placing a block at this position replaces the existing block (MC 26.4.1 #minecraft:replaceable).
 func IsReplaceable(name string) bool {
 	if IsAir(name) || IsLiquid(name) || proto.BlockHasTag(name, proto.BlockTagReplaceable) {

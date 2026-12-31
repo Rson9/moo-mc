@@ -11,10 +11,9 @@ import (
 const maxActiveTimers = 3
 
 type activeTimer struct {
-	Label   string
-	FireAt  time.Time
-	timer   *time.Timer
-	cancelC chan struct{}
+	Label  string
+	FireAt time.Time
+	timer  *time.Timer
 }
 
 // TimerStore manages up to 3 lightweight non-blocking reminders (e.g. "收熔炉铁锭", "检查农田").
@@ -29,12 +28,6 @@ func NewTimerStore(onFire func(label string)) *TimerStore {
 		timers: make(map[string]*activeTimer),
 		onFire: onFire,
 	}
-}
-
-func (ts *TimerStore) SetOnFire(fn func(label string)) {
-	ts.mu.Lock()
-	ts.onFire = fn
-	ts.mu.Unlock()
 }
 
 func (ts *TimerStore) Set(label string, delay time.Duration) (time.Time, error) {

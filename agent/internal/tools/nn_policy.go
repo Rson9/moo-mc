@@ -223,19 +223,6 @@ func GetNeuralPolicy() *NeuralPolicyBundle {
 	return nnPolicyGlobal
 }
 
-// SetNeuralPolicyForTest installs a neural policy bundle in memory (used by unit tests).
-// Passing nil clears the cached bundle and resets the refresh timestamp so GetNeuralPolicy reloads cleanly.
-func SetNeuralPolicyForTest(b *NeuralPolicyBundle) {
-	nnPolicyMu.Lock()
-	nnPolicyGlobal = b
-	if b == nil {
-		nnLastCheckAt = time.Time{}
-	} else {
-		nnLastCheckAt = time.Now()
-	}
-	nnPolicyMu.Unlock()
-}
-
 func clampF32(v, lo, hi float32) float32 {
 	if v < lo {
 		return lo
@@ -408,12 +395,6 @@ func PredictNeuralInvWeight(feats [nnInvFeatDim]float32) (float64, bool) {
 	return float64(sigmoidF32(out[0])) * 100.0, true
 }
 
-// PredictNeuralGoalScores evaluates GoalNet on the 32-dim observation vector and returns
-// per-action scores indexed by action kind, or nil if no trained model is loaded.
-func PredictNeuralGoalScores(obs [nnGoalObsDim]float32) map[string]float64 {
-	return PredictNeuralGoalScoresMasked(obs, nil)
-}
-
 // PredictNeuralGoalScoresMasked evaluates GoalNet with an Action Mask: actions with
 // validMask[kind] == false are masked out before softmax so GoalNet NEVER overrides
 // with an action whose preconditions are unmet (e.g., craft_tool without materials or
@@ -529,11 +510,6 @@ type RLTraceEntry struct {
 	Obs    [nnGoalObsDim]float32
 	Action string
 	Reward float32
-}
-
-// AppendRLTrace records a binary float32[32] decision transition into SQLite telemetry.db (rl_traces).
-func AppendRLTrace(entry RLTraceEntry) {
-	telemetry.EmitRLTrace("auto", entry.Dim, entry.Obs, entry.Action, entry.Reward, entry.Reward >= 0, 0)
 }
 
 // SnapshotBrainExpertObs captures the PRE-action observation vector s_t before tool execution
@@ -826,11 +802,4 @@ func (tb *Toolbox) EmitBrainExpertTrace(dim string, preObs [nnGoalObsDim]float32
 		reward = -0.8
 	}
 	telemetry.EmitRLTrace("brain_expert", dim, preObs, mappedAction, reward, ok, durMs)
-}
-
-// RecordBrainExpertTrace preserves backwards-compatibility for callers without pre-action snapshots.
-func (tb *Toolbox) RecordBrainExpertTrace(toolName, rawArgs string, ok bool, durMs int64) {
-	if obs, act, dim, valid := tb.SnapshotBrainExpertObs(toolName, rawArgs); valid {
-		tb.EmitBrainExpertTrace(dim, obs, act, ok, durMs)
-	}
 }

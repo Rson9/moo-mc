@@ -79,11 +79,6 @@ func (g GoalNear) IsEnd(node BlockPos) bool {
 	return (dx*dx + dy*dy + dz*dz) <= g.RangeSq
 }
 
-// heuristic computes 3D octile + vertical distance (matching mineflayer-pathfinder GoalNear).
-func heuristic(a, b BlockPos) float64 {
-	return distanceXZ(float64(b.X-a.X), float64(b.Z-a.Z)) + math.Abs(float64(b.Y-a.Y))
-}
-
 // ============================================================================
 // Move & Movements (1:1 translation of mineflayer-pathfinder/lib/move.js & movements.js)
 // ============================================================================
@@ -677,12 +672,6 @@ func (m *Movements) ceilingClearance(standY float64, b blockInfo) (clears bool, 
 		return true, true
 	}
 	return false, false
-}
-
-// canCrouchUnder reports whether a 1.5m sneaking player standing at standY can walk cleanly underneath b.
-func (m *Movements) canCrouchUnder(standY float64, b blockInfo) bool {
-	clears, sneak := m.ceilingClearance(standY, b)
-	return clears && sneak
 }
 
 // getMoveForward mirrors Movements.getMoveForward in lib/movements.js.
@@ -1294,11 +1283,6 @@ func (m *Movements) GetNeighbors(node BlockPos) []Move {
 	return neighbors
 }
 
-// getNeighbors is a package-internal helper preserving compatibility with existing unit tests.
-func getNeighbors(w *world.World, cur BlockPos) []Move {
-	return newDefaultMovements(w).GetNeighbors(cur)
-}
-
 // ============================================================================
 // A* Search (1:1 translation of mineflayer-pathfinder/lib/astar.js)
 // ============================================================================
@@ -1524,39 +1508,6 @@ func (a *astarSearch) compute() astarResult {
 		}
 	}
 	return a.makeResult("noPath", a.pickBestPartial())
-}
-
-// FindPath computes a 3D A* path from start to within rangeDist of goal.
-func FindPath(w *world.World, start, goal BlockPos, rangeDist float64, maxNodes int) []BlockPos {
-	if maxNodes <= 0 {
-		maxNodes = 4000
-	}
-	if rangeDist < 0 {
-		rangeDist = 0
-	}
-	m := newDefaultMovements(w)
-	g := GoalNear{
-		X:       goal.X,
-		Y:       goal.Y,
-		Z:       goal.Z,
-		RangeSq: rangeDist * rangeDist,
-	}
-	startH := g.Heuristic(start)
-	res := newAStar(Move{pos: start}, m, g, defaultThinkTimeout, maxNodes).compute()
-	if res.status != "success" {
-		// Return partial progress path only if we got meaningfully closer
-		if len(res.path) == 0 || g.Heuristic(res.path[len(res.path)-1].pos) >= startH-1.5 {
-			return nil
-		}
-	}
-	if len(res.path) == 0 {
-		return nil
-	}
-	out := make([]BlockPos, len(res.path))
-	for i, mv := range res.path {
-		out[i] = mv.pos
-	}
-	return out
 }
 
 // ============================================================================

@@ -433,13 +433,6 @@ func sortSameColumnAscendingY(positions [][3]int) {
 	}
 }
 
-// PlaceBurst pipelines up to 4 in-reach block placements in a single burst (12ms packet spacing,
-// zero per-block server round-trip stall, virtual chained support for multi-block bridges),
-// followed by a single unified confirmation wait + 1 diff-retry for any missed block!
-func (tb *Toolbox) PlaceBurst(ctx context.Context, itemKw string, positions [][3]int) (placed [][3]int, missed [][3]int) {
-	return tb.placeBurstOpts(ctx, itemKw, positions, "place:burst", false)
-}
-
 func (tb *Toolbox) placeBurstOpts(ctx context.Context, itemKw string, positions [][3]int, opCtx string, allowOverhead bool) (placed [][3]int, missed [][3]int) {
 	if len(positions) == 0 || tb.isAdventure() {
 		return nil, positions

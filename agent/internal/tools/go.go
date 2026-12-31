@@ -272,57 +272,6 @@ func (tb *Toolbox) isSafeStand(x, y, z int) bool {
 	return true
 }
 
-// safeTeleportY guarantees we never teleport the bot into mid-air or inside a solid block
-// whenever the target chunk is loaded.
-func (tb *Toolbox) safeTeleportY(ix, iz int, reqY float64, hasY bool) float64 {
-	_, curY, _ := tb.World.Pos()
-	defaultY := int(math.Floor(curY))
-	if defaultY < -60 || defaultY > 318 {
-		defaultY = 64
-	}
-	if !tb.World.HasChunkAt(ix, iz) {
-		if hasY {
-			return math.Floor(reqY)
-		}
-		return float64(defaultY)
-	}
-
-	refY := defaultY
-	if hasY {
-		refY = int(math.Floor(reqY))
-		if tb.isSafeStand(ix, refY, iz) {
-			return float64(refY)
-		}
-	} else {
-		_, py, _ := tb.World.Pos()
-		if py >= -60 && py <= 318 {
-			refY = int(math.Floor(py))
-		}
-	}
-
-	maxD := 24
-	if hasY {
-		maxD = 16
-	}
-	for d := 0; d <= maxD; d++ {
-		if tb.isSafeStand(ix, refY+d, iz) {
-			return float64(refY + d)
-		}
-		if d > 0 && tb.isSafeStand(ix, refY-d, iz) {
-			return float64(refY - d)
-		}
-	}
-	if hasY {
-		return math.Floor(reqY)
-	}
-	for y := min(318, refY+80); y >= max(-60, refY-60); y-- {
-		if tb.isSafeStand(ix, y, iz) {
-			return float64(y)
-		}
-	}
-	return float64(defaultY)
-}
-
 // ensureUnstuckAfterTP waits briefly for the destination chunk to stream in after a teleport,
 // and ONLY if the bot is actually suffocating inside solid blocks, nudges it to the nearest 3D safe spot.
 // Returns (true, newPos) when a nudge was performed so callers can report it transparently.

@@ -92,12 +92,6 @@ func drawDisc(img *image.RGBA, cx, cy, r int, col color.RGBA) {
 	}
 }
 
-// RenderMinimapPNG renders a 512x512 top-down height-shaded minimap centered on Moo_Agent
-// directly from in-memory chunks + entity positions (zero GPU, ~15ms, <2 MiB).
-func RenderMinimapPNG(w *world.World) ([]byte, error) {
-	return renderTopDownMap(w, 32, 8, false)
-}
-
 // RenderMap renders a 1024x1024 HD top-down orthographic terrain map (128x128 blocks, subtle chunk grid).
 func RenderMap(w *world.World) ([]byte, error) {
 	return renderTopDownMap(w, 64, 8, true)

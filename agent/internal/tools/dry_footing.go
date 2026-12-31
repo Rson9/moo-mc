@@ -21,12 +21,6 @@ const (
 	dryFootingCooldown  = 3 * time.Second
 )
 
-// nearestDryStand returns the closest standable cell (by horizontal then vertical distance) within radius of
-// (cx,cy,cz), scanning y in [cy-1, cy+3]. stand reports whether a cell is a safe dry standing position.
-func nearestDryStand(cx, cy, cz, radius int, stand func(x, y, z int) bool) ([3]int, bool) {
-	return nearestDryStandScored(cx, cy, cz, radius, stand, nil)
-}
-
 func nearestDryStandScored(cx, cy, cz, radius int, stand func(x, y, z int) bool, penalty func(x, y, z int) float64) ([3]int, bool) {
 	type cand struct {
 		p [3]int

@@ -222,16 +222,3 @@ func (b *Brain) EvaluateStrategicPlan(ctx context.Context, snapshotText, planner
 	})
 	return plan, nil
 }
-
-// RunStrategicPlan evaluates and immediately commits a fresh StrategicPlan.
-func (b *Brain) RunStrategicPlan(ctx context.Context, snapshotText, plannerModel, plannerEffort string) (StrategicPlan, error) {
-	plan, err := b.EvaluateStrategicPlan(ctx, snapshotText, plannerModel, plannerEffort)
-	if err != nil {
-		return StrategicPlan{}, err
-	}
-	if plan.Lesson != "" {
-		telemetry.SaveLesson(plan.Stage, plan.Lesson, plan.Stage, "planner")
-	}
-	b.SetStrategyPlan(plan)
-	return plan, nil
-}

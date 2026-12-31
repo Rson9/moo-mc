@@ -2643,9 +2643,3 @@ func intArg(args map[string]any, key string, def int) int {
 	}
 	return def
 }
-
-// formatTaskArgsJSON is a small helper for debugging/testing task definitions.
-func formatTaskArgsJSON(m map[string]any) string {
-	b, _ := json.Marshal(m)
-	return string(b)
-}

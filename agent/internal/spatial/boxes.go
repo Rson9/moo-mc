@@ -159,12 +159,6 @@ func voxelBoxVol(vb VoxelBox) int {
 	return (b[3] - b[0] + 1) * (b[4] - b[1] + 1) * (b[5] - b[2] + 1)
 }
 
-// DecomposeBoxes reads box from w and returns lossless 3D boxes.
-func DecomposeBoxes(w *world.World, box Box, includeAir bool) ([]VoxelBox, int) {
-	blocks, unloaded := ReadFlatVoxels(w, box)
-	return DecomposeFlat(blocks, box, includeAir), unloaded
-}
-
 // DecomposeVisibleBoxes reads box from w, masks any voxel not visible in vis (preventing X-ray),
 // and returns lossless 3D boxes of visible blocks.
 func DecomposeVisibleBoxes(w *world.World, box Box, vis *VisibilityMask, includeAir bool) ([]VoxelBox, int) {

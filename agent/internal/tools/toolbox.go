@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,8 +24,6 @@ import (
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
-var reNonIdent = regexp.MustCompile(`[^a-zA-Z0-9_]`)
-
 type ToolDef struct {
 	Type     string       `json:"type"`
 	Function ToolFunction `json:"function"`
@@ -39,34 +36,34 @@ type ToolFunction struct {
 }
 
 type Toolbox struct {
-	Client         *proto.Client
-	World          *world.World
-	Ctrl           *motion.Controller
-	Spatial        *spatial.Engine
-	RCON           *rcon.Client
-	Marks          *MarkStore
-	WorldMem       *WorldMemoryStore
-	MapVec         *mapvec.Store
-	Todos          *TodoStore
-	Timers         *TimerStore
-	Contacts       *ContactStore
-	IMBackend      IMBackend
-	Username       string
-	OnAction       func(label string)
-	Tasks          *TaskRunner
-	sessionCtx     context.Context
-	ActionMu       sync.Mutex
-	activeCancelMu sync.Mutex
-	activeCancel   context.CancelFunc
-	activeToolName string
-	reflexMu       sync.Mutex
-	reflexEvents   []string
-	droppedMu      sync.Mutex
-	recentDropped  map[string]time.Time
-	failedBlkMu    sync.Mutex
-	failedBlocks   map[[3]int]failedBlockEntry
-	fullChestMu    sync.Mutex
-	fullChests     map[[3]int]time.Time
+	Client             *proto.Client
+	World              *world.World
+	Ctrl               *motion.Controller
+	Spatial            *spatial.Engine
+	RCON               *rcon.Client
+	Marks              *MarkStore
+	WorldMem           *WorldMemoryStore
+	MapVec             *mapvec.Store
+	Todos              *TodoStore
+	Timers             *TimerStore
+	Contacts           *ContactStore
+	IMBackend          IMBackend
+	Username           string
+	OnAction           func(label string)
+	Tasks              *TaskRunner
+	sessionCtx         context.Context
+	ActionMu           sync.Mutex
+	activeCancelMu     sync.Mutex
+	activeCancel       context.CancelFunc
+	activeToolName     string
+	reflexMu           sync.Mutex
+	reflexEvents       []string
+	droppedMu          sync.Mutex
+	recentDropped      map[string]time.Time
+	failedBlkMu        sync.Mutex
+	failedBlocks       map[[3]int]failedBlockEntry
+	fullChestMu        sync.Mutex
+	fullChests         map[[3]int]time.Time
 	reflexKillMu       sync.Mutex
 	reflexKills        []reflexKillEntry
 	chatCooldownMu     sync.Mutex
@@ -75,13 +72,12 @@ type Toolbox struct {
 	lastChatInboundSeq uint64
 	inboundChatSeq     atomic.Uint64
 	openWinID          int32
-	openWinPos     [3]int
-	tempTablePos   *[3]int
-	placed         placedRegistry
-	structs        structureStore
-	lastMaintainAt time.Time
-	dryMu          sync.Mutex
-	lastDryAttempt time.Time
+	openWinPos         [3]int
+	tempTablePos       *[3]int
+	placed             placedRegistry
+	structs            structureStore
+	dryMu              sync.Mutex
+	lastDryAttempt     time.Time
 	// PlanHint returns the brain's current strategic plan text (stage/strategy/next step) for plan-coherent cruising.
 	PlanHint     func() string
 	homeCache    homeAnchorCache
@@ -1036,10 +1032,6 @@ func (tb *Toolbox) Heartbeat() map[string]any {
 		}
 	}
 	return out
-}
-
-func (tb *Toolbox) Execute(ctx context.Context, name string, rawArgs string) string {
-	return tb.ExecuteWithOptions(ctx, name, rawArgs, false)
 }
 
 func (tb *Toolbox) ExecuteWithOptions(ctx context.Context, name string, rawArgs string, omitAround bool) string {

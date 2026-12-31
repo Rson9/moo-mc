@@ -447,55 +447,6 @@ func iausCompensate(prod float64, numAxes int) float64 {
 	return prod + (1.0-prod)*prod*mod
 }
 
-// SelectBestCruiseGoal scores all candidate local survival goals using the IAUS engine
-// (backward-compatible wrapper around SelectBestCruiseGoalIAUS).
-func SelectBestCruiseGoal(
-	dim string,
-	focus string,
-	food int32,
-	pos motion.BlockPos,
-	underground bool,
-	usedSlots int,
-	lowestSlotWeight float64,
-	hasNearbyChest bool,
-	hasNearbyDrop bool,
-	hasNearbyFoodAnimal bool,
-	hasMatureCrop bool,
-	edibleFood int,
-	inv map[string]int,
-	hasNearbyTable bool,
-) CruiseGoalCandidate {
-	_, _, compCrafts := FindBestCompressibleItem(inv)
-	if !hasNearbyTable && inv["crafting_table"] == 0 {
-		compCrafts = 0
-	}
-	trashSlots := 0
-	if lowestSlotWeight <= 12 {
-		trashSlots = 1
-	}
-	return SelectBestCruiseGoalIAUS(IAUSGoalContext{
-		Dim:                 dim,
-		Focus:               focus,
-		HP:                  20,
-		Food:                food,
-		Pos:                 pos,
-		Underground:         underground,
-		UsedSlots:           usedSlots,
-		LowestSlotWeight:    lowestSlotWeight,
-		HasNearbyChest:      hasNearbyChest,
-		HasNearbyDrop:       hasNearbyDrop,
-		HasNearbyFoodAnimal: hasNearbyFoodAnimal,
-		HasMatureCrop:       hasMatureCrop,
-		EdibleFood:          edibleFood,
-		Inv:                 inv,
-		HasNearbyTable:      hasNearbyTable,
-		HasCompressible:     compCrafts > 0,
-		CanExpandStorage:    CountPlankEquivalents(inv) >= 8 || inv["chest"] > 0,
-		ValuableStoreSlots:  0,
-		TrashSlots:          trashSlots,
-	})
-}
-
 // SelectBestCruiseGoalIAUS evaluates all local survival goals via IAUS nonlinear response curves,
 // Dave Mark compensation, 5-way dual-axis storage ladder (Compress -> Stash -> ExpandStorage -> Discard),
 // proactive tool-deficit urgency, momentum hysteresis, and failure-count exponential decay.
