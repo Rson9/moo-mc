@@ -465,6 +465,8 @@ func classifyPOIBlock(name string) (kind string, perChunk bool) {
 
 func poiPriority(kind string) int {
 	switch kind {
+	case "death":
+		return 120
 	case "milestone":
 		return 110
 	case "portal":
@@ -496,6 +498,14 @@ func (wm *WorldMemoryStore) pruneLocked() {
 		"farm": 120,
 	}
 	var deleted []POI
+	nowUnix := time.Now().Unix()
+	for k, p := range wm.pois {
+		if deathPOIStale(p, nowUnix) {
+			if old, ok := wm.delMemLocked(k); ok {
+				deleted = append(deleted, old)
+			}
+		}
+	}
 	for kind, limit := range caps {
 		var entries []POI
 		for _, p := range wm.pois {
@@ -1081,9 +1091,13 @@ func (wm *WorldMemoryStore) Recall(dim string, px, py, pz float64, query string,
 		score float64
 	}
 	wm.mu.RLock()
+	nowUnix := time.Now().Unix()
 	var localHits []scored
 	var otherHits []scored
 	for _, p := range wm.pois {
+		if deathPOIStale(p, nowUnix) {
+			continue
+		}
 		dist := dist3(px, py, pz, float64(p.Pos[0])+0.5, float64(p.Pos[1])+0.5, float64(p.Pos[2])+0.5)
 		sc := poiMatchScore(p, tokens, dist)
 		if sc <= 0 {
@@ -1191,6 +1205,10 @@ func farmStatusFromVec(vec [4]int, updatedAt, nowUnix int64) string {
 func formatPOILine(p POI, px, py, pz float64) string {
 	dist := dist3(px, py, pz, float64(p.Pos[0])+0.5, float64(p.Pos[1])+0.5, float64(p.Pos[2])+0.5)
 	line := fmt.Sprintf("- %s@[%d,%d,%d](%.0fm)", p.Block, p.Pos[0], p.Pos[1], p.Pos[2], dist)
+	if p.Kind == "death" {
+		left := deathDespawnSec - (time.Now().Unix() - p.UpdatedAt)
+		line += fmt.Sprintf(" ⚠死亡掉落点(约%ds后消失)", max(left, 0))
+	}
 	if p.Kind == "farm" && p.Vec[0] > 0 {
 		st := farmStatusFromVec(p.Vec, p.UpdatedAt, time.Now().Unix())
 		line += fmt.Sprintf(" 状态:%s[耕:%d, 种:%d, 熟:%d]", st, p.Vec[0], p.Vec[1], p.Vec[2])
@@ -1292,9 +1310,13 @@ func (wm *WorldMemoryStore) RecallContextual(dim string, px, py, pz float64, con
 		score float64
 	}
 	wm.mu.RLock()
+	nowUnix := time.Now().Unix()
 	var list []scored
 	for k := range wm.byDim[d] {
 		p := wm.pois[k]
+		if deathPOIStale(p, nowUnix) {
+			continue
+		}
 		if p.Kind == "chest" && p.Inspected && len(p.Items) == 0 {
 			continue // skip already-emptied chests
 		}
@@ -1344,10 +1366,11 @@ func (wm *WorldMemoryStore) RenderForPrompt(dim string, px, py, pz float64, maxL
 		prio int
 	}
 	wm.mu.RLock()
+	nowUnix := time.Now().Unix()
 	var list []scored
 	for k := range wm.byDim[d] {
 		p := wm.pois[k]
-		if p.Kind == "chest" && p.Inspected && len(p.Items) == 0 {
+		if deathPOIStale(p, nowUnix) || (p.Kind == "chest" && p.Inspected && len(p.Items) == 0) {
 			continue
 		}
 		dist := dist3(px, py, pz, float64(p.Pos[0])+0.5, float64(p.Pos[1])+0.5, float64(p.Pos[2])+0.5)

@@ -800,6 +800,7 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 				break
 			}
 		}
+		invAtDeath := w.Inv
 		w.Mu.Unlock()
 		cleanDeathDim := strings.TrimPrefix(deathDim, "minecraft:")
 		if cleanDeathDim == "" {
@@ -815,6 +816,20 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			"hostile_nearby": hostileNearby,
 			"death_loop":     deathLoop,
 		})
+		lossItems, lossMin := tools.SnapshotDeathLoss(invAtDeath)
+		site := tools.DeathSite{
+			Dim:      cleanDeathDim,
+			Pos:      [3]int{int(math.Floor(deathX)), int(math.Floor(deathY)), int(math.Floor(deathZ))},
+			AtMs:     time.Now().UnixMilli(),
+			Items:    lossItems,
+			ValueMin: lossMin,
+			Ruined:   deathY < -60 || deathBlk == "lava" || deathBelow == "lava" || deathBlk == "fire" || deathBlk == "soul_fire",
+			Hostile:  hostileNearby,
+			Loop:     deathLoop,
+		}
+		if lossMin > 0 && a.worldMem != nil {
+			a.worldMem.RecordDeath(site)
+		}
 		if deathDim == "" {
 			deathDim = "minecraft:overworld"
 		} else if !strings.Contains(deathDim, ":") {
@@ -854,7 +869,16 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			rdim := strings.TrimPrefix(w.Dimension, "minecraft:")
 			rhp := world.DisplayHP(w.Health)
 			w.Mu.RUnlock()
-			a.enqueueInput(fmt.Sprintf("[紧急警报] 你刚才已死亡并重生于 %s (%d,%d,%d)，当前 HP=%d，附近敌对生物：%s。请先确认周围安全或反击/撤退。", rdim, rx, ry, rz, rhp, a.nearbyHostilesBrief(w, 12)))
+			alert := fmt.Sprintf("[紧急警报] 你刚才已死亡并重生于 %s (%d,%d,%d)，当前 HP=%d，附近敌对生物：%s。请先确认周围安全或反击/撤退。", rdim, rx, ry, rz, rhp, a.nearbyHostilesBrief(w, 12))
+			if site.ValueMin > 0 {
+				rec := tools.AssessDeathRecovery(w, site, time.Now())
+				alert += " " + rec.Brief(site)
+				telemetry.Emit("death_recovery", map[string]any{
+					"dim": site.Dim, "pos": site.Pos, "value_min": rec.ValueMin, "net": rec.Net, "p_success": rec.PSuccess,
+					"risk_pct": rec.RiskPct, "dist_m": rec.DistM, "eta_sec": rec.EtaSec, "remain_sec": rec.RemainSec, "reason": rec.Reason,
+				})
+			}
+			a.enqueueInput(alert)
 		}(client)
 	}
 
