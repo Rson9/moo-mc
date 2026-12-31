@@ -2,12 +2,16 @@ package tools
 
 import (
 	"context"
+	"database/sql"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/minorcell/moo-mc/agent/internal/motion"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
+	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 	"github.com/minorcell/moo-mc/agent/internal/world"
+	_ "modernc.org/sqlite"
 )
 
 func findStateID(name string) int32 {
@@ -253,5 +257,78 @@ func TestPillarHeadroomGuardsAgainstSuffocation(t *testing.T) {
 	}
 	if !tb.hasPillarHeadroom(5.5, 70, 5.5) {
 		t.Fatal("expected centered x=5.5 to have full 3D pillar headroom")
+	}
+}
+
+func TestBatchPlaceNeverSealsOverheadInShaftAndEmitsBlockOps(t *testing.T) {
+	dir := t.TempDir()
+	telemetry.Init(dir)
+
+	w := world.New()
+	w.Dimension = "minecraft:the_end"
+	secs := make([]*world.Section, world.OverworldSections)
+	for i := range secs {
+		secs[i] = &world.Section{}
+	}
+	ch := &world.Chunk{X: 0, Z: 0, MinY: world.OverworldMinY, Sections: secs}
+	w.Chunks[world.ChunkKey{X: 0, Z: 0}] = ch
+
+	purpurID := findStateID("purpur_block")
+	// Standing at (5.5, 70.0, 5.5) inside a vertical shaft with solid east wall at (6, 69..75, 5).
+	ch.SetBlockState(5, 69, 5, purpurID)
+	for y := 69; y <= 75; y++ {
+		ch.SetBlockState(6, y, 5, purpurID)
+	}
+	w.PositionReady = true
+	w.OnGround = true
+	w.X, w.Y, w.Z = 5.5, 70.0, 5.5
+	w.HeldSlot = 0
+	w.Inv[36] = world.Slot{Name: "end_stone", Count: 16}
+
+	tb := &Toolbox{World: w, Ctrl: motion.NewController(nil, w)}
+
+	// 1. Reproduce live incident #10812: LLM passes vertical batch positions starting at head y=71..73
+	// while standing at y=70 inside a walled shaft -> MUST NOT burst-place y=72,73 overhead!
+	resBatch := tb.Place(context.Background(), map[string]any{
+		"item":      "end_stone",
+		"positions": []any{[]any{float64(5), float64(71), float64(5)}, []any{float64(5), float64(72), float64(5)}, []any{float64(5), float64(73), float64(5)}},
+		"_no_move":  true,
+	})
+	if resBatch["ok"] == true {
+		t.Fatalf("expected vertical head/overhead batch in own column to be rejected, got %+v", resBatch)
+	}
+	for y := 71; y <= 73; y++ {
+		if got := w.GetBlockName(5, y, 5); got != "air" {
+			t.Fatalf("expected shaft overhead (5,%d,5) to remain air, got %s", y, got)
+		}
+	}
+
+	// 2. Direct single-block overhead call at (5, 72, 5) while standing at (5, 70, 5) -> overhead_self_seal!
+	resOverhead := tb.Place(context.Background(), map[string]any{
+		"item": "end_stone", "x": float64(5), "y": float64(72), "z": float64(5), "_no_move": true,
+	})
+	if resOverhead["ok"] == true || resOverhead["reason"] != "overhead_self_seal" {
+		t.Fatalf("expected overhead_self_seal rejection, got %+v", resOverhead)
+	}
+
+	// 3. useCanopy skips when no Enderman/WitherSkeleton is nearby (and when well-armored).
+	resCanopy := tb.useCanopy(context.Background(), map[string]any{})
+	if resCanopy["skipped"] != "no_tall_hostile" || resCanopy["placed"] != 0 {
+		t.Fatalf("expected useCanopy to skip when no tall hostile nearby, got %+v", resCanopy)
+	}
+
+	telemetry.Close()
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "telemetry.db")+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	var cnt, px, py, pz int
+	if err := db.QueryRow(`SELECT COUNT(*), MIN(px), MIN(py), MIN(pz) FROM block_ops WHERE op='place' AND reason='overhead_self_seal'`).Scan(&cnt, &px, &py, &pz); err != nil {
+		t.Fatal(err)
+	}
+	if cnt < 1 || px != 5 || py != 70 || pz != 5 {
+		t.Fatalf("expected block_ops to record overhead_self_seal with player_pos (5,70,5), got cnt=%d pos=(%d,%d,%d)", cnt, px, py, pz)
 	}
 }

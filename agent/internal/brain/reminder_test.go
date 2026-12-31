@@ -127,3 +127,33 @@ func TestMacroStallReminderAndBuildSystemReminderEdges(t *testing.T) {
 		t.Fatalf("expected <6 non-exempt calls not to trigger, got %v %q", n, r)
 	}
 }
+
+func TestSpatialSpinReminderCatchesPlaceDigUndoAndPingPong(t *testing.T) {
+	// Six ok:true steps confined within a 2x3x2 pocket mixing place + dig -> triggers spatial_spin!
+	spinHist := []Message{
+		{Role: "tool", Name: "place", Content: `{"ok":true,"placed":"end_stone","env":{"pos":[-252,71,-1198]}}`},
+		{Role: "tool", Name: "go", Content: `{"ok":false,"reason":"stuck","env":{"pos":[-252,71,-1198]}}`},
+		{Role: "tool", Name: "dig", Content: `{"ok":true,"dug":"end_stone","env":{"pos":[-252,71,-1198]}}`},
+		{Role: "tool", Name: "observe", Content: `{"ok":true,"env":{"pos":[-252,71,-1198]}}`},
+		{Role: "tool", Name: "place", Content: `{"ok":true,"placed":"end_stone","env":{"pos":[-252,72,-1198]}}`},
+		{Role: "tool", Name: "dig", Content: `{"ok":true,"dug":"end_stone","env":{"pos":[-252,72,-1198]}}`},
+	}
+	rem, names := BuildSystemReminder(spinHist, DefaultReminderRules)
+	foundSpin := false
+	for _, n := range names {
+		if n == "spatial_spin" {
+			foundSpin = true
+		}
+	}
+	if !foundSpin || !strings.Contains(rem, "刚放块又挖掉") {
+		t.Fatalf("expected spatial_spin self-undo reminder, got names=%v rem=%q", names, rem)
+	}
+
+	// Stationary chest/crafting work in the same 4m room must NOT trigger spatial_spin.
+	chestHist := append(append([]Message(nil), spinHist[:5]...),
+		Message{Role: "tool", Name: "use", Content: `{"ok":true,"action":"chest","env":{"pos":[-252,71,-1198]}}`},
+	)
+	if r, _ := BuildSystemReminder(chestHist, []ReminderRule{{Name: "spatial_spin", Match: matchSpatialSpin}}); r != "" {
+		t.Fatalf("expected chest operation to exempt spatial_spin, got %q", r)
+	}
+}

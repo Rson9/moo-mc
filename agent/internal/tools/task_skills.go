@@ -197,7 +197,7 @@ func (tb *Toolbox) runBridgeTask(ctx context.Context, tr *TaskRunner, id, dir st
 			} else {
 				tr.updateProgress(id, built, length, fmt.Sprintf("向%s流水线连铺 x%d (%d/%d)", dirLabel, len(burstTargets), step, length))
 				tb.ActionMu.Lock()
-				_, missed := tb.PlaceBurst(ctx, mat, burstTargets)
+				_, missed := tb.placeBurstOpts(ctx, mat, burstTargets, "task:bridge", false)
 				tb.ActionMu.Unlock()
 				// Single diff-retry for any missed block (e.g. if a stack ran out mid-burst and needs next bridge material)
 				for _, mp := range missed {
@@ -211,7 +211,7 @@ func (tb *Toolbox) runBridgeTask(ctx context.Context, tr *TaskRunner, id, dir st
 					}
 					_ = tb.runPhysicalStep(ctx, "place", map[string]any{
 						"item": nextMat, "x": float64(mp[0]), "y": float64(mp[1]), "z": float64(mp[2]),
-						"_fast": true, "_no_move": true,
+						"_fast": true, "_no_move": true, "_op_ctx": "task:bridge",
 					})
 				}
 			}

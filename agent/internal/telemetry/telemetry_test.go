@@ -5,7 +5,9 @@ import (
 	"encoding/binary"
 	"math"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -289,5 +291,62 @@ func TestVectorTelemetryTables(t *testing.T) {
 	var vc, sd, ss, sh int
 	if err := db.QueryRow(`SELECT vec_chunks, scan_done, scan_skip, supply_hits FROM progress`).Scan(&vc, &sd, &ss, &sh); err != nil || vc != 120 || sd != 9 || ss != 270 || sh != 42 {
 		t.Fatalf("progress vector stats mismatch: err=%v vc=%d sd=%d ss=%d sh=%d", err, vc, sd, ss, sh)
+	}
+}
+
+func TestQueryRecentStatsSpatialCorrelationAndSelfUndo(t *testing.T) {
+	dir := t.TempDir()
+	Init(dir)
+	since := time.Now().Add(-10 * time.Second).UnixMilli()
+
+	// 1. Six back-and-forth 3.5m ping-pong segments confined inside a 3.5m box (pathDist = 21m, diag = 3.5m).
+	for i := 0; i < 6; i++ {
+		x0, x1 := -252.0, -248.5
+		if i%2 == 1 {
+			x0, x1 = -248.5, -252.0
+		}
+		Emit("motion_vector", map[string]any{
+			"dim": "the_end", "x0": x0, "y0": 73.0, "z0": -1198.0,
+			"x1": x1, "y1": 73.0, "z1": -1198.0,
+			"dx": x1 - x0, "dy": 0.0, "dz": 0.0,
+			"speed_mps": 0.7, "on_water": false, "underground": false,
+		})
+	}
+
+	// 2. Overhead self-cap + immediate dig undo at (-252, 72, -1198) while standing at (-252, 70, -1198).
+	Emit("block_op", map[string]any{
+		"op": "place", "dim": "the_end", "pos": [3]int{-252, 72, -1198}, "player_pos": [3]int{-252, 70, -1198},
+		"block": "end_stone", "ok": true, "ctx": "place:burst",
+	})
+	Emit("block_op", map[string]any{
+		"op": "dig", "dim": "the_end", "pos": [3]int{-252, 72, -1198}, "player_pos": [3]int{-252, 70, -1198},
+		"block": "end_stone", "ok": true, "ctx": "dig",
+	})
+	// Crop plant -> harvest on same coordinate MUST NOT count as SelfUndoOps!
+	Emit("block_op", map[string]any{
+		"op": "place", "dim": "the_end", "pos": [3]int{-700, 70, 460}, "player_pos": [3]int{-700, 70, 461},
+		"block": "wheat_seeds", "ok": true, "ctx": "place",
+	})
+	Emit("block_op", map[string]any{
+		"op": "dig", "dim": "the_end", "pos": [3]int{-700, 70, 460}, "player_pos": [3]int{-700, 70, 461},
+		"block": "wheat", "ok": true, "ctx": "dig",
+	})
+
+	// Flush pending writer channel before read-only query.
+	time.Sleep(350 * time.Millisecond)
+	st := QueryRecentStats(since, "the_end")
+	Close()
+
+	if !st.SpatialTrapped || st.PingPongReversals < 4 {
+		t.Fatalf("expected SpatialTrapped=true and PingPongReversals>=4, got %+v", st)
+	}
+	if st.SelfUndoOps != 1 || st.OverheadSelfCaps != 1 {
+		t.Fatalf("expected SelfUndoOps=1 (crops excluded) and OverheadSelfCaps=1, got undo=%d cap=%d", st.SelfUndoOps, st.OverheadSelfCaps)
+	}
+	if severe, why := st.SevereAnomaly(); !severe || !strings.Contains(why, "spatial_spin") {
+		t.Fatalf("expected SevereAnomaly spatial_spin, got severe=%v why=%q", severe, why)
+	}
+	if !strings.Contains(st.Summary, "空间坐标相关性异常") {
+		t.Fatalf("expected spatial anomaly line in Summary, got:\n%s", st.Summary)
 	}
 }

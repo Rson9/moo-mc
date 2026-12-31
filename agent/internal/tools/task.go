@@ -821,6 +821,10 @@ func (tb *Toolbox) Task(args map[string]any) map[string]any {
 					if hasOK && !okVal {
 						consecFail++
 						lastHint = reason
+						// Never continue higher pillar steps in the same (X, Z) column once a lower place step failed.
+						if st.Tool == "place" && (reason == "low_headroom" || reason == "self_overlap" || reason == "jump_blocked" || reason == "overhead_self_seal" || reason == "no_item") {
+							return "failed", fmt.Sprintf("第 %d/%d 步(place)受阻(%s)，已中止同列后续垫高防封顶", i+1, len(parsed), reason), tb.diffInvSafe(beforeInv)
+						}
 						if consecFail >= 2 {
 							return "failed", fmt.Sprintf("第 %d/%d 步(%s)连续失败(%s)", i+1, len(parsed), st.Tool, lastHint), tb.diffInvSafe(beforeInv)
 						}

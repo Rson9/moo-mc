@@ -269,6 +269,38 @@ func (tb *Toolbox) useCanopy(ctx context.Context, args map[string]any) map[strin
 	if tb.World == nil {
 		return map[string]any{"ok": false, "reason": "world_not_ready"}
 	}
+	force, _ := args["force"].(bool)
+	if !force {
+		hasTallThreat := tb.findNearestHostile(20, "enderman") != nil || tb.findNearestHostile(20, "wither_skeleton") != nil
+		if !hasTallThreat {
+			return map[string]any{
+				"ok":      true,
+				"action":  "canopy",
+				"placed":  0,
+				"skipped": "no_tall_hostile",
+				"hint":    "附近 20 格内无末影人或凋灵骷髅威胁（潜影弹由反射层挥击拍碎），已跳过头顶搭矮棚以免阻挡攀爬与寻路。",
+			}
+		}
+		tb.World.Mu.RLock()
+		hp := tb.World.Health
+		highArmor := 0
+		for _, slotIdx := range []int{5, 6, 7, 8} {
+			nm := tb.World.Inv[slotIdx].Name
+			if strings.HasPrefix(nm, "netherite_") || strings.HasPrefix(nm, "diamond_") {
+				highArmor++
+			}
+		}
+		tb.World.Mu.RUnlock()
+		if highArmor >= 3 && hp >= 10 {
+			return map[string]any{
+				"ok":      true,
+				"action":  "canopy",
+				"placed":  0,
+				"skipped": "well_armored",
+				"hint":    "当前高护甲且血量充足，反射层可直接近战反击末影人/凋灵骷髅，无需在头顶搭矮棚挡路。",
+			}
+		}
+	}
 	mat := tb.pickBridgeBlock()
 	if mat == "" {
 		return map[string]any{"ok": false, "reason": "no_blocks", "hint": "背包缺少可搭顶棚的实心方块（推荐圆石/黑石/玄武岩）。"}
@@ -322,7 +354,7 @@ func (tb *Toolbox) useCanopy(ctx context.Context, args map[string]any) map[strin
 			}
 		}
 	}
-	placed, missed := tb.PlaceBurst(ctx, mat, needed)
+	placed, missed := tb.placeBurstOpts(ctx, mat, needed, "use:canopy", true)
 	return map[string]any{
 		"ok":     len(placed) > 0,
 		"action": "canopy",

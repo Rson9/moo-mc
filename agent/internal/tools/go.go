@@ -155,6 +155,7 @@ func (tb *Toolbox) BlockOps() *motion.BlockOps {
 				"z":        float64(z),
 				"_fast":    true,
 				"_no_move": true,
+				"_op_ctx":  "pathfind",
 			})
 			ok, _ := res["ok"].(bool)
 			return ok

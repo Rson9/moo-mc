@@ -683,7 +683,7 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "place",
-				Description: "放置背包里的方块或物品（自动从背包调到快捷栏；对当前脚下坐标放置实体方块会自动跳起垫脚）。支持单坐标 (x,y,z) 或批量 positions 序列。定向方块（床、门、楼梯、箱子、熔炉、活塞、侦测器、发射器、漏斗等）可传 facing 指定六向朝向（放 hopper 时传 facing 会自动潜行将漏斗嘴接入该方向的箱子/熔炉/漏斗）；半砖/倒置楼梯/活板门可传 half。",
+				Description: "放置背包里的方块或物品（自动从背包调到快捷栏；单格对当前脚下坐标放置会自动跳起垫脚，连续爬高或登塔请优先用 build(shape=\"stairs\") 斜向搭梯，勿往自己头顶正上方贴墙放块封路）。支持单坐标 (x,y,z) 或批量 positions 序列。定向方块（床、门、楼梯、箱子、熔炉、活塞、侦测器、发射器、漏斗等）可传 facing 指定六向朝向（放 hopper 时传 facing 会自动潜行将漏斗嘴接入该方向的箱子/熔炉/漏斗）；半砖/倒置楼梯/活板门可传 half。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -704,7 +704,7 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "use",
-				Description: "全能交互：eat、attack(支持弓/弩/重锤风弹砸击/长矛冲刺/近战)、sleep(支持 op=reset_insomnia 单人摸床清零幻翼失眠计时)、chest(inspect/take/put，支持 items 批量存取)、craft、smelt(inspect/put/take/clear_input，按炉灶严格校验原版配方与燃料)、trade(list/buy)、enchant(附魔台 inspect/apply)、anvil(铁砧合成/修复穿戴或背包装备/重命名)、smith(锻造台升级，自动保护最后1张下界合金模板)、brew(酿造台 inspect/put/take)、grind(砂轮拆附魔/修复)、stonecut(切石机)、bundle(收纳袋 op=pack/unpack 归拢零散物品防爆仓)、breed(喂养配对牛/羊/猪/鸡可持续繁殖)、barter(穿金甲丢金锭与猪灵易物)、fly(鞘翅+无星烟花火箭飞行，自动拦截含烟花之星的自爆火箭)、boat_trap(目标脚下放船无伤困怪)、canopy(头顶搭2格高防凋灵骷髅/末影人顶棚)、interact(投末影之眼/喝药水/抛喷溅药水/瞄准珍珠/钓鱼/打水/喂动物/开关)、equip(支持 items 及 op=unequip)、drop(支持 items)、dismount。",
+				Description: "全能交互：eat、attack(支持弓/弩/重锤风弹砸击/长矛冲刺/近战)、sleep(支持 op=reset_insomnia 单人摸床清零幻翼失眠计时)、chest(inspect/take/put，支持 items 批量存取)、craft、smelt(inspect/put/take/clear_input，按炉灶严格校验原版配方与燃料)、trade(list/buy)、enchant(附魔台 inspect/apply)、anvil(铁砧合成/修复穿戴或背包装备/重命名)、smith(锻造台升级，自动保护最后1张下界合金模板)、brew(酿造台 inspect/put/take)、grind(砂轮拆附魔/修复)、stonecut(切石机)、bundle(收纳袋 op=pack/unpack 归拢零散物品防爆仓)、breed(喂养配对牛/羊/猪/鸡可持续繁殖)、barter(穿金甲丢金锭与猪灵易物)、fly(鞘翅+无星烟花火箭飞行，自动拦截含烟花之星的自爆火箭)、boat_trap(目标脚下放船无伤困怪)、canopy(仅低护甲/残血遭凋灵骷髅或末影人围攻时应急搭2格防怪棚)、interact(投末影之眼/喝药水/抛喷溅药水/瞄准珍珠/钓鱼/打水/喂动物/开关)、equip(支持 items 及 op=unequip)、drop(支持 items)、dismount。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{

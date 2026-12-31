@@ -38,6 +38,10 @@ var DefaultReminderRules = []ReminderRule{
 		Match: matchMacroStall,
 	},
 	{
+		Name:  "spatial_spin",
+		Match: matchSpatialSpin,
+	},
+	{
 		Name:  "causal_no_progress",
 		Match: matchCausalNoProgress,
 	},
@@ -182,6 +186,114 @@ func matchCausalNoProgress(history []Message) string {
 		return fmt.Sprintf("【因果自检】最近连续 3 次行动均未生效（反复出现 `%s`）。请停止机械重试：先核对前置条件或用 `wiki` 查证原版机制，换一种完全不同的物理方案；确认新规律后可用 `mark(action=\"lesson\")` 沉淀为长期经验。", topReason)
 	}
 	return "【因果自检】最近连续 3 次行动均失败，当前假设可能与世界现实不符。请先检查实际物理条件、调用 `wiki` 验证机制，或切换更高可行性的替代方案。"
+}
+
+// matchSpatialSpin detects coordinate-level traps where >=6 recent tool results all carry
+// runtime env.pos coordinates confined inside a <=4-block 3D pocket while either repeatedly
+// calling go without escaping OR placing and digging blocks in the same pocket (self-undoing churn).
+func matchSpatialSpin(history []Message) string {
+	const window = 6
+	checked := 0
+	withPos := 0
+	goCalls := 0
+	placeOK := 0
+	digOK := 0
+	minX, minY, minZ := 1<<30, 1<<30, 1<<30
+	maxX, maxY, maxZ := -1<<30, -1<<30, -1<<30
+
+	for i := len(history) - 1; i >= 0 && checked < window; i-- {
+		m := history[i]
+		if m.Role != "tool" {
+			continue
+		}
+		if m.Name == "chat" || m.Name == "im" || m.Name == "todo" || m.Name == "mark" || m.Name == "timer" || m.Name == "wiki" {
+			continue
+		}
+		checked++
+		raw, ok := m.Content.(string)
+		if !ok {
+			continue
+		}
+		var parsed struct {
+			OK               *bool  `json:"ok"`
+			Crafted          string `json:"crafted"`
+			DimensionChanged bool   `json:"dimensionChanged"`
+			Action           string `json:"action"`
+			Shape            string `json:"shape"`
+			Env              *struct {
+				Pos []int `json:"pos"`
+			} `json:"env"`
+		}
+		if json.Unmarshal([]byte(raw), &parsed) != nil {
+			continue
+		}
+		// Productive stationary actions (crafting, container/workstation ops, building houses/farms/stairs, dimension warp) are never spin.
+		if parsed.Crafted != "" || parsed.DimensionChanged {
+			return ""
+		}
+		if m.Name == "build" && (parsed.Shape == "house" || parsed.Shape == "farm" || parsed.Shape == "repair" || parsed.Shape == "stairs") {
+			return ""
+		}
+		if m.Name == "use" {
+			switch parsed.Action {
+			case "chest", "craft", "smelt", "trade", "enchant", "anvil", "smith", "brew", "grind", "stonecut", "breed", "barter":
+				return ""
+			}
+		}
+		if m.Name == "task" {
+			return ""
+		}
+		if parsed.Env == nil || len(parsed.Env.Pos) != 3 {
+			continue
+		}
+		withPos++
+		px, py, pz := parsed.Env.Pos[0], parsed.Env.Pos[1], parsed.Env.Pos[2]
+		if px < minX {
+			minX = px
+		}
+		if px > maxX {
+			maxX = px
+		}
+		if py < minY {
+			minY = py
+		}
+		if py > maxY {
+			maxY = py
+		}
+		if pz < minZ {
+			minZ = pz
+		}
+		if pz > maxZ {
+			maxZ = pz
+		}
+		isOK := parsed.OK == nil || *parsed.OK
+		switch m.Name {
+		case "go":
+			goCalls++
+		case "place":
+			if isOK {
+				placeOK++
+			}
+		case "dig":
+			if isOK {
+				digOK++
+			}
+		}
+	}
+	if checked < window || withPos < window {
+		return ""
+	}
+	if maxX-minX > 4 || maxY-minY > 4 || maxZ-minZ > 4 {
+		return ""
+	}
+	cx, cy, cz := (minX+maxX)/2, (minY+maxY)/2, (minZ+maxZ)/2
+	if placeOK >= 1 && digOK >= 1 {
+		return fmt.Sprintf("【空间坐标自检】最近 %d 步始终困在 [%d,%d,%d] 周围 4 格内，且出现「刚放块又挖掉」的自相矛盾循环。严禁往自己头顶通道放块封路；若竖井/梯子受阻，请退到外侧开阔处改用 build(shape=\"stairs\") 斜向搭梯绕上。", window, cx, cy, cz)
+	}
+	if goCalls >= 3 {
+		return fmt.Sprintf("【空间坐标自检】最近 %d 步在 [%d,%d,%d] 周围 4 格内反复寻路折返仍未脱困。请停止原地来回调用 go，改走外围开阔绕行路线、用 build(shape=\"stairs\") 搭斜梯，或切换其他子目标。", window, cx, cy, cz)
+	}
+	return ""
 }
 
 // matchMacroStall detects macro-level oscillation where the last 6 tool results produced

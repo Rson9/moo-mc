@@ -366,6 +366,9 @@ CREATE TABLE IF NOT EXISTS block_ops (
 	x INTEGER NOT NULL DEFAULT 0,
 	y INTEGER NOT NULL DEFAULT 0,
 	z INTEGER NOT NULL DEFAULT 0,
+	px INTEGER NOT NULL DEFAULT 0,
+	py INTEGER NOT NULL DEFAULT 0,
+	pz INTEGER NOT NULL DEFAULT 0,
 	block TEXT NOT NULL DEFAULT '',
 	ok INTEGER NOT NULL DEFAULT 1,
 	reason TEXT NOT NULL DEFAULT '',
@@ -521,6 +524,14 @@ func Init(dir string) {
 		addColumnIfMissing(db, "progress", pc[0], pc[1])
 	}
 
+	for _, bc := range [][2]string{
+		{"px", "INTEGER NOT NULL DEFAULT 0"},
+		{"py", "INTEGER NOT NULL DEFAULT 0"},
+		{"pz", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		addColumnIfMissing(db, "block_ops", bc[0], bc[1])
+	}
+
 	l := &logger{
 		dir:    dir,
 		dbPath: dbPath,
@@ -553,14 +564,37 @@ func DBPath() string {
 // RecentStats holds deterministic quantitative health metrics over a telemetry waterline window
 // for Go-level circuit-breaker gating in the Strategic Slow Brain.
 type RecentStats struct {
-	Turns           int64
-	ObsOnly         int64
-	Deaths          int64
-	Damages         int64
-	PFStuck         int64
-	PFNoPath        int64
-	MaxSameToolFail int64
-	Summary         string
+	Turns             int64
+	ObsOnly           int64
+	Deaths            int64
+	Damages           int64
+	PFStuck           int64
+	PFNoPath          int64
+	MaxSameToolFail   int64
+	PingPongReversals int64
+	SpatialTrapped    bool
+	SpatialPathDist   float64
+	SpatialBBoxDiag   float64
+	SpatialCenter     [3]int
+	WaterDwellPct     int64
+	SelfUndoOps       int64
+	OverheadSelfCaps  int64
+	StructMissing     int64
+	Summary           string
+}
+
+func isCropOrSeedBlock(name string) bool {
+	if name == "" {
+		return false
+	}
+	if strings.Contains(name, "seed") || strings.Contains(name, "wheat") ||
+		strings.Contains(name, "carrot") || strings.Contains(name, "potato") ||
+		strings.Contains(name, "beetroot") || name == "nether_wart" ||
+		name == "sugar_cane" || name == "sweet_berry_bush" || name == "cocoa" ||
+		name == "melon_stem" || name == "pumpkin_stem" || name == "torchflower_crop" || name == "pitcher_crop" {
+		return true
+	}
+	return false
 }
 
 // SevereAnomaly reports whether deterministic quantitative metrics justify a hard todo reset
@@ -578,6 +612,15 @@ func (s RecentStats) SevereAnomaly() (bool, string) {
 	}
 	if s.MaxSameToolFail >= int64(p.AnomalySameToolFails) {
 		return true, fmt.Sprintf("max_same_tool_fail=%d", s.MaxSameToolFail)
+	}
+	if s.OverheadSelfCaps >= 2 {
+		return true, fmt.Sprintf("overhead_self_cap=%d", s.OverheadSelfCaps)
+	}
+	if s.SelfUndoOps >= 3 {
+		return true, fmt.Sprintf("self_undo_blocks=%d", s.SelfUndoOps)
+	}
+	if s.SpatialTrapped && s.PingPongReversals >= 3 {
+		return true, fmt.Sprintf("spatial_spin=%.0fm/%.1fm@%v", s.SpatialPathDist, s.SpatialBBoxDiag, s.SpatialCenter)
 	}
 	return false, ""
 }
@@ -732,7 +775,171 @@ func QueryRecentStats(sinceMs int64, curDim string) RecentStats {
 		}
 	}
 
-	// 5. RL trace & goal planner stats
+	// 5. Spatial & coordinate correlation (motion_vectors + block_ops + progress/struct_events + chunk_vectors)
+	{
+		type mvSeg struct {
+			ts                     int64
+			x0, y0, z0, x1, y1, z1 float64
+			dx, dy, dz             float64
+			onWater                int
+			taskKind               string
+		}
+		mvQ := `SELECT ts_ms, x0, y0, z0, x1, y1, z1, dx, dy, dz, on_water, task_kind FROM motion_vectors WHERE ts_ms >= ?`
+		mvArgs := []any{sinceMs}
+		if curDim != "" {
+			mvQ += ` AND (dim = ? OR dim = '')`
+			mvArgs = append(mvArgs, curDim)
+		}
+		mvQ += ` ORDER BY id ASC`
+		var segs []mvSeg
+		if rows, err := db.Query(mvQ, mvArgs...); err == nil {
+			for rows.Next() {
+				var s mvSeg
+				if rows.Scan(&s.ts, &s.x0, &s.y0, &s.z0, &s.x1, &s.y1, &s.z1, &s.dx, &s.dy, &s.dz, &s.onWater, &s.taskKind) == nil {
+					segs = append(segs, s)
+				}
+			}
+			rows.Close()
+		}
+		if len(segs) > 0 {
+			waterSegs := 0
+			for i, s := range segs {
+				if s.onWater != 0 && s.taskKind != "fish" {
+					waterSegs++
+				}
+				if i > 0 && s.ts-segs[i-1].ts <= 15000 {
+					a := segs[i-1]
+					la := math.Sqrt(a.dx*a.dx + a.dy*a.dy + a.dz*a.dz)
+					lb := math.Sqrt(s.dx*s.dx + s.dy*s.dy + s.dz*s.dz)
+					if la >= 1.5 && lb >= 1.5 {
+						cos := (a.dx*s.dx + a.dy*s.dy + a.dz*s.dz) / (la * lb)
+						if cos < -0.7 {
+							st.PingPongReversals++
+						}
+					}
+				}
+			}
+			if len(segs) >= 6 {
+				st.WaterDwellPct = int64(waterSegs * 100 / len(segs))
+				tail := segs
+				if len(tail) > 12 {
+					tail = tail[len(tail)-12:]
+				}
+				minX, maxX := tail[0].x0, tail[0].x0
+				minY, maxY := tail[0].y0, tail[0].y0
+				minZ, maxZ := tail[0].z0, tail[0].z0
+				pathDist := 0.0
+				expandPt := func(x, y, z float64) {
+					if x < minX {
+						minX = x
+					}
+					if x > maxX {
+						maxX = x
+					}
+					if y < minY {
+						minY = y
+					}
+					if y > maxY {
+						maxY = y
+					}
+					if z < minZ {
+						minZ = z
+					}
+					if z > maxZ {
+						maxZ = z
+					}
+				}
+				for _, s := range tail {
+					expandPt(s.x0, s.y0, s.z0)
+					expandPt(s.x1, s.y1, s.z1)
+					pathDist += math.Sqrt(s.dx*s.dx + s.dy*s.dy + s.dz*s.dz)
+				}
+				bx, by, bz := maxX-minX, maxY-minY, maxZ-minZ
+				diag := math.Sqrt(bx*bx + by*by + bz*bz)
+				if pathDist >= 16.0 && diag <= 5.0 {
+					st.SpatialTrapped = true
+					st.SpatialPathDist = math.Round(pathDist*10) / 10
+					st.SpatialBBoxDiag = math.Round(diag*10) / 10
+					st.SpatialCenter = [3]int{
+						int(math.Round((minX + maxX) * 0.5)),
+						int(math.Round((minY + maxY) * 0.5)),
+						int(math.Round((minZ + maxZ) * 0.5)),
+					}
+				}
+			}
+		}
+
+		boQ := `SELECT ts_ms, op, x, y, z, px, py, pz, block, ctx FROM block_ops WHERE ts_ms >= ? AND ok = 1`
+		boArgs := []any{sinceMs}
+		if curDim != "" {
+			boQ += ` AND (dim = ? OR dim = '')`
+			boArgs = append(boArgs, curDim)
+		}
+		boQ += ` ORDER BY id ASC`
+		type prevOp struct {
+			ts    int64
+			op    string
+			block string
+		}
+		coordHist := make(map[[3]int]prevOp)
+		if rows, err := db.Query(boQ, boArgs...); err == nil {
+			for rows.Next() {
+				var ts int64
+				var op, blk, ctxName string
+				var x, y, z, px, py, pz int
+				if rows.Scan(&ts, &op, &x, &y, &z, &px, &py, &pz, &blk, &ctxName) == nil {
+					if op == "place" && (px != 0 || py != 0 || pz != 0) &&
+						x == px && z == pz && y >= py+2 && !strings.HasPrefix(ctxName, "use:canopy") {
+						st.OverheadSelfCaps++
+					}
+					key := [3]int{x, y, z}
+					if prev, exists := coordHist[key]; exists && prev.op != op && ts-prev.ts <= 180000 {
+						if !isCropOrSeedBlock(blk) && !isCropOrSeedBlock(prev.block) {
+							st.SelfUndoOps++
+							delete(coordHist, key)
+							continue
+						}
+					}
+					coordHist[key] = prevOp{ts: ts, op: op, block: blk}
+				}
+			}
+			rows.Close()
+		}
+
+		progQ := `SELECT struct_missing FROM progress WHERE ts_ms >= ?`
+		progArgs := []any{sinceMs}
+		if curDim != "" {
+			progQ += ` AND (dim = ? OR dim = '')`
+			progArgs = append(progArgs, curDim)
+		}
+		progQ += ` ORDER BY id DESC LIMIT 1`
+		_ = db.QueryRow(progQ, progArgs...).Scan(&st.StructMissing)
+
+		var spatialNotes []string
+		if st.SpatialTrapped {
+			spatialNotes = append(spatialNotes, fmt.Sprintf("局部空转(走了%.0fm仍困在%.1fm包盒@%v)", st.SpatialPathDist, st.SpatialBBoxDiag, st.SpatialCenter))
+		}
+		if st.PingPongReversals > 0 {
+			spatialNotes = append(spatialNotes, fmt.Sprintf("折返震荡%d次", st.PingPongReversals))
+		}
+		if st.SelfUndoOps > 0 {
+			spatialNotes = append(spatialNotes, fmt.Sprintf("同坐标自放自挖%d次", st.SelfUndoOps))
+		}
+		if st.OverheadSelfCaps > 0 {
+			spatialNotes = append(spatialNotes, fmt.Sprintf("头顶自封%d次", st.OverheadSelfCaps))
+		}
+		if st.WaterDwellPct >= 50 {
+			spatialNotes = append(spatialNotes, fmt.Sprintf("水面滞留%d%%", st.WaterDwellPct))
+		}
+		if st.StructMissing > 0 {
+			spatialNotes = append(spatialNotes, fmt.Sprintf("已登记建筑缺损%d格", st.StructMissing))
+		}
+		if len(spatialNotes) > 0 {
+			parts = append(parts, "空间坐标相关性异常："+strings.Join(spatialNotes, " | "))
+		}
+	}
+
+	// 6. RL trace & goal planner stats
 	var rlAuto, rlExpert int64
 	_ = db.QueryRow(`
 		SELECT COALESCE(SUM(CASE WHEN source='auto' THEN 1 ELSE 0 END),0),
@@ -1109,9 +1316,10 @@ func (l *logger) insertOne(tx *sql.Tx, ev *rawEvent) {
 		)
 	case "block_op":
 		x, y, z := asPos3(f["pos"])
+		px, py, pz := asPos3(f["player_pos"])
 		_, _ = tx.Exec(
-			`INSERT INTO block_ops(ts_ms,op,dim,x,y,z,block,ok,reason,home,structural,ctx,dur_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			ev.tsMs, asStr(f["op"]), asStr(f["dim"]), x, y, z, asStr(f["block"]),
+			`INSERT INTO block_ops(ts_ms,op,dim,x,y,z,px,py,pz,block,ok,reason,home,structural,ctx,dur_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			ev.tsMs, asStr(f["op"]), asStr(f["dim"]), x, y, z, px, py, pz, asStr(f["block"]),
 			boolToInt(asBoolDefault(f["ok"], true)), asStr(f["reason"]), boolToInt(asBool(f["home"])),
 			boolToInt(asBool(f["structural"])), asStr(f["ctx"]), asInt(f["dur_ms"]),
 		)

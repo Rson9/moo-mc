@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"time"
 
@@ -402,13 +403,44 @@ func (tb *Toolbox) findPlaceSupportWithVirtual(tx, ty, tz int, eyeX, eyeY, eyeZ 
 	return placeSupport{}, false
 }
 
+// sortSameColumnAscendingY sorts blocks sharing the same (X, Z) column from lowest Y to highest Y
+// while preserving the relative order of distinct columns so vertical pillars build bottom-up.
+func sortSameColumnAscendingY(positions [][3]int) {
+	cols := make(map[[2]int][]int)
+	for i, p := range positions {
+		k := [2]int{p[0], p[2]}
+		cols[k] = append(cols[k], i)
+	}
+	for _, idxs := range cols {
+		if len(idxs) < 2 {
+			continue
+		}
+		ys := make([]int, len(idxs))
+		for k, idx := range idxs {
+			ys[k] = positions[idx][1]
+		}
+		sort.Ints(ys)
+		for k, idx := range idxs {
+			positions[idx][1] = ys[k]
+		}
+	}
+}
+
 // PlaceBurst pipelines up to 4 in-reach block placements in a single burst (12ms packet spacing,
 // zero per-block server round-trip stall, virtual chained support for multi-block bridges),
 // followed by a single unified confirmation wait + 1 diff-retry for any missed block!
 func (tb *Toolbox) PlaceBurst(ctx context.Context, itemKw string, positions [][3]int) (placed [][3]int, missed [][3]int) {
+	return tb.placeBurstOpts(ctx, itemKw, positions, "place:burst", false)
+}
+
+func (tb *Toolbox) placeBurstOpts(ctx context.Context, itemKw string, positions [][3]int, opCtx string, allowOverhead bool) (placed [][3]int, missed [][3]int) {
 	if len(positions) == 0 || tb.isAdventure() {
 		return nil, positions
 	}
+	if opCtx == "" {
+		opCtx = "place:burst"
+	}
+	burstStart := time.Now()
 	tb.closeActiveWindow()
 	slot := tb.ensureInHotbarByKeyword(itemKw)
 	if slot < 0 {
@@ -444,9 +476,12 @@ func (tb *Toolbox) PlaceBurst(ctx context.Context, itemKw string, positions [][3
 			}
 			continue
 		}
-		if float64(tx) < px+0.3 && float64(tx+1) > px-0.3 &&
-			float64(ty) < py+1.8 && float64(ty+1) > py &&
-			float64(tz) < pz+0.3 && float64(tz+1) > pz-0.3 {
+		// Never burst-fire blocks overlapping the player's body OR overhead in the player's own (X, Z)
+		// column (unless explicitly allowed by canopy): otherwise vertical pillar lists skip feet/head
+		// and seal y+2..y+3 onto adjacent shaft walls right above the player's head!
+		inOwnCol := float64(tx) < px+0.3 && float64(tx+1) > px-0.3 &&
+			float64(tz) < pz+0.3 && float64(tz+1) > pz-0.3
+		if inOwnCol && ((float64(ty) < py+1.8 && float64(ty+1) > py) || (!allowOverhead && float64(ty) >= py)) {
 			missed = append(missed, p)
 			continue
 		}
@@ -500,17 +535,34 @@ func (tb *Toolbox) PlaceBurst(ctx context.Context, itemKw string, positions [][3
 		time.Sleep(15 * time.Millisecond)
 	}
 
+	var newlyPlaced [][3]int
+	perDur := time.Since(burstStart) / time.Duration(max(1, len(fired)))
 	for _, fe := range fired {
 		if cur := tb.World.GetBlockName(fe.pos[0], fe.pos[1], fe.pos[2]); cur != fe.prevBlk {
 			placed = append(placed, fe.pos)
+			newlyPlaced = append(newlyPlaced, fe.pos)
+			tb.emitBlockOp("place", cur, fe.pos, true, "", opCtx, perDur)
 		} else {
 			missed = append(missed, fe.pos)
 		}
+	}
+	if len(newlyPlaced) > 0 && tb.World != nil {
+		dim := tb.World.DimName()
+		if dim == "" {
+			dim = "overworld"
+		}
+		tb.markPlaced(dim, newlyPlaced)
 	}
 	return placed, missed
 }
 
 func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]any {
+	placeStart := time.Now()
+	opCtx := strArg(args, "_op_ctx")
+	if opCtx == "" {
+		opCtx = "place"
+	}
+	allowOverhead, _ := args["_allow_overhead"].(bool)
 	tb.closeActiveWindow()
 	if tb.isAdventure() {
 		return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式，无法放置方块。"}
@@ -521,11 +573,16 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 	}
 
 	if positions := parseBatchPositions(args); len(positions) > 0 {
+		sortSameColumnAscendingY(positions)
 		startChat := tb.chatSeq()
 		interruptedByChat := false
 		var placed []map[string]any
 		var failed []map[string]any
 		hasFacingOrHalf := strArg(args, "facing") != "" || strArg(args, "half") != ""
+		burstCtx := opCtx
+		if burstCtx == "place" {
+			burstCtx = "place:burst"
+		}
 
 		// Fast pipelined burst path for plain solid blocks in chunks of 4 when no facing/half override is needed!
 		if !hasFacingOrHalf && !strings.Contains(itemKw, "seed") && itemKw != "torch" {
@@ -541,7 +598,7 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 				if end > len(positions) {
 					end = len(positions)
 				}
-				okPos, missPos := tb.PlaceBurst(ctx, itemKw, positions[i:end])
+				okPos, missPos := tb.placeBurstOpts(ctx, itemKw, positions[i:end], burstCtx, allowOverhead)
 				for _, p := range okPos {
 					placed = append(placed, map[string]any{"pos": p, "placed": tb.World.GetBlockName(p[0], p[1], p[2])})
 				}
@@ -550,6 +607,7 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 			positions = remaining
 		}
 
+		failedColMinY := make(map[[2]int]int)
 		for _, pos := range positions {
 			if ctx.Err() != nil {
 				break
@@ -558,12 +616,19 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 				interruptedByChat = true
 				break
 			}
+			colKey := [2]int{pos[0], pos[2]}
+			if failY, bad := failedColMinY[colKey]; bad && pos[1] >= failY {
+				failed = append(failed, map[string]any{"pos": pos, "reason": "pillar_base_failed"})
+				continue
+			}
 			sub := map[string]any{
-				"item":  itemKw,
-				"x":     float64(pos[0]),
-				"y":     float64(pos[1]),
-				"z":     float64(pos[2]),
-				"_fast": true,
+				"item":            itemKw,
+				"x":               float64(pos[0]),
+				"y":               float64(pos[1]),
+				"z":               float64(pos[2]),
+				"_fast":           true,
+				"_op_ctx":         opCtx,
+				"_allow_overhead": allowOverhead,
 			}
 			if f := strArg(args, "facing"); f != "" {
 				sub["facing"] = f
@@ -576,6 +641,9 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 				placed = append(placed, map[string]any{"pos": pos, "placed": r["placed"]})
 			} else {
 				failed = append(failed, map[string]any{"pos": pos, "reason": r["reason"]})
+				if _, exists := failedColMinY[colKey]; !exists || pos[1] < failedColMinY[colKey] {
+					failedColMinY[colKey] = pos[1]
+				}
 				if r["reason"] == "interrupted_by_chat" {
 					interruptedByChat = true
 					break
@@ -699,8 +767,21 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 	}
 	// If placing a solid block right inside our own feet cell (pillar-up), jump first so it places beneath our feet!
 	isNonSolidItem := isSeed || !world.IsSolid(heldName)
+	inOwnXZ := float64(tx) < px+0.3 && float64(tx+1) > px-0.3 &&
+		float64(tz) < pz+0.3 && float64(tz+1) > pz-0.3
+	if !isNonSolidItem && !allowOverhead && inOwnXZ && ty >= int(math.Floor(py))+2 &&
+		world.IsPassable(tb.World.GetBlockName(tx, int(math.Floor(py))+1, tz)) {
+		tb.emitBlockOp("place", heldName, [3]int{tx, ty, tz}, false, "overhead_self_seal", opCtx, time.Since(placeStart))
+		return map[string]any{
+			"ok":     false,
+			"reason": "overhead_self_seal",
+			"pos":    [3]int{tx, ty, tz},
+			"hint":   "目标位于你自己正头顶上方，贴侧墙放置会把头顶通道直接封死；若要向上垫脚请对当前脚下坐标单格放置，或改用 build(shape=\"stairs\") 斜向搭梯。",
+		}
+	}
 	if !isNonSolidItem {
 		if ent, blocked := tb.findBlockingEntity(tx, ty, tz); blocked {
+			tb.emitBlockOp("place", heldName, [3]int{tx, ty, tz}, false, "entity_blocking", opCtx, time.Since(placeStart))
 			return map[string]any{
 				"ok":         false,
 				"reason":     "entity_blocking",
@@ -717,6 +798,7 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 	}
 	sup, ok := tb.findPlaceSupportWithPreference(tx, ty, tz, px, py+1.62, pz, isSeed, halfArg, preferFace)
 	if !ok {
+		tb.emitBlockOp("place", heldName, [3]int{tx, ty, tz}, false, "no_support", opCtx, time.Since(placeStart))
 		return map[string]any{"ok": false, "reason": "no_support", "hint": "目标周围没有实体支撑方块，换个靠地或靠墙的坐标再放。"}
 	}
 
@@ -764,6 +846,7 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 	yawDelta := math.Abs(math.Mod(float64(finalYaw-prevYaw)+540.0, 360.0) - 180.0)
 	pitchDelta := math.Abs(float64(finalPitch - prevPitch))
 
+	placedAtFeet := false
 	inSelfAABB := !isNonSolidItem &&
 		float64(tx) < px+0.3 && float64(tx+1) > px-0.3 &&
 		float64(ty) < py+1.8 && float64(ty+1) > py &&
@@ -772,6 +855,7 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 		atFeet := tx == int(math.Floor(px)) && tz == int(math.Floor(pz)) && ty == int(math.Floor(py))
 		if atFeet && world.IsSolid(tb.World.GetBlockName(tx, ty-1, tz)) {
 			if !tb.hasPillarHeadroom(float64(tx)+0.5, ty, float64(tz)+0.5) {
+				tb.emitBlockOp("place", heldName, [3]int{tx, ty, tz}, false, "low_headroom", opCtx, time.Since(placeStart))
 				return map[string]any{
 					"ok":     false,
 					"reason": "low_headroom",
@@ -798,11 +882,25 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 				px, py, pz = tb.World.Pos()
 			}
 			if !tb.hasPillarHeadroom(px, ty, pz) {
+				tb.emitBlockOp("place", heldName, [3]int{tx, ty, tz}, false, "low_headroom", opCtx, time.Since(placeStart))
 				return map[string]any{
 					"ok":     false,
 					"reason": "low_headroom",
 					"pos":    [3]int{tx, ty, tz},
 					"hint":   "周围悬挑方块挡住了头顶跳起空间，已阻止原地垫脚以防窒息；请先清障或改走斜向阶梯。",
+				}
+			}
+			// If still settling from a previous jump, wait briefly to touch ground so Jump() fires reliably.
+			if tb.Ctrl != nil {
+				gWait := time.Now().Add(180 * time.Millisecond)
+				for time.Now().Before(gWait) && ctx.Err() == nil {
+					tb.World.Mu.RLock()
+					og := tb.World.OnGround
+					tb.World.Mu.RUnlock()
+					if og {
+						break
+					}
+					time.Sleep(15 * time.Millisecond)
 				}
 			}
 			// Look is already settled toward support BEFORE jumping; jump and fire UseItemOn ONLY once feet clear ty+1.005!
@@ -817,6 +915,7 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 			}
 			_, curY, _ := tb.World.Pos()
 			if curY < float64(ty)+1.005 {
+				tb.emitBlockOp("place", heldName, [3]int{tx, ty, tz}, false, "jump_blocked", opCtx, time.Since(placeStart))
 				return map[string]any{
 					"ok":     false,
 					"reason": "jump_blocked",
@@ -824,6 +923,7 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 					"hint":   "跳起高度不足（可能被头顶边缘或效果阻挡），已自动取消脚下放置以防卡进方块窒息。",
 				}
 			}
+			placedAtFeet = true
 		} else {
 			cleared := false
 			if !noMove {
@@ -840,6 +940,7 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 				}
 			}
 			if !cleared {
+				tb.emitBlockOp("place", heldName, [3]int{tx, ty, tz}, false, "self_overlap", opCtx, time.Since(placeStart))
 				return map[string]any{"ok": false, "reason": "self_overlap", "pos": [3]int{tx, ty, tz}, "hint": "目标坐标与你自己的身体重叠，请退后一格再放置（或头顶留空后在正脚下垫脚跳）。"}
 			}
 		}
@@ -897,6 +998,27 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 			if signText := strArg(args, "text"); signText != "" && strings.Contains(cur, "sign") {
 				tb.writeSignLines(tx, ty, tz, signText)
 			}
+			if placedAtFeet && tb.Ctrl != nil {
+				landWait := time.Now().Add(200 * time.Millisecond)
+				for time.Now().Before(landWait) && ctx.Err() == nil {
+					tb.World.Mu.RLock()
+					og := tb.World.OnGround
+					cy := tb.World.Y
+					tb.World.Mu.RUnlock()
+					if og && cy >= float64(ty)+0.95 {
+						break
+					}
+					time.Sleep(15 * time.Millisecond)
+				}
+			}
+			if tb.World != nil {
+				dim := tb.World.DimName()
+				if dim == "" {
+					dim = "overworld"
+				}
+				tb.markPlaced(dim, [][3]int{{tx, ty, tz}})
+			}
+			tb.emitBlockOp("place", cur, [3]int{tx, ty, tz}, true, "", opCtx, time.Since(placeStart))
 			spx, spy, spz := tb.World.Pos()
 			selfPos := [3]int{int(math.Floor(spx)), int(math.Floor(spy)), int(math.Floor(spz))}
 			return map[string]any{
@@ -917,5 +1039,6 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 			}
 		}
 	}
+	tb.emitBlockOp("place", heldName, [3]int{tx, ty, tz}, false, "not_placed", opCtx, time.Since(placeStart))
 	return tb.diagnoseNotPlaced(tx, ty, tz, usedFacing, fdx, fdz, sup, supName)
 }

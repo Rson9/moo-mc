@@ -1245,7 +1245,7 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 		b.log("REMINDER", strings.Join(reminderNames, ","))
 		hasMacroStall := false
 		for _, rn := range reminderNames {
-			if rn == "macro_stall" {
+			if rn == "macro_stall" || rn == "spatial_spin" {
 				hasMacroStall = true
 				break
 			}

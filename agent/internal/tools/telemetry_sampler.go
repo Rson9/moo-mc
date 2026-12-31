@@ -29,10 +29,12 @@ func (tb *Toolbox) emitBlockOp(op, block string, pos [3]int, ok bool, reason, ct
 	if dim == "" {
 		dim = "overworld"
 	}
+	wx, wy, wz := tb.World.Pos()
+	playerPos := [3]int{int(math.Floor(wx)), int(math.Floor(wy)), int(math.Floor(wz))}
 	home := tb.WorldMem != nil && tb.inHomeZone(dim, pos[0], pos[1], pos[2])
 	structural := isStructuralBlock(block) || tb.isPlacedBlock(dim, pos[0], pos[1], pos[2])
 	telemetry.Emit("block_op", map[string]any{
-		"op": op, "dim": dim, "pos": pos, "block": block, "ok": ok,
+		"op": op, "dim": dim, "pos": pos, "player_pos": playerPos, "block": block, "ok": ok,
 		"reason": telemetry.TruncateRunes(reason, 60), "home": home, "structural": structural,
 		"ctx": ctxName, "dur_ms": dur.Milliseconds(),
 	})

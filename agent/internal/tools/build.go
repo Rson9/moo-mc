@@ -381,6 +381,7 @@ func (tb *Toolbox) Build(ctx context.Context, args map[string]any) map[string]an
 			"y":        float64(p[1]),
 			"z":        float64(p[2]),
 			"_no_move": true,
+			"_op_ctx":  "build:" + shape,
 		}
 		if facingArg != "" {
 			placeArgs["facing"] = facingArg
@@ -410,9 +411,6 @@ func (tb *Toolbox) Build(ctx context.Context, args map[string]any) map[string]an
 			dimName = "overworld"
 		}
 		tb.markPlaced(dimName, placedPositions)
-		for _, pp := range placedPositions {
-			tb.emitBlockOp("place", tb.World.GetBlockName(pp[0], pp[1], pp[2]), pp, true, "", "build:"+shape, 0)
-		}
 	}
 	if placed > 0 || cleared > 0 {
 		tb.syncInventoryNow()

@@ -1,8 +1,10 @@
 package motion
 
 import (
+	"context"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
@@ -145,5 +147,50 @@ func TestDiagonalSkyStaircaseAndLadderWallHug(t *testing.T) {
 	dx, dz := ladderWallHugOffset(northLadder)
 	if dx != 0 || math.Abs(dz-0.20) > 1e-6 {
 		t.Fatalf("expected north-facing ladder to hug +0.20Z south wall, got dx=%v dz=%v", dx, dz)
+	}
+}
+
+func TestStepOffOneWidePillarOntoAdjacentLadder(t *testing.T) {
+	// Reproduce live End City shaft incident #12433:
+	// Bot stands on a 1x1 pillar at (5, 69, 5) -> pos=(5.5, 70.0, 5.5) surrounded by >=6-block drops
+	// (so shouldAutoEdgeSneak activates on the 1x1 pillar), with an east-facing ladder on west wall x=3
+	// occupying cell (4, 65..74, 5) leading up to platform (2..3, 73, 5 -> walkable y=74).
+	w, ctl := newTestWorldAndCtrl(t, 5.5, 70.0, 5.5)
+	w.OnGround = true
+	fillTestBox(t, w, 0, 62, 0, 10, 62, 10, "end_stone")
+	setTestBlock(t, w, 5, 69, 5, "purpur_block") // isolated 1x1 pillar 7 blocks above floor
+	fillTestBox(t, w, 2, 63, 5, 3, 73, 5, "purpur_block")
+
+	eastLadder := findBlockStateWhere(t, "ladder", func(st int32) bool {
+		return proto.StateFacing(st) == "east" && !proto.IsStateWaterlogged(st)
+	})
+	for y := 64; y <= 73; y++ {
+		setTestBlockState(w, 4, y, 5, eastLadder)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				ctl.Step()
+			}
+		}
+	}()
+
+	res := ctl.Goto(ctx, 2.5, 74.0, 5.5, 0.8, 3*time.Second)
+	cancel()
+	<-done
+
+	px, py, pz := w.Pos()
+	if !res.OK || py < 73.5 {
+		t.Fatalf("expected bot to step off 1x1 pillar onto adjacent east-facing ladder and climb to y=74, got res=%+v pos=(%.2f,%.2f,%.2f)", res, px, py, pz)
 	}
 }

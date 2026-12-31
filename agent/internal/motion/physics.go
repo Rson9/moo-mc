@@ -386,7 +386,7 @@ func (ctl *Controller) canStandUpAt(pos Vec3) bool {
 //   - while walking horizontally (not jumping or intentionally descending) along a 1-wide narrow
 //     bridge over void/ravine/lava, or within 0.24m of a >=4-block cliff/void/lava edge.
 func (ctl *Controller) shouldAutoEdgeSneak(pos Vec3, tgt *Vec3, jump, inWater, inLava, onGround bool) bool {
-	if ctl.world == nil || inWater || inLava || !onGround || jump {
+	if ctl.world == nil || inWater || inLava || !onGround || jump || ctl.isOnLadder(pos) {
 		return false
 	}
 	if tgt == nil {
@@ -395,12 +395,21 @@ func (ctl *Controller) shouldAutoEdgeSneak(pos Vec3, tgt *Vec3, jump, inWater, i
 	if tgt.Y < pos.Y-0.25 {
 		return false
 	}
-	if ctl.isHangingOverDropOrLava(pos) {
-		return true
-	}
 	bx := int(math.Floor(pos.X))
 	by := int(math.Floor(pos.Y))
 	bz := int(math.Floor(pos.Z))
+	// Never clamp sneak when stepping onto an adjacent ladder/vine/scaffolding or water cell:
+	// climbables and water have no full floor support collider, so maybeBackOffFromEdge would freeze dx/dz=0!
+	tx, ty, tz := int(math.Floor(tgt.X)), int(math.Floor(tgt.Y)), int(math.Floor(tgt.Z))
+	if world.IsClimbable(ctl.world.GetBlockName(tx, ty, tz)) ||
+		world.IsClimbable(ctl.world.GetBlockName(tx, by, tz)) ||
+		isWaterLike(ctl.world.GetBlockName(tx, ty, tz)) ||
+		isWaterLike(ctl.world.GetBlockName(tx, by-1, tz)) {
+		return false
+	}
+	if ctl.isHangingOverDropOrLava(pos) {
+		return true
+	}
 	dropW := ctl.isLethalDropColumn(bx-1, by, bz)
 	dropE := ctl.isLethalDropColumn(bx+1, by, bz)
 	dropN := ctl.isLethalDropColumn(bx, by, bz-1)
@@ -817,6 +826,23 @@ func trapdoorCollisionBox(bx, by, bz int, st int32) AABB {
 	}
 }
 
+// ladderCollisionBox returns the exact 1:1 vanilla Minecraft 3/16 (0.1875) LadderBlock VoxelShape
+// attached to the wall opposite its facing so client & MC 26.4.1 server ladder collisions agree 1:1.
+func ladderCollisionBox(bx, by, bz int, st int32) AABB {
+	const t = 3.0 / 16.0
+	fx, fy, fz := float64(bx), float64(by), float64(bz)
+	switch proto.StateFacing(st) {
+	case "east":
+		return AABB{MinX: fx, MinY: fy, MinZ: fz, MaxX: fx + t, MaxY: fy + 1, MaxZ: fz + 1}
+	case "west":
+		return AABB{MinX: fx + 1 - t, MinY: fy, MinZ: fz, MaxX: fx + 1, MaxY: fy + 1, MaxZ: fz + 1}
+	case "south":
+		return AABB{MinX: fx, MinY: fy, MinZ: fz, MaxX: fx + 1, MaxY: fy + 1, MaxZ: fz + t}
+	default: // north
+		return AABB{MinX: fx, MinY: fy, MinZ: fz + 1 - t, MaxX: fx + 1, MaxY: fy + 1, MaxZ: fz + 1}
+	}
+}
+
 // fenceGateCollisionBox returns the exact 1:1 vanilla Minecraft collision box for fence gates:
 // empty when open, and a centered 0.25-thick, 1.5-tall barrier when closed.
 func fenceGateCollisionBox(bx, by, bz int, st int32) (AABB, bool) {
@@ -924,6 +950,13 @@ func (ctl *Controller) getSurroundingColliders(queryBB AABB) []blockCollider {
 				if proto.BlockHasTag(name, proto.BlockTagTrapdoor) {
 					out = append(out, blockCollider{
 						bb: trapdoorCollisionBox(bx, by, bz, st),
+						bx: bx, by: by, bz: bz,
+					})
+					continue
+				}
+				if name == "ladder" {
+					out = append(out, blockCollider{
+						bb: ladderCollisionBox(bx, by, bz, st),
 						bx: bx, by: by, bz: bz,
 					})
 					continue
