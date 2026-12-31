@@ -566,27 +566,45 @@ func (tb *Toolbox) SnapshotBrainExpertObs(toolName, rawArgs string) ([nnGoalObsD
 		case "craft":
 			if strings.Contains(item, "pickaxe") || strings.Contains(item, "axe") ||
 				strings.Contains(item, "sword") || strings.Contains(item, "shovel") ||
+				strings.Contains(item, "hoe") ||
 				item == "crafting_table" || item == "furnace" {
 				mapped = "craft_tool"
+			} else if item == "bread" {
+				mapped = "farm"
 			}
 		case "smelt":
 			if strings.Contains(item, "iron") || strings.Contains(item, "gold") || strings.Contains(item, "copper") {
 				mapped = "smelt_iron"
 			}
 		case "chest":
-			if op := strArg("op"); op == "put" || op == "store" || op == "deposit" {
+			op := strArg("chest_op")
+			if op == "" {
+				op = strArg("op")
+			}
+			if op == "put" || op == "store" || op == "deposit" {
 				mapped = "stash"
+			}
+		case "interact":
+			if item == "bone_meal" || strings.HasSuffix(item, "_hoe") || strings.HasSuffix(item, "_seeds") {
+				mapped = "farm"
 			}
 		case "drop":
 			mapped = "drop_clutter"
 		case "attack":
 			mapped = "hunt"
 		}
+	case "place":
+		item := strArg("item")
+		if strings.HasSuffix(item, "_seeds") || item == "carrot" || item == "potato" {
+			mapped = "farm"
+		}
 	case "dig":
 		if strings.Contains(rawArgs, "ore") || strings.Contains(rawArgs, "debris") || strings.Contains(rawArgs, "quartz") {
 			mapped = "gather_ore"
 		} else if strings.Contains(rawArgs, "log") || strings.Contains(rawArgs, "stem") {
 			mapped = "gather_wood"
+		} else if strings.Contains(rawArgs, "wheat") || strings.Contains(rawArgs, "carrots") || strings.Contains(rawArgs, "potatoes") || strings.Contains(rawArgs, "beetroots") {
+			mapped = "farm"
 		}
 	case "build":
 		switch strArg("shape") {
@@ -594,17 +612,35 @@ func (tb *Toolbox) SnapshotBrainExpertObs(toolName, rawArgs string) ([nnGoalObsD
 			mapped = "repair_structure"
 		case "stairs", "stair":
 			mapped = "build_stairs"
+		case "farm":
+			mapped = "farm"
 		}
 	case "go":
-		if dim == "the_end" || dim == "the_nether" {
-			mapped = "expedition_advance"
+		switch strArg("mode") {
+		case "pickup":
+			mapped = "pickup_drop"
+		case "explore", "wander", "search":
+			mapped = "explore"
+		default:
+			if dim == "the_end" || dim == "the_nether" {
+				mapped = "expedition_advance"
+			}
 		}
 	case "task":
 		switch strArg("kind") {
+		case "gather":
+			tgt := strArg("target")
+			if strings.Contains(tgt, "log") || strings.Contains(tgt, "stem") || strings.Contains(tgt, "wood") {
+				mapped = "gather_wood"
+			} else {
+				mapped = "gather_ore"
+			}
 		case "mine":
 			mapped = "gather_ore"
 		case "farm":
 			mapped = "farm"
+		case "stash":
+			mapped = "stash"
 		case "hunt":
 			mapped = "hunt"
 		case "bridge":

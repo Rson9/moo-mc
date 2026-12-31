@@ -10,10 +10,13 @@ Exports compact MOOW v1 binary weights (`policy_weights.bin`, ~40KB) directly lo
 Works seamlessly on BOTH Google Colab GPU (`colab run --gpu T4`) and local macOS/Linux.
 """
 
+import bisect
 import ctypes
+import json
 import math
 import os
 import platform
+import re
 import sqlite3
 import struct
 import sys
@@ -367,71 +370,333 @@ def verify_key_scenarios(lib, goal_seq, inv_seq):
 
 OBS_SCHEMA_VER = 4
 ACTION_EXEC_VER = 3
+# Commit d336e8e3 fixed self-planted crop harvesting in structure_guard.go; mask earlier false farm failures.
+CLEAN_FARM_TS_MS = 1798691006000
+COORD_RE = re.compile(r"\[\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*\]")
+EXPEDITION_KW = ("末地", "鞘翅", "潜影", "折跃门", "外岛", "下界", "堡垒", "烈焰", "要塞", "end_city", "elytra", "shulker", "fortress")
+
+
+def _clamp(v, lo, hi):
+    return lo if v < lo else (hi if v > hi else v)
+
+
+def _log_norm(cnt, scale):
+    if cnt <= 0:
+        return 0.0
+    return _clamp(math.log(float(cnt) + 1.0) / scale, 0.0, 1.0)
+
+
+def _parse_todo_elev_delta(todo_text, cur_y):
+    if not todo_text:
+        return None
+    m = COORD_RE.search(todo_text)
+    if not m:
+        return None
+    ty = int(m.group(2))
+    return _clamp((ty - cur_y) / 24.0, -1.0, 1.0)
+
+
+def _is_expedition_context(dim, focus, todo_text):
+    if dim in ("the_end", "the_nether"):
+        return True
+    if focus in ("expedition", "bridge", "climb"):
+        return True
+    if todo_text:
+        low = todo_text.lower()
+        return any(k in low for k in EXPEDITION_KW)
+    return False
+
+
+def _obs_from_progress_row(p_row, elev_delta=0.0, has_chasm=False):
+    """Reconstructs a 36-dim observation vector from a `progress` telemetry snapshot."""
+    (_, build, dim, x, y, z, hp, food, inv_used, inv_val, pick_tier,
+     edible, focus, todo, farmland, crops_mature, struct_total, struct_missing,
+     hostile_dist, underground, is_night) = p_row
+    vec = np.zeros(OBS_DIM, dtype=np.float32)
+    vec[0] = _clamp(float(hp or 20.0) / 20.0, 0.0, 1.0)
+    vec[1] = _clamp(float(food or 20.0) / 20.0, 0.0, 1.0)
+    vec[2] = _clamp(float(food or 20.0) * 0.35 / 20.0, 0.0, 1.0)
+    if dim in ("", "overworld"):
+        vec[3] = 1.0
+    elif dim == "the_nether":
+        vec[4] = 1.0
+    else:
+        vec[5] = 1.0
+    vec[6] = _clamp((float(y or 64.0) + 64.0) / 384.0, 0.0, 1.0)
+    vec[7] = 1.0 if underground else 0.0
+    vec[8] = 1.0 if is_night else 0.0
+    vec[10] = _clamp(float(pick_tier or 0) / 4.0, 0.0, 1.0)
+    vec[11] = 0.85 if (pick_tier or 0) > 0 else 0.0
+    vec[12] = _clamp(float(pick_tier or 0) / 4.0, 0.0, 1.0)
+    vec[13] = _clamp(float(inv_used or 18) / 36.0, 0.0, 1.0)
+    vec[14] = 0.25 if (inv_used or 0) >= 30 else 0.55
+    vec[15] = _log_norm(int(edible or 0), 4.2)
+    vec[16] = 0.55
+    vec[17] = 0.35
+    vec[22] = 1.0
+    vec[27] = 1.0 if (crops_mature or 0) > 0 else 0.0
+    vec[30] = _clamp(float(hostile_dist if hostile_dist is not None else 40.0) / 40.0, 0.0, 1.0)
+    vec[31] = 1.0 if (pick_tier or 0) == 0 else 0.0
+    if (struct_total or 0) > 0:
+        vec[32] = _clamp(float(struct_missing or 0) / float(max(8, int(struct_total))), 0.0, 1.0)
+    vec[33] = 1.0 if has_chasm else 0.0
+    td_elev = _parse_todo_elev_delta(todo or "", float(y or 64.0))
+    if abs(elev_delta) < 1e-4 and td_elev is not None:
+        elev_delta = td_elev
+    vec[34] = _clamp(0.5 + 0.5 * _clamp(elev_delta, -1.0, 1.0), 0.0, 1.0)
+    vec[35] = 1.0 if _is_expedition_context(dim or "overworld", focus or "", todo or "") else 0.0
+    return vec
 
 
 def load_real_traces_sqlite(db_path):
-    """Zero-parse binary reader for version-isolated rl_traces (144-byte float32 obs_blob) in telemetry.db.
-    Recomputes training weight from raw outcome deltas (delta_inv_val, delta_y, delta_hp) + recency decay."""
+    """Multi-table real telemetry loader for MOOW v2 (36-dim, 16-action):
+      1) Native v4 (144B) rl_traces + v3 (128B) rl_traces backfilled to 36-dim via `progress` & `pathfinds`
+      2) Mined real transitions for new v2 actions (`repair_structure`, `bridge_gap`, `expedition_advance`,
+         and steep-elevation negative margins) from `struct_events`, `tasks`, `tool_calls`, and `pathfinds`
+      3) Layer-3 build-epoch off-policy filtering (masks pre-d336e8e3 crop-guard false farm failures)."""
     if not db_path or not os.path.exists(db_path):
         return None
     action_to_idx = {name: i for i, name in enumerate(ACTION_NAMES)}
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
-        rows = conn.execute(
+        prog_rows = conn.execute(
             """
-            SELECT ts_ms, obs_blob, action, reward, source, delta_inv_val, delta_y, delta_hp, ok, valid_mask
+            SELECT ts_ms, build, dim, x, y, z, hp, food, inv_used, inv_value, pick_tier,
+                   edible, focus, todo, farmland, crops_mature, struct_total, struct_missing,
+                   hostile_dist, underground, is_night
+            FROM progress ORDER BY ts_ms ASC
+            """
+        ).fetchall()
+        pf_rows = conn.execute(
+            """
+            SELECT ts_ms, dim, sy, gy, ok, reason, blocks_placed
+            FROM pathfinds ORDER BY ts_ms ASC
+            """
+        ).fetchall()
+        rl_rows = conn.execute(
+            """
+            SELECT ts_ms, dim, obs_blob, action, reward, source, delta_inv_val, delta_y, delta_hp,
+                   ok, valid_mask, obs_schema_ver
             FROM rl_traces
-            WHERE length(obs_blob) = ?
-              AND obs_schema_ver = ?
-              AND action_exec_ver = ?
+            WHERE obs_schema_ver IN (3, 4)
+              AND length(obs_blob) IN (128, 144)
               AND chosen_by != 'explore'
             ORDER BY ts_ms ASC
-            """,
-            (OBS_DIM * 4, OBS_SCHEMA_VER, ACTION_EXEC_VER),
+            """
+        ).fetchall()
+        repair_rows = conn.execute(
+            "SELECT ts_ms, done, missing, total FROM struct_events WHERE kind='repair' AND done > 0 ORDER BY ts_ms ASC"
+        ).fetchall()
+        bridge_rows = conn.execute(
+            "SELECT ts_ms, status, done_steps FROM tasks WHERE phase='end' AND kind='bridge' ORDER BY ts_ms ASC"
+        ).fetchall()
+        exp_go_rows = conn.execute(
+            """
+            SELECT ts_ms, dim, args, ok, reason, x0, y0, z0, x1, y1, z1, hp0, hp1
+            FROM tool_calls
+            WHERE tool='go' AND dim IN ('the_end', 'the_nether') AND dup = 0
+            ORDER BY ts_ms ASC
+            """
         ).fetchall()
     finally:
         conn.close()
-    if not rows:
+
+    prog_ts = [r[0] for r in prog_rows]
+    pf_ts = [r[0] for r in pf_rows]
+
+    def nearest_progress(ts):
+        if not prog_rows:
+            return None
+        i = bisect.bisect_right(prog_ts, ts) - 1
+        if i < 0:
+            i = 0
+        if i + 1 < len(prog_rows) and abs(prog_rows[i + 1][0] - ts) < abs(prog_rows[i][0] - ts):
+            i += 1
+        return prog_rows[i] if abs(prog_rows[i][0] - ts) <= 180_000 else None
+
+    def recent_pathfind_context(ts, dim):
+        if not pf_rows:
+            return 0.0, False
+        lo = bisect.bisect_left(pf_ts, ts - 25_000)
+        hi = bisect.bisect_right(pf_ts, ts + 5_000)
+        elev = 0.0
+        chasm = False
+        for r in pf_rows[lo:hi]:
+            _, pdim, sy, gy, pok, preason, placed = r
+            if dim and pdim and pdim != dim:
+                continue
+            dy = float((gy or 0) - (sy or 0))
+            if abs(dy) > abs(elev):
+                elev = dy
+            if (placed or 0) > 0 and abs(dy) <= 1:
+                chasm = True
+            if not pok and pdim in ("the_end", "the_nether") and preason in ("no_path", "stuck") and abs(dy) <= 2:
+                chasm = True
+        return _clamp(elev / 24.0, -1.0, 1.0), chasm
+
+    all_ts = [r[0] for r in rl_rows] + [r[0] for r in prog_rows]
+    if not all_ts:
         return None
-    max_ts = max(r[0] for r in rows)
+    max_ts = max(all_ts)
+
     obs_list, act_list, w_list, mask_list, sign_list = [], [], [], [], []
-    for ts_ms, blob, act, rew, src, d_inv, d_y, d_hp, ok_flag, vmask in rows:
+    counts_summary = {"rl_v4": 0, "rl_v3_backfilled": 0, "mined_repair": 0, "mined_bridge": 0, "mined_expedition": 0, "filtered_offpolicy": 0}
+
+    # 1. Ingest v3 (backfilled to 36-dim) & v4 binary rl_traces
+    for ts_ms, dim, blob, act, rew, src, d_inv, d_y, d_hp, ok_flag, vmask, sver in rl_rows:
         idx = action_to_idx.get(act)
         if idx is None:
             continue
-        vec = np.frombuffer(blob, dtype="<f4", count=OBS_DIM)
+        if ts_ms < CLEAN_FARM_TS_MS and act == "farm" and ok_flag == 0:
+            counts_summary["filtered_offpolicy"] += 1
+            continue
+        if sver == 4 and len(blob) == 144:
+            vec = np.frombuffer(blob, dtype="<f4", count=36).copy()
+            counts_summary["rl_v4"] += 1
+        elif len(blob) == 128:
+            base32 = np.frombuffer(blob, dtype="<f4", count=32)
+            vec = np.zeros(36, dtype=np.float32)
+            vec[:32] = base32
+            prow = nearest_progress(ts_ms)
+            pf_elev, pf_chasm = recent_pathfind_context(ts_ms, dim)
+            s_miss_frac = 0.0
+            exp_act = dim in ("the_end", "the_nether")
+            if prow is not None:
+                st_tot, st_miss = int(prow[16] or 0), int(prow[17] or 0)
+                if st_tot > 0:
+                    s_miss_frac = _clamp(st_miss / float(max(8, st_tot)), 0.0, 1.0)
+                td_elev = _parse_todo_elev_delta(prow[13] or "", float(prow[4] or 64.0))
+                if abs(pf_elev) < 1e-4 and td_elev is not None:
+                    pf_elev = td_elev
+                exp_act = exp_act or _is_expedition_context(dim or prow[2], prow[12] or "", prow[13] or "")
+            vec[32] = s_miss_frac
+            vec[33] = 1.0 if pf_chasm else 0.0
+            vec[34] = _clamp(0.5 + 0.5 * pf_elev, 0.0, 1.0)
+            vec[35] = 1.0 if exp_act else 0.0
+            counts_summary["rl_v3_backfilled"] += 1
+        else:
+            continue
+
         if not np.all(np.isfinite(vec)):
             continue
         age_days = max(0.0, (max_ts - ts_ms) / 86_400_000.0)
         recency = 0.5 ** (age_days / 7.0)
-        src_boost = 1.3 if src == "brain_expert" else 1.0
-        # Build binary valid action mask (fallback to all-1 when legacy row has valid_mask==0)
-        m = np.ones(len(ACTION_NAMES), dtype=np.float32)
+        src_boost = 1.35 if src == "brain_expert" else 1.0
+        build_boost = 1.35 if ts_ms >= CLEAN_FARM_TS_MS else 0.9
+
+        m = np.ones(NUM_ACTIONS, dtype=np.float32)
         if vmask and int(vmask) > 0:
-            for bit in range(len(ACTION_NAMES)):
+            max_bits = 12 if sver == 3 else NUM_ACTIONS
+            for bit in range(max_bits):
                 if (int(vmask) & (1 << bit)) == 0:
                     m[bit] = 0.0
+            if sver == 3:
+                m[12] = 1.0 if vec[32] > 0.02 else 0.0
+                m[13] = 1.0 if (vec[33] > 0.5 and vec[17] > 0.05) else 0.0
+                m[14] = 1.0 if (abs(vec[34] - 0.5) >= 0.06 and (vec[17] > 0.05 or vec[16] > 0.1)) else 0.0
+                m[15] = 1.0 if vec[35] > 0.5 else 0.0
             m[idx] = 1.0
+
         if ok_flag == 1:
-            # Do NOT penalize stash/drop_clutter when delta_inv_val < 0 (freeing inventory slots is the goal!).
             inv_bonus = 0.0 if act in ("stash", "drop_clutter") else 0.02 * max(-20.0, min(50.0, float(d_inv or 0.0)))
             dyn_rew = float(rew) + inv_bonus + 0.15 * float(d_hp or 0.0)
             if act == "escape_surface" and float(rew) > 0 and (d_y or 0) > 0:
                 dyn_rew += min(1.5, 0.15 * float(d_y))
             if dyn_rew <= 0:
                 continue
-            obs_list.append(vec.copy())
+            obs_list.append(vec)
             act_list.append(idx)
-            w_list.append(min(3.5, max(0.3, dyn_rew)) * recency * src_boost)
+            w_list.append(min(3.8, max(0.35, dyn_rew)) * recency * src_boost * build_boost)
             mask_list.append(m)
             sign_list.append(1.0)
         else:
-            # Keep failed transitions as negative-feedback margins so GoalNet actively avoids failing actions!
-            obs_list.append(vec.copy())
+            obs_list.append(vec)
             act_list.append(idx)
-            w_list.append(0.6 * recency * src_boost)
+            w_list.append(0.65 * recency * src_boost * build_boost)
             mask_list.append(m)
             sign_list.append(-1.0)
+
+    # 2. Mine real `repair_structure` transitions from `struct_events`
+    for ts_ms, done_cnt, miss_cnt, tot_cnt in repair_rows:
+        prow = nearest_progress(ts_ms)
+        if prow is None:
+            continue
+        vec = _obs_from_progress_row(prow)
+        vec[32] = max(vec[32], _clamp(float(miss_cnt or done_cnt) / float(max(8, int(tot_cnt or 32))), 0.08, 1.0))
+        m = np.zeros(NUM_ACTIONS, dtype=np.float32)
+        m[11], m[12] = 1.0, 1.0
+        obs_list.append(vec)
+        act_list.append(action_to_idx["repair_structure"])
+        w_list.append(2.4)
+        mask_list.append(m)
+        sign_list.append(1.0)
+        counts_summary["mined_repair"] += 1
+
+    # 3. Mine real `bridge_gap` transitions from completed `bridge` tasks
+    for ts_ms, status, done_steps in bridge_rows:
+        if status != "completed" or (done_steps or 0) <= 0:
+            continue
+        prow = nearest_progress(ts_ms)
+        if prow is None:
+            continue
+        vec = _obs_from_progress_row(prow, has_chasm=True)
+        vec[17] = max(vec[17], 0.35)
+        m = np.zeros(NUM_ACTIONS, dtype=np.float32)
+        m[11], m[13], m[15] = 1.0, 1.0, 1.0
+        obs_list.append(vec)
+        act_list.append(action_to_idx["bridge_gap"])
+        w_list.append(2.7)
+        mask_list.append(m)
+        sign_list.append(1.0)
+        counts_summary["mined_bridge"] += 1
+
+    # 4. Mine real Nether/End `expedition_advance` & vertical/chasm failure transitions from `tool_calls`
+    for ts_ms, dim, raw_args, ok_flag, reason, x0, y0, z0, x1, y1, z1, hp0, hp1 in exp_go_rows:
+        prow = nearest_progress(ts_ms)
+        if prow is None:
+            continue
+        try:
+            args_obj = json.loads(raw_args or "{}")
+        except Exception:
+            args_obj = {}
+        mode = str(args_obj.get("mode", "point"))
+        if mode == "pickup":
+            continue
+        pf_elev, pf_chasm = recent_pathfind_context(ts_ms, dim)
+        if "y" in args_obj and y0 is not None:
+            try:
+                pf_elev = _clamp((float(args_obj["y"]) - float(y0)) / 24.0, -1.0, 1.0)
+            except Exception:
+                pass
+        vec = _obs_from_progress_row(prow, elev_delta=pf_elev, has_chasm=pf_chasm)
+        vec[35] = 1.0
+        age_days = max(0.0, (max_ts - ts_ms) / 86_400_000.0)
+        recency = 0.5 ** (age_days / 7.0)
+        moved_h = math.hypot(float((x1 or 0) - (x0 or 0)), float((z1 or 0) - (z0 or 0)))
+
+        if ok_flag == 1 and moved_h >= 3.0 and (hp1 or 20) >= (hp0 or 20) - 2.0:
+            m = np.zeros(NUM_ACTIONS, dtype=np.float32)
+            m[11], m[13], m[14], m[15] = 1.0, (1.0 if pf_chasm else 0.0), (1.0 if abs(pf_elev) >= 0.125 else 0.0), 1.0
+            obs_list.append(vec)
+            act_list.append(action_to_idx["expedition_advance"])
+            w_list.append(1.8 * recency)
+            mask_list.append(m)
+            sign_list.append(1.0)
+            counts_summary["mined_expedition"] += 1
+        elif ok_flag == 0 and reason in ("stuck", "no_path") and (abs(pf_elev) >= 0.125 or pf_chasm):
+            # Real End City tower / void chasm failure: flat `go` got stuck when stairs or bridging was needed!
+            m = np.zeros(NUM_ACTIONS, dtype=np.float32)
+            m[13] = 1.0 if pf_chasm else 0.0
+            m[14] = 1.0 if abs(pf_elev) >= 0.125 else 0.0
+            m[15] = 1.0
+            obs_list.append(vec)
+            act_list.append(action_to_idx["expedition_advance"])
+            w_list.append(0.85 * recency)
+            mask_list.append(m)
+            sign_list.append(-1.0)
+            counts_summary["mined_expedition"] += 1
+
+    print(f"[real-data] Extracted {len(obs_list)} real 36-dim transitions: {counts_summary}")
     if not obs_list:
         return None
     return (
@@ -443,39 +708,159 @@ def load_real_traces_sqlite(db_path):
     )
 
 
-def finetune_goal_from_sqlite(goal_seq, db_path, device, epochs=12, lr=3e-4):
+def eval_policy_on_sim(lib, goal_seq, n_envs=256, steps=48):
+    import copy
+    envs = (EnvState * n_envs)()
+    obs_np = np.zeros((n_envs, OBS_DIM), dtype=np.float32)
+    rew_np = np.zeros(n_envs, dtype=np.float32)
+    done_np = np.zeros(n_envs, dtype=np.uint8)
+    lib.simResetBatch(envs, obs_np.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n_envs, 777)
+    tot_rew = 0.0
+    deaths = 0
+    goal_cpu = copy.deepcopy(goal_seq).cpu().eval()
+    with torch.no_grad():
+        for _ in range(steps):
+            logits = goal_cpu(torch.from_numpy(obs_np))
+            act_np = logits.argmax(dim=-1).numpy().astype(np.int32)
+            lib.simStepBatch(
+                envs,
+                act_np.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                obs_np.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                rew_np.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                done_np.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                n_envs,
+            )
+            tot_rew += float(rew_np.mean())
+            deaths += int((rew_np < -8.0).sum())
+    return tot_rew / steps, deaths
+
+
+def sample_sim_replay_states(lib, prior_seq, n_states=16384):
+    """Generates a diverse 16K-state replay buffer across all dimensions/situations so fine-tuning on
+    small/skewed real telemetry NEVER causes catastrophic forgetting on unvisited survival states."""
+    import copy
+    n_envs = 512
+    rounds = max(1, n_states // n_envs)
+    envs = (EnvState * n_envs)()
+    obs_np = np.zeros((n_envs, OBS_DIM), dtype=np.float32)
+    rew_np = np.zeros(n_envs, dtype=np.float32)
+    done_np = np.zeros(n_envs, dtype=np.uint8)
+    lib.simResetBatch(envs, obs_np.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n_envs, 20261231)
+    prior_cpu = copy.deepcopy(prior_seq).cpu().eval()
+    collected = []
+    with torch.no_grad():
+        for _ in range(rounds):
+            collected.append(obs_np.copy())
+            logits = prior_cpu(torch.from_numpy(obs_np))
+            act_np = torch.distributions.Categorical(logits=logits).sample().numpy().astype(np.int32)
+            lib.simStepBatch(
+                envs,
+                act_np.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                obs_np.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                rew_np.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                done_np.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                n_envs,
+            )
+    return np.concatenate(collected, axis=0)
+
+
+def finetune_goal_from_sqlite(lib, goal_seq, db_path, device, epochs=32, lr=7e-4, replay_kl_coef=0.85):
     data = load_real_traces_sqlite(db_path)
     if data is None:
         return goal_seq
     obs_np, act_np, w_np, mask_np, sign_np = data
-    print(f"[bc-finetune] Loaded {len(obs_np)} real binary traces from {db_path}")
+    n_total = len(obs_np)
+    n_pos = int((sign_np > 0).sum())
+    n_neg = int((sign_np < 0).sum())
+
+    # Inverse-sqrt class frequency balancing on real positive transitions so high-volume `farm`/`expedition`
+    # rows never bias global action logits or drown out `repair_structure`/`bridge_gap`/`craft_tool`.
+    w_bal = w_np.copy()
+    pos_indices = np.where(sign_np > 0)[0]
+    if len(pos_indices) > 0:
+        act_counts = np.bincount(act_np[pos_indices], minlength=NUM_ACTIONS)
+        inv_freq = np.array([1.0 / math.sqrt(max(4.0, float(c))) for c in act_counts], dtype=np.float32)
+        raw_scales = inv_freq[act_np[pos_indices]]
+        raw_scales /= max(1e-6, float(raw_scales.mean()))
+        w_bal[pos_indices] *= raw_scales
+
+    print(f"[bc-finetune] Joint Replay + Real Telemetry Fine-tuning on {n_total} real transitions (pos={n_pos}, neg={n_neg}, replay_kl={replay_kl_coef})")
+
+    import copy
+    prior_seq = copy.deepcopy(goal_seq).to(device).eval()
+
+    # Build 16,384-state diverse simulated replay buffer to anchor global survival instincts!
+    replay_obs_np = sample_sim_replay_states(lib, prior_seq, n_states=16384)
+    rx = torch.from_numpy(replay_obs_np).to(device)
+    with torch.no_grad():
+        r_prior_logits = prior_seq(rx)
+        r_prior_probs = F.softmax(r_prior_logits, dim=-1)
+        r_prior_log_probs = F.log_softmax(r_prior_logits, dim=-1)
+
     goal_seq = goal_seq.to(device)
-    goal_seq.train()
-    opt = torch.optim.Adam(goal_seq.parameters(), lr=lr)
     x = torch.from_numpy(obs_np).to(device)
     y = torch.from_numpy(act_np).to(device)
-    w = torch.from_numpy(w_np).to(device)
+    w = torch.from_numpy(w_bal).to(device)
     mask = torch.from_numpy(mask_np).to(device)
     sign = torch.from_numpy(sign_np).to(device)
+
+    pos_all = sign > 0
+    neg_all = sign < 0
+
+    def eval_metrics(net):
+        net.eval()
+        with torch.no_grad():
+            lg = net(x).masked_fill(mask < 0.5, -1e9)
+            pr = F.softmax(lg, dim=-1)
+            pos_acc = (lg[pos_all].argmax(dim=-1) == y[pos_all]).float().mean().item() if pos_all.any() else 0.0
+            pos_prob = pr[pos_all].gather(1, y[pos_all].unsqueeze(1)).mean().item() if pos_all.any() else 0.0
+            neg_prob = pr[neg_all].gather(1, y[neg_all].unsqueeze(1)).mean().item() if neg_all.any() else 0.0
+        return pos_acc, pos_prob, neg_prob
+
+    acc0, pp0, np0 = eval_metrics(goal_seq)
+    print(f"  [before real finetune] pos_top1_acc={acc0*100:.1f}% | mean_pos_prob={pp0:.3f} | mean_fail_action_prob={np0:.3f}")
+
+    opt = torch.optim.Adam(goal_seq.parameters(), lr=lr)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=1e-4)
+    mb_size = 128
+    replay_bs = 512
+    n_replay = len(rx)
+    loss_val = 0.0
+
     for ep in range(epochs):
-        logits = goal_seq(x).masked_fill(mask < 0.5, -1e9)
-        pos_mask = sign > 0
-        neg_mask = sign < 0
-        # Compute a single per-sample loss vector divided by total N so rare failure traces
-        # never get amplified by N_pos / N_neg relative to positive traces!
-        per_sample = torch.zeros(len(x), device=device)
-        if pos_mask.any():
-            per_sample[pos_mask] = F.cross_entropy(logits[pos_mask], y[pos_mask], reduction="none") * w[pos_mask]
-        if neg_mask.any():
-            probs = F.softmax(logits[neg_mask], dim=-1)
-            bad_p = probs.gather(1, y[neg_mask].unsqueeze(1)).squeeze(1).clamp(max=0.999)
-            per_sample[neg_mask] = -torch.log(1.0 - bad_p) * w[neg_mask] * 0.5
-        loss = per_sample.mean()
-        opt.zero_grad()
-        loss.backward()
-        opt.step()
-    goal_seq.eval()
-    print(f"[bc-finetune] Final masked pos+neg loss = {loss.item():.4f}")
+        goal_seq.train()
+        perm = torch.randperm(n_total, device=device)
+        for s in range(0, n_total, mb_size):
+            idx = perm[s:s + mb_size]
+            bx, by, bw, bm, bsign = x[idx], y[idx], w[idx], mask[idx], sign[idx]
+            logits = goal_seq(bx).masked_fill(bm < 0.5, -1e9)
+            probs = F.softmax(logits, dim=-1)
+
+            p_mask = bsign > 0
+            n_mask = bsign < 0
+            per_sample = torch.zeros(len(idx), device=device)
+            if p_mask.any():
+                p_good = probs[p_mask].gather(1, by[p_mask].unsqueeze(1)).squeeze(1).clamp(min=1e-4)
+                per_sample[p_mask] = -torch.log(p_good) * bw[p_mask]
+            if n_mask.any():
+                p_bad = probs[n_mask].gather(1, by[n_mask].unsqueeze(1)).squeeze(1).clamp(max=0.999)
+                per_sample[n_mask] = (-torch.log(1.0 - p_bad) + 2.0 * p_bad) * bw[n_mask] * 1.4
+
+            # Global 16K-state Sim Replay KL distillation prevents output-bias drift & catastrophic forgetting!
+            r_idx = torch.randint(0, n_replay, (replay_bs,), device=device)
+            r_log_probs = F.log_softmax(goal_seq(rx[r_idx]), dim=-1)
+            replay_kl = (r_prior_probs[r_idx] * (r_prior_log_probs[r_idx] - r_log_probs)).sum(dim=-1).mean()
+
+            loss = 0.45 * per_sample.mean() + replay_kl_coef * replay_kl
+            opt.zero_grad()
+            loss.backward()
+            nn.utils.clip_grad_norm_(goal_seq.parameters(), 0.8)
+            opt.step()
+            loss_val = loss.item()
+        sched.step()
+
+    acc1, pp1, np1 = eval_metrics(goal_seq)
+    print(f"  [after  real finetune] pos_top1_acc={acc1*100:.1f}% | mean_pos_prob={pp1:.3f} | mean_fail_action_prob={np1:.3f} | loss={loss_val:.4f}")
     return goal_seq.cpu()
 
 
@@ -494,9 +879,14 @@ def main():
         else ("mps" if hasattr(torch.backends, "mps") and torch.backends.mps.is_available() else "cpu")
     )
     lib = load_zig_sim()
-    goal_seq = train_goal_policy_ppo(lib, device)
+    goal_seq = train_goal_policy_ppo(lib, device, updates=260)
+    sim_rew0, sim_deaths0 = eval_policy_on_sim(lib, goal_seq)
+    print(f"[eval-sim] Pre-finetune greedy sim reward={sim_rew0:+.3f}/step (deaths={sim_deaths0}/256)")
     if db_path:
-        goal_seq = finetune_goal_from_sqlite(goal_seq, db_path, device)
+        goal_seq = finetune_goal_from_sqlite(lib, goal_seq, db_path, device)
+        sim_rew1, sim_deaths1 = eval_policy_on_sim(lib, goal_seq)
+        print(f"[eval-sim] Post-finetune greedy sim reward={sim_rew1:+.3f}/step (deaths={sim_deaths1}/256)")
+        assert sim_rew1 >= 1.05, f"Catastrophic forgetting detected: sim_rew1={sim_rew1:+.3f}"
     inv_seq = train_inv_value_net(lib, device)
     verify_key_scenarios(lib, goal_seq, inv_seq)
     export_moow_weights(goal_seq, inv_seq, out_path)

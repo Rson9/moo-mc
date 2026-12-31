@@ -77,4 +77,13 @@ func TestMOOWv2FeaturesExpertMappingAndActionMask(t *testing.T) {
 	if _, act, _, valid := tb.SnapshotBrainExpertObs("build", `{"shape":"repair"}`); !valid || act != "repair_structure" {
 		t.Fatalf("expected build(shape=repair) -> repair_structure, got valid=%v act=%q", valid, act)
 	}
+	if _, act, _, valid := tb.SnapshotBrainExpertObs("use", `{"action":"chest","chest_op":"put"}`); !valid || act != "stash" {
+		t.Fatalf("expected use(action=chest,chest_op=put) -> stash, got valid=%v act=%q", valid, act)
+	}
+	if _, act, _, valid := tb.SnapshotBrainExpertObs("task", `{"kind":"gather","target":"oak_log"}`); !valid || act != "gather_wood" {
+		t.Fatalf("expected task(kind=gather,target=oak_log) -> gather_wood, got valid=%v act=%q", valid, act)
+	}
+	if _, act, _, valid := tb.SnapshotBrainExpertObs("go", `{"mode":"pickup"}`); !valid || act != "pickup_drop" {
+		t.Fatalf("expected go(mode=pickup) -> pickup_drop, got valid=%v act=%q", valid, act)
+	}
 }
