@@ -13,9 +13,10 @@ import (
 
 // Exact vanilla Minecraft / prismarine-physics constants.
 const (
-	PlayerHalfWidth     = 0.3  // player width = 0.6
-	PlayerHeight        = 1.8  // player height = 1.8
-	StepHeight          = 0.6  // max auto-step height (half-slabs, beds, etc.)
+	PlayerHalfWidth     = 0.3   // player width = 0.6
+	PlayerHeight        = 1.8   // player height = 1.8
+	PlayerSneakHeight   = 1.5   // player sneaking height = 1.5 (1.5-block ceiling clearance)
+	StepHeight          = 0.6   // max auto-step height (half-slabs, beds, etc.)
 	WalkSpeed           = 0.215 // ~4.3 blocks/sec reference speed
 	WaterSpeed          = 0.11
 	Gravity             = 0.08 // blocks/tick^2
@@ -166,25 +167,25 @@ type Controller struct {
 	client *proto.Client
 	world  *world.World
 
-	mu            sync.Mutex
-	target        *Vec3
-	blockOps      *BlockOps
-	onTickReflex  func()
+	mu             sync.Mutex
+	target         *Vec3
+	blockOps       *BlockOps
+	onTickReflex   func()
 	forceSneak     bool
 	lastSneakSent  bool
 	lastSprintSent bool
 	seq            int32
-	tickNum    int64
+	tickNum        int64
 	paused         bool
 	tempPaused     bool
 	inGotoWalk     bool
 	frozen         bool
 	sinkToFloor    bool
-	lastSent     Vec3
-	lastYaw      float32
-	lastPit      float32
-	lastOnGround bool
-	lastSeenTP   time.Time
+	lastSent       Vec3
+	lastYaw        float32
+	lastPit        float32
+	lastOnGround   bool
+	lastSeenTP     time.Time
 
 	// Internal physics state (guarded by ctl.mu for race-free OnServerPosition / step access)
 	isInWeb          bool
@@ -325,6 +326,95 @@ func (ctl *Controller) isHangingOverDropOrLava(pos Vec3) bool {
 		}
 	}
 	return true
+}
+
+// isLethalDropColumn reports whether column (bx, bz) starting from feet block Y=by
+// drops >= 4 blocks into open air/void or hits lava/fire before any safe solid/water/climbable floor.
+func (ctl *Controller) isLethalDropColumn(bx, by, bz int) bool {
+	if ctl.world == nil || !ctl.world.HasChunkAt(bx, bz) {
+		return false
+	}
+	for d := 0; d <= 4; d++ {
+		n := ctl.world.GetBlockName(bx, by-d, bz)
+		if n == "lava" || proto.BlockHasTag(n, proto.BlockTagFire) {
+			return true
+		}
+		if n == "water" || world.IsClimbable(n) || (n != "" && !world.IsPassable(n)) {
+			return false
+		}
+	}
+	return true
+}
+
+// canStandUpAt reports whether the player can stand at full 1.8m height at pos without colliding
+// with a low 1.5m..1.79m ceiling (e.g. top slab, upside-down stair, open top trapdoor).
+func (ctl *Controller) canStandUpAt(pos Vec3) bool {
+	if ctl.world == nil {
+		return true
+	}
+	upperBB := AABB{
+		MinX: pos.X - PlayerHalfWidth + 1e-4,
+		MinY: pos.Y + PlayerSneakHeight + 1e-4,
+		MinZ: pos.Z - PlayerHalfWidth + 1e-4,
+		MaxX: pos.X + PlayerHalfWidth - 1e-4,
+		MaxY: pos.Y + PlayerHeight - 1e-4,
+		MaxZ: pos.Z + PlayerHalfWidth - 1e-4,
+	}
+	upperHit := false
+	for _, c := range ctl.getSurroundingColliders(upperBB) {
+		if upperBB.Intersects(c.bb) {
+			upperHit = true
+			break
+		}
+	}
+	if !upperHit {
+		return true
+	}
+	lowerBB := getPlayerBBHeight(pos, true)
+	lowerBB.Contract(1e-4, 1e-3, 1e-4)
+	for _, c := range ctl.getSurroundingColliders(lowerBB) {
+		if lowerBB.Intersects(c.bb) {
+			// Inside a full suffocation block rather than crouching cleanly under a 1.5m ceiling.
+			return true
+		}
+	}
+	return false
+}
+
+// shouldAutoEdgeSneak reports whether edge-clamping sneak should engage automatically:
+//   - always when idle and overhanging a drop/lava;
+//   - while walking horizontally (not jumping or intentionally descending) along a 1-wide narrow
+//     bridge over void/ravine/lava, or within 0.24m of a >=4-block cliff/void/lava edge.
+func (ctl *Controller) shouldAutoEdgeSneak(pos Vec3, tgt *Vec3, jump, inWater, inLava, onGround bool) bool {
+	if ctl.world == nil || inWater || inLava || !onGround || jump {
+		return false
+	}
+	if tgt == nil {
+		return ctl.isHangingOverDropOrLava(pos)
+	}
+	if tgt.Y < pos.Y-0.25 {
+		return false
+	}
+	if ctl.isHangingOverDropOrLava(pos) {
+		return true
+	}
+	bx := int(math.Floor(pos.X))
+	by := int(math.Floor(pos.Y))
+	bz := int(math.Floor(pos.Z))
+	dropW := ctl.isLethalDropColumn(bx-1, by, bz)
+	dropE := ctl.isLethalDropColumn(bx+1, by, bz)
+	dropN := ctl.isLethalDropColumn(bx, by, bz-1)
+	dropS := ctl.isLethalDropColumn(bx, by, bz+1)
+	if (dropW && dropE) || (dropN && dropS) {
+		return true
+	}
+	fx := pos.X - float64(bx)
+	fz := pos.Z - float64(bz)
+	const edgeMargin = 0.24
+	return (fx < edgeMargin && dropW) ||
+		(fx > 1.0-edgeMargin && dropE) ||
+		(fz < edgeMargin && dropN) ||
+		(fz > 1.0-edgeMargin && dropS)
 }
 
 // applyLavaGuard dampens/nudges velocity away from immediately adjacent lava edges (<0.25m)
@@ -561,12 +651,20 @@ func (ctl *Controller) Jump(dur time.Duration) {
 }
 
 func getPlayerBB(pos Vec3) AABB {
+	return getPlayerBBHeight(pos, false)
+}
+
+func getPlayerBBHeight(pos Vec3, sneak bool) AABB {
+	h := PlayerHeight
+	if sneak {
+		h = PlayerSneakHeight
+	}
 	return AABB{
 		MinX: pos.X - PlayerHalfWidth,
 		MinY: pos.Y,
 		MinZ: pos.Z - PlayerHalfWidth,
 		MaxX: pos.X + PlayerHalfWidth,
-		MaxY: pos.Y + PlayerHeight,
+		MaxY: pos.Y + h,
 		MaxZ: pos.Z + PlayerHalfWidth,
 	}
 }
@@ -925,9 +1023,9 @@ func computeOffsetYColliders(colliders []blockCollider, other AABB, offsetY floa
 }
 
 // pushOutOfBlocks mimics vanilla Entity.moveTowardsClosestSpace when spawned inside a block seam
-// (e.g. /tp to integer boundary x=260.0 adjacent to a solid wall at x=259).
-func (ctl *Controller) pushOutOfBlocks(pos *Vec3) {
-	pBB := getPlayerBB(*pos)
+// (e.g. /tp to integer boundary x=260.0 adjacent to a solid wall at x=259), respecting 1.5m crouch height.
+func (ctl *Controller) pushOutOfBlocks(pos *Vec3, sneak bool) {
+	pBB := getPlayerBBHeight(*pos, sneak)
 	// Shrink slightly in Y so standing on a floor never triggers horizontal push.
 	checkBB := pBB.Clone()
 	checkBB.Contract(0, 0.01, 0)
@@ -1136,7 +1234,7 @@ func (ctl *Controller) moveEntity(pos, vel *Vec3, dx, dy, dz float64, onGround *
 		vel.X, vel.Y, vel.Z = 0, 0, 0
 	}
 
-	playerBB := getPlayerBB(*pos)
+	playerBB := getPlayerBBHeight(*pos, sneak)
 	if sneak && *onGround && dy <= 0 && (dx != 0 || dz != 0) {
 		dx, dz = ctl.maybeBackOffFromEdge(playerBB, dx, dz)
 	}
@@ -1325,8 +1423,8 @@ func (ctl *Controller) step() {
 	vel := Vec3{X: ctl.world.VX, Y: ctl.world.VY, Z: ctl.world.VZ}
 	yaw, pitch := ctl.world.Yaw, ctl.world.Pitch
 	onGround := ctl.world.OnGround
+	wasSneaking := ctl.world.Sneaking
 	ctl.world.Mu.Unlock()
-
 	// Respect PositionReady, 120ms teleport cooldown, and loaded chunks for all 4 AABB corners.
 	if !ready || (!lastTP.IsZero() && time.Since(lastTP) < 120*time.Millisecond) {
 		return
@@ -1354,7 +1452,10 @@ func (ctl *Controller) step() {
 	}
 
 	// Anti-stuck: if spawned inside a block seam (e.g. x=260.0 next to wall at x=259), push out cleanly.
-	ctl.pushOutOfBlocks(&pos)
+	ctl.mu.Lock()
+	forceSneakEarly := ctl.forceSneak
+	ctl.mu.Unlock()
+	ctl.pushOutOfBlocks(&pos, wasSneaking || forceSneakEarly || !ctl.canStandUpAt(pos))
 
 	// Liquid detection (exact prismarine-physics AABB contractions)
 	waterBB := getPlayerBB(pos)
@@ -1477,6 +1578,7 @@ func (ctl *Controller) step() {
 			ctl.world.VX, ctl.world.VY, ctl.world.VZ = vel.X, vel.Y, vel.Z
 			ctl.world.Yaw, ctl.world.Pitch = yaw, pitch
 			ctl.world.OnGround = onGround
+			ctl.world.Sneaking = false
 			ctl.world.Mu.Unlock()
 			if ctl.client != nil {
 				var flags byte
@@ -1655,15 +1757,16 @@ func (ctl *Controller) step() {
 	ctl.jumpTicks = jumpTicks
 	ctl.mu.Unlock()
 
-	// Evaluate forceSneak & cliff/lava edgeSneakGuard BEFORE sprint/sneak speed scaling and START_SPRINTING!
-	// Only engage edgeSneakGuard when idle (tgt == nil) so it protects against path-reset falloffs
-	// without locking the bot on a cliff edge when it is actively walking back onto solid ground!
+	// Evaluate forceSneak, 1.5m low-ceiling hold, magma guard & narrow-bridge/cliff edge guard
+	// BEFORE sprint/sneak speed scaling and START_SPRINTING!
 	ctl.mu.Lock()
 	forceSneakNow := ctl.forceSneak
 	ctl.mu.Unlock()
 	onMagmaBlock := onGround && ctl.world != nil &&
 		ctl.world.GetBlockName(int(math.Floor(pos.X)), int(math.Floor(pos.Y-0.2)), int(math.Floor(pos.Z))) == "magma_block"
-	if forceSneakNow || onMagmaBlock || (tgt == nil && !inWater && !inLava && onGround && ctl.isHangingOverDropOrLava(pos)) {
+	lowCeilingSneak := !inWater && !inLava && !ctl.canStandUpAt(pos)
+	edgeSneak := ctl.shouldAutoEdgeSneak(pos, tgt, ctrl.jump, inWater, inLava, onGround)
+	if forceSneakNow || onMagmaBlock || lowCeilingSneak || edgeSneak {
 		ctrl.sneak = true
 	}
 
@@ -1752,21 +1855,21 @@ func (ctl *Controller) step() {
 			}
 		}
 		ctl.mu.Lock()
-	forceSneak := ctl.forceSneak
-	ctl.mu.Unlock()
-	if forceSneak {
-		ctrl.sneak = true
-	}
-	if ctl.client != nil && ctrl.sneak != ctl.lastSneakSent {
-		var inFlags byte
-		if ctrl.sneak {
-			inFlags = 0x20
+		forceSneak := ctl.forceSneak
+		ctl.mu.Unlock()
+		if forceSneak {
+			ctrl.sneak = true
 		}
-		_ = ctl.client.WritePacket(pk.Marshal(proto.C2SPlayPlayerInput, pk.UnsignedByte(inFlags)))
-		ctl.lastSneakSent = ctrl.sneak
-	}
+		if ctl.client != nil && ctrl.sneak != ctl.lastSneakSent {
+			var inFlags byte
+			if ctrl.sneak {
+				inFlags = 0x20
+			}
+			_ = ctl.client.WritePacket(pk.Marshal(proto.C2SPlayPlayerInput, pk.UnsignedByte(inFlags)))
+			ctl.lastSneakSent = ctrl.sneak
+		}
 
-	horizColl, _ = ctl.moveEntity(&pos, &vel, vel.X, vel.Y, vel.Z, &onGround, ctrl.sneak)
+		horizColl, _ = ctl.moveEntity(&pos, &vel, vel.X, vel.Y, vel.Z, &onGround, ctrl.sneak)
 		vel.Y *= inertia
 		vel.Y -= liqGrav
 		vel.X *= inertia
@@ -1842,22 +1945,22 @@ func (ctl *Controller) step() {
 		}
 
 		ctl.mu.Lock()
-	forceSneak := ctl.forceSneak
-	ctl.mu.Unlock()
-	if forceSneak || onMagmaBlock || (tgt == nil && onGround && ctl.isHangingOverDropOrLava(pos)) {
-		ctrl.sneak = true
-	}
-	ctl.applyLavaGuard(pos, &vel, onGround)
-	if ctl.client != nil && ctrl.sneak != ctl.lastSneakSent {
-		var inFlags byte
-		if ctrl.sneak {
-			inFlags = 0x20
+		forceSneak := ctl.forceSneak
+		ctl.mu.Unlock()
+		if forceSneak || onMagmaBlock || lowCeilingSneak || ctl.shouldAutoEdgeSneak(pos, tgt, ctrl.jump, false, false, onGround) {
+			ctrl.sneak = true
 		}
-		_ = ctl.client.WritePacket(pk.Marshal(proto.C2SPlayPlayerInput, pk.UnsignedByte(inFlags)))
-		ctl.lastSneakSent = ctrl.sneak
-	}
+		ctl.applyLavaGuard(pos, &vel, onGround)
+		if ctl.client != nil && ctrl.sneak != ctl.lastSneakSent {
+			var inFlags byte
+			if ctrl.sneak {
+				inFlags = 0x20
+			}
+			_ = ctl.client.WritePacket(pk.Marshal(proto.C2SPlayPlayerInput, pk.UnsignedByte(inFlags)))
+			ctl.lastSneakSent = ctrl.sneak
+		}
 
-	horizColl, _ = ctl.moveEntity(&pos, &vel, vel.X, vel.Y, vel.Z, &onGround, ctrl.sneak)
+		horizColl, _ = ctl.moveEntity(&pos, &vel, vel.X, vel.Y, vel.Z, &onGround, ctrl.sneak)
 
 		if ctl.isOnLadder(pos) && horizColl {
 			vel.Y = LadderClimbSpeed
@@ -1886,6 +1989,7 @@ func (ctl *Controller) step() {
 	ctl.world.VX, ctl.world.VY, ctl.world.VZ = vel.X, vel.Y, vel.Z
 	ctl.world.Yaw, ctl.world.Pitch = yaw, pitch
 	ctl.world.OnGround = onGround
+	ctl.world.Sneaking = ctrl.sneak
 	ctl.world.Mu.Unlock()
 
 	if ctl.client == nil {

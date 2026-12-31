@@ -137,6 +137,9 @@ func encodeWorldStateBin(dto *worldStateDTO) []byte {
 	if len(dto.Effects) > 0 {
 		flags |= 1 << 10
 	}
+	if dto.Sneaking {
+		flags |= 1 << 11
+	}
 	w.u16(flags)
 
 	w.i64(dto.TS)

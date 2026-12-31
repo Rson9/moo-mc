@@ -159,11 +159,11 @@ func TestPlanOptimalToolPathFullScratchAndSmelt(t *testing.T) {
 	// Scenario B: Has stone_pickaxe + raw_iron + coal + cobblestone, wants to mine diamond_ore -> smelt raw_iron -> iron_pickaxe!
 	planB := PlanOptimalToolPath(
 		map[string]int{
-			"stone_pickaxe": 1,
-			"raw_iron":      4,
-			"coal":          3,
-			"cobblestone":   12,
-			"stick":         4,
+			"stone_pickaxe":  1,
+			"raw_iron":       4,
+			"coal":           3,
+			"cobblestone":    12,
+			"stick":          4,
 			"crafting_table": 1,
 		},
 		WorldSupply{},

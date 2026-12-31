@@ -116,6 +116,11 @@ func (tb *Toolbox) runBridgeTask(ctx context.Context, tr *TaskRunner, id, dir st
 	}
 	tb.ActionMu.Unlock()
 
+	if tb.Ctrl != nil {
+		tb.Ctrl.SetSneak(true)
+		defer tb.Ctrl.SetSneak(false)
+	}
+
 	built := 0
 	for step := 1; step <= length; {
 		if ctx.Err() != nil {
@@ -227,11 +232,11 @@ func (tb *Toolbox) runBridgeTask(ctx context.Context, tr *TaskRunner, id, dir st
 			return "failed", fmt.Sprintf("在 [%d,%d,%d] 无法放置桥面（已铺 %d/%d 格）", baseX+dx*step, baseY-1, baseZ+dz*step, built, length), tb.diffInvSafe(beforeInv)
 		}
 
-		// Stride smoothly in ONE continuous move across all placed blocks in this burst!
+		// Stride smoothly in ONE continuous sneak-clamped move across all placed blocks in this burst!
 		targetX := baseX + dx*placedUpTo
 		targetZ := baseZ + dz*placedUpTo
 		res := tb.runPhysicalStep(ctx, "go", map[string]any{
-			"x": float64(targetX), "y": float64(baseY), "z": float64(targetZ), "radius": 0.9,
+			"x": float64(targetX), "y": float64(baseY), "z": float64(targetZ), "radius": 0.9, "sneak": true,
 		})
 		if okv, _ := res["ok"].(bool); !okv {
 			if built == 0 {
@@ -404,4 +409,247 @@ func (tb *Toolbox) runMineTask(ctx context.Context, tr *TaskRunner, id, dir stri
 		return "failed", fmt.Sprintf("向%s掘进矿道受阻（0 格进展，终点 [%d,%d,%d]）", dirLabel, curX, curY, curZ), tb.diffInvSafe(beforeInv)
 	}
 	return "completed", fmt.Sprintf("向%s自动矿道掘进完成（%d 格，顺手采矿 %d 块，终点 [%d,%d,%d]）", dirLabel, dugSteps, oresMined, curX, curY, curZ), tb.diffInvSafe(beforeInv)
+}
+
+func cardinalFacingFromDelta(dx, dz int) (ascendFacing, descendFacing string) {
+	switch {
+	case dx > 0:
+		return "east", "west"
+	case dx < 0:
+		return "west", "east"
+	case dz > 0:
+		return "south", "north"
+	default:
+		return "north", "south"
+	}
+}
+
+func (tb *Toolbox) pickStairStepItem(preferred string) string {
+	if tb.World == nil {
+		return ""
+	}
+	inv := tb.World.InvSummary()
+	pref := normalizeItemKeyword(preferred)
+	if pref != "" && inv[pref] > 0 {
+		return pref
+	}
+	isNether := tb.World.DimName() == "the_nether"
+	// Prefer carried stair blocks (for smooth 0-jump ramps), otherwise fall back to solid bridge blocks.
+	bestStair := ""
+	bestCnt := 0
+	for name, cnt := range inv {
+		if cnt <= 0 || !proto.BlockHasTag(name, proto.BlockTagStairs) {
+			continue
+		}
+		if isNether {
+			if bp, ok := proto.BlockProps(name); !ok || bp.BlastResistance < 4.2 {
+				continue
+			}
+		}
+		if cnt > bestCnt || (cnt == bestCnt && (bestStair == "" || name < bestStair)) {
+			bestStair = name
+			bestCnt = cnt
+		}
+	}
+	if bestStair != "" {
+		return bestStair
+	}
+	return tb.pickBridgeBlock()
+}
+
+// runStairTask constructs a safe ascending ("up") or descending ("down") staircase in a cardinal
+// direction completely locally in Go (0 LLM calls per step): clears 3-block headroom so the head
+// never bumps, sneak-places under-support + step/stair blocks (even across open air/chasms), and
+// advances step-by-step with cliff-edge sneak protection.
+func (tb *Toolbox) runStairTask(ctx context.Context, tr *TaskRunner, id, dir, vertical string, steps int, preferredItem string) (string, string, map[string]int) {
+	return tb.runStairTaskCore(ctx, tr, id, dir, vertical, steps, preferredItem, true)
+}
+
+func (tb *Toolbox) runStairTaskCore(ctx context.Context, tr *TaskRunner, id, dir, vertical string, steps int, preferredItem string, lockActionMu bool) (string, string, map[string]int) {
+	if tb.World == nil {
+		return "failed", "world_not_ready", nil
+	}
+	execStep := func(toolName string, stepArgs map[string]any) map[string]any {
+		if lockActionMu {
+			return tb.runPhysicalStep(ctx, toolName, stepArgs)
+		}
+		switch toolName {
+		case "dig":
+			return tb.Dig(ctx, stepArgs)
+		case "place":
+			return tb.Place(ctx, stepArgs)
+		case "go":
+			return tb.Go(ctx, stepArgs)
+		default:
+			return map[string]any{"ok": false}
+		}
+	}
+	if steps < 1 {
+		steps = 1
+	}
+	if steps > 32 {
+		steps = 32
+	}
+	goingDown := strings.EqualFold(strings.TrimSpace(vertical), "down") || strings.Contains(vertical, "下")
+	vertLabel := "向上搭梯"
+	if goingDown {
+		vertLabel = "向下修梯"
+	}
+
+	tb.World.Mu.RLock()
+	startDeath := tb.World.DeathSeq
+	yaw := tb.World.Yaw
+	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+	tb.World.Mu.RUnlock()
+	beforeInv := tb.World.InvSummary()
+
+	dx, dz, dirLabel := parseCardinalDir(dir, yaw)
+	ascFace, descFace := cardinalFacingFromDelta(dx, dz)
+	curX := int(math.Floor(px))
+	curY := int(math.Floor(py))
+	curZ := int(math.Floor(pz))
+
+	if tb.Ctrl != nil {
+		tb.Ctrl.SetSneak(true)
+		defer tb.Ctrl.SetSneak(false)
+	}
+
+	built := 0
+	for s := 1; s <= steps; s++ {
+		if ctx.Err() != nil {
+			return "cancelled", fmt.Sprintf("向%s%s中止（已完成 %d/%d 级）", dirLabel, vertLabel, built, steps), tb.diffInvSafe(beforeInv)
+		}
+		if abort, why := tb.taskDeathOrCrisis(startDeath); abort {
+			return "cancelled", why, tb.diffInvSafe(beforeInv)
+		}
+
+		nx := curX + dx
+		nz := curZ + dz
+		ny := curY + 1
+		if goingDown {
+			ny = curY - 1
+		}
+		if ny < -58 || ny > 316 {
+			break
+		}
+
+		// Abort cleanly before breaching any lava pocket.
+		lavaNear := false
+		yLo, yHi := ny-1, ny+2
+		for cy := yLo; cy <= yHi; cy++ {
+			if tb.World.GetBlockName(nx, cy, nz) == "lava" || tb.hasAdjacentLava(nx, cy, nz) {
+				lavaNear = true
+				break
+			}
+		}
+		if lavaNear {
+			if built == 0 {
+				return "failed", fmt.Sprintf("前方 [%d,%d,%d] 紧邻岩浆，已取消%s", nx, ny, nz, vertLabel), tb.diffInvSafe(beforeInv)
+			}
+			return "completed", fmt.Sprintf("前方遇到岩浆，安全停在第 %d/%d 级 [%d,%d,%d]", built, steps, curX, curY, curZ), tb.diffInvSafe(beforeInv)
+		}
+
+		// Clear required 3-block headroom column so jumping/stepping never hits an overhead ceiling.
+		var toClear [][3]int
+		if !goingDown {
+			if world.IsSolid(tb.World.GetBlockName(curX, curY+2, curZ)) {
+				toClear = append(toClear, [3]int{curX, curY + 2, curZ})
+			}
+			if world.IsSolid(tb.World.GetBlockName(nx, curY+1, nz)) {
+				toClear = append(toClear, [3]int{nx, curY + 1, nz})
+			}
+			if world.IsSolid(tb.World.GetBlockName(nx, curY+2, nz)) {
+				toClear = append(toClear, [3]int{nx, curY + 2, nz})
+			}
+		} else {
+			for _, cy := range []int{curY + 1, curY, curY - 1} {
+				if world.IsSolid(tb.World.GetBlockName(nx, cy, nz)) {
+					toClear = append(toClear, [3]int{nx, cy, nz})
+				}
+			}
+		}
+		if len(toClear) > 0 {
+			if tr != nil {
+				tr.updateProgress(id, built, steps, fmt.Sprintf("向%s%s清障 (%d/%d)", dirLabel, vertLabel, s, steps))
+			}
+			_ = execStep("dig", map[string]any{"positions": positionsToAny(toClear)})
+			for _, p := range toClear {
+				if world.IsSolid(tb.World.GetBlockName(p[0], p[1], p[2])) {
+					if built == 0 {
+						return "failed", fmt.Sprintf("无法清理挡路方块 [%d,%d,%d] (%s)", p[0], p[1], p[2], tb.World.GetBlockName(p[0], p[1], p[2])), tb.diffInvSafe(beforeInv)
+					}
+					return "completed", fmt.Sprintf("在 [%d,%d,%d] 遇到受保护/不可挖结构，已完成 %d/%d 级", p[0], p[1], p[2], built, steps), tb.diffInvSafe(beforeInv)
+				}
+			}
+		}
+
+		// Place solid under-support and step/stair block so open-air / chasm staircases never float unsupported.
+		stepY := ny - 1
+		if !goingDown {
+			// Ascending onto ny = curY+1: step block is at curY, under-support is at curY-1 (adjacent to cur floor!).
+			if !world.IsSolid(tb.World.GetBlockName(nx, curY-1, nz)) {
+				supMat := tb.pickBridgeBlock()
+				if supMat == "" {
+					supMat = tb.pickStairStepItem(preferredItem)
+				}
+				if supMat == "" {
+					if built > 0 {
+						return "completed", fmt.Sprintf("垫材耗尽，已完成 %d/%d 级阶梯", built, steps), tb.diffInvSafe(beforeInv)
+					}
+					return "failed", "缺少可用阶梯/垫脚方块材料", tb.diffInvSafe(beforeInv)
+				}
+				_ = execStep("place", map[string]any{
+					"item": supMat, "x": float64(nx), "y": float64(curY - 1), "z": float64(nz), "_fast": true,
+				})
+			}
+		}
+		if !world.IsSolid(tb.World.GetBlockName(nx, stepY, nz)) {
+			stepMat := tb.pickStairStepItem(preferredItem)
+			if stepMat == "" {
+				if built > 0 {
+					return "completed", fmt.Sprintf("阶梯材料用尽，已完成 %d/%d 级", built, steps), tb.diffInvSafe(beforeInv)
+				}
+				return "failed", "背包没有可用于搭建阶梯的实心方块或楼梯", tb.diffInvSafe(beforeInv)
+			}
+			placeArgs := map[string]any{
+				"item": stepMat, "x": float64(nx), "y": float64(stepY), "z": float64(nz), "_fast": true,
+			}
+			if proto.BlockHasTag(stepMat, proto.BlockTagStairs) {
+				if goingDown {
+					placeArgs["facing"] = descFace
+				} else {
+					placeArgs["facing"] = ascFace
+				}
+				placeArgs["half"] = "bottom"
+			}
+			_ = execStep("place", placeArgs)
+			if !world.IsSolid(tb.World.GetBlockName(nx, stepY, nz)) {
+				if built == 0 {
+					return "failed", fmt.Sprintf("在 [%d,%d,%d] 放置阶梯失败", nx, stepY, nz), tb.diffInvSafe(beforeInv)
+				}
+				return "completed", fmt.Sprintf("在 [%d,%d,%d] 无法继续放置，已完成 %d/%d 级", nx, stepY, nz, built, steps), tb.diffInvSafe(beforeInv)
+			}
+		}
+
+		goRes := execStep("go", map[string]any{
+			"x": float64(nx), "y": float64(ny), "z": float64(nz), "radius": 0.85, "sneak": true,
+		})
+		if okv, _ := goRes["ok"].(bool); !okv {
+			if built == 0 {
+				return "failed", fmt.Sprintf("向%s%s在首级 [%d,%d,%d] 推进受阻", dirLabel, vertLabel, nx, ny, nz), tb.diffInvSafe(beforeInv)
+			}
+			return "completed", fmt.Sprintf("向%s%s推进至第 %d/%d 级停步（终点 [%d,%d,%d]）", dirLabel, vertLabel, built, steps, curX, curY, curZ), tb.diffInvSafe(beforeInv)
+		}
+		curX, curY, curZ = nx, ny, nz
+		built++
+		if goingDown && built%6 == 0 && tb.World.InvSummary()["torch"] > 0 && tb.World.GetBlockName(curX, curY, curZ) == "air" {
+			_ = execStep("place", map[string]any{
+				"item": "torch", "x": float64(curX), "y": float64(curY), "z": float64(curZ), "_fast": true,
+			})
+		}
+		if tr != nil {
+			tr.updateProgress(id, built, steps, fmt.Sprintf("向%s%s (%d/%d)", dirLabel, vertLabel, built, steps))
+		}
+	}
+	return "completed", fmt.Sprintf("向%s%s完成（共 %d 级，终点 [%d,%d,%d]）", dirLabel, vertLabel, built, curX, curY, curZ), tb.diffInvSafe(beforeInv)
 }

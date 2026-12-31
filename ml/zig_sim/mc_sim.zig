@@ -5,11 +5,11 @@
 
 const std = @import("std");
 
-pub const OBS_DIM: usize = 32;
-pub const NUM_ACTIONS: usize = 12;
+pub const OBS_DIM: usize = 36;
+pub const NUM_ACTIONS: usize = 16;
 pub const INV_FEAT_DIM: usize = 20;
 
-// Action IDs (1:1 synchronized with Go agent/internal/tools/nn_policy.go):
+// Action IDs (1:1 synchronized with Go agent/internal/tools/nn_policy.go, MOOW v2):
 //  0: eat
 //  1: escape_surface
 //  2: craft_tool
@@ -21,7 +21,11 @@ pub const INV_FEAT_DIM: usize = 20;
 //  8: farm
 //  9: gather_wood
 // 10: gather_ore
-// 11: explore_or_bridge
+// 11: explore
+// 12: repair_structure
+// 13: bridge_gap
+// 14: build_stairs
+// 15: expedition_advance
 
 pub const EnvState = extern struct {
     rng: u64,
@@ -56,7 +60,11 @@ pub const EnvState = extern struct {
     near_ore: i32,
     near_wood: i32,
     hostile_dist: f32, // 0..40
-    focus: i32, // 0=survival, 1=mine, 2=wood, 3=farm, 4=hunt
+    focus: i32, // 0=survival, 1=mine, 2=wood, 3=farm, 4=hunt, 5=expedition, 6=build
+    struct_missing: f32, // 0..1 damaged structure ratio nearby
+    has_chasm_gap: i32, // 1 when lethal chasm / void / lava gap ahead
+    elev_delta: f32, // -1..+1 normalized vertical elevation target delta
+    expedition_active: i32, // 1 when active plan is expedition/bridge/climb
 };
 
 inline fn xorshift64(s: *u64) u64 {
@@ -134,6 +142,10 @@ fn writeObs(e: *const EnvState, out: [*]f32) void {
     out[29] = if (e.near_wood != 0) 1.0 else 0.0;
     out[30] = clampF(e.hostile_dist / 40.0, 0, 1);
     out[31] = if (canCraftBetterPick(e)) 1.0 else 0.0;
+    out[32] = clampF(e.struct_missing, 0, 1);
+    out[33] = if (e.has_chasm_gap != 0) 1.0 else 0.0;
+    out[34] = clampF(0.5 + 0.5 * clampF(e.elev_delta, -1, 1), 0, 1);
+    out[35] = if (e.expedition_active != 0) 1.0 else 0.0;
 }
 
 fn resetEnv(e: *EnvState, seed: u64) void {
@@ -175,7 +187,11 @@ fn resetEnv(e: *EnvState, seed: u64) void {
     e.near_ore = if (randF32(&e.rng) < 0.65) 1 else 0;
     e.near_wood = if (e.dim != 2 and e.underground == 0 and randF32(&e.rng) < 0.60) 1 else 0;
     e.hostile_dist = 4.0 + randF32(&e.rng) * 36.0;
-    e.focus = randInt(&e.rng, 5);
+    e.focus = randInt(&e.rng, 7);
+    e.struct_missing = if (e.dim == 0 and e.underground == 0 and randF32(&e.rng) < 0.22) 0.15 + randF32(&e.rng) * 0.85 else 0.0;
+    e.has_chasm_gap = if ((e.dim >= 1 and randF32(&e.rng) < 0.42) or randF32(&e.rng) < 0.14) 1 else 0;
+    e.elev_delta = if (randF32(&e.rng) < 0.35) (randF32(&e.rng) * 2.0 - 1.0) else 0.0;
+    e.expedition_active = if (e.focus == 5 or e.dim >= 1) 1 else 0;
 }
 
 pub export fn simResetBatch(envs: [*]EnvState, obs_out: [*]f32, n: u32, base_seed: u64) void {
@@ -371,13 +387,56 @@ pub export fn simStepBatch(
                     rew -= 1.2;
                 }
             },
-            else => { // 11: explore_or_bridge
-                e.near_ore = if (randF32(&e.rng) < 0.65) 1 else 0;
-                e.near_wood = if (e.dim != 2 and e.underground == 0 and randF32(&e.rng) < 0.55) 1 else 0;
-                e.near_drop = if (randF32(&e.rng) < 0.25) 1 else 0;
-                e.near_chest = if (randF32(&e.rng) < 0.25) 1 else 0;
-                e.near_animal = if (e.dim == 0 and e.underground == 0 and randF32(&e.rng) < 0.4) 1 else 0;
-                rew += 0.45;
+            11 => { // explore
+                if (e.expedition_active != 0) {
+                    rew -= 0.4; // prefer directed expedition_advance/bridge/stairs when on active expedition
+                } else {
+                    e.near_ore = if (randF32(&e.rng) < 0.65) 1 else 0;
+                    e.near_wood = if (e.dim != 2 and e.underground == 0 and randF32(&e.rng) < 0.55) 1 else 0;
+                    e.near_drop = if (randF32(&e.rng) < 0.25) 1 else 0;
+                    e.near_chest = if (randF32(&e.rng) < 0.25) 1 else 0;
+                    e.near_animal = if (e.dim == 0 and e.underground == 0 and randF32(&e.rng) < 0.4) 1 else 0;
+                    rew += 0.45;
+                }
+            },
+            12 => { // repair_structure
+                if (e.struct_missing > 0.05 and (e.wood_count >= 4 or e.cobble_stacks >= 1)) {
+                    const gain = 1.6 + e.struct_missing * 1.4;
+                    e.struct_missing = 0.0;
+                    if (e.wood_count >= 4) e.wood_count -= 2;
+                    rew += gain;
+                } else {
+                    rew -= 1.3;
+                }
+            },
+            13 => { // bridge_gap
+                if (e.has_chasm_gap != 0 and e.cobble_stacks >= 1) {
+                    e.has_chasm_gap = 0;
+                    rew += if (e.dim >= 1 or e.expedition_active != 0) 2.8 else 2.2;
+                } else {
+                    rew -= 1.5;
+                }
+            },
+            14 => { // build_stairs
+                if (@abs(e.elev_delta) >= 0.15 and (e.cobble_stacks >= 1 or e.wood_count >= 6)) {
+                    e.y = clampF(e.y + e.elev_delta * 8.0, -58.0, 220.0);
+                    e.elev_delta *= 0.35;
+                    if (@abs(e.elev_delta) < 0.12) e.elev_delta = 0.0;
+                    rew += 2.6;
+                } else {
+                    rew -= 1.4;
+                }
+            },
+            else => { // 15: expedition_advance
+                if (e.expedition_active != 0 and e.has_chasm_gap == 0 and @abs(e.elev_delta) < 0.35) {
+                    e.near_drop = if (randF32(&e.rng) < 0.30) 1 else 0;
+                    e.near_chest = if (randF32(&e.rng) < 0.30) 1 else 0;
+                    e.has_chasm_gap = if (e.dim >= 1 and randF32(&e.rng) < 0.25) 1 else 0;
+                    e.elev_delta = if (e.dim == 2 and randF32(&e.rng) < 0.30) 0.45 else 0.0;
+                    rew += 2.3;
+                } else {
+                    rew -= 1.3;
+                }
             },
         }
 

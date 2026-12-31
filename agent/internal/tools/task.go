@@ -679,6 +679,31 @@ func (tb *Toolbox) Task(args map[string]any) map[string]any {
 				return tb.runBridgeTask(ctx, tr, id, dir, length)
 			}, "后台连续铺桥任务已启动，本地引擎将自动清障、铺设桥面并前进，全程无需逐格干预。")
 
+		case "stair", "stairs":
+			dir := strings.TrimSpace(strArg(args, "direction"))
+			vertical := strings.ToLower(strings.TrimSpace(strArg(args, "vertical")))
+			if vertical == "" {
+				vertical = "up"
+			}
+			steps := intArg(args, "count", 8)
+			if steps < 1 {
+				steps = 1
+			}
+			if steps > 32 {
+				steps = 32
+			}
+			prefItem := strings.TrimSpace(strArg(args, "target"))
+			if label == "" {
+				if vertical == "down" {
+					label = fmt.Sprintf("后台向下修筑安全阶梯 %d 级", steps)
+				} else {
+					label = fmt.Sprintf("后台向上搭设安全阶梯 %d 级", steps)
+				}
+			}
+			return dispatch("stair", label, steps, func(ctx context.Context, id string) (string, string, map[string]int) {
+				return tb.runStairTask(ctx, tr, id, dir, vertical, steps, prefItem)
+			}, "后台连续阶梯任务已启动，本地引擎将自动清理3格头顶净空、潜行垫底并逐级搭梯。")
+
 		case "mine":
 			dir := strings.TrimSpace(strArg(args, "direction"))
 			length := intArg(args, "count", 16)
@@ -1242,7 +1267,7 @@ func (tb *Toolbox) runFarmTask(ctx context.Context, tr *TaskRunner, id, crop str
 						"action":   "chest",
 						"chest_op": "take",
 						"x":        float64(chestPOI.Pos[0]), "y": float64(chestPOI.Pos[1]), "z": float64(chestPOI.Pos[2]),
-						"items":    []any{map[string]any{"item": seedItem, "count": float64(takeCnt)}},
+						"items": []any{map[string]any{"item": seedItem, "count": float64(takeCnt)}},
 					})
 				}
 			}
@@ -1629,12 +1654,14 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			nearestHostileDist = dist3(px, py, pz, nh.X, nh.Y, nh.Z)
 		}
 
-		// Extract 32-dim state vector for Colab-trained GoalNet inference & live trajectory logging.
+		// Extract 36-dim MOOW v2 state vector for GoalNet inference & live trajectory logging.
+		extraObs := tb.probeGoalExtraFeatures(bp, focus)
 		obsVec := ExtractGoalFeatures(
 			dim, hp, float32(food), sat, bp, underground, isNight,
 			invCopy, invMap, usedSlots, lowestWeight,
 			hasNearbyTable, hasNearbyFurnace, hasNearbyChest, hasNearbyDrop,
 			hasFoodAnimal, hasMatureCrop, hasNearOre, hasNearWood, nearestHostileDist,
+			extraObs,
 		)
 
 		// Evaluate all candidate local goals with IAUS Goal-Weight engine + Action-Masked Colab GoalNet!
@@ -1681,19 +1708,27 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 		nnTopKind, nnTopProb := "", 0.0
 		// Build strict GOAP physical-precondition Action Mask so GoalNet can NEVER pick illegal actions.
 		_, _, canSmelt := CanSmeltIronForTool(invMap, hasNearbyFurnace)
+		damagedSt, hasDamagedStruct := tb.distToNearestDamaged(dim)
+		planTgt, hasPlanTgt := tb.parsePlanTargetCoords()
+		canBridgeNow := extraObs.HasChasmOrVoidGap && tb.pickBridgeBlock() != ""
+		canStairNow := hasPlanTgt && absIntLocal(planTgt[1]-bp.Y) >= 3 && tb.pickStairStepItem("") != ""
 		validNNMask := map[string]bool{
-			"eat":            food <= 14 && tb.EdibleFoodCount() > 0,
-			"escape_surface": isOverworld && underground && bp.Y < 58,
-			"craft_tool":     obsVec[31] > 0.5,
-			"smelt_iron":     canSmelt,
-			"stash":          hasNearbyChest && usedSlots >= 28 && (lowestWeight < 40 || valuableStoreSlots > 0),
-			"drop_clutter":   !hasNearbyChest && !canExpand && usedSlots >= 34 && trashSlots > 0,
-			"pickup_drop":    hasNearbyDrop && usedSlots < 34,
-			"hunt":           isOverworld && tb.EdibleFoodCount() < 6 && hasFoodAnimal,
-			"farm":           hasMatureCrop,
-			"gather_wood":    hasNearWood,
-			"gather_ore":     hasNearOre,
-			"explore":        true,
+			"eat":                food <= 14 && tb.EdibleFoodCount() > 0,
+			"escape_surface":     isOverworld && underground && bp.Y < 58,
+			"craft_tool":         obsVec[31] > 0.5,
+			"smelt_iron":         canSmelt,
+			"stash":              hasNearbyChest && usedSlots >= 28 && (lowestWeight < 40 || valuableStoreSlots > 0),
+			"drop_clutter":       !hasNearbyChest && !canExpand && usedSlots >= 34 && trashSlots > 0,
+			"pickup_drop":        hasNearbyDrop && usedSlots < 34,
+			"hunt":               isOverworld && tb.EdibleFoodCount() < 6 && hasFoodAnimal,
+			"farm":               hasMatureCrop,
+			"gather_wood":        hasNearWood,
+			"gather_ore":         hasNearOre,
+			"explore":            true,
+			"repair_structure":   hasDamagedStruct && (focus == "build" || focus == "base" || focus == "farm" || !isPlanFocus(focus)),
+			"bridge_gap":         canBridgeNow && (focus == "bridge" || focus == "expedition" || !isPlanFocus(focus)),
+			"build_stairs":       canStairNow && (focus == "climb" || focus == "expedition" || focus == "build" || focus == "mine"),
+			"expedition_advance": hasPlanTgt && (focus == "expedition" || focus == "bridge" || focus == "climb"),
 		}
 		// Plan alignment: open-ended gathering / wandering only when it serves the committed plan.
 		validNNMask["gather_ore"] = validNNMask["gather_ore"] && planAllowsGather(focus, "ore")
@@ -1773,7 +1808,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 				return
 			}
 			tracedThisCycle = true
-			var nextObs [32]float32
+			var nextObs [nnGoalObsDim]float32
 			hasNext := false
 			var deltaInvVal float32
 			deltaY := 0
@@ -1835,6 +1870,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 					ninv, tb.World.InvSummary(), tb.InventoryUsedSlots(), nlow,
 					nHasTable, nHasFurnace, nHasChest, nHasDrop,
 					nHasAnimal, nHasCrop, nHasOre, nHasWood, nHostileDist,
+					tb.probeGoalExtraFeatures(nbp, focus),
 				)
 				hasNext = true
 			}
@@ -1844,7 +1880,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 				Dim:         dim,
 				EpisodeID:   epID,
 				ChosenBy:    chosenBy,
-				PolicyVer:   "moow-v1",
+				PolicyVer:   "moow-v2",
 				ValidMask:   validMaskBits,
 				Obs:         obsVec,
 				HasNextObs:  hasNext,
@@ -2115,6 +2151,97 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			failedGoals["hunt"]++
 			logTrace("hunt", -0.8)
 			continue
+
+		case "repair_structure":
+			if hasDamagedStruct {
+				tr.updateProgress(id, actions, 0, fmt.Sprintf("自动修补附近受损建筑 %s", damagedSt.ID))
+				res := tb.runPhysicalStep(ctx, "build", map[string]any{"shape": "repair", "id": damagedSt.ID, "radius": float64(64)})
+				if rep, _ := res["repaired"].(int); rep > 0 {
+					logTrace("repair_structure", float32(math.Min(2.8, 1.2+0.2*float64(rep))))
+					failedGoals["repair_structure"] = 0
+					actions++
+					continue
+				}
+			}
+			failedGoals["repair_structure"]++
+			logTrace("repair_structure", -0.8)
+			continue
+
+		case "bridge_gap":
+			bridgeDir := ""
+			if hasPlanTgt {
+				ddx, ddz := planTgt[0]-bp.X, planTgt[2]-bp.Z
+				if absIntLocal(ddx) >= absIntLocal(ddz) {
+					if ddx >= 0 {
+						bridgeDir = "east"
+					} else {
+						bridgeDir = "west"
+					}
+				} else if ddz >= 0 {
+					bridgeDir = "south"
+				} else {
+					bridgeDir = "north"
+				}
+			}
+			st, _, _ := tb.runBridgeTask(ctx, tr, id, bridgeDir, 8)
+			if st == "completed" {
+				logTrace("bridge_gap", 2.4)
+				failedGoals["bridge_gap"] = 0
+				actions++
+				continue
+			}
+			failedGoals["bridge_gap"]++
+			logTrace("bridge_gap", -1.0)
+			continue
+
+		case "build_stairs":
+			stairVert := "up"
+			stairDir := ""
+			if hasPlanTgt {
+				if planTgt[1] < bp.Y {
+					stairVert = "down"
+				}
+				ddx, ddz := planTgt[0]-bp.X, planTgt[2]-bp.Z
+				if absIntLocal(ddx) >= absIntLocal(ddz) {
+					if ddx >= 0 {
+						stairDir = "east"
+					} else {
+						stairDir = "west"
+					}
+				} else if ddz >= 0 {
+					stairDir = "south"
+				} else {
+					stairDir = "north"
+				}
+			}
+			st, _, _ := tb.runStairTask(ctx, tr, id, stairDir, stairVert, 4, "")
+			if st == "completed" {
+				logTrace("build_stairs", 2.5)
+				failedGoals["build_stairs"] = 0
+				actions++
+				continue
+			}
+			failedGoals["build_stairs"]++
+			logTrace("build_stairs", -1.0)
+			continue
+
+		case "expedition_advance":
+			if hasPlanTgt {
+				tr.updateProgress(id, actions, 0, fmt.Sprintf("沿主线计划向目标 [%d,%d,%d] 推进", planTgt[0], planTgt[1], planTgt[2]))
+				res := tb.runPhysicalStep(ctx, "go", map[string]any{
+					"x": float64(planTgt[0]), "y": float64(planTgt[1]), "z": float64(planTgt[2]),
+				})
+				movedDist, _ := res["moved"].(float64)
+				if okv, _ := res["ok"].(bool); okv || movedDist >= 3.0 {
+					logTrace("expedition_advance", 2.3)
+					failedGoals["expedition_advance"] = 0
+					actions++
+					continue
+				}
+			}
+			failedGoals["expedition_advance"]++
+			logTrace("expedition_advance", -0.8)
+			continue
 		}
 
 		// Overworld mature crop check when on surface
@@ -2191,9 +2318,13 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 		}
 
 		// Maintenance: nothing else to do -> keep registered houses/farms healthy (holes, missing windows, trampled soil).
-		if (focus == "base" || focus == "build" || focus == "farm" || focus == "survival") && tb.maintainNearby(ctx) {
-			actions++
-			continue
+		if (focus == "base" || focus == "build" || focus == "farm" || focus == "survival") && hasDamagedStruct {
+			res := tb.runPhysicalStep(ctx, "build", map[string]any{"shape": "repair", "id": damagedSt.ID, "radius": float64(64)})
+			if rep, _ := res["repaired"].(int); rep > 0 {
+				logTrace("repair_structure", 2.0)
+				actions++
+				continue
+			}
 		}
 
 		// Baseline exploration only when there is no committed plan to stay coherent with.
@@ -2462,12 +2593,13 @@ func taskToolDef(desc map[string]any) ToolDef {
 				"properties": map[string]any{
 					"description": desc,
 					"action":      map[string]any{"type": "string", "enum": []string{"start", "queue", "status", "cancel"}, "description": "start=立即启动后台任务(替换旧任务), queue=预排队下一任务(当前任务结束后0ms无缝接棒), status=查看进度, cancel=立即中止"},
-					"kind":        map[string]any{"type": "string", "enum": []string{"auto", "gather", "farm", "follow", "explore", "stash", "hunt", "bridge", "mine", "steps"}, "description": "start/queue 时必填：auto=自主持续生存巡航, gather=循环采集方块(找不到会自动外拓), farm=农田全自动经营(收割成熟作物+补种空耕地+农田被毁时自动造锄头在水边开垦重建), stash=整理存箱, hunt=狩猎食用动物(找不到会自动外拓), bridge=沿方向自动清障连续铺桥(最多96格), mine=沿方向自动安全掘进矿道+挖沿途矿脉+插火把(最多32格), follow=持续跟随玩家, explore=探索周边, steps=后台无缝顺序执行多步队列"},
-					"target":      map[string]any{"type": "string", "description": "gather 目标方块(如 oak_log/log/coal_ore/iron_ore/stone)、farm 作物(wheat/carrots/potatoes/beetroots)、或 follow 目标玩家名"},
-					"count":       map[string]any{"type": "integer", "description": "gather 采集数量(1~32, 默认8) 或 explore 推进段数(1~8, 默认4)"},
+					"kind":        map[string]any{"type": "string", "enum": []string{"auto", "gather", "farm", "follow", "explore", "stash", "hunt", "bridge", "stair", "mine", "steps"}, "description": "start/queue 时必填：auto=自主持续生存巡航, gather=循环采集方块(找不到会自动外拓), farm=农田全自动经营(收割成熟作物+补种空耕地+农田被毁时自动造锄头在水边开垦重建), stash=整理存箱, hunt=狩猎食用动物(找不到会自动外拓), bridge=沿方向自动潜行清障连续铺桥(最多96格), stair=沿方向自动清3格净空连续向上/向下搭建斜向安全阶梯(最多32级，防窒息防摔落), mine=沿方向自动安全掘进矿道+挖沿途矿脉+插火把(最多32格), follow=持续跟随玩家, explore=探索周边, steps=后台无缝顺序执行多步队列"},
+					"target":      map[string]any{"type": "string", "description": "gather 目标方块(如 oak_log/log/coal_ore/iron_ore/stone)、stair 可选阶梯方块名、farm 作物(wheat/carrots/potatoes/beetroots)、或 follow 目标玩家名"},
+					"count":       map[string]any{"type": "integer", "description": "gather 采集数量(1~32, 默认8)、bridge 铺桥长度(4~96)、stair 阶梯级数(1~32, 默认8) 或 explore 推进段数(1~8, 默认4)"},
 					"radius":      map[string]any{"type": "integer", "description": "搜索半径（gather 默认28，farm 默认16）"},
 					"distance":    map[string]any{"type": "integer", "description": "follow 保持距离（格，默认4）"},
-					"direction":   map[string]any{"type": "string", "description": "explore 可选方向（n/s/e/w/ne/nw/se/sw）"},
+					"direction":   map[string]any{"type": "string", "description": "bridge/stair/mine/explore 可选方向（n/s/e/w）"},
+					"vertical":    map[string]any{"type": "string", "enum": []string{"up", "down"}, "description": "kind=stair 时阶梯垂直方向：up=向上搭梯(默认), down=向下挖/铺阶梯"},
 					"max_sec":     map[string]any{"type": "integer", "description": "后台任务最长执行秒数（10~180，默认90）"},
 					"steps": map[string]any{
 						"type":        "array",

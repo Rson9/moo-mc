@@ -1119,11 +1119,11 @@ func isIncomingProjectileType(name string) bool {
 
 // newTickReflex returns a lightweight 20Hz zero-lock reflex callback executed on every physics tick
 // BEFORE C2SPlayMovePlayerPosRot so look changes share the single per-tick movement packet:
-// 1. Bat incoming ghast fireballs back toward the ghast
-// 2. Raise offhand shield facing incoming MOVING projectiles (arrows / blaze fireballs),
-//    strictly coordinated with main-hand eat/bow/dig via World.UsingMainHand & ReflexShieldUp
-// 3. Drive-by melee strike on non-creeper hostiles within 3.2m without stopping travel
-// 4. Jump out of hollow trap blocks (hopper/composter/cauldron)
+//  1. Bat incoming ghast fireballs back toward the ghast
+//  2. Raise offhand shield facing incoming MOVING projectiles (arrows / blaze fireballs),
+//     strictly coordinated with main-hand eat/bow/dig via World.UsingMainHand & ReflexShieldUp
+//  3. Drive-by melee strike on non-creeper hostiles within 3.2m without stopping travel
+//  4. Jump out of hollow trap blocks (hopper/composter/cauldron)
 func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 	var (
 		lastFireballSwingAt time.Time
@@ -1175,6 +1175,8 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 		bestFBDist := 7.5
 		var nearestGhast *world.Entity
 		bestGhastDist := 40.0
+		var nearShulkerBullet *world.Entity
+		bestSBDist := 4.1
 		var nearProj *world.Entity
 		bestProjDist := 12.0
 		var nearAimer *world.Entity
@@ -1195,6 +1197,11 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 			if e.TypeName == "enderman" && d <= 32.0 && !w.IsHostileEntityLocked(e, now) {
 				nearbyEndermen = append(nearbyEndermen, *e)
 			}
+			if e.TypeName == "shulker_bullet" && d < bestSBDist {
+				bestSBDist = d
+				cp := *e
+				nearShulkerBullet = &cp
+			}
 			if proto.EntityHasTag(e.TypeName, proto.EntityTagRedirectableProjectile) && d < bestFBDist {
 				bestFBDist = d
 				cp := *e
@@ -1204,7 +1211,13 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 				cp := *e
 				nearestGhast = &cp
 			}
-			if hasOffhandShield && isIncomingProjectileType(e.TypeName) && d < bestProjDist {
+			// For slow homing shulker_bullet, prefer swatting at <=4.1m without 0.2x shield slowdown;
+			// only raise shield as a last-resort fallback if bullet reaches <=2.4m while melee is unavailable.
+			projMaxDist := bestProjDist
+			if e.TypeName == "shulker_bullet" && projMaxDist > 2.4 {
+				projMaxDist = 2.4
+			}
+			if hasOffhandShield && isIncomingProjectileType(e.TypeName) && d < projMaxDist {
 				seenProj[e.ID] = true
 				curPos := [3]float64{e.X, e.Y, e.Z}
 				approaching := true
@@ -1368,7 +1381,35 @@ func (a *MooAgent) newTickReflex(tb *tools.Toolbox) func() {
 			}
 		}
 
-		// 1. Bat incoming ghast fireball back!
+		// 1. Bat incoming ghast fireball back OR swat incoming shulker_bullet out of the air!
+		// Swatting shulker_bullet destroys it in 1 hit with 0 shield durability loss, 0 Levitation, and 0 0.2x movement slowdown.
+		if nearShulkerBullet != nil && !usingMainHand && now.Sub(lastFireballSwingAt) >= 140*time.Millisecond {
+			if shieldRaised {
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerAction, pk.VarInt(proto.PlayerActionReleaseUseItem), pk.Long(0), pk.Byte(0), pk.VarInt(tb.Ctrl.NextSeq())))
+				w.Mu.Lock()
+				w.ReflexShieldUp = false
+				w.Mu.Unlock()
+				shieldRaised = false
+			}
+			dx, dy, dz := nearShulkerBullet.X-px, (nearShulkerBullet.Y+0.15)-eyeY, nearShulkerBullet.Z-pz
+			horiz := math.Hypot(dx, dz)
+			tYaw := float32(-math.Atan2(dx, dz) * 180.0 / math.Pi)
+			tPitch := float32(-math.Atan2(dy, horiz) * 180.0 / math.Pi)
+			w.Mu.Lock()
+			w.Yaw, w.Pitch = tYaw, tPitch
+			w.Mu.Unlock()
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayAttack, pk.VarInt(nearShulkerBullet.ID)))
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPunch))
+			w.RecordSwing()
+			lastFireballSwingAt = now
+			if now.Sub(lastShieldLogAt) > 2500*time.Millisecond {
+				msg := fmt.Sprintf("挥击拍碎来袭潜影弹 (%.1fm)", bestSBDist)
+				a.Log("SYS", "[REFLEX] "+msg)
+				tb.RecordReflexEvent(msg)
+				lastShieldLogAt = now
+			}
+			return
+		}
 		if nearFireball != nil && now.Sub(lastFireballSwingAt) >= 150*time.Millisecond {
 			aimX, aimY, aimZ := nearFireball.X, nearFireball.Y, nearFireball.Z
 			if nearestGhast != nil {

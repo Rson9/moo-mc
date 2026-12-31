@@ -13,7 +13,7 @@ import {
   setEntityDamageFlash,
   createSpeechBubble,
   updateSpeechBubble,
-} from "/entities.js?v=20261230j";
+} from "/entities.js?v=20261231a";
 
 // 6-face connectivity BFS helpers (matching mesher.worker.js PAIR_BIT)
 const BFS_DIRS = [
@@ -205,6 +205,7 @@ export class MooWebGLViewer {
       rain: 0,
       thunder: 0,
       sleeping: false,
+      sneaking: false,
       online: false,
       heldSlot: 0,
       heldItem: "",
@@ -1535,6 +1536,7 @@ export class MooWebGLViewer {
       inWater: (flags & (1 << 1)) !== 0,
       sleeping: (flags & (1 << 2)) !== 0,
       eating: (flags & (1 << 3)) !== 0,
+      sneaking: (flags & (1 << 11)) !== 0,
       ts: rI64(),
       dayTime: rI64(),
       x: rF64(),
@@ -1709,6 +1711,7 @@ export class MooWebGLViewer {
     this.worldMeta.rain = s.rain ?? 0;
     this.worldMeta.thunder = s.thunder ?? 0;
     this.worldMeta.sleeping = !!s.sleeping;
+    this.worldMeta.sneaking = !!s.sneaking;
     this.worldMeta.sleepFacing = s.sleepFacing || "";
     this.worldMeta.online = !!s.online;
     this.eating = !!s.eating;
@@ -2441,8 +2444,13 @@ export class MooWebGLViewer {
       dt,
       swingT,
       this.worldMeta.sleeping,
-      this.worldMeta.sleepFacing
+      this.worldMeta.sleepFacing,
+      this.worldMeta.sneaking
     );
+    if (this.mooBubble) {
+      const targetBubbleY = this.worldMeta.sneaking ? 2.58 : 2.86;
+      this.mooBubble.position.y += (targetBubbleY - this.mooBubble.position.y) * Math.min(1, dt * 14);
+    }
     setEntityDamageFlash(this.mooAvatar, now < this.damageFlashUntil);
     if (mooSpeed > 1.2 && !this.worldMeta.inWater && now - this.lastStepSfx > 340) {
       this.lastStepSfx = now;
@@ -2505,9 +2513,9 @@ export class MooWebGLViewer {
       this.fpHand.position.set(bx, by, bz);
       this.fpHand.rotation.set(rx, ry, rz);
 
-      // Smooth eye height: 1.62 standing vs 0.22 lying on pillow when sleeping
-      const targetEyeOffset = this.worldMeta.sleeping ? 0.22 : 1.62;
-      this.sleepEyeOffset += (targetEyeOffset - this.sleepEyeOffset) * Math.min(1, dt * 10);
+      // Smooth eye height: 1.62 standing vs 1.27 crouching vs 0.22 lying on pillow when sleeping
+      const targetEyeOffset = this.worldMeta.sleeping ? 0.22 : this.worldMeta.sneaking ? 1.27 : 1.62;
+      this.sleepEyeOffset += (targetEyeOffset - this.sleepEyeOffset) * Math.min(1, dt * 12);
 
       let camYawDeg = this.curPose.visYaw;
       let camPitchDeg = this.curPose.visPitch;

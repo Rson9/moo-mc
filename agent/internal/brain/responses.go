@@ -313,7 +313,7 @@ func parseResponsesSSE(r io.Reader, t0 time.Time) (*chatResult, error) {
 		completed   *responsesPayload
 		textBuf     strings.Builder
 		fallbackTCs []ToolCall
-		seenCallIDs = map[string]bool{}
+		seenCallIDs       = map[string]bool{}
 		ttftMs      int64 = -1
 	)
 	markFirstDelta := func() {

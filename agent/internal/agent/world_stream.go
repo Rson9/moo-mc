@@ -77,6 +77,7 @@ type worldEntityDTO struct {
 	Yaw         float32
 	Pitch       float32
 	Sleeping    bool
+	Sneaking    bool
 	SleepFacing string
 }
 
@@ -137,6 +138,7 @@ type worldStateDTO struct {
 	Rain        float32
 	Thunder     float32
 	Sleeping    bool
+	Sneaking    bool
 	SleepFacing string
 	HeldSlot    int
 	HeldItem    string
@@ -303,6 +305,7 @@ func (a *MooAgent) buildWorldStateDTO(includeChunks bool, includeInv bool, since
 		Rain:        float32(math.Round(float64(w.RainLevel)*100) / 100),
 		Thunder:     float32(math.Round(float64(w.ThunderLvl)*100) / 100),
 		Sleeping:    w.Sleeping,
+		Sneaking:    w.Sneaking,
 		SleepFacing: selfSleepFacing,
 		HeldSlot:    heldSlot,
 		HeldItem:    heldItem,

@@ -23,14 +23,15 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-OBS_DIM = 32
-NUM_ACTIONS = 12
+OBS_DIM = 36
+NUM_ACTIONS = 16
 INV_FEAT_DIM = 20
 
 ACTION_NAMES = [
     "eat", "escape_surface", "craft_tool", "smelt_iron",
     "stash", "drop_clutter", "pickup_drop", "hunt",
     "farm", "gather_wood", "gather_ore", "explore",
+    "repair_structure", "bridge_gap", "build_stairs", "expedition_advance",
 ]
 
 
@@ -69,6 +70,10 @@ class EnvState(ctypes.Structure):
         ("near_wood", ctypes.c_int32),
         ("hostile_dist", ctypes.c_float),
         ("focus", ctypes.c_int32),
+        ("struct_missing", ctypes.c_float),
+        ("has_chasm_gap", ctypes.c_int32),
+        ("elev_delta", ctypes.c_float),
+        ("expedition_active", ctypes.c_int32),
     ]
 
 
@@ -304,7 +309,7 @@ def export_moow_weights(goal_seq, inv_seq, out_path):
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     with open(out_path, "wb") as f:
         f.write(b"MOOW")
-        f.write(struct.pack("<I", 1))
+        f.write(struct.pack("<I", 2))
         write_sequential_bin(f, goal_seq)
         write_sequential_bin(f, inv_seq)
     sz = os.path.getsize(out_path)
@@ -360,12 +365,12 @@ def verify_key_scenarios(lib, goal_seq, inv_seq):
     assert max_err < 1e-4, f"Zig parity mismatch: {max_err}"
 
 
-OBS_SCHEMA_VER = 3
-ACTION_EXEC_VER = 2
+OBS_SCHEMA_VER = 4
+ACTION_EXEC_VER = 3
 
 
 def load_real_traces_sqlite(db_path):
-    """Zero-parse binary reader for version-isolated rl_traces (128-byte float32 obs_blob) in telemetry.db.
+    """Zero-parse binary reader for version-isolated rl_traces (144-byte float32 obs_blob) in telemetry.db.
     Recomputes training weight from raw outcome deltas (delta_inv_val, delta_y, delta_hp) + recency decay."""
     if not db_path or not os.path.exists(db_path):
         return None
@@ -376,13 +381,13 @@ def load_real_traces_sqlite(db_path):
             """
             SELECT ts_ms, obs_blob, action, reward, source, delta_inv_val, delta_y, delta_hp, ok, valid_mask
             FROM rl_traces
-            WHERE length(obs_blob) = 128
+            WHERE length(obs_blob) = ?
               AND obs_schema_ver = ?
               AND action_exec_ver = ?
               AND chosen_by != 'explore'
             ORDER BY ts_ms ASC
             """,
-            (OBS_SCHEMA_VER, ACTION_EXEC_VER),
+            (OBS_DIM * 4, OBS_SCHEMA_VER, ACTION_EXEC_VER),
         ).fetchall()
     finally:
         conn.close()

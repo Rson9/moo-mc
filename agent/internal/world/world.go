@@ -120,6 +120,7 @@ type World struct {
 	RainLevel      float32
 	ThunderLvl     float32
 	Sleeping       bool
+	Sneaking       bool
 	GameMode       string
 	Dimension      string
 	HeldSlot       int

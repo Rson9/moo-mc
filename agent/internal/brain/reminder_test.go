@@ -127,4 +127,3 @@ func TestMacroStallReminderAndBuildSystemReminderEdges(t *testing.T) {
 		t.Fatalf("expected <6 non-exempt calls not to trigger, got %v %q", n, r)
 	}
 }
-

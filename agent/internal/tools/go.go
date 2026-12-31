@@ -583,6 +583,10 @@ func (tb *Toolbox) goPickupDrop(ctx context.Context, keyword string, maxRadius f
 // Go handles all movement modes.
 func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 	tb.closeActiveWindow()
+	if sneakReq, _ := args["sneak"].(bool); sneakReq && tb.Ctrl != nil {
+		tb.Ctrl.SetSneak(true)
+		defer tb.Ctrl.SetSneak(false)
+	}
 	mode := strArg(args, "mode")
 	if mode == "" {
 		mode = "point"
@@ -845,6 +849,11 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 			res = tb.Ctrl.GotoGoal(ctx, motion.NewGoalXZ(int(math.Floor(tx)), int(math.Floor(tz)), 1.5), nil, 0, 0)
 		} else {
 			res = tb.Ctrl.Goto(ctx, tx, ty, tz, 0.45, 0)
+			if !res.OK && (res.Reason == "no_path" || res.Reason == "stuck") && math.Abs(ty-py) >= 3 && math.Hypot(tx-px, tz-pz) <= 32 {
+				if hRes, used := tb.tryHierarchicalFloorGoto(ctx, tx, ty, tz); used {
+					res = hRes
+				}
+			}
 		}
 		// If we arrived inside a nether_portal / end_portal, dwell up to 5.2s for vanilla 80-tick transit
 		// so crossing a portal completes in one go() call instead of requiring 3 manual retries.
@@ -1048,4 +1057,135 @@ func (tb *Toolbox) nearSummary() map[string]any {
 		out["surfaces"] = surfaces
 	}
 	return out
+}
+
+// tryHierarchicalFloorGoto uses the cached 3D SpatialGraph (regions + portals/openings/ladders)
+// to decompose winding multi-story tower/building climbs or descents into intermediate portal
+// waypoints whenever flat single-shot A* gets trapped beneath an upper floor ceiling.
+func (tb *Toolbox) tryHierarchicalFloorGoto(ctx context.Context, tx, ty, tz float64) (motion.GotoResult, bool) {
+	if tb == nil || tb.World == nil || tb.Ctrl == nil {
+		return motion.GotoResult{}, false
+	}
+	px, py, pz := tb.World.Pos()
+	sx, sy, sz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
+	gx, gy, gz := int(math.Floor(tx)), int(math.Floor(ty)), int(math.Floor(tz))
+
+	minX, maxX := min(sx, gx)-10, max(sx, gx)+10
+	minY, maxY := max(-60, min(sy, gy)-4), min(318, max(sy, gy)+8)
+	minZ, maxZ := min(sz, gz)-10, max(sz, gz)+10
+	_, g := tb.spatialEngine().GetHeightfieldAndGraph(spatial.Box{
+		MinX: minX, MinY: minY, MinZ: minZ,
+		MaxX: maxX, MaxY: maxY, MaxZ: maxZ,
+	})
+	if g == nil || len(g.Regions) < 2 {
+		return motion.GotoResult{}, false
+	}
+
+	findClosestRegion := func(x, y, z int, maxDist float64) string {
+		if ref, ok := g.CellToRegion[[3]int{x, y, z}]; ok {
+			return ref
+		}
+		bestRef := ""
+		bestD := maxDist
+		for c, ref := range g.CellToRegion {
+			d := math.Sqrt(float64((c[0]-x)*(c[0]-x) + (c[1]-y)*(c[1]-y)*2 + (c[2]-z)*(c[2]-z)))
+			if d < bestD {
+				bestD = d
+				bestRef = ref
+			}
+		}
+		return bestRef
+	}
+
+	startRef := findClosestRegion(sx, sy, sz, 3.5)
+	if startRef == "" {
+		return motion.GotoResult{}, false
+	}
+	goalRef := findClosestRegion(gx, gy, gz, 8.0)
+
+	type hop struct {
+		prevRef   string
+		portalPos [3]int
+	}
+	visited := map[string]hop{startRef: {}}
+	queue := []string{startRef}
+	bestReachRef := startRef
+	bestScore := math.Abs(float64(gy-sy))*3.0 + math.Hypot(float64(gx-sx), float64(gz-sz))
+
+	for len(queue) > 0 {
+		curRef := queue[0]
+		queue = queue[1:]
+		if curRef == goalRef && goalRef != "" {
+			bestReachRef = curRef
+			break
+		}
+		reg := g.RegionByRef[curRef]
+		if reg == nil {
+			continue
+		}
+		for _, p := range reg.Portals {
+			if !p.Passable || p.ToRef == "" {
+				continue
+			}
+			if _, seen := visited[p.ToRef]; seen {
+				continue
+			}
+			visited[p.ToRef] = hop{prevRef: curRef, portalPos: p.Pos}
+			queue = append(queue, p.ToRef)
+			if nr := g.RegionByRef[p.ToRef]; nr != nil {
+				sc := math.Abs(float64(gy-nr.Anchor[1]))*3.0 + math.Hypot(float64(gx-nr.Anchor[0]), float64(gz-nr.Anchor[2]))
+				if sc < bestScore-1.5 {
+					bestScore = sc
+					bestReachRef = p.ToRef
+				}
+			}
+		}
+	}
+
+	if bestReachRef == startRef {
+		return motion.GotoResult{}, false
+	}
+
+	var waypoints [][3]int
+	for cur := bestReachRef; cur != startRef && cur != ""; {
+		h, ok := visited[cur]
+		if !ok {
+			break
+		}
+		waypoints = append(waypoints, h.portalPos)
+		cur = h.prevRef
+	}
+	if len(waypoints) == 0 {
+		return motion.GotoResult{}, false
+	}
+	// Reverse to start -> goal order and cap at 4 intermediate hops.
+	for i, j := 0, len(waypoints)-1; i < j; i, j = i+1, j-1 {
+		waypoints[i], waypoints[j] = waypoints[j], waypoints[i]
+	}
+	if len(waypoints) > 4 {
+		waypoints = waypoints[:4]
+	}
+
+	var lastRes motion.GotoResult
+	progressed := false
+	for _, wp := range waypoints {
+		if ctx.Err() != nil {
+			break
+		}
+		lastRes = tb.Ctrl.Goto(ctx, float64(wp[0])+0.5, float64(wp[1]), float64(wp[2])+0.5, 1.1, 8*time.Second)
+		if lastRes.Reason == "interrupted_by_damage" || lastRes.Reason == "interrupted_by_message" || lastRes.Reason == "cancelled" {
+			return lastRes, true
+		}
+		if !lastRes.OK && lastRes.Moved < 1.0 {
+			break
+		}
+		progressed = true
+	}
+	if !progressed {
+		return motion.GotoResult{}, false
+	}
+	finalRes := tb.Ctrl.Goto(ctx, tx, ty, tz, 0.55, 10*time.Second)
+	cx, cy, cz := tb.World.Pos()
+	finalRes.Moved = math.Round(dist3(px, py, pz, cx, cy, cz)*10) / 10
+	return finalRes, true
 }

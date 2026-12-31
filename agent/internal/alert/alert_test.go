@@ -93,9 +93,9 @@ func TestEnabledAndSendNowWhenUnconfigured(t *testing.T) {
 	nilNotifier.Resolve("k", "t", "b")
 
 	cases := []Config{
-		{SMTPUser: "u@example.com", To: []string{"to@example.com"}},                       // missing SMTPHost
-		{SMTPHost: "smtp.example.com", To: []string{"to@example.com"}},                   // missing From & SMTPUser
-		{SMTPHost: "smtp.example.com", From: "f@example.com", To: []string{"  ", ""}},    // empty To after trim
+		{SMTPUser: "u@example.com", To: []string{"to@example.com"}},                   // missing SMTPHost
+		{SMTPHost: "smtp.example.com", To: []string{"to@example.com"}},                // missing From & SMTPUser
+		{SMTPHost: "smtp.example.com", From: "f@example.com", To: []string{"  ", ""}}, // empty To after trim
 	}
 	for i, cfg := range cases {
 		n := New(cfg)
@@ -501,4 +501,3 @@ func TestSendSMTPErrorPaths(t *testing.T) {
 		})
 	}
 }
-

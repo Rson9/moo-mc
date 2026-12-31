@@ -263,24 +263,24 @@ func TestPlayerInfoAndPlayerChatDecoding(t *testing.T) {
 
 	// Build S2CPlayPlayerChat with signature, lastSeen (one cached, one 256B), unsignedContent, partially filtered mask, bound name
 	var chatBuf bytes.Buffer
-	_, _ = pk.VarInt(1).WriteTo(&chatBuf)           // globalIndex
-	_, _ = pk.UUID(u1).WriteTo(&chatBuf)          // sender
-	_, _ = pk.VarInt(0).WriteTo(&chatBuf)           // index
-	_, _ = pk.Boolean(true).WriteTo(&chatBuf)       // hasSig
-	chatBuf.Write(make([]byte, 256))                // 256-byte signature
+	_, _ = pk.VarInt(1).WriteTo(&chatBuf)     // globalIndex
+	_, _ = pk.UUID(u1).WriteTo(&chatBuf)      // sender
+	_, _ = pk.VarInt(0).WriteTo(&chatBuf)     // index
+	_, _ = pk.Boolean(true).WriteTo(&chatBuf) // hasSig
+	chatBuf.Write(make([]byte, 256))          // 256-byte signature
 	_, _ = pk.String("signed body").WriteTo(&chatBuf)
-	_, _ = pk.Long(1000).WriteTo(&chatBuf)          // timestamp
-	_, _ = pk.Long(99).WriteTo(&chatBuf)            // salt
-	_, _ = pk.VarInt(2).WriteTo(&chatBuf)           // lsCount=2
-	_, _ = pk.VarInt(1).WriteTo(&chatBuf)           // cached id
-	_, _ = pk.VarInt(0).WriteTo(&chatBuf)           // inline 256B sig
+	_, _ = pk.Long(1000).WriteTo(&chatBuf) // timestamp
+	_, _ = pk.Long(99).WriteTo(&chatBuf)   // salt
+	_, _ = pk.VarInt(2).WriteTo(&chatBuf)  // lsCount=2
+	_, _ = pk.VarInt(1).WriteTo(&chatBuf)  // cached id
+	_, _ = pk.VarInt(0).WriteTo(&chatBuf)  // inline 256B sig
 	chatBuf.Write(make([]byte, 256))
-	_, _ = pk.Boolean(true).WriteTo(&chatBuf)       // hasUnsigned
+	_, _ = pk.Boolean(true).WriteTo(&chatBuf) // hasUnsigned
 	chatBuf.Write(encodeNBTText(t, "formatted body"))
-	_, _ = pk.VarInt(2).WriteTo(&chatBuf)           // PARTIALLY_FILTERED
-	_, _ = pk.VarInt(1).WriteTo(&chatBuf)           // 1 long in bitset
+	_, _ = pk.VarInt(2).WriteTo(&chatBuf) // PARTIALLY_FILTERED
+	_, _ = pk.VarInt(1).WriteTo(&chatBuf) // 1 long in bitset
 	chatBuf.Write(make([]byte, 8))
-	_, _ = pk.VarInt(1).WriteTo(&chatBuf)           // chatType holder > 0
+	_, _ = pk.VarInt(1).WriteTo(&chatBuf) // chatType holder > 0
 	chatBuf.Write(encodeNBTText(t, "Sir Alice"))
 
 	sender, msg, ok := c.decodePlayerChat(chatBuf.Bytes())

@@ -634,14 +634,14 @@ func TestWorldPacketHandlers(t *testing.T) {
 	w.HandlePacket(pk.Marshal(proto.S2CPlayOpenScreen, pk.VarInt(5), pk.VarInt(2)))
 	w.HandlePacket(pk.Marshal(
 		proto.S2CPlayContainerSetContent,
-		pk.VarInt(5),     // winID
-		pk.VarInt(42),    // stateID
-		pk.VarInt(2),     // slotCount
-		pk.VarInt(8),     // slot 0: count=8
+		pk.VarInt(5),  // winID
+		pk.VarInt(42), // stateID
+		pk.VarInt(2),  // slotCount
+		pk.VarInt(8),  // slot 0: count=8
 		pk.VarInt(swordID),
-		pk.VarInt(0),     // addCount=0
-		pk.VarInt(0),     // remCount=0
-		pk.VarInt(0),     // slot 1: empty
+		pk.VarInt(0), // addCount=0
+		pk.VarInt(0), // remCount=0
+		pk.VarInt(0), // slot 1: empty
 	))
 	if w.WindowStateID != 42 || w.OpenSlotCount != 2 || w.OpenSlots[0].Count != 8 || w.OpenSlots[0].Name != "diamond_sword" {
 		t.Fatalf("ContainerSetContent decode mismatch: state=%d count=%d slot0=%+v", w.WindowStateID, w.OpenSlotCount, w.OpenSlots[0])
@@ -698,8 +698,8 @@ func TestWorldPacketHandlers(t *testing.T) {
 	// Verify S2CPlayMerchantOffers decodes plain villager trade
 	w.HandlePacket(pk.Marshal(
 		proto.S2CPlayMerchantOffers,
-		pk.VarInt(5), // winID
-		pk.VarInt(1), // 1 offer
+		pk.VarInt(5),                                   // winID
+		pk.VarInt(1),                                   // 1 offer
 		pk.VarInt(swordID), pk.VarInt(3), pk.VarInt(0), // buyA: 3x diamond_sword
 		pk.VarInt(1), pk.VarInt(swordID), pk.VarInt(0), pk.VarInt(0), // sell: 1x diamond_sword
 		pk.Boolean(false), // no buyB

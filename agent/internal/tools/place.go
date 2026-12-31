@@ -8,6 +8,7 @@ import (
 	"time"
 
 	pk "github.com/Tnze/go-mc/net/packet"
+	"github.com/minorcell/moo-mc/agent/internal/motion"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
@@ -230,6 +231,67 @@ func (tb *Toolbox) findPlaceSupportWithPreference(tx, ty, tz int, eyeX, eyeY, ey
 		return candidates[bestIdx], true
 	}
 	return placeSupport{}, false
+}
+
+func (tb *Toolbox) hasPillarHeadroom(px float64, ty int, pz float64) bool {
+	if tb == nil || tb.World == nil {
+		return false
+	}
+	minX := int(math.Floor(px - 0.299))
+	maxX := int(math.Floor(px + 0.299))
+	minZ := int(math.Floor(pz - 0.299))
+	maxZ := int(math.Floor(pz + 0.299))
+	for by := ty + 1; by <= ty+2; by++ {
+		for bz := minZ; bz <= maxZ; bz++ {
+			for bx := minX; bx <= maxX; bx++ {
+				blk := tb.World.GetBlockName(bx, by, bz)
+				if !world.IsPassable(blk) || world.IsDamageHazard(blk) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func (tb *Toolbox) tryStepClearOfTarget(ctx context.Context, tx, ty, tz int, px, py, pz float64) (float64, float64, float64, bool) {
+	if tb == nil || tb.Ctrl == nil || tb.World == nil {
+		return px, py, pz, false
+	}
+	dx := px - (float64(tx) + 0.5)
+	dz := pz - (float64(tz) + 0.5)
+	norm := math.Hypot(dx, dz)
+	if norm < 0.01 {
+		dx, dz, norm = 1, 0, 1
+	}
+	ux, uz := dx/norm, dz/norm
+	// Nudge 0.45m further away from target block center while sneaking so cliff-edge clamping stays active.
+	goal := motion.Vec3{X: px + ux*0.45, Y: py, Z: pz + uz*0.45}
+	gx, gy, gz := int(math.Floor(goal.X)), int(math.Floor(py)), int(math.Floor(goal.Z))
+	if !world.IsSolid(tb.World.GetBlockName(gx, gy-1, gz)) ||
+		!world.IsPassable(tb.World.GetBlockName(gx, gy, gz)) ||
+		!world.IsPassable(tb.World.GetBlockName(gx, gy+1, gz)) {
+		return px, py, pz, false
+	}
+	tb.Ctrl.SetSneak(true)
+	tb.Ctrl.SetTarget(&goal)
+	deadline := time.Now().Add(220 * time.Millisecond)
+	cleared := false
+	for time.Now().Before(deadline) && ctx.Err() == nil {
+		nx, ny, nz := tb.World.Pos()
+		overlap := float64(tx) < nx+0.3 && float64(tx+1) > nx-0.3 &&
+			float64(ty) < ny+1.8 && float64(ty+1) > ny &&
+			float64(tz) < nz+0.3 && float64(tz+1) > nz-0.3
+		if !overlap {
+			cleared = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	tb.Ctrl.Stop()
+	tb.Ctrl.SetSneak(false)
+	nx, ny, nz := tb.World.Pos()
+	return nx, ny, nz, cleared
 }
 
 func (tb *Toolbox) diagnoseNotPlaced(tx, ty, tz int, usedFacing string, fdx, fdz int, sup placeSupport, supName string) map[string]any {
@@ -708,11 +770,44 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 		float64(tz) < pz+0.3 && float64(tz+1) > pz-0.3
 	if inSelfAABB {
 		atFeet := tx == int(math.Floor(px)) && tz == int(math.Floor(pz)) && ty == int(math.Floor(py))
-		headClear := world.IsPassable(tb.World.GetBlockName(tx, ty+2, tz))
-		if atFeet && headClear && world.IsSolid(tb.World.GetBlockName(tx, ty-1, tz)) {
-			// Look is already settled toward support BEFORE jumping; jump and fire UseItemOn immediately at apex!
+		if atFeet && world.IsSolid(tb.World.GetBlockName(tx, ty-1, tz)) {
+			if !tb.hasPillarHeadroom(float64(tx)+0.5, ty, float64(tz)+0.5) {
+				return map[string]any{
+					"ok":     false,
+					"reason": "low_headroom",
+					"pos":    [3]int{tx, ty, tz},
+					"hint":   "正上方净空不足 2 格（有方块遮挡），强行原地垫脚会导致卡墙窒息；请先挖开头顶方块或改用斜向阶梯上升。",
+				}
+			}
+			// If adjacent column overhang clips the off-center 0.6m player box, center onto (tx+0.5, tz+0.5) first.
+			if !tb.hasPillarHeadroom(px, ty, pz) && tb.Ctrl != nil {
+				centerTgt := motion.Vec3{X: float64(tx) + 0.5, Y: py, Z: float64(tz) + 0.5}
+				tb.Ctrl.SetSneak(true)
+				tb.Ctrl.SetTarget(&centerTgt)
+				cDeadline := time.Now().Add(180 * time.Millisecond)
+				for time.Now().Before(cDeadline) && ctx.Err() == nil {
+					cx, cy, cz := tb.World.Pos()
+					if tb.hasPillarHeadroom(cx, ty, cz) {
+						px, py, pz = cx, cy, cz
+						break
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+				tb.Ctrl.Stop()
+				tb.Ctrl.SetSneak(false)
+				px, py, pz = tb.World.Pos()
+			}
+			if !tb.hasPillarHeadroom(px, ty, pz) {
+				return map[string]any{
+					"ok":     false,
+					"reason": "low_headroom",
+					"pos":    [3]int{tx, ty, tz},
+					"hint":   "周围悬挑方块挡住了头顶跳起空间，已阻止原地垫脚以防窒息；请先清障或改走斜向阶梯。",
+				}
+			}
+			// Look is already settled toward support BEFORE jumping; jump and fire UseItemOn ONLY once feet clear ty+1.005!
 			tb.Ctrl.Jump(260 * time.Millisecond)
-			jumpDeadline := time.Now().Add(360 * time.Millisecond)
+			jumpDeadline := time.Now().Add(380 * time.Millisecond)
 			for time.Now().Before(jumpDeadline) {
 				_, curY, _ := tb.World.Pos()
 				if curY >= float64(ty)+1.02 {
@@ -720,8 +815,33 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 				}
 				time.Sleep(15 * time.Millisecond)
 			}
+			_, curY, _ := tb.World.Pos()
+			if curY < float64(ty)+1.005 {
+				return map[string]any{
+					"ok":     false,
+					"reason": "jump_blocked",
+					"pos":    [3]int{tx, ty, tz},
+					"hint":   "跳起高度不足（可能被头顶边缘或效果阻挡），已自动取消脚下放置以防卡进方块窒息。",
+				}
+			}
 		} else {
-			return map[string]any{"ok": false, "reason": "self_overlap", "pos": [3]int{tx, ty, tz}, "hint": "目标坐标与你自己的身体重叠，请退后一格再放置（或头顶留空后在正脚下垫脚跳）。"}
+			cleared := false
+			if !noMove {
+				px, py, pz, cleared = tb.tryStepClearOfTarget(ctx, tx, ty, tz, px, py, pz)
+				if cleared {
+					if hasExplicitFacing {
+						horiz := math.Hypot(hx-px, hz-pz)
+						targetPitch := float32(-math.Atan2(hy-(py+1.62), horiz) * 180.0 / math.Pi)
+						finalYaw, finalPitch = tb.Ctrl.LookAnglesFast(explicitYaw, targetPitch)
+					} else if !hasExplicitPitch {
+						finalYaw, finalPitch = tb.Ctrl.LookAtFast(hx, hy, hz)
+					}
+					time.Sleep(25 * time.Millisecond)
+				}
+			}
+			if !cleared {
+				return map[string]any{"ok": false, "reason": "self_overlap", "pos": [3]int{tx, ty, tz}, "hint": "目标坐标与你自己的身体重叠，请退后一格再放置（或头顶留空后在正脚下垫脚跳）。"}
+			}
 		}
 	} else {
 		// Brief settle so MovePlayerPosRot reaches the server before UseItemOn; shorter when head barely moved or fast-bridging.

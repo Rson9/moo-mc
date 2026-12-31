@@ -165,6 +165,8 @@ func (tb *Toolbox) Build(ctx context.Context, args map[string]any) map[string]an
 		return tb.buildFarm(ctx, args)
 	case "repair", "maintain":
 		return tb.RepairStructures(ctx, args)
+	case "stairs", "stair":
+		return tb.buildStairsSync(ctx, args)
 	}
 	item := normalizeItemKeyword(strArg(args, "item"))
 	if shape == "" {
@@ -439,4 +441,75 @@ func (tb *Toolbox) Build(ctx context.Context, args map[string]any) map[string]an
 		out["failedSample"] = finalFailed[:limit]
 	}
 	return out
+}
+
+func (tb *Toolbox) buildStairsSync(ctx context.Context, args map[string]any) map[string]any {
+	if tb.World == nil {
+		return map[string]any{"ok": false, "reason": "world_not_ready"}
+	}
+	if from, hasFrom := parsePos3(args["from"]); hasFrom && tb.Ctrl != nil {
+		px, py, pz := tb.World.Pos()
+		if dist3(float64(from[0])+0.5, float64(from[1]), float64(from[2])+0.5, px, py, pz) > 1.5 {
+			mv := tb.Ctrl.Goto(ctx, float64(from[0])+0.5, float64(from[1]), float64(from[2])+0.5, 1.1, 10*time.Second)
+			if mv.Reason == "interrupted_by_damage" {
+				return map[string]any{"ok": false, "shape": "stairs", "reason": "interrupted_by_damage"}
+			}
+		}
+	}
+	dir := strings.TrimSpace(strArg(args, "direction"))
+	if dir == "" {
+		dir = strings.TrimSpace(strArg(args, "facing"))
+	}
+	vertical := strings.ToLower(strings.TrimSpace(strArg(args, "vertical")))
+	steps := intArg(args, "count", intArg(args, "height", 0))
+	if from, ok1 := parsePos3(args["from"]); ok1 {
+		if to, ok2 := parsePos3(args["to"]); ok2 {
+			dx, dy, dz := to[0]-from[0], to[1]-from[1], to[2]-from[2]
+			if dir == "" {
+				if math.Abs(float64(dx)) >= math.Abs(float64(dz)) {
+					if dx >= 0 {
+						dir = "east"
+					} else {
+						dir = "west"
+					}
+				} else {
+					if dz >= 0 {
+						dir = "south"
+					} else {
+						dir = "north"
+					}
+				}
+			}
+			if vertical == "" {
+				if dy < 0 {
+					vertical = "down"
+				} else {
+					vertical = "up"
+				}
+			}
+			if steps <= 0 {
+				steps = int(math.Abs(float64(dy)))
+				if steps <= 0 {
+					steps = int(math.Max(math.Abs(float64(dx)), math.Abs(float64(dz))))
+				}
+			}
+		}
+	}
+	if vertical == "" {
+		vertical = "up"
+	}
+	if steps <= 0 {
+		steps = 6
+	}
+	prefItem := normalizeItemKeyword(strArg(args, "item"))
+	status, summary, delta := tb.runStairTaskCore(ctx, nil, "build-stairs", dir, vertical, steps, prefItem, false)
+	px, py, pz := tb.World.Pos()
+	return map[string]any{
+		"ok":       status == "completed",
+		"shape":    "stairs",
+		"status":   status,
+		"summary":  summary,
+		"end_pos":  [3]int{int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))},
+		"invDelta": delta,
+	}
 }

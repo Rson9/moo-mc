@@ -437,13 +437,13 @@ func collectEntityBoxes(w *world.World, camX, camY, camZ, maxDist float64, showS
 			entityBox{
 				minX: selfX - 0.28, minY: selfY, minZ: selfZ - 0.24,
 				maxX: selfX + 0.28, maxY: selfY + 0.75, maxZ: selfZ + 0.24,
-				bodyCol: color.NRGBA{46, 74, 156, 255},
+				bodyCol:  color.NRGBA{46, 74, 156, 255},
 				headMinY: selfY + 99,
 			},
 			entityBox{
 				minX: selfX - 0.34, minY: selfY + 0.75, minZ: selfZ - 0.24,
 				maxX: selfX + 0.34, maxY: selfY + 1.42, maxZ: selfZ + 0.24,
-				bodyCol: color.NRGBA{44, 186, 206, 255},
+				bodyCol:  color.NRGBA{44, 186, 206, 255},
 				headMinY: selfY + 99,
 			},
 			entityBox{

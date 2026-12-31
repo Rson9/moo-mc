@@ -76,11 +76,12 @@ func TestSQLiteWALTelemetryAndBinaryRLTrace(t *testing.T) {
 		"detail":      "iron_chestplate,shield",
 	})
 
-	var obs, nextObs [32]float32
+	var obs, nextObs [ObsVecDim]float32
 	obs[0] = 0.75
 	obs[1] = 0.90
 	obs[13] = 0.50
 	obs[31] = 1.0
+	obs[35] = 1.0
 	nextObs[0] = 0.80
 	nextObs[13] = 0.45
 	EmitRLTraceFull(RLTraceRecord{
@@ -88,7 +89,7 @@ func TestSQLiteWALTelemetryAndBinaryRLTrace(t *testing.T) {
 		Dim:         "overworld",
 		EpisodeID:   "ep-1",
 		ChosenBy:    "nn",
-		PolicyVer:   "moow-v1",
+		PolicyVer:   "moow-v2",
 		Model:       "hy4-flash",
 		ValidMask:   0x015,
 		Obs:         obs,
@@ -145,13 +146,14 @@ func TestSQLiteWALTelemetryAndBinaryRLTrace(t *testing.T) {
 		Scan(&source, &chosenBy, &action, &epID, &reward, &deltaInv, &obsVer, &actVer, &validMask, &blob, &nextBlob); err != nil {
 		t.Fatalf("query rl_traces: %v", err)
 	}
-	if source != "auto" || chosenBy != "nn" || action != "craft_tool" || epID != "ep-1" || reward != 2.5 || deltaInv != 18.5 || obsVer != ObsSchemaVer || actVer != ActionExecVer || validMask != 0x015 || len(blob) != 128 || len(nextBlob) != 128 {
+	if source != "auto" || chosenBy != "nn" || action != "craft_tool" || epID != "ep-1" || reward != 2.5 || deltaInv != 18.5 || obsVer != ObsSchemaVer || actVer != ActionExecVer || validMask != 0x015 || len(blob) != ObsVecDim*4 || len(nextBlob) != ObsVecDim*4 {
 		t.Fatalf("unexpected rl_trace: src=%q by=%q act=%q ep=%q rew=%v dInv=%v ver=%d/%d mask=%x lens=%d/%d", source, chosenBy, action, epID, reward, deltaInv, obsVer, actVer, validMask, len(blob), len(nextBlob))
 	}
 	got0 := math.Float32frombits(binary.LittleEndian.Uint32(blob[0:4]))
 	got31 := math.Float32frombits(binary.LittleEndian.Uint32(blob[31*4 : 32*4]))
-	if got0 != 0.75 || got31 != 1.0 {
-		t.Fatalf("obs_blob float32 mismatch: got0=%v got31=%v", got0, got31)
+	got35 := math.Float32frombits(binary.LittleEndian.Uint32(blob[35*4 : 36*4]))
+	if got0 != 0.75 || got31 != 1.0 || got35 != 1.0 {
+		t.Fatalf("obs_blob float32 mismatch: got0=%v got31=%v got35=%v", got0, got31, got35)
 	}
 
 	// Verify SummarizeRecent works against a live initialized WAL database.
@@ -189,7 +191,7 @@ func TestMigrateLegacyRLTracesSchema(t *testing.T) {
 	_ = db.Close()
 
 	Init(dir)
-	var obs [32]float32
+	var obs [ObsVecDim]float32
 	obs[0] = 0.5
 	EmitRLTraceFull(RLTraceRecord{
 		Source: "auto", Dim: "overworld", ChosenBy: "nn", Obs: obs, Action: "explore", Reward: 1.0, OK: true,

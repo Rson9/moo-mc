@@ -1,7 +1,7 @@
 // Native Zig (-O ReleaseFast) Neural Network Trainer for moo-mc!
 // Trains BOTH networks directly against our Zig MC Survival Simulator with Adam + Backprop
-// in ~3 seconds with ZERO Python/PyTorch overhead, and exports MOOW v1 `policy_weights.bin`:
-//   1) GoalNet (32 -> 64 -> 64 -> 12): Advantage Actor-Critic / PPO over simulated MC survival
+// in ~3 seconds with ZERO Python/PyTorch overhead, and exports MOOW v2 `policy_weights.bin`:
+//   1) GoalNet (36 -> 64 -> 64 -> 16): Advantage Actor-Critic / PPO over simulated MC survival
 //   2) InvNet  (20 -> 48 -> 32 -> 1):  Contextual marginal inventory utility regression
 //
 // Run: zig run -O ReleaseFast ml/zig_sim/train_zig.zig -- ml/policy_weights.bin
@@ -183,7 +183,7 @@ pub fn main(init: std.process.Init) !void {
 
     const N_ENVS: usize = 128;
     const ROLLOUT: usize = 32;
-    const UPDATES: usize = 400; // 128 * 32 * 400 = 1,638,400 steps!
+    const UPDATES: usize = 460; // 128 * 32 * 460 = 1,884,160 steps!
     const GAMMA: f32 = 0.95;
     const LAM: f32 = 0.92;
 
@@ -208,7 +208,7 @@ pub fn main(init: std.process.Init) !void {
     const adv_buf = try gpa.alloc(f32, ROLLOUT * N_ENVS);
     defer gpa.free(adv_buf);
 
-    std.debug.print("[Zig-RL] Training GoalNet (32->64->64->12) over {d} vectorized MC survival steps...\n", .{N_ENVS * ROLLOUT * UPDATES});
+    std.debug.print("[Zig-RL] Training GoalNet ({d}->64->64->{d}, MOOW v2) over {d} vectorized MC survival steps...\n", .{ OBS_DIM, NUM_ACTIONS, N_ENVS * ROLLOUT * UPDATES });
 
     for (1..UPDATES + 1) |upd| {
         var mean_rew: f32 = 0;
@@ -452,12 +452,12 @@ pub fn main(init: std.process.Init) !void {
         evalInv(&iv1, &iv2, &iv3, 3, 0, 1, 0),
     });
 
-    // Export compact MOOW v1 binary weights directly loadable by Go!
+    // Export compact MOOW v2 binary weights directly loadable by Go!
     var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(gpa);
     try bytes.appendSlice(gpa, "MOOW");
     var ver_buf: [4]u8 = undefined;
-    std.mem.writeInt(u32, &ver_buf, 1, .little);
+    std.mem.writeInt(u32, &ver_buf, 2, .little);
     try bytes.appendSlice(gpa, &ver_buf);
 
     // GoalNet (3 layers)

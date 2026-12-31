@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/minorcell/moo-mc/agent/internal/motion"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
@@ -207,5 +208,50 @@ func TestPickBestDropDirAvoidsWater(t *testing.T) {
 	dx, dz := tb.pickBestDropDir(8, 70, 8)
 	if dx != -1 || dz != 0 {
 		t.Fatalf("expected pickBestDropDir to pick dry land (-1,0) and avoid water, got (%d,%d)", dx, dz)
+	}
+}
+
+func TestPillarHeadroomGuardsAgainstSuffocation(t *testing.T) {
+	w := world.New()
+	secs := make([]*world.Section, world.OverworldSections)
+	for i := range secs {
+		secs[i] = &world.Section{}
+	}
+	ch := &world.Chunk{X: 0, Z: 0, MinY: world.OverworldMinY, Sections: secs}
+	w.Chunks[world.ChunkKey{X: 0, Z: 0}] = ch
+
+	purpurID := findStateID("purpur_block")
+	if purpurID == 0 {
+		t.Fatal("missing purpur_block state id")
+	}
+	// Standing at (5.5, 70.0, 5.5) on floor (5, 69, 5), with ceiling right at (5, 72, 5) (ty+2 blocked -> pillaring to 71 puts head in 72!).
+	ch.SetBlockState(5, 69, 5, purpurID)
+	ch.SetBlockState(5, 72, 5, purpurID)
+	w.PositionReady = true
+	w.OnGround = true
+	w.X, w.Y, w.Z = 5.5, 70.0, 5.5
+	w.HeldSlot = 0
+	w.Inv[36] = world.Slot{Name: "end_stone", Count: 16}
+
+	tb := &Toolbox{World: w, Ctrl: motion.NewController(nil, w)}
+	if tb.hasPillarHeadroom(5.5, 70, 5.5) {
+		t.Fatal("expected hasPillarHeadroom=false when (5,72,5) ceiling blocks head after pillar jump")
+	}
+	res := tb.Place(context.Background(), map[string]any{
+		"item": "end_stone", "x": float64(5), "y": float64(70), "z": float64(5), "_no_move": true,
+	})
+	if res["ok"] == true || res["reason"] != "low_headroom" {
+		t.Fatalf("expected Place at feet under low ceiling to abort with low_headroom, got %+v", res)
+	}
+
+	// Clear (5,72,5) but add adjacent overhang at (6,72,5) while standing off-center at x=5.82:
+	// 3D AABB [5.52..6.12] overlaps x=6, so off-center headroom is false while centered (5.5) headroom is true!
+	ch.SetBlockState(5, 72, 5, 0)
+	ch.SetBlockState(6, 72, 5, purpurID)
+	if tb.hasPillarHeadroom(5.82, 70, 5.5) {
+		t.Fatal("expected off-center x=5.82 to detect adjacent overhang collision at (6,72,5)")
+	}
+	if !tb.hasPillarHeadroom(5.5, 70, 5.5) {
+		t.Fatal("expected centered x=5.5 to have full 3D pillar headroom")
 	}
 }

@@ -74,8 +74,8 @@ func TestParseLevelChunkWithLight_26_4_1(t *testing.T) {
 	encodePaletted(&secBuf, 5, biomePal, BiomesPerSection, make([]int32, BiomesPerSection))
 
 	var pkt bytes.Buffer
-	_, _ = pk.Int(7).WriteTo(&pkt)  // cx
-	_, _ = pk.Int(-3).WriteTo(&pkt) // cz
+	_, _ = pk.Int(7).WriteTo(&pkt)    // cx
+	_, _ = pk.Int(-3).WriteTo(&pkt)   // cz
 	_, _ = pk.VarInt(0).WriteTo(&pkt) // 0 heightmaps
 	_, _ = pk.VarInt(secBuf.Len()).WriteTo(&pkt)
 	pkt.Write(secBuf.Bytes())
@@ -101,27 +101,27 @@ func TestParseLevelChunkWithLight_26_4_1(t *testing.T) {
 func TestHandleLoginAndGameEvent(t *testing.T) {
 	w := New()
 	var buf bytes.Buffer
-	_, _ = pk.Int(99).WriteTo(&buf)           // playerId
-	_, _ = pk.Boolean(false).WriteTo(&buf)    // hardcore
-	_, _ = pk.VarInt(1).WriteTo(&buf)         // levels count
+	_, _ = pk.Int(99).WriteTo(&buf)        // playerId
+	_, _ = pk.Boolean(false).WriteTo(&buf) // hardcore
+	_, _ = pk.VarInt(1).WriteTo(&buf)      // levels count
 	_, _ = pk.String("minecraft:overworld").WriteTo(&buf)
-	_, _ = pk.VarInt(20).WriteTo(&buf)        // maxPlayers
-	_, _ = pk.VarInt(10).WriteTo(&buf)        // chunkRadius
-	_, _ = pk.VarInt(10).WriteTo(&buf)        // simulationDistance
-	_, _ = pk.Boolean(false).WriteTo(&buf)    // reducedDebugInfo
-	_, _ = pk.Boolean(true).WriteTo(&buf)     // showDeathScreen
-	_, _ = pk.Boolean(false).WriteTo(&buf)    // doLimitedCrafting
+	_, _ = pk.VarInt(20).WriteTo(&buf)     // maxPlayers
+	_, _ = pk.VarInt(10).WriteTo(&buf)     // chunkRadius
+	_, _ = pk.VarInt(10).WriteTo(&buf)     // simulationDistance
+	_, _ = pk.Boolean(false).WriteTo(&buf) // reducedDebugInfo
+	_, _ = pk.Boolean(true).WriteTo(&buf)  // showDeathScreen
+	_, _ = pk.Boolean(false).WriteTo(&buf) // doLimitedCrafting
 	// CommonPlayerSpawnInfo
-	_, _ = pk.VarInt(0).WriteTo(&buf)                       // dimensionType holder
-	_, _ = pk.String("minecraft:overworld").WriteTo(&buf)   // dimension
-	_, _ = pk.VarInt(2).WriteTo(&buf)                       // gameType = ADVENTURE (2)
-	_, _ = pk.VarInt(0).WriteTo(&buf)                       // previousGameType optional (empty)
-	_, _ = pk.Boolean(false).WriteTo(&buf)                  // isFlat
-	_, _ = pk.Boolean(false).WriteTo(&buf)                  // lastDeathLocation
-	_, _ = pk.VarInt(0).WriteTo(&buf)                       // portalCooldown
-	_, _ = pk.VarInt(63).WriteTo(&buf)                      // seaLevel
-	_, _ = pk.Boolean(false).WriteTo(&buf)                  // onlineMode
-	_, _ = pk.Boolean(false).WriteTo(&buf)                  // enforcesSecureChat
+	_, _ = pk.VarInt(0).WriteTo(&buf)                     // dimensionType holder
+	_, _ = pk.String("minecraft:overworld").WriteTo(&buf) // dimension
+	_, _ = pk.VarInt(2).WriteTo(&buf)                     // gameType = ADVENTURE (2)
+	_, _ = pk.VarInt(0).WriteTo(&buf)                     // previousGameType optional (empty)
+	_, _ = pk.Boolean(false).WriteTo(&buf)                // isFlat
+	_, _ = pk.Boolean(false).WriteTo(&buf)                // lastDeathLocation
+	_, _ = pk.VarInt(0).WriteTo(&buf)                     // portalCooldown
+	_, _ = pk.VarInt(63).WriteTo(&buf)                    // seaLevel
+	_, _ = pk.Boolean(false).WriteTo(&buf)                // onlineMode
+	_, _ = pk.Boolean(false).WriteTo(&buf)                // enforcesSecureChat
 
 	w.HandlePacket(pk.Packet{ID: proto.S2CPlayLogin, Data: buf.Bytes()})
 	if w.EntityID != 99 {

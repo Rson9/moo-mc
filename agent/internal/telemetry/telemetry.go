@@ -26,8 +26,9 @@ const (
 )
 
 const (
-	ObsSchemaVer  = 3
-	ActionExecVer = 2
+	ObsSchemaVer  = 4
+	ActionExecVer = 3
+	ObsVecDim     = 36
 )
 
 // RLTraceRecord is a full versioned MDP transition stored in telemetry.db (rl_traces)
@@ -41,9 +42,9 @@ type RLTraceRecord struct {
 	PolicyVer     string
 	Model         string
 	ValidMask     uint32
-	Obs           [32]float32
+	Obs           [ObsVecDim]float32
 	HasNextObs    bool
-	NextObs       [32]float32
+	NextObs       [ObsVecDim]float32
 	Action        string
 	Reward        float32
 	DeltaInvVal   float32
@@ -776,8 +777,8 @@ func Emit(event string, fields map[string]any) {
 	})
 }
 
-// EmitRLTrace asynchronously records a binary float32[32] observation transition into rl_traces.
-func EmitRLTrace(source, dim string, obs [32]float32, action string, reward float32, ok bool, durMs int64) {
+// EmitRLTrace asynchronously records a binary float32[36] observation transition into rl_traces.
+func EmitRLTrace(source, dim string, obs [ObsVecDim]float32, action string, reward float32, ok bool, durMs int64) {
 	EmitRLTraceFull(RLTraceRecord{
 		Source:   source,
 		Dim:      dim,
@@ -805,7 +806,7 @@ func EmitRLTraceFull(rec RLTraceRecord) {
 		rec.ChosenBy = rec.Source
 	}
 	if rec.PolicyVer == "" {
-		rec.PolicyVer = "moow-v1"
+		rec.PolicyVer = "moow-v2"
 	}
 	if rec.ObsSchemaVer == 0 {
 		rec.ObsSchemaVer = ObsSchemaVer
@@ -968,9 +969,9 @@ func (l *logger) writeBatch(batch []rawEvent) {
 	}
 }
 
-func encodeObsBlob(obs [32]float32) []byte {
-	b := make([]byte, 32*4)
-	for i := 0; i < 32; i++ {
+func encodeObsBlob(obs [ObsVecDim]float32) []byte {
+	b := make([]byte, ObsVecDim*4)
+	for i := 0; i < ObsVecDim; i++ {
 		binary.LittleEndian.PutUint32(b[i*4:], math.Float32bits(obs[i]))
 	}
 	return b

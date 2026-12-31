@@ -110,6 +110,7 @@ type Move struct {
 	cost    float64
 	toBreak []BlockPos
 	toPlace []placeAction
+	sneak   bool
 }
 
 type blockInfo struct {
@@ -624,13 +625,41 @@ func (m *Movements) passOrOpen(b blockInfo, toPlace *[]placeAction, toBreak *[]B
 	return 100
 }
 
-// effectiveStandingHeight returns the standing surface Y for node, accounting for water buoyancy and ladders.
+// effectiveStandingHeight returns the standing surface Y for node, accounting for water buoyancy,
+// ladders, and parent-move scaffolded floor blocks at (node.X, node.Y-1, node.Z).
 func (m *Movements) effectiveStandingHeight(node BlockPos, block0 blockInfo) float64 {
 	cur := m.getBlock(node, 0, 0, 0)
-	if (cur.liquid || cur.climbable) && !block0.physical {
-		return float64(node.Y)
+	if !block0.physical {
+		if cur.liquid || cur.climbable || m.CanPlace {
+			return float64(node.Y)
+		}
 	}
 	return block0.height
+}
+
+func isScaffoldReplaceable(w *world.World, b blockInfo, allowLava bool) bool {
+	if b.name != "air" && b.name != "cave_air" && b.name != "void_air" &&
+		b.name != "fire" && !isWaterLike(b.name) && !(allowLava && b.name == "lava") {
+		return false
+	}
+	if isWaterLike(b.name) && IsProtectedWaterChannel(w, b.pos.X, b.pos.Y, b.pos.Z) {
+		return false
+	}
+	return true
+}
+
+// canCrouchUnder reports whether a 1.5m sneaking player standing at standY can walk cleanly
+// underneath blockB (e.g. top half-slab at +0.5, closed top trapdoor at +0.8125).
+func (m *Movements) canCrouchUnder(standY float64, b blockInfo) bool {
+	if m.w == nil || !m.w.HasChunkAt(b.pos.X, b.pos.Z) || isBlockToAvoid(b.name) || b.liquid {
+		return false
+	}
+	st := m.w.GetBlockState(b.pos.X, b.pos.Y, b.pos.Z)
+	minY, _, solid := blockCollisionBounds(proto.BlockNameByState(st), proto.BlockFlagsByState(st))
+	if !solid || minY < 0.5 {
+		return false
+	}
+	return (float64(b.pos.Y)+minY)-standY >= PlayerSneakHeight-1e-4
 }
 
 // getMoveForward mirrors Movements.getMoveForward in lib/movements.js.
@@ -642,21 +671,19 @@ func (m *Movements) getMoveForward(node BlockPos, dir [2]int, neighbors *[]Move)
 	cost := 1.0 // move cost
 	var toBreak []BlockPos
 	var toPlace []placeAction
+	needSneak := false
+	placedFloor := false
 
 	if !blockD.physical && !blockC.liquid && !blockC.climbable {
 		if !m.CanPlace || m.FailedBlocks[blockD.pos] {
 			return // no scaffolding blocks or block previously failed placement
 		}
-		// Any expanded node already has solid footing (natural or scaffolded by prior move).
-		if blockD.name != "air" && blockD.name != "cave_air" && blockD.name != "void_air" &&
-			blockD.name != "lava" && blockD.name != "fire" && !isWaterLike(blockD.name) {
+		if !isScaffoldReplaceable(m.w, blockD, true) {
 			return
-		}
-		if isWaterLike(blockD.name) && IsProtectedWaterChannel(m.w, blockD.pos.X, blockD.pos.Y, blockD.pos.Z) {
-			return // Never plug farm irrigation channels or narrow 1-block canals with scaffold blocks!
 		}
 		toPlace = append(toPlace, placeAction{pos: blockD.pos, useOne: false})
 		cost += m.PlaceCost
+		placedFloor = true
 	}
 
 	// Open doors/fence gates at feet first so upper door half reuses the same door column.
@@ -664,9 +691,22 @@ func (m *Movements) getMoveForward(node BlockPos, dir [2]int, neighbors *[]Move)
 	if cost > 100 {
 		return
 	}
-	cost += m.passOrOpen(blockB, &toPlace, &toBreak)
-	if cost > 100 {
-		return
+
+	standY := float64(blockC.pos.Y)
+	if !placedFloor && blockD.physical && blockD.height > standY {
+		standY = blockD.height
+	}
+	if len(toBreak) == 0 && blockC.height > standY {
+		standY = blockC.height
+	}
+	if !blockB.safe && !blockB.openable && !blockC.liquid && m.canCrouchUnder(standY, blockB) {
+		needSneak = true
+		cost += 0.6
+	} else {
+		cost += m.passOrOpen(blockB, &toPlace, &toBreak)
+		if cost > 100 {
+			return
+		}
 	}
 
 	curLiquid := m.getBlock(node, 0, 0, 0).liquid
@@ -681,10 +721,12 @@ func (m *Movements) getMoveForward(node BlockPos, dir [2]int, neighbors *[]Move)
 		cost:    cost,
 		toBreak: toBreak,
 		toPlace: toPlace,
+		sneak:   needSneak,
 	})
 }
 
-// getMoveJumpUp mirrors Movements.getMoveJumpUp in lib/movements.js.
+// getMoveJumpUp mirrors Movements.getMoveJumpUp in lib/movements.js,
+// upgraded with diagonal step & free-standing sky-staircase block placement ([blockC] or [blockD, blockC]).
 func (m *Movements) getMoveJumpUp(node BlockPos, dir [2]int, neighbors *[]Move) {
 	blockA := m.getBlock(node, 0, 2, 0)
 	blockH := m.getBlock(node, dir[0], 2, dir[1])
@@ -695,16 +737,38 @@ func (m *Movements) getMoveJumpUp(node BlockPos, dir [2]int, neighbors *[]Move) 
 	var toBreak []BlockPos
 	var toPlace []placeAction
 
+	block0 := m.getBlock(node, 0, -1, 0)
+	placedStep := false
 	if !blockC.physical {
-		return // remainingBlocks == 0
+		cur := m.getBlock(node, 0, 0, 0)
+		if !m.CanPlace || m.FailedBlocks[blockC.pos] || cur.liquid || cur.climbable {
+			return
+		}
+		if !isScaffoldReplaceable(m.w, blockC, false) {
+			return
+		}
+		blockD := m.getBlock(node, dir[0], -1, dir[1])
+		if !blockD.physical {
+			if m.FailedBlocks[blockD.pos] || !isScaffoldReplaceable(m.w, blockD, true) {
+				return
+			}
+			toPlace = append(toPlace, placeAction{pos: blockD.pos, useOne: false})
+			cost += m.PlaceCost
+		}
+		toPlace = append(toPlace, placeAction{pos: blockC.pos, useOne: false})
+		cost += m.PlaceCost
+		placedStep = true
 	}
 
-	block0 := m.getBlock(node, 0, -1, 0)
 	baseH := m.effectiveStandingHeight(node, block0)
-	if blockC.height-baseH > 1.2 {
+	stepTopH := blockC.height
+	if placedStep {
+		stepTopH = float64(blockC.pos.Y) + 1.0
+	}
+	if stepTopH-baseH > 1.2 {
 		return // Too high to jump (excludes fences/walls at 1.5 and full-block jumps from half-slabs)
 	}
-	if blockC.name == "farmland" && !m.RetreatSafe {
+	if !placedStep && blockC.name == "farmland" && !m.RetreatSafe {
 		cost += 35.0
 	}
 
@@ -1419,6 +1483,7 @@ type pathWaypoint struct {
 	block   BlockPos
 	toBreak []BlockPos
 	toPlace []placeAction
+	sneak   bool
 }
 
 // getPositionOnTopOf mirrors index.js getPositionOnTopOf(block).
@@ -1482,6 +1547,7 @@ func postProcessPath(w *world.World, moves []Move) []pathWaypoint {
 			block:   bp,
 			toBreak: mv.toBreak,
 			toPlace: mv.toPlace,
+			sneak:   mv.sneak,
 		}
 	}
 	return out
@@ -1655,12 +1721,34 @@ func (ctl *Controller) isPortalWaypoint(wp pathWaypoint) bool {
 	return isPortalShapeBlock(proto.BlockNameByState(stHead))
 }
 
+func ladderWallHugOffset(st int32) (float64, float64) {
+	name := proto.BlockNameByState(st)
+	if name != "ladder" && name != "vine" {
+		return 0, 0
+	}
+	const hug = 0.20
+	switch proto.StateFacing(st) {
+	case "north":
+		return 0, +hug // attached to south (+Z) wall
+	case "south":
+		return 0, -hug // attached to north (-Z) wall
+	case "west":
+		return +hug, 0 // attached to east (+X) wall
+	case "east":
+		return -hug, 0 // attached to west (-X) wall
+	}
+	return 0, 0
+}
+
 func (ctl *Controller) adjustedWaypointTarget(wp pathWaypoint) Vec3 {
 	st := ctl.world.GetBlockState(wp.block.X, wp.block.Y, wp.block.Z)
 	dx, dz := doorClearCenterOffset(st)
 	if dx == 0 && dz == 0 {
 		stHead := ctl.world.GetBlockState(wp.block.X, wp.block.Y+1, wp.block.Z)
 		dx, dz = doorClearCenterOffset(stHead)
+	}
+	if dx == 0 && dz == 0 {
+		dx, dz = ladderWallHugOffset(st)
 	}
 	return Vec3{X: wp.pos.X + dx, Y: wp.pos.Y, Z: wp.pos.Z + dz}
 }
@@ -1854,14 +1942,25 @@ func (ctl *Controller) planTwoStageWithTimeout(startBlock BlockPos, goal Goal, g
 		tm.ScaffoldCount = scafCount
 		tm.BreakCostFn = ops.BreakCostTicks
 		if tm.CanDig || tm.CanPlace {
-			res2 := newAStar(Move{pos: startBlock}, tm, goal, thinkTimeout, 6000).compute()
+			maxNodes2 := 8000
+			timeout2 := thinkTimeout
+			if forceTerrain || (goalHint != nil && math.Abs(float64(goalHint.Y-startBlock.Y)) >= 3) {
+				maxNodes2 = 10000
+				if timeout2 < 900*time.Millisecond {
+					timeout2 = thinkTimeout * 2
+					if timeout2 > 1200*time.Millisecond {
+						timeout2 = 1200 * time.Millisecond
+					}
+				}
+			}
+			res2 := newAStar(Move{pos: startBlock}, tm, goal, timeout2, maxNodes2).compute()
 			if len(res2.path) > 0 {
 				endH2 := goal.Heuristic(res2.path[len(res2.path)-1].pos)
 				usable2 := res2.status == "success" || endH2 < startH-1.5
 				if res2.status == "success" {
 					return res2, true
 				}
-				if usable2 && (!usable || endH2 < endH1-2.0) {
+				if usable2 && (!usable || forceTerrain || endH2 < endH1-0.8) {
 					return res2, true
 				}
 			}
@@ -1924,9 +2023,10 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 		deadline = time.Now().Add(timeout)
 	}
 	sneakingForMagma := false
+	sneakingForPath := false
 	defer func() {
 		ctl.SetInGotoWalk(false)
-		if sneakingForMagma {
+		if sneakingForMagma || sneakingForPath {
 			ctl.SetSneak(false)
 		}
 		ctl.fullStop()
@@ -2017,8 +2117,10 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 			ctl.SetSneak(true)
 			sneakingForMagma = true
 		} else if !onMagma && sneakingForMagma {
-			ctl.SetSneak(false)
 			sneakingForMagma = false
+			if !sneakingForPath {
+				ctl.SetSneak(false)
+			}
 		}
 
 		ctl.world.Mu.RLock()
@@ -2048,13 +2150,19 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 			return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "timeout"}
 		}
 
-		if math.Sqrt(distSq3(curPos, lastProgressPos)) >= progressMoveThreshold {
+		levitating := ctl.world != nil && ctl.world.EffectLevel(world.EffectLevitation) > 0
+		if math.Sqrt(distSq3(curPos, lastProgressPos)) >= progressMoveThreshold || (levitating && math.Abs(curPos.Y-lastProgressPos.Y) >= 0.15) {
 			lastProgressPos = curPos
 			lastProgressTime = now
 			stuckReplans = 0
 		}
 		if curH < bestGoalH-progressMoveThreshold {
 			bestGoalH = curH
+			lastNetProgressTime = now
+		} else if levitating {
+			// While under Shulker Levitation, vertical upward drift is involuntary: suppress false "stuck"
+			// timeouts and keep steering horizontally toward high platforms / goals!
+			lastNodeTime = now
 			lastNetProgressTime = now
 		}
 
@@ -2192,7 +2300,16 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 					}
 					if world.IsPassable(ctl.world.GetBlockName(act.pos.X, act.pos.Y, act.pos.Z)) {
 						ctl.fullStop()
-						if !ops.PlaceBlock(ctx, act.pos.X, act.pos.Y, act.pos.Z) {
+						edgeBridgePlace := act.pos.Y == floored.Y-1 &&
+							(absInt(act.pos.X-floored.X)+absInt(act.pos.Z-floored.Z) == 1)
+						if edgeBridgePlace {
+							ctl.sneakNudgeTowardEdge(ctx, floored, act.pos)
+						}
+						okPlace := ops.PlaceBlock(ctx, act.pos.X, act.pos.Y, act.pos.Z)
+						if edgeBridgePlace && !sneakingForMagma && !sneakingForPath {
+							ctl.SetSneak(false)
+						}
+						if !okPlace {
 							failedBlocks[act.pos] = true
 							failedOp = true
 							break
@@ -2271,6 +2388,20 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 		}
 
 		target := nextTarget
+		if levitating && goalPos != nil && goalPos.Y >= cy-1.0 {
+			// Ride Shulker Levitation smoothly toward elevated goal XZ (e.g. upper End City balcony/ledge)!
+			target = Vec3{X: goalPos.X, Y: math.Max(goalPos.Y, cy+0.5), Z: goalPos.Z}
+		}
+		wantPathSneak := !levitating && (nextPoint.sneak || (len(path) > 1 && path[1].sneak && distSq3(curPos, nextTarget) < 1.44))
+		if wantPathSneak && !sneakingForPath {
+			ctl.SetSneak(true)
+			sneakingForPath = true
+		} else if !wantPathSneak && sneakingForPath {
+			sneakingForPath = false
+			if !sneakingForMagma {
+				ctl.SetSneak(false)
+			}
+		}
 		ctl.SetInGotoWalk(true)
 		ctl.SetTarget(&target)
 
@@ -2279,4 +2410,43 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+// sneakNudgeTowardEdge holds sneak (activating vanilla maybeBackOffFromEdge) and nudges the player
+// slightly toward the outer edge of `floored` facing `targetLower` so side-face bridge/stair support
+// placement has a direct unobstructed ray onto the outer face without any void fall risk.
+func (ctl *Controller) sneakNudgeTowardEdge(ctx context.Context, floored, targetLower BlockPos) {
+	if ctl == nil || ctl.world == nil {
+		return
+	}
+	ctl.SetSneak(true)
+	ctl.world.Mu.RLock()
+	onGround := ctl.world.OnGround
+	cy := ctl.world.Y
+	ctl.world.Mu.RUnlock()
+	if !onGround {
+		return
+	}
+	ux := float64(targetLower.X - floored.X)
+	uz := float64(targetLower.Z - floored.Z)
+	cx0 := float64(floored.X) + 0.5
+	cz0 := float64(floored.Z) + 0.5
+	edgeTarget := Vec3{X: cx0 + ux*0.62, Y: cy, Z: cz0 + uz*0.62}
+	ctl.SetTarget(&edgeTarget)
+	deadline := time.Now().Add(150 * time.Millisecond)
+	for time.Now().Before(deadline) && ctx.Err() == nil {
+		nx, _, nz := ctl.world.Pos()
+		if (nx-cx0)*ux+(nz-cz0)*uz >= 0.36 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	ctl.fullStop()
 }

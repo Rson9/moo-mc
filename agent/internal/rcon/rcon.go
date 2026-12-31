@@ -304,12 +304,12 @@ func (c *Client) ExecOne(cmd string) (string, error) {
 }
 
 var (
-	reAvg        = regexp.MustCompile(`Average time per tick:\s*([\d.]+)ms`)
-	reP95        = regexp.MustCompile(`P95:\s*([\d.]+)ms`)
-	reDay        = regexp.MustCompile(`(?i)(?:the time is|at)\s+(\d+)`)
-	reCount      = regexp.MustCompile(`(?i)count:\s*(\d+)`)
-	reTopCount   = regexp.MustCompile(`count:\s*(\d+)`)
-	reTopID      = regexp.MustCompile(`id:\s*"minecraft:([^"]+)"`)
+	reAvg      = regexp.MustCompile(`Average time per tick:\s*([\d.]+)ms`)
+	reP95      = regexp.MustCompile(`P95:\s*([\d.]+)ms`)
+	reDay      = regexp.MustCompile(`(?i)(?:the time is|at)\s+(\d+)`)
+	reCount    = regexp.MustCompile(`(?i)count:\s*(\d+)`)
+	reTopCount = regexp.MustCompile(`count:\s*(\d+)`)
+	reTopID    = regexp.MustCompile(`id:\s*"minecraft:([^"]+)"`)
 )
 
 // ParseChestItems parses SNBT `data get block ... Items` output into total count and item map,

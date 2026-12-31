@@ -91,19 +91,19 @@ func TestAuditCriticalFixes(t *testing.T) {
 		t.Fatalf("missing potion item (%d) or long_fire_resistance potion (%d)", potionID, fireResPotID)
 	}
 	var buf bytes.Buffer
-	_, _ = pk.VarInt(0).WriteTo(&buf)             // winID=0
-	_, _ = pk.VarInt(2).WriteTo(&buf)             // stateID=2
-	_, _ = pk.Short(36).WriteTo(&buf)             // slot 36
-	_, _ = pk.VarInt(1).WriteTo(&buf)             // count=1
-	_, _ = pk.VarInt(potionID).WriteTo(&buf)      // potion
-	_, _ = pk.VarInt(1).WriteTo(&buf)             // addCount=1
-	_, _ = pk.VarInt(0).WriteTo(&buf)             // remCount=0
-	_, _ = pk.VarInt(54).WriteTo(&buf)            // compID=54 (potion_contents)
-	_, _ = pk.Boolean(true).WriteTo(&buf)         // hasPotion=true
-	_, _ = pk.VarInt(fireResPotID).WriteTo(&buf)  // long_fire_resistance
-	_, _ = pk.Boolean(false).WriteTo(&buf)        // hasColor=false
-	_, _ = pk.VarInt(0).WriteTo(&buf)             // customEffects=0
-	_, _ = pk.Boolean(false).WriteTo(&buf)        // hasCustomName=false
+	_, _ = pk.VarInt(0).WriteTo(&buf)            // winID=0
+	_, _ = pk.VarInt(2).WriteTo(&buf)            // stateID=2
+	_, _ = pk.Short(36).WriteTo(&buf)            // slot 36
+	_, _ = pk.VarInt(1).WriteTo(&buf)            // count=1
+	_, _ = pk.VarInt(potionID).WriteTo(&buf)     // potion
+	_, _ = pk.VarInt(1).WriteTo(&buf)            // addCount=1
+	_, _ = pk.VarInt(0).WriteTo(&buf)            // remCount=0
+	_, _ = pk.VarInt(54).WriteTo(&buf)           // compID=54 (potion_contents)
+	_, _ = pk.Boolean(true).WriteTo(&buf)        // hasPotion=true
+	_, _ = pk.VarInt(fireResPotID).WriteTo(&buf) // long_fire_resistance
+	_, _ = pk.Boolean(false).WriteTo(&buf)       // hasColor=false
+	_, _ = pk.VarInt(0).WriteTo(&buf)            // customEffects=0
+	_, _ = pk.Boolean(false).WriteTo(&buf)       // hasCustomName=false
 
 	w := world.New()
 	w.HandlePacket(pk.Packet{ID: proto.S2CPlayContainerSetSlot, Data: buf.Bytes()})

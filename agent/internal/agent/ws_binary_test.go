@@ -124,3 +124,19 @@ func TestHandleMapMemoryReturnsBinaryMMAPZstd(t *testing.T) {
 		t.Fatalf("expected 2 visited chunks in MMAP binary, got %d", nChunks)
 	}
 }
+
+func TestEncodeWorldStateBinSneakingFlagBit11(t *testing.T) {
+	standBin := encodeWorldStateBin(&worldStateDTO{Online: true, Sneaking: false, Dim: "the_end"})
+	sneakBin := encodeWorldStateBin(&worldStateDTO{Online: true, Sneaking: true, Dim: "the_end"})
+	if len(standBin) != len(sneakBin) {
+		t.Fatalf("expected 0-byte overhead for Sneaking flag bit 11, got %d vs %d", len(standBin), len(sneakBin))
+	}
+	standFlags := binary.LittleEndian.Uint16(standBin[1:3])
+	sneakFlags := binary.LittleEndian.Uint16(sneakBin[1:3])
+	if standFlags&(1<<11) != 0 {
+		t.Fatalf("expected bit 11 clear when Sneaking=false, got 0x%04x", standFlags)
+	}
+	if sneakFlags&(1<<11) == 0 {
+		t.Fatalf("expected bit 11 set when Sneaking=true, got 0x%04x", sneakFlags)
+	}
+}

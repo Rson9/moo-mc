@@ -7,6 +7,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,14 +20,14 @@ import (
 )
 
 const (
-	nnGoalObsDim     = 32
-	nnGoalNumActions = 12
+	nnGoalObsDim     = 36
+	nnGoalNumActions = 16
 	nnInvFeatDim     = 20
 	nnMagic          = "MOOW"
-	nnFormatVersion  = uint32(1)
+	nnFormatVersion  = uint32(2)
 )
 
-// Canonical action table (1:1 synchronized with ml/zig_sim/mc_sim.zig).
+// Canonical action table (1:1 synchronized with ml/zig_sim/mc_sim.zig, MOOW v2).
 var nnGoalActionKinds = [nnGoalNumActions]string{
 	"eat",
 	"escape_surface",
@@ -39,6 +41,10 @@ var nnGoalActionKinds = [nnGoalNumActions]string{
 	"gather_wood",
 	"gather_ore",
 	"explore",
+	"repair_structure",
+	"bridge_gap",
+	"build_stairs",
+	"expedition_advance",
 }
 
 type mlpLayer struct {
@@ -77,8 +83,8 @@ func (net *mlpNet) Forward(in []float32) []float32 {
 }
 
 // NeuralPolicyBundle holds both trained lightweight neural networks loaded from policy_weights.bin:
-//  1) GoalNet (32 -> ... -> 12): scores high-level survival cruise goals
-//  2) InvNet  (20 -> ... -> 1):  scores contextual marginal inventory slot utility [0..1]
+//  1. GoalNet (32 -> ... -> 12): scores high-level survival cruise goals
+//  2. InvNet  (20 -> ... -> 1):  scores contextual marginal inventory slot utility [0..1]
 type NeuralPolicyBundle struct {
 	GoalNet *mlpNet
 	InvNet  *mlpNet
@@ -257,7 +263,15 @@ func sigmoidF32(x float32) float32 {
 	return float32(1.0 / (1.0 + math.Exp(-float64(x))))
 }
 
-// ExtractGoalFeatures builds the exact 32-dim observation vector consumed by GoalNet
+// GoalExtraFeatures supplies the 4 spatial/plan awareness dimensions (obs[32..35]) added in MOOW v2.
+type GoalExtraFeatures struct {
+	StructMissingFrac  float32 // [0..1] damaged block fraction on nearby registered houses/farms (obs[32])
+	HasChasmOrVoidGap  bool    // lethal chasm / void / lava gap ahead along current heading (obs[33])
+	ElevationDeltaNorm float32 // [-1..1] vertical target delta / 24 (mapped to [0..1], 0.5 = flat) (obs[34])
+	ExpeditionActive   bool    // committed plan focus is expedition / bridge / climb (obs[35])
+}
+
+// ExtractGoalFeatures builds the exact 36-dim observation vector consumed by GoalNet (MOOW v2)
 // (1:1 synchronized with ml/zig_sim/mc_sim.zig writeObs).
 func ExtractGoalFeatures(
 	dim string,
@@ -271,6 +285,7 @@ func ExtractGoalFeatures(
 	lowestSlotWeight float64,
 	hasNearbyTable, hasNearbyFurnace, hasNearbyChest, hasNearbyDrop, hasFoodAnimal, hasMatureCrop, hasNearOre, hasNearWood bool,
 	nearestHostileDist float64,
+	extra ...GoalExtraFeatures,
 ) [nnGoalObsDim]float32 {
 	var f [nnGoalObsDim]float32
 	f[0] = clampF32(hp/20.0, 0, 1)
@@ -363,6 +378,18 @@ func ExtractGoalFeatures(
 	}
 	if dec := EvaluateToolForGoal(invMap, probeBlk, 8, hasNearbyTable); dec.ShouldCraft {
 		f[31] = 1
+	}
+	var ex GoalExtraFeatures
+	if len(extra) > 0 {
+		ex = extra[0]
+	}
+	f[32] = clampF32(ex.StructMissingFrac, 0, 1)
+	if ex.HasChasmOrVoidGap {
+		f[33] = 1
+	}
+	f[34] = clampF32(0.5+0.5*clampF32(ex.ElevationDeltaNorm, -1, 1), 0, 1)
+	if ex.ExpeditionActive {
+		f[35] = 1
 	}
 	return f
 }
@@ -527,6 +554,7 @@ func (tb *Toolbox) SnapshotBrainExpertObs(toolName, rawArgs string) ([nnGoalObsD
 		return ""
 	}
 
+	dim := tb.World.DimName()
 	mapped := ""
 	switch toolName {
 	case "use":
@@ -560,6 +588,17 @@ func (tb *Toolbox) SnapshotBrainExpertObs(toolName, rawArgs string) ([nnGoalObsD
 		} else if strings.Contains(rawArgs, "log") || strings.Contains(rawArgs, "stem") {
 			mapped = "gather_wood"
 		}
+	case "build":
+		switch strArg("shape") {
+		case "repair", "maintain":
+			mapped = "repair_structure"
+		case "stairs", "stair":
+			mapped = "build_stairs"
+		}
+	case "go":
+		if dim == "the_end" || dim == "the_nether" {
+			mapped = "expedition_advance"
+		}
 	case "task":
 		switch strArg("kind") {
 		case "mine":
@@ -568,6 +607,10 @@ func (tb *Toolbox) SnapshotBrainExpertObs(toolName, rawArgs string) ([nnGoalObsD
 			mapped = "farm"
 		case "hunt":
 			mapped = "hunt"
+		case "bridge":
+			mapped = "bridge_gap"
+		case "stair", "stairs":
+			mapped = "build_stairs"
 		case "explore":
 			mapped = "explore"
 		}
@@ -578,7 +621,6 @@ func (tb *Toolbox) SnapshotBrainExpertObs(toolName, rawArgs string) ([nnGoalObsD
 
 	px, py, pz := tb.World.Pos()
 	bp := motion.BlockPos{X: int(math.Floor(px)), Y: int(math.Floor(py)), Z: int(math.Floor(pz))}
-	dim := tb.World.DimName()
 	tb.World.Mu.RLock()
 	hp := tb.World.Health
 	food := float32(tb.World.Food)
@@ -628,8 +670,114 @@ func (tb *Toolbox) SnapshotBrainExpertObs(toolName, rawArgs string) ([nnGoalObsD
 		supply.HasNearbyTable, supply.HasNearbyFurnace, hasChest, hasDrop, hasAnimal,
 		hasCrop, supply.NearIronDist > 0 || supply.NearCoalDist > 0, supply.NearWoodDist > 0,
 		hostileDist,
+		tb.probeGoalExtraFeatures(bp, tb.resolveAutoFocus("")),
 	)
 	return obs, mapped, dim, true
+}
+
+var planCoordRe = regexp.MustCompile(`\[\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*\]`)
+
+// parsePlanTargetCoords extracts an explicit [x, y, z] coordinate from the active todo or strategy hint.
+func (tb *Toolbox) parsePlanTargetCoords() ([3]int, bool) {
+	if tb == nil {
+		return [3]int{}, false
+	}
+	texts := []string{tb.activeTodoText()}
+	if tb.PlanHint != nil {
+		texts = append(texts, tb.PlanHint())
+	}
+	for _, txt := range texts {
+		m := planCoordRe.FindStringSubmatch(txt)
+		if len(m) == 4 {
+			x, e1 := strconv.Atoi(m[1])
+			y, e2 := strconv.Atoi(m[2])
+			z, e3 := strconv.Atoi(m[3])
+			if e1 == nil && e2 == nil && e3 == nil {
+				return [3]int{x, y, z}, true
+			}
+		}
+	}
+	return [3]int{}, false
+}
+
+// hasChasmAhead probes 1..4 blocks ahead along the bot's heading (or toward the plan target) for a
+// >=4-block drop, End void chasm, or lava gap requiring bridging.
+func (tb *Toolbox) hasChasmAhead(bp motion.BlockPos) bool {
+	if tb == nil || tb.World == nil {
+		return false
+	}
+	tb.World.Mu.RLock()
+	yaw := tb.World.Yaw
+	tb.World.Mu.RUnlock()
+	dx, dz, _ := parseCardinalDir("", yaw)
+	if tgt, ok := tb.parsePlanTargetCoords(); ok {
+		ddx, ddz := tgt[0]-bp.X, tgt[2]-bp.Z
+		if math.Hypot(float64(ddx), float64(ddz)) >= 3 {
+			if absIntLocal(ddx) >= absIntLocal(ddz) {
+				if ddx > 0 {
+					dx, dz = 1, 0
+				} else {
+					dx, dz = -1, 0
+				}
+			} else {
+				if ddz > 0 {
+					dx, dz = 0, 1
+				} else {
+					dx, dz = 0, -1
+				}
+			}
+		}
+	}
+	for s := 1; s <= 4; s++ {
+		nx, nz := bp.X+dx*s, bp.Z+dz*s
+		if !tb.World.HasChunkAt(nx, nz) {
+			break
+		}
+		lethal := true
+		for d := 0; d <= 4; d++ {
+			blk := tb.World.GetBlockName(nx, bp.Y-d, nz)
+			if blk == "lava" {
+				return true
+			}
+			if blk == "water" || world.IsClimbable(blk) || (blk != "" && !world.IsPassable(blk)) {
+				lethal = false
+				break
+			}
+		}
+		if lethal {
+			return true
+		}
+	}
+	return false
+}
+
+func absIntLocal(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+// probeGoalExtraFeatures computes the 4 spatial/plan awareness dimensions (obs[32..35]) for MOOW v2.
+func (tb *Toolbox) probeGoalExtraFeatures(bp motion.BlockPos, focus string) GoalExtraFeatures {
+	var ex GoalExtraFeatures
+	if tb == nil || tb.World == nil {
+		return ex
+	}
+	dim := tb.World.DimName()
+	if dim == "" {
+		dim = "overworld"
+	}
+	if st, ok := tb.distToNearestDamaged(dim); ok && st.Total > 0 {
+		ex.StructMissingFrac = clampF32(float32(st.Missing)/float32(max(8, st.Total)), 0, 1)
+	}
+	ex.HasChasmOrVoidGap = tb.hasChasmAhead(bp)
+	if tgt, ok := tb.parsePlanTargetCoords(); ok {
+		dy := tgt[1] - bp.Y
+		ex.ElevationDeltaNorm = clampF32(float32(dy)/24.0, -1, 1)
+	}
+	ex.ExpeditionActive = focus == "expedition" || focus == "bridge" || focus == "climb" || dim == "the_end" || dim == "the_nether"
+	return ex
 }
 
 // EmitBrainExpertTrace writes a previously snapshotted pre-action expert transition into telemetry.db.

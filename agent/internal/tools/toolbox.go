@@ -652,6 +652,7 @@ func Definitions() []ToolDef {
 						"target_block":  map[string]any{"type": "string", "description": "search 目标方块关键词（如 iron_ore / oak_log）"},
 						"target_entity": map[string]any{"type": "string", "description": "search 目标生物关键词（如 sheep / villager）"},
 						"max_steps":     map[string]any{"type": "number", "description": "search 最大探索步数（默认 4，最多 8）"},
+						"sneak":         map[string]any{"type": "boolean", "description": "可选：全程保持潜行下蹲移动（悬崖/虚空窄桥防摔、穿过1.5格低矮通道、岩浆块防烫）"},
 					},
 					"required": []string{"description", "mode"},
 				},
@@ -787,7 +788,7 @@ func Definitions() []ToolDef {
 					"type": "object",
 					"properties": map[string]any{
 						"description": desc,
-						"shape":       map[string]any{"type": "string", "enum": []string{"solid", "hollow", "walls", "clear", "blocks", "house", "farm", "repair"}, "description": "farm=一键设计农田：from/to 为 5x5~9x9 地块对角(y=地面层)，自动清障/垫平/正中挖水源并倒水/全部耕地/播种/围栏+栅栏门/角落火把（需锄头+种子+水桶，围栏栅栏门火把可选）；repair=维修已登记的房子和农田（补墙洞/窗/屋顶/门/火把、重耕被踩的地、重新倒水），缺料会列出 need_materials；house=一键设计房屋：from/to 为地基对角(y=地板层，5x5~13x13)，item=墙体材料；自动做地基填充/地板/开门洞/间隔窗户/悬挑屋顶/室内火把，只整理地基范围内的天然方块，不拆既有建筑，材料不足会先报缺口。可选 floor_item/roof_item/window_item/door_item/door_side/height"},
+						"shape":       map[string]any{"type": "string", "enum": []string{"solid", "hollow", "walls", "clear", "blocks", "house", "farm", "repair", "stairs"}, "description": "stairs=一键搭建连续斜向阶梯（可选 from 起点、to 终点或 direction+vertical(up/down)+height 级数，自动清3格头顶净空+垫底+潜行逐级搭梯）；farm=一键设计农田：from/to 为 5x5~9x9 地块对角(y=地面层)，自动清障/垫平/正中挖水源并倒水/全部耕地/播种/围栏+栅栏门/角落火把（需锄头+种子+水桶，围栏栅栏门火把可选）；repair=维修已登记的房子和农田（补墙洞/窗/屋顶/门/火把、重耕被踩的地、重新倒水），缺料会列出 need_materials；house=一键设计房屋：from/to 为地基对角(y=地板层，5x5~13x13)，item=墙体材料；自动做地基填充/地板/开门洞/间隔窗户/悬挑屋顶/室内火把，只整理地基范围内的天然方块，不拆既有建筑，材料不足会先报缺口。可选 floor_item/roof_item/window_item/door_item/door_side/height"},
 						"item":        map[string]any{"type": "string", "description": "建筑方块名（shape=clear 时可省略）"},
 						"from":        map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "起始角坐标 [x1,y1,z1]"},
 						"to":          map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "对角坐标 [x2,y2,z2]"},

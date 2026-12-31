@@ -83,10 +83,11 @@ type resolvedModel struct {
 // Output schema for dashboard/static/mc/vanilla_models.json
 // Face format:
 // [tileIdx, tintInt(0xRRGGBB or -1), cullDir(-1..5), nx, ny, nz,
-//  x0,y0,z0,u0,v0, x1,y1,z1,u1,v1, x2,y2,z2,u2,v2, x3,y3,z3,u3,v3]
+//
+//	x0,y0,z0,u0,v0, x1,y1,z1,u1,v1, x2,y2,z2,u2,v2, x3,y3,z3,u3,v3]
 type bakedModel struct {
-	Kind     int   `json:"k"` // 1=full opaque occluder, 2=non-occluding
-	Alpha    int   `json:"a"` // 0=opaque, 1=cutout, 2=translucent
+	Kind     int   `json:"k"`            // 1=full opaque occluder, 2=non-occluding
+	Alpha    int   `json:"a"`            // 0=opaque, 1=cutout, 2=translucent
 	Fluid    int   `json:"fl,omitempty"` // 1=water/bubble_column, 2=lava
 	Emissive int   `json:"e,omitempty"`
 	AO       bool  `json:"ao,omitempty"`
@@ -110,14 +111,14 @@ type blockPropMeta struct {
 }
 
 var (
-	assetsDir       string
-	modelMap        = map[string]*modelFile{}
-	resCache        = map[string]*resolvedModel{}
-	texTiles        = map[string]int{}
-	texImages       []*image.NRGBA
-	texAlphaKind    []int // 0=opaque, 1=cutout (has a==0), 2=translucent (has 0<a<250)
-	blockPropsMap   = map[string]blockPropMeta{}
-	stateLightMap   = map[int]int{}
+	assetsDir     string
+	modelMap      = map[string]*modelFile{}
+	resCache      = map[string]*resolvedModel{}
+	texTiles      = map[string]int{}
+	texImages     []*image.NRGBA
+	texAlphaKind  []int // 0=opaque, 1=cutout (has a==0), 2=translucent (has 0<a<250)
+	blockPropsMap = map[string]blockPropMeta{}
+	stateLightMap = map[int]int{}
 )
 
 func cleanRef(s string) string {

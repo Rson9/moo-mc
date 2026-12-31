@@ -51,8 +51,10 @@ jobs:
           scp -i ~/.ssh/id_deploy docker-compose.yml "${VM_USER}@${VM_HOST}:${VM_DEPLOY_DIR}/docker-compose.yml"
           if [ -f ml/policy_weights.bin ]; then
             ssh -i ~/.ssh/id_deploy "${VM_USER}@${VM_HOST}" "mkdir -p '${VM_DEPLOY_DIR}/agent-data'"
-            # Seed initial weights ONLY when absent on remote VM so deploys/rollbacks never clobber online Colab-trained weights.
-            if ssh -i ~/.ssh/id_deploy "${VM_USER}@${VM_HOST}" "[ ! -f '${VM_DEPLOY_DIR}/agent-data/policy_weights.bin' ]"; then
+            # Seed weights when absent OR when the 8-byte MOOW magic+format-version header changed (e.g. MOOW v1 -> v2),
+            # while preserving same-version online Colab-finetuned weights across routine deploys.
+            LOCAL_HDR=$(xxd -p -l 8 ml/policy_weights.bin | tr -d '\n')
+            if ssh -i ~/.ssh/id_deploy "${VM_USER}@${VM_HOST}" "[ ! -f '${VM_DEPLOY_DIR}/agent-data/policy_weights.bin' ] || [ \"\$(xxd -p -l 8 '${VM_DEPLOY_DIR}/agent-data/policy_weights.bin' 2>/dev/null | tr -d '\n')\" != '${LOCAL_HDR}' ]"; then
               scp -i ~/.ssh/id_deploy ml/policy_weights.bin "${VM_USER}@${VM_HOST}:${VM_DEPLOY_DIR}/agent-data/policy_weights.bin"
             fi
           fi

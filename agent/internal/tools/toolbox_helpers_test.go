@@ -503,7 +503,7 @@ func TestEntityLookupsSurfaceClockAndTruncate(t *testing.T) {
 	chDig.SetBlockState(4, 100, 4, netherrackID) // 1-block-thick bridge at y=100 over air
 	chDig.SetBlockState(6, 80, 6, netherrackID)  // thin ledge directly over lava
 	chDig.SetBlockState(6, 79, 6, lavaID)
-	chDig.SetBlockState(8, 64, 8, netherrackID)  // safe solid floor with solid block right below
+	chDig.SetBlockState(8, 64, 8, netherrackID) // safe solid floor with solid block right below
 	chDig.SetBlockState(8, 63, 8, netherrackID)
 	tbDig := &Toolbox{World: wDig}
 	if !tbDig.isUnsafeUnderfootDig(4.5, 101.0, 4.5, 4, 100, 4) {

@@ -417,11 +417,14 @@ export function createPlayerRig(skinUrl, label, texH = 64, hasOuterLayer = true)
   addPart(headPivot, mcBox(8, 8, 8, 32, 0, 64, texH, 0.45), matOuter, 0, 4, 0, false);
   root.add(headPivot);
 
-  // Torso (y = 12..24px)
-  addPart(root, mcBox(8, 12, 4, 16, 16, 64, texH, 0), mat, 0, 18, 0);
+  // Torso pivot at waist (y = 12px) so crouching tilts body + armor forward cleanly like Vanilla MC
+  const torsoPivot = new THREE.Group();
+  torsoPivot.position.set(0, 12 * SCALE, 0);
+  addPart(torsoPivot, mcBox(8, 12, 4, 16, 16, 64, texH, 0), mat, 0, 6, 0);
   if (hasOuterLayer && texH === 64) {
-    addPart(root, mcBox(8, 12, 4, 16, 32, 64, 64, 0.25), matOuter, 0, 18, 0, false);
+    addPart(torsoPivot, mcBox(8, 12, 4, 16, 32, 64, 64, 0.25), matOuter, 0, 6, 0, false);
   }
+  root.add(torsoPivot);
 
   // Right arm (-X) & Left arm (+X)
   const rightArm = pivotPart(root, mcBox(4, 12, 4, 40, 16, 64, texH, 0), mat, -6, 22, 0, 0, -4, 0);
@@ -463,10 +466,10 @@ export function createPlayerRig(skinUrl, label, texH = 64, hasOuterLayer = true)
   const bootsMat = makeArmorMat();
 
   const armorHead = addPart(headPivot, mcBox(8, 8, 8, 0, 0, 64, 32, 0.92), helmMat, 0, 4, 0, false);
-  const armorChestBody = addPart(root, mcBox(8, 12, 4, 16, 16, 64, 32, 0.85), chestMat, 0, 18, 0, false);
+  const armorChestBody = addPart(torsoPivot, mcBox(8, 12, 4, 16, 16, 64, 32, 0.85), chestMat, 0, 6, 0, false);
   const armorChestRArm = addPart(rightArm, mcBox(4, 12, 4, 40, 16, 64, 32, 0.82), chestMat, 0, -4, 0, false);
   const armorChestLArm = addPart(leftArm, mcBox(4, 12, 4, 40, 16, 64, 32, 0.82), chestMat, 0, -4, 0, false);
-  const armorLegsBody = addPart(root, mcBox(8, 12, 4, 16, 16, 64, 32, 0.52), legsMat, 0, 18, 0, false);
+  const armorLegsBody = addPart(torsoPivot, mcBox(8, 12, 4, 16, 16, 64, 32, 0.52), legsMat, 0, 6, 0, false);
   const armorLegsR = addPart(rightLeg, mcBox(4, 12, 4, 0, 16, 64, 32, 0.52), legsMat, 0, -6, 0, false);
   const armorLegsL = addPart(leftLeg, mcBox(4, 12, 4, 0, 16, 64, 32, 0.52), legsMat, 0, -6, 0, false);
   const armorBootsR = addPart(rightLeg, mcBox(4, 12, 4, 0, 16, 64, 32, 0.86), bootsMat, 0, -6, 0, false);
@@ -487,7 +490,18 @@ export function createPlayerRig(skinUrl, label, texH = 64, hasOuterLayer = true)
     legs: { meshes: [armorLegsBody, armorLegsR, armorLegsL], mat: legsMat, layer: 2 },
     feet: { meshes: [armorBootsR, armorBootsL], mat: bootsMat, layer: 1 },
   };
-  root.userData.rig = { headPivot, rightArm, leftArm, rightLeg, leftLeg, walkPhase: 0, swingProg: 0, bodyMats: [mat, matOuter] };
+  root.userData.rig = {
+    headPivot,
+    torsoPivot,
+    rightArm,
+    leftArm,
+    rightLeg,
+    leftLeg,
+    walkPhase: 0,
+    swingProg: 0,
+    crouchAmt: 0,
+    bodyMats: [mat, matOuter],
+  };
   return root;
 }
 
@@ -2351,7 +2365,16 @@ export function setEntityDamageFlash(group, active) {
   }
 }
 
-export function animateEntityRig(group, movedSpeed, pitchDeg, dt, swingT = 0, sleeping = false, sleepFacing = "") {
+export function animateEntityRig(
+  group,
+  movedSpeed,
+  pitchDeg,
+  dt,
+  swingT = 0,
+  sleeping = false,
+  sleepFacing = "",
+  sneaking = false
+) {
   const rig = group.userData && group.userData.rig;
   if (!rig) return;
 
@@ -2431,6 +2454,10 @@ export function animateEntityRig(group, movedSpeed, pitchDeg, dt, swingT = 0, sl
     group.position.y += 0.14;
     group.position.z += oz;
     if (rig.headPivot) rig.headPivot.rotation.set(0, 0, 0);
+    if (rig.torsoPivot) {
+      rig.torsoPivot.rotation.set(0, 0, 0);
+      rig.torsoPivot.position.set(0, 12 * SCALE, 0);
+    }
     if (rig.leftLeg) rig.leftLeg.rotation.x = 0;
     if (rig.rightLeg) rig.rightLeg.rotation.x = 0;
     if (rig.leftArm) rig.leftArm.rotation.set(0, 0, 0);
@@ -2439,6 +2466,35 @@ export function animateEntityRig(group, movedSpeed, pitchDeg, dt, swingT = 0, sl
   } else if (group.rotation.x !== 0 || group.rotation.z !== 0) {
     group.rotation.x = 0;
     group.rotation.z = 0;
+  }
+
+  // Smooth Vanilla Minecraft crouching / sneaking posture (HumanoidModel.crouching: 0.5 rad forward torso lean, lowered head & shoulders, tucked hips)
+  let crouch = 0;
+  if (rig.torsoPivot) {
+    const targetCrouch = sneaking ? 1 : 0;
+    rig.crouchAmt = (rig.crouchAmt || 0) + (targetCrouch - (rig.crouchAmt || 0)) * Math.min(1, dt * 14);
+    if (Math.abs(rig.crouchAmt) < 0.002) rig.crouchAmt = 0;
+    crouch = rig.crouchAmt;
+    rig.torsoPivot.rotation.x = 0.5 * crouch;
+    rig.torsoPivot.position.set(0, (12 - 1.8 * crouch) * SCALE, -2.2 * crouch * SCALE);
+    if (rig.headPivot) {
+      rig.headPivot.position.set(0, (24 - 3.2 * crouch) * SCALE, 3.4 * crouch * SCALE);
+    }
+    if (rig.rightArm) {
+      rig.rightArm.position.set(-6 * SCALE, (22 - 2.8 * crouch) * SCALE, 2.2 * crouch * SCALE);
+    }
+    if (rig.leftArm) {
+      rig.leftArm.position.set(6 * SCALE, (22 - 2.8 * crouch) * SCALE, 2.2 * crouch * SCALE);
+    }
+    if (rig.rightLeg) {
+      rig.rightLeg.position.set(-2 * SCALE, (12 - 1.2 * crouch) * SCALE, -2.4 * crouch * SCALE);
+    }
+    if (rig.leftLeg) {
+      rig.leftLeg.position.set(2 * SCALE, (12 - 1.2 * crouch) * SCALE, -2.4 * crouch * SCALE);
+    }
+    if (group.userData && group.userData.nameTag) {
+      group.userData.nameTag.position.y = 2.3 - 0.25 * crouch;
+    }
   }
 
   if (rig.headPivot) {
@@ -2452,27 +2508,28 @@ export function animateEntityRig(group, movedSpeed, pitchDeg, dt, swingT = 0, sl
     return;
   }
 
+  const armCrouchBias = -0.38 * crouch;
   if (movedSpeed > 0.15) {
     rig.walkPhase += dt * Math.min(12, movedSpeed * 2.6);
-    const swing = Math.sin(rig.walkPhase) * 0.65;
+    const swing = Math.sin(rig.walkPhase) * (0.65 - 0.15 * crouch);
     if (rig.rightLeg) rig.rightLeg.rotation.x = swing;
     if (rig.leftLeg) rig.leftLeg.rotation.x = -swing;
     if (!rig.zombieArms) {
-      if (rig.rightArm) rig.rightArm.rotation.x = -swing * 0.8;
-      if (rig.leftArm) rig.leftArm.rotation.x = swing * 0.8;
+      if (rig.rightArm) rig.rightArm.rotation.x = -swing * 0.8 + armCrouchBias;
+      if (rig.leftArm) rig.leftArm.rotation.x = swing * 0.8 + armCrouchBias;
     }
   } else {
     const damp = Math.min(1, dt * 10);
     if (rig.rightLeg) rig.rightLeg.rotation.x *= 1 - damp;
     if (rig.leftLeg) rig.leftLeg.rotation.x *= 1 - damp;
     if (!rig.zombieArms) {
-      if (rig.rightArm) rig.rightArm.rotation.x *= 1 - damp;
-      if (rig.leftArm) rig.leftArm.rotation.x *= 1 - damp;
+      if (rig.rightArm) rig.rightArm.rotation.x += (armCrouchBias - rig.rightArm.rotation.x) * damp;
+      if (rig.leftArm) rig.leftArm.rotation.x += (armCrouchBias - rig.leftArm.rotation.x) * damp;
     }
   }
 
   // Overlay active right-arm swing (dig / attack / place) in 3rd-person!
   if (swingT > 0 && rig.rightArm) {
-    rig.rightArm.rotation.x = -Math.sin(swingT * Math.PI) * 1.45 - 0.35;
+    rig.rightArm.rotation.x = -Math.sin(swingT * Math.PI) * 1.45 - 0.35 + armCrouchBias * 0.5;
   }
 }

@@ -14,16 +14,19 @@ var planFocusKeywords = []struct {
 	focus string
 	words []string
 }{
+	{"expedition", []string{"末地", "末地城", "外岛", "鞘翅", "潜影", "末影龙", "下界", "堡垒", "烈焰", "要塞", "折跃门", "远征", "遗迹", "试炼密室", "end_city", "elytra", "shulker", "fortress", "stronghold", "expedition", "bastion"}},
+	{"bridge", []string{"搭桥", "铺桥", "架桥", "跨海", "虚空桥", "过峡谷", "铺路", "bridge"}},
+	{"climb", []string{"搭梯", "阶梯", "修梯", "爬塔", "登顶", "上塔", "上楼", "stair", "climb", "tower"}},
 	{"farm", []string{"农田", "耕地", "耕", "种植", "播种", "小麦", "骨粉", "收割", "作物", "面包", "farm", "wheat", "crop", "seed", "harvest"}},
 	{"mine", []string{"挖矿", "矿", "铁", "煤", "钻石", "掘进", "矿道", "下矿", "mine", "ore", "iron", "coal", "diamond"}},
 	{"wood", []string{"砍树", "木头", "原木", "伐木", "木材", "log", "wood", "tree"}},
 	{"hunt", []string{"狩猎", "猎", "肉", "动物", "hunt", "meat"}},
-	{"build", []string{"建造", "盖房", "房子", "房屋", "搭建", "屋顶", "地基", "build", "house", "shelter"}},
+	{"build", []string{"建造", "盖房", "房子", "房屋", "搭建", "屋顶", "地基", "维修", "修补", "build", "house", "shelter", "repair"}},
 	{"base", []string{"存", "箱", "整理", "背包", "压缩", "stash", "chest", "inventory", "storage"}},
 }
 
 // classifyPlanFocus maps free-form plan text to a focus ("" when nothing recognisable). Highest keyword count
-// wins; ties resolve by declaration order (farm > mine > wood > hunt > build > base).
+// wins; ties resolve by declaration order.
 func classifyPlanFocus(texts ...string) string {
 	joined := strings.ToLower(strings.Join(texts, " "))
 	best, bestScore := "", 0
@@ -41,7 +44,7 @@ func classifyPlanFocus(texts ...string) string {
 
 func isPlanFocus(focus string) bool {
 	switch focus {
-	case "farm", "mine", "wood", "hunt", "build", "base":
+	case "expedition", "bridge", "climb", "farm", "mine", "wood", "hunt", "build", "base":
 		return true
 	}
 	return false
@@ -107,6 +110,14 @@ func planAlignedGoal(focus string, g CruiseGoalCandidate) bool {
 	switch g.Kind {
 	case "explore":
 		return planAllowsExplore(focus)
+	case "repair_structure":
+		return focus == "build" || focus == "base" || focus == "farm"
+	case "bridge_gap":
+		return focus == "bridge" || focus == "expedition"
+	case "build_stairs":
+		return focus == "climb" || focus == "expedition" || focus == "build" || focus == "mine"
+	case "expedition_advance":
+		return focus == "expedition" || focus == "bridge" || focus == "climb"
 	case "gather":
 		t := strings.ToLower(g.Target)
 		if strings.Contains(t, "log") || strings.Contains(t, "stem") {
