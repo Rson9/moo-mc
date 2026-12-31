@@ -311,6 +311,18 @@ CREATE TABLE IF NOT EXISTS rl_traces (
 CREATE INDEX IF NOT EXISTS idx_rl_traces_ts ON rl_traces(ts_ms);
 CREATE INDEX IF NOT EXISTS idx_rl_traces_src_act ON rl_traces(source, action);
 
+-- One row per distinct game world the agent has played in. Every event table can be attributed to a world by
+-- ts_ms range; the primary fact tables (rl_traces, progress, tool_calls, brain_turns) also carry world_id directly
+-- so training / analysis can filter by world without joins.
+CREATE TABLE IF NOT EXISTS worlds (
+	id TEXT PRIMARY KEY,
+	server TEXT NOT NULL DEFAULT '',
+	username TEXT NOT NULL DEFAULT '',
+	build TEXT NOT NULL DEFAULT '',
+	first_ts_ms INTEGER NOT NULL,
+	last_ts_ms INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS lifecycles (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	ts_ms INTEGER NOT NULL,
@@ -508,6 +520,10 @@ func Init(dir string) {
 		return
 	}
 	migrateRLTracesColumns(db)
+	for _, tbl := range []string{"rl_traces", "progress", "tool_calls", "brain_turns"} {
+		addColumnIfMissing(db, tbl, "world_id", "TEXT NOT NULL DEFAULT ''")
+		_, _ = db.Exec("CREATE INDEX IF NOT EXISTS idx_" + tbl + "_world ON " + tbl + "(world_id)")
+	}
 	addColumnIfMissing(db, "auto_steps", "focus", "TEXT NOT NULL DEFAULT ''")
 	addColumnIfMissing(db, "brain_turns", "effort", "TEXT NOT NULL DEFAULT ''")
 	for _, pc := range [][2]string{
@@ -547,6 +563,47 @@ func Init(dir string) {
 	globalMu.Unlock()
 	if old != nil {
 		old.close()
+	}
+}
+
+var curWorld atomic.Value // string
+
+// WorldID returns the id of the game world the agent is currently playing in ("" before SetWorld).
+func WorldID() string {
+	v, _ := curWorld.Load().(string)
+	return v
+}
+
+// SetWorld registers (or resumes) the game world for this process and stamps all subsequent fact rows with it.
+// A world is identified by WORLD_ID (explicit override, set it when resetting/recreating the server world);
+// otherwise the most recent world previously seen on the same server address is resumed, else a new id is minted.
+func SetWorld(server, username string) string {
+	globalMu.RLock()
+	l := global
+	globalMu.RUnlock()
+	if l == nil {
+		return ""
+	}
+	id := strings.TrimSpace(os.Getenv("WORLD_ID"))
+	if id == "" {
+		_ = l.db.QueryRow(`SELECT id FROM worlds WHERE server=? ORDER BY first_ts_ms DESC LIMIT 1`, server).Scan(&id)
+	}
+	now := time.Now()
+	if id == "" {
+		id = "w" + now.Format("060102-1504")
+	}
+	_, _ = l.db.Exec(
+		`INSERT INTO worlds(id,server,username,build,first_ts_ms,last_ts_ms) VALUES(?,?,?,?,?,?)
+		 ON CONFLICT(id) DO UPDATE SET server=excluded.server, username=excluded.username, build=excluded.build, last_ts_ms=excluded.last_ts_ms`,
+		id, server, username, BuildVersion(), now.UnixMilli(), now.UnixMilli(),
+	)
+	curWorld.Store(id)
+	return id
+}
+
+func (l *logger) touchWorld() {
+	if id := WorldID(); id != "" {
+		_, _ = l.db.Exec(`UPDATE worlds SET last_ts_ms=? WHERE id=?`, time.Now().UnixMilli(), id)
 	}
 }
 
@@ -1141,6 +1198,7 @@ func (l *logger) loop() {
 			flush()
 		case <-checkpointTicker.C:
 			flush()
+			l.touchWorld()
 			_, _ = l.db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
 		case <-pruneTicker.C:
 			flush()
@@ -1195,11 +1253,11 @@ func (l *logger) insertOne(tx *sql.Tx, ev *rawEvent) {
 			`INSERT INTO rl_traces(
 				ts_ms,source,dim,obs_schema_ver,action_exec_ver,policy_ver,model,episode_id,
 				chosen_by,valid_mask,obs_blob,next_obs_blob,action,reward,
-				delta_inv_val,delta_y,delta_hp,done,ok,dur_ms
-			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+				delta_inv_val,delta_y,delta_hp,done,ok,dur_ms,world_id
+			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			ev.tsMs, r.Source, r.Dim, r.ObsSchemaVer, r.ActionExecVer, r.PolicyVer, r.Model, r.EpisodeID,
 			r.ChosenBy, r.ValidMask, encodeObsBlob(r.Obs), nextBlob, r.Action, r.Reward,
-			r.DeltaInvVal, r.DeltaY, r.DeltaHP, boolToInt(r.Done), boolToInt(r.OK), r.DurMs,
+			r.DeltaInvVal, r.DeltaY, r.DeltaHP, boolToInt(r.Done), boolToInt(r.OK), r.DurMs, WorldID(),
 		)
 		return
 	}
@@ -1209,27 +1267,27 @@ func (l *logger) insertOne(tx *sql.Tx, ev *rawEvent) {
 		toolsStr, toolsCnt := asJoinedStrings(f["tools"])
 		remStr, _ := asJoinedStrings(f["reminders"])
 		_, _ = tx.Exec(
-			`INSERT INTO brain_turns(ts_ms,wake_reason,model,tools,tool_count,reply_len,prompt_tok,cached_tok,comp_tok,total_tok,llm_ms,ttft_ms,stream_ms,turn_cooldown_ms,observe_masked,reminders,history_len,finish_reason,effort)
-			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			`INSERT INTO brain_turns(ts_ms,wake_reason,model,tools,tool_count,reply_len,prompt_tok,cached_tok,comp_tok,total_tok,llm_ms,ttft_ms,stream_ms,turn_cooldown_ms,observe_masked,reminders,history_len,finish_reason,effort,world_id)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			ev.tsMs, asStr(f["wake_reason"]), asStr(f["model"]), toolsStr, toolsCnt,
 			asInt(f["reply_len"]), asInt(f["prompt_tok"]), asInt(f["cached_tok"]),
 			asInt(f["comp_tok"]), asInt(f["total_tok"]), asInt(f["llm_ms"]),
 			asInt(f["ttft_ms"]), asInt(f["stream_ms"]), asInt(f["turn_cooldown_ms"]),
 			boolToInt(asBool(f["observe_masked"])), remStr, asInt(f["history_len"]),
-			asStr(f["finish_reason"]), asStr(f["effort"]),
+			asStr(f["finish_reason"]), asStr(f["effort"]), WorldID(),
 		)
 	case "tool_call":
 		x0, y0, z0 := asPos3(f["pos_before"])
 		x1, y1, z1 := asPos3(f["pos_after"])
 		outStr := asStr(f["out"])
 		_, _ = tx.Exec(
-			`INSERT INTO tool_calls(ts_ms,tool,desc,args,dur_ms,ok,reason,dup,dim,x0,y0,z0,x1,y1,z1,hp0,hp1,food,inv_used,out_len,out)
-			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			`INSERT INTO tool_calls(ts_ms,tool,desc,args,dur_ms,ok,reason,dup,dim,x0,y0,z0,x1,y1,z1,hp0,hp1,food,inv_used,out_len,out,world_id)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			ev.tsMs, asStr(f["tool"]), asStr(f["desc"]), asStr(f["args"]),
 			asInt(f["dur_ms"]), boolToInt(asBoolDefault(f["ok"], true)),
 			asStr(f["reason"]), boolToInt(asBool(f["dup"])), asStr(f["dim"]),
 			x0, y0, z0, x1, y1, z1, asFloat(f["hp_before"]), asFloat(f["hp_after"]),
-			asInt(f["food"]), asInt(f["inv_used"]), len(outStr), outStr,
+			asInt(f["food"]), asInt(f["inv_used"]), len(outStr), outStr, WorldID(),
 		)
 	case "compaction":
 		_, _ = tx.Exec(
@@ -1326,8 +1384,8 @@ func (l *logger) insertOne(tx *sql.Tx, ev *rawEvent) {
 	case "progress":
 		x, y, z := asPos3(f["pos"])
 		_, _ = tx.Exec(
-			`INSERT INTO progress(ts_ms,build,dim,x,y,z,hp,food,inv_used,inv_value,pick_tier,edible,focus,stage,todo,task_kind,farmland,crops_mature,crops_growing,hydrated,structures,struct_total,struct_missing,chunks,pois,on_water,vec_chunks,vec_bytes,scan_done,scan_skip,supply_hits,supply_misses,hostile_dist,underground,is_night)
-			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			`INSERT INTO progress(ts_ms,build,dim,x,y,z,hp,food,inv_used,inv_value,pick_tier,edible,focus,stage,todo,task_kind,farmland,crops_mature,crops_growing,hydrated,structures,struct_total,struct_missing,chunks,pois,on_water,vec_chunks,vec_bytes,scan_done,scan_skip,supply_hits,supply_misses,hostile_dist,underground,is_night,world_id)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			ev.tsMs, asStr(f["build"]), asStr(f["dim"]), x, y, z, asFloat(f["hp"]), asInt(f["food"]),
 			asInt(f["inv_used"]), asFloat(f["inv_value"]), asInt(f["pick_tier"]), asInt(f["edible"]),
 			asStr(f["focus"]), asStr(f["stage"]), asStr(f["todo"]), asStr(f["task_kind"]),
@@ -1336,7 +1394,7 @@ func (l *logger) insertOne(tx *sql.Tx, ev *rawEvent) {
 			asInt(f["chunks"]), asInt(f["pois"]), boolToInt(asBool(f["on_water"])),
 			asInt(f["vec_chunks"]), asInt(f["vec_bytes"]), asInt(f["scan_done"]), asInt(f["scan_skip"]),
 			asInt(f["supply_hits"]), asInt(f["supply_misses"]), asFloat(f["hostile_dist"]),
-			boolToInt(asBool(f["underground"])), boolToInt(asBool(f["is_night"])),
+			boolToInt(asBool(f["underground"])), boolToInt(asBool(f["is_night"])), WorldID(),
 		)
 	case "struct_event":
 		_, _ = tx.Exec(

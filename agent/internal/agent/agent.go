@@ -568,7 +568,8 @@ func New(cfg Config) *MooAgent {
 	cfg.DataDir = dataDir
 	cfg.IdleThrottle = true
 	telemetry.Init(dataDir)
-	telemetry.Emit("lifecycle", map[string]any{"kind": "boot", "username": cfg.Username, "model": cfg.Model, "detail": "build=" + telemetry.BuildVersion()})
+	worldID := telemetry.SetWorld(cfg.MCAddr, cfg.Username)
+	telemetry.Emit("lifecycle", map[string]any{"kind": "boot", "username": cfg.Username, "model": cfg.Model, "detail": "build=" + telemetry.BuildVersion() + " world=" + worldID})
 	statePath := filepath.Join(dataDir, "state.db")
 	a := &MooAgent{
 		cfg:           cfg,
