@@ -2,7 +2,9 @@ package motion
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestIsUndergroundAndCanopyExclusion(t *testing.T) {
@@ -123,7 +125,7 @@ func TestPlanTwoStageActivatesDiggingPastPartialDeadEndWall(t *testing.T) {
 	ctl.SetBlockOps(&BlockOps{
 		BreakBlock: func(_ context.Context, _, _, _ int) bool { return true },
 	})
-	res, usable := ctl.planTwoStageWithTimeout(BlockPos{3, 64, 8}, newGoalNear(11, 64, 8, 1.0), nil, nil, false, testThinkTimeout)
+	res, usable := ctl.planTwoStageWithTimeout(BlockPos{3, 64, 8}, newGoalNear(11, 64, 8, 1.0), nil, nil, nil, false, testThinkTimeout)
 	if !usable || res.status != "success" {
 		t.Fatalf("expected Stage 2 digging to solve past dead-end wall, got status=%s usable=%v len=%d", res.status, usable, len(res.path))
 	}
@@ -212,5 +214,57 @@ func TestPathfinderNeverDropsOntoFarmlandOrPlugsIrrigationWater(t *testing.T) {
 		if w.GetBlockName(mv.pos.X, mv.pos.Y-1, mv.pos.Z) == "farmland" && mv.pos.Y < 65 {
 			t.Fatalf("generated illegal 1-block drop onto farmland at %+v (100%% tramples crops)", mv.pos)
 		}
+	}
+}
+
+func TestGotoGoalNoWorldMuSelfDeadlockAndNoFailedOpSpin(t *testing.T) {
+	w, ch := makeFlatChunk(t, "stone")
+	w.Dimension = "minecraft:the_nether"
+	w.PositionReady = true
+	w.X, w.Y, w.Z = 4.5, 64, 4.5
+	stone := blockStateID(t, "stone")
+	// Wall completely sealing x=5 so A* must dig (5,64,4) or (5,65,4) to reach (8,64,4)
+	for z := 0; z < 16; z++ {
+		for y := 64; y <= 67; y++ {
+			ch.SetBlockState(5, y, z, stone)
+		}
+	}
+
+	ctl := NewController(nil, w)
+	var breakAttempts atomic.Int32
+	ctl.SetBlockOps(&BlockOps{
+		BreakBlock: func(ctx context.Context, x, y, z int) bool {
+			breakAttempts.Add(1)
+			return false // simulate unsafe_underfoot_dig / unbreakable failure
+		},
+	})
+
+	// Hammer w.Mu.Lock() concurrently from another goroutine: if GotoGoal ever re-entrantly calls
+	// w.DimName() while holding w.Mu.RLock(), Go's sync.RWMutex deadlocks immediately!
+	stopWriter := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-stopWriter:
+				return
+			default:
+				w.Mu.Lock()
+				w.Mu.Unlock()
+			}
+		}
+	}()
+	defer close(stopWriter)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	res := ctl.Goto(ctx, 8.5, 64, 4.5, 0.8, 2*time.Second)
+	if res.Reason == "cancelled" {
+		t.Fatalf("GotoGoal timed out / deadlocked under concurrent World.Mu writer!")
+	}
+	if res.OK {
+		t.Fatalf("expected GotoGoal to fail when all wall blocks fail BreakBlock, got %+v", res)
+	}
+	if n := breakAttempts.Load(); n > 4 {
+		t.Fatalf("failedOp tight-loop regression: expected <= 4 BreakBlock attempts before aborting, got %d", n)
 	}
 }

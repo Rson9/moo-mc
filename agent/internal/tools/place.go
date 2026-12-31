@@ -667,6 +667,10 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 		supName == "loom" || supName == "cartography_table" || supName == "repeater" ||
 		supName == "comparator" || supName == "note_block"
 	if needSneak {
+		if tb.Ctrl != nil {
+			tb.Ctrl.SetSneak(true)
+			defer tb.Ctrl.SetSneak(false)
+		}
 		_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerInput, pk.UnsignedByte(0x20)))
 		time.Sleep(60 * time.Millisecond)
 		defer func() {

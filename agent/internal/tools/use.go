@@ -15,8 +15,30 @@ import (
 )
 
 func isLiquidItem(name string) bool {
+	if name == "powder_snow_bucket" || name == "milk_bucket" {
+		// powder_snow_bucket is a SolidBucketItem (placed via C2SPlayUseItemOn); milk_bucket is drinkable.
+		return false
+	}
 	return name == "bucket" || strings.HasSuffix(name, "_bucket") ||
 		name == "glass_bottle" || name == "fishing_rod"
+}
+
+// isBlockTransformerItem matches MC 26.4.1 items carrying DataComponents.BLOCK_TRANSFORMER
+// (data/minecraft/block_transformer/{hoe,axe,shovel,honeycomb}.json).
+// In vanilla BlockTransformer.playerHasBlockingItemUseIntent, main-hand UseItemOn returns PASS
+// when offhand holds a BLOCKS_ATTACKS item (shield) unless player.isSecondaryUseActive() (sneaking).
+func isBlockTransformerItem(name string) bool {
+	return proto.ItemHasTag(name, proto.ItemTagHoe|proto.ItemTagAxe|proto.ItemTagShovel) || name == "honeycomb"
+}
+
+func (tb *Toolbox) hasBlockingOffhandItem() bool {
+	if tb == nil || tb.World == nil {
+		return false
+	}
+	tb.World.Mu.RLock()
+	off := tb.World.Inv[45]
+	tb.World.Mu.RUnlock()
+	return off.Count > 0 && off.Name == "shield"
 }
 
 func holdUseDuration(itemName string) time.Duration {
@@ -1866,17 +1888,6 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 		if tb.isAdventure() && !isBlockSwitch && (held == "bucket" || held == "water_bucket" || held == "lava_bucket") {
 			return map[string]any{"ok": false, "reason": "adventure_mode", "hint": "当前处于冒险模式，不能用桶打水或倒水。"}
 		}
-		tb.Ctrl.LookAt(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5)
-		time.Sleep(60 * time.Millisecond)
-		if !isBlockSwitch && (fresh == "water" || fresh == "lava" || isLiquidItem(held)) {
-			tb.World.Mu.RLock()
-			yaw, pitch := tb.World.Yaw, tb.World.Pitch
-			tb.World.Mu.RUnlock()
-			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(yaw), pk.Float(pitch)))
-			time.Sleep(400 * time.Millisecond)
-			tb.syncInventoryNow()
-			return map[string]any{"ok": true, "action": "activate_item_on_block", "block": fresh, "pos": [3]int{bx, by, bz}, "item": equipped, "heldNow": tb.World.HeldItem().Name}
-		}
 		if fresh == "respawn_anchor" && tb.World.DimName() != "the_nether" {
 			return map[string]any{
 				"ok":     false,
@@ -1886,18 +1897,17 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 				"hint":   "在主世界或末地使用充能的重生锚会直接爆炸！仅下界可安全使用重生锚。",
 			}
 		}
-		// Tilling needs AIR directly above the soil (vanilla HoeItem) and the player not standing right on top of
-		// the tile being converted to 0.9375-high farmland or bobbing in an irrigation trench.
-		isHoe := strings.HasSuffix(held, "_hoe") || strings.HasSuffix(itemKw, "_hoe")
+		// Tilling needs AIR directly above the soil (vanilla BlockTransformer hoe.json) and the player not standing
+		// right on top of the tile being converted to 0.9375-high farmland or bobbing in an irrigation trench.
+		isHoe := proto.ItemHasTag(held, proto.ItemTagHoe) || proto.ItemHasTag(itemKw, proto.ItemTagHoe)
 		if isHoe && isHoeTillable(fresh) {
 			tb.stepBesideTillTarget(ctx, bx, by, bz)
 			if reason, hint := tb.prepareTillSpot(ctx, bx, by, bz); reason != "" {
 				return map[string]any{"ok": false, "reason": reason, "block": fresh, "pos": [3]int{bx, by, bz}, "item": equipped, "hint": hint}
 			}
 		}
-		// Lower reflex offhand shield if raised and mark main hand busy so 20Hz tick reflex never blocks UseItemOn
-		// (vanilla ServerGamePacketListenerImpl.handleUseItemOn ignores UseItemOn while player.isUsingItem() is true!)
-		// or steals rotation / HeldSlot mid-click.
+		// Lower reflex offhand shield if raised and mark main hand busy BEFORE either C2SPlayUseItem (bucket)
+		// or C2SPlayUseItemOn so 20Hz tick reflex never blocks interaction or steals rotation / HeldSlot mid-click.
 		tb.World.Mu.Lock()
 		wasShield := tb.World.ReflexShieldUp
 		tb.World.ReflexShieldUp = false
@@ -1914,7 +1924,7 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 		}()
 
 		// Goto, prepareTillSpot (digBlockAt), or 20Hz Reflex can switch HeldSlot away from itemKw before packet send.
-		// Always re-assert the requested item in hotbar right before firing C2SPlayUseItemOn!
+		// Always re-assert the requested item in hotbar right before firing C2SPlayUseItem / C2SPlayUseItemOn!
 		equipSlot := -1
 		if itemKw != "" {
 			equipSlot = tb.ensureInHotbarByKeyword(itemKw)
@@ -1933,7 +1943,42 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 			}
 			equipped = tb.World.HeldItem().Name
 			held = equipped
-			isHoe = strings.HasSuffix(held, "_hoe")
+			isHoe = proto.ItemHasTag(held, proto.ItemTagHoe)
+		}
+		if !isBlockSwitch && (fresh == "water" || fresh == "lava" || isLiquidItem(held)) {
+			// Vanilla BucketItem.use() raycasts from eyes along (Yaw, Pitch): when pouring a liquid onto a
+			// solid block whose top is open, aim at its exposed top face (by+0.98) instead of buried center
+			// (by+0.5) so shallow-angle rays never clip the rim of a 1x1 irrigation pit!
+			aimY := float64(by) + 0.5
+			if world.IsSolid(fresh) && world.IsPassable(tb.World.GetBlockName(bx, by+1, bz)) {
+				aimY = float64(by) + 0.98
+			}
+			tb.Ctrl.LookAt(float64(bx)+0.5, aimY, float64(bz)+0.5)
+			time.Sleep(70 * time.Millisecond)
+			tb.World.Mu.RLock()
+			yaw, pitch := tb.World.Yaw, tb.World.Pitch
+			tb.World.Mu.RUnlock()
+			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(yaw), pk.Float(pitch)))
+			time.Sleep(400 * time.Millisecond)
+			tb.syncInventoryNow()
+			return map[string]any{"ok": true, "action": "activate_item_on_block", "block": fresh, "pos": [3]int{bx, by, bz}, "item": equipped, "heldNow": tb.World.HeldItem().Name}
+		}
+
+		// Vanilla MC 26.4.1 BlockTransformer.playerHasBlockingItemUseIntent returns PASS for ALL
+		// hoe / axe / shovel / honeycomb main-hand block transforms whenever a shield is in offhand
+		// UNLESS player.isSecondaryUseActive() (sneak) is true! Hold sneak cleanly across UseItemOn.
+		sneakForTransformer := isBlockTransformerItem(held) && tb.hasBlockingOffhandItem()
+		if sneakForTransformer {
+			if tb.Ctrl != nil {
+				tb.Ctrl.SetSneak(true)
+				defer tb.Ctrl.SetSneak(false)
+			}
+			if tb.Client != nil {
+				_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerInput, pk.UnsignedByte(0x20)))
+				defer func() {
+					_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayPlayerInput, pk.UnsignedByte(0x00)))
+				}()
+			}
 		}
 		aimY := float64(by) + 0.5
 		hitY := float32(0.5)
@@ -1951,8 +1996,13 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 			}
 			// Never write C2SPlayMovePlayer* outside physics.go:Step()! MC 26.4.1 enforces at most 1 MovePlayer
 			// packet per ClientTickEnd (0x0D) and kicks with invalid_player_movement on duplicate move packets.
-			// Sleeping 60ms lets Step() transmit the updated look + ClientTickEnd cleanly.
-			time.Sleep(60 * time.Millisecond)
+			// Sleeping >=75ms guarantees at least one 50ms Step() tick transmits both C2SPlayPlayerInput (sneak)
+			// and the updated look + ClientTickEnd cleanly before UseItemOn arrives.
+			waitMs := 60 * time.Millisecond
+			if sneakForTransformer {
+				waitMs = 75 * time.Millisecond
+			}
+			time.Sleep(waitMs)
 			_ = tb.Client.WritePacket(pk.Marshal(
 				proto.C2SPlayUseItemOn, pk.VarInt(0),
 				pk.Long(world.EncodeBlockPos(bx, by, bz)),

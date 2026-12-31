@@ -144,6 +144,7 @@ type Movements struct {
 	PreferSurface                  bool
 	RetreatSafe                    bool
 	VisitedPenalty                 map[BlockPos]int
+	FailedBlocks                   map[BlockPos]bool
 }
 
 func isNaturalRoofBlock(name string) bool {
@@ -598,6 +599,9 @@ func (m *Movements) safeToBreak(b blockInfo) bool {
 	if !b.physical || !isSafeDiggableTerrain(b.name) {
 		return false
 	}
+	if m.FailedBlocks[b.pos] {
+		return false
+	}
 	// Never break a block touching lava/water on any side or above.
 	for _, off := range [5][3]int{{1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}, {0, 1, 0}} {
 		nb := m.getBlock(b.pos, off[0], off[1], off[2])
@@ -686,8 +690,8 @@ func (m *Movements) getMoveForward(node BlockPos, dir [2]int, neighbors *[]Move)
 	var toPlace []placeAction
 
 	if !blockD.physical && !blockC.liquid && !blockC.climbable {
-		if !m.CanPlace {
-			return // no scaffolding blocks
+		if !m.CanPlace || m.FailedBlocks[blockD.pos] {
+			return // no scaffolding blocks or block previously failed placement
 		}
 		// Any expanded node already has solid footing (natural or scaffolded by prior move).
 		if blockD.name != "air" && blockD.name != "cave_air" && blockD.name != "void_air" &&
@@ -1045,7 +1049,7 @@ func (m *Movements) getMoveUp(node BlockPos, neighbors *[]Move) {
 	}
 
 	// 1x1 pillar up when Allow1By1Towers & CanPlace are enabled (any expanded node already has solid footing).
-	if m.Allow1By1Towers && m.CanPlace && block1.safe && node.Y < 318 {
+	if m.Allow1By1Towers && m.CanPlace && !m.FailedBlocks[node] && block1.safe && node.Y < 318 {
 		blockAbove := m.getBlock(node, 0, 1, 0)
 		if !blockAbove.safe {
 			return
@@ -1824,11 +1828,11 @@ func shouldPreferSurface(w *world.World, start BlockPos, goal Goal, goalHint *Bl
 	return start.Y >= 58 && !HasNaturalRoof(w, start.X, start.Y, start.Z, 16)
 }
 
-func (ctl *Controller) planTwoStage(startBlock BlockPos, goal Goal, goalHint *BlockPos, visited map[BlockPos]int, forceTerrain bool) (astarResult, bool) {
-	return ctl.planTwoStageWithTimeout(startBlock, goal, goalHint, visited, forceTerrain, defaultThinkTimeout)
+func (ctl *Controller) planTwoStage(startBlock BlockPos, goal Goal, goalHint *BlockPos, visited map[BlockPos]int, failedBlocks map[BlockPos]bool, forceTerrain bool) (astarResult, bool) {
+	return ctl.planTwoStageWithTimeout(startBlock, goal, goalHint, visited, failedBlocks, forceTerrain, defaultThinkTimeout)
 }
 
-func (ctl *Controller) planTwoStageWithTimeout(startBlock BlockPos, goal Goal, goalHint *BlockPos, visited map[BlockPos]int, forceTerrain bool, thinkTimeout time.Duration) (astarResult, bool) {
+func (ctl *Controller) planTwoStageWithTimeout(startBlock BlockPos, goal Goal, goalHint *BlockPos, visited map[BlockPos]int, failedBlocks map[BlockPos]bool, forceTerrain bool, thinkTimeout time.Duration) (astarResult, bool) {
 	if thinkTimeout <= 0 {
 		thinkTimeout = defaultThinkTimeout
 	}
@@ -1881,6 +1885,7 @@ func (ctl *Controller) planTwoStageWithTimeout(startBlock BlockPos, goal Goal, g
 		tm.PreferSurface = preferSurf
 		tm.RetreatSafe = retreatSafe
 		tm.VisitedPenalty = visited
+		tm.FailedBlocks = failedBlocks
 		if retreatSafe {
 			tm.MaxDropDown = 2
 			// Never stop to dig/tower while fleeing lethal hostiles!
@@ -1953,7 +1958,10 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 	startDmgSeq := ctl.world.DamageSeq
 	startDeathSeq := ctl.world.DeathSeq
 	startChatSeq := ctl.world.ChatSeq
-	dimName := ctl.world.DimName()
+	dimName := strings.TrimPrefix(ctl.world.Dimension, "minecraft:")
+	if dimName == "" {
+		dimName = "overworld"
+	}
 	ctl.world.Mu.RUnlock()
 
 	var deadline time.Time
@@ -1998,6 +2006,7 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 	openedDoors := make(map[[2]int]time.Time)
 	openedDoorPos := make(map[[2]int]BlockPos)
 	visitedCounts := make(map[BlockPos]int, 64)
+	failedBlocks := make(map[BlockPos]bool)
 	lastVisitedCell := BlockPos{X: math.MinInt32}
 
 	type spliceResult struct {
@@ -2135,7 +2144,7 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 
 		if len(path) == 0 {
 			startBlock := ctl.startBlockForPos(cx, cy, cz)
-			res, usable := ctl.planTwoStage(startBlock, goal, goalHint, visitedCounts, stuckReplans > 0)
+			res, usable := ctl.planTwoStage(startBlock, goal, goalHint, visitedCounts, failedBlocks, stuckReplans > 0)
 			totalReplans++
 			totalNodesExpanded += res.visitedNodes
 			totalPlanMs += res.elapsed.Milliseconds()
@@ -2186,14 +2195,18 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 				for k, v := range visitedCounts {
 					visitedSnap[k] = v
 				}
-				go func(anchor BlockPos, vs map[BlockPos]int) {
-					res, ok := ctl.planTwoStage(anchor, goal, goalHint, vs, false)
+				failedSnap := make(map[BlockPos]bool, len(failedBlocks))
+				for k, v := range failedBlocks {
+					failedSnap[k] = v
+				}
+				go func(anchor BlockPos, vs map[BlockPos]int, fb map[BlockPos]bool) {
+					res, ok := ctl.planTwoStage(anchor, goal, goalHint, vs, fb, false)
 					if ok && len(res.path) > 0 {
 						ch <- spliceResult{anchor: anchor, wps: postProcessPath(ctl.world, res.path)}
 					} else {
 						ch <- spliceResult{anchor: anchor}
 					}
-				}(tail, visitedSnap)
+				}(tail, visitedSnap, failedSnap)
 			}
 		}
 
@@ -2206,6 +2219,7 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 					if !world.IsPassable(ctl.world.GetBlockName(bp.X, bp.Y, bp.Z)) {
 						ctl.fullStop()
 						if !ops.BreakBlock(ctx, bp.X, bp.Y, bp.Z) {
+							failedBlocks[bp] = true
 							failedOp = true
 							break
 						}
@@ -2225,6 +2239,7 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 					if world.IsPassable(ctl.world.GetBlockName(act.pos.X, act.pos.Y, act.pos.Z)) {
 						ctl.fullStop()
 						if !ops.PlaceBlock(ctx, act.pos.X, act.pos.Y, act.pos.Z) {
+							failedBlocks[act.pos] = true
 							failedOp = true
 							break
 						}
@@ -2240,6 +2255,14 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 				spliceCh = nil
 				stuckReplans++
 				lastNodeTime = time.Now()
+				if stuckReplans >= 3 {
+					return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "stuck"}
+				}
+				select {
+				case <-ctx.Done():
+					return GotoResult{OK: false, Arrived: false, Moved: movedRounded, Pos: posInt, Reason: "cancelled"}
+				case <-time.After(150 * time.Millisecond):
+				}
 				continue
 			}
 			if modified {

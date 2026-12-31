@@ -575,6 +575,9 @@ func New(cfg Config) *MooAgent {
 		MemoryPath:       filepath.Join(dataDir, "memory.json"),
 		StrategyPath:     filepath.Join(dataDir, "strategy.json"),
 		OnLog:            a.Log,
+		OnMacroStall: func() {
+			a.TriggerSlowBrain("anomaly_stall")
+		},
 	})
 	a.brain.SetTodoProvider(a.todos.RenderForPrompt)
 	a.brain.SetMarkProvider(a.marks.RenderForPrompt)
@@ -917,8 +920,26 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 						}
 					}
 				}
+				damageReason := "unknown"
+				switch {
+				case attackerName != "":
+					damageReason = "attack:" + attackerName
+				case airNow <= 0 && (world.IsLiquid(eyeBlkSnap) || world.IsLiquid(feetBlkSnap)):
+					damageReason = "drowning"
+				case feetBlkSnap == "lava" || eyeBlkSnap == "lava":
+					damageReason = "lava"
+				case onFireNow:
+					damageReason = "on_fire"
+				case h.Food <= 0:
+					damageReason = "starvation"
+				case world.IsSolid(eyeBlkSnap):
+					damageReason = "suffocation"
+				case !onGroundNow || vyNow < -0.5:
+					damageReason = "fall"
+				}
 				telemetry.Emit("vital", map[string]any{
 					"kind":        "damage",
+					"reason":      damageReason,
 					"dim":         dimSnap,
 					"pos":         [3]int{px, py, pz},
 					"vy":          math.Round(vyNow*1000) / 1000,

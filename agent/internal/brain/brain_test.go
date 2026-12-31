@@ -3,6 +3,7 @@ package brain
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -876,4 +877,139 @@ func TestUpdateRuntimeConfigAndDayRolloverMetrics(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestChatCompletionsSSEStreamingTextAndParallelToolCalls(t *testing.T) {
+	t.Run("streaming_text_with_ttft_stream_ms_and_usage", func(t *testing.T) {
+		var gotStream any
+		var gotStreamOpts map[string]any
+		var gotAccept string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAccept = r.Header.Get("Accept")
+			var req map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatalf("decode req: %v", err)
+			}
+			gotStream = req["stream"]
+			gotStreamOpts, _ = req["stream_options"].(map[string]any)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fl, _ := w.(http.Flusher)
+			time.Sleep(25 * time.Millisecond)
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"你好\"}}]}\n\n")
+			if fl != nil {
+				fl.Flush()
+			}
+			time.Sleep(25 * time.Millisecond)
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"世界\"},\"finish_reason\":\"stop\"}]}\n\n")
+			if fl != nil {
+				fl.Flush()
+			}
+			fmt.Fprint(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":12,\"total_tokens\":112,\"prompt_tokens_details\":{\"cached_tokens\":80}}}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			if fl != nil {
+				fl.Flush()
+			}
+		}))
+		defer srv.Close()
+
+		b := New(Config{BaseURL: srv.URL, Model: "hy4-flash"})
+		res, err := b.chatWithModel(context.Background(), "hy4-flash", "none", []Message{{Role: "user", Content: "hi"}}, nil, "auto", 256, 5*time.Second)
+		if err != nil {
+			t.Fatalf("chatWithModel SSE error: %v", err)
+		}
+		if gotStream != true || gotStreamOpts["include_usage"] != true || !strings.Contains(gotAccept, "text/event-stream") {
+			t.Fatalf("expected stream=true & include_usage=true & Accept SSE, got stream=%v opts=%v accept=%q", gotStream, gotStreamOpts, gotAccept)
+		}
+		if res.Content != "你好世界" || res.FinishReason != "stop" {
+			t.Fatalf("unexpected streamed content=%q finish=%q", res.Content, res.FinishReason)
+		}
+		if res.Usage.PromptTokens != 100 || res.Usage.CompletionTokens != 12 || res.Usage.TotalTokens != 112 || res.Usage.CachedTokens != 80 {
+			t.Fatalf("unexpected streamed usage: %+v", res.Usage)
+		}
+		if res.TTFTMs < 15 || res.StreamMs < 15 || res.LatencyMs < res.TTFTMs+res.StreamMs-1 {
+			t.Fatalf("expected real TTFT & StreamMs split, got latency=%d ttft=%d stream=%d", res.LatencyMs, res.TTFTMs, res.StreamMs)
+		}
+	})
+
+	t.Run("streaming_parallel_tool_calls_and_duplicate_index_guard", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			chunks := []string{
+				`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"todo","arguments":"{\"desc"}}]}}]}`,
+				`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ription\":\"计划\",\"items\":[]}"}}]}}]}`,
+				`{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_b","type":"function","function":{"name":"mark","arguments":"{\"action\":\"list\"}"}}]}}]}`,
+				// Also test buggy proxy emitting index=0 with a distinct new call ID
+				`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_c","type":"function","function":{"name":"timer","arguments":"{\"action\":\"list\"}"}}]}}]}`,
+				`{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			}
+			for _, c := range chunks {
+				fmt.Fprintf(w, "data: %s\n\n", c)
+			}
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		}))
+		defer srv.Close()
+
+		b := New(Config{BaseURL: srv.URL, Model: "hy4-flash"})
+		res, err := b.chatWithModel(context.Background(), "hy4-flash", "none", []Message{{Role: "user", Content: "go"}}, nil, "auto", 256, 5*time.Second)
+		if err != nil {
+			t.Fatalf("parallel tool_calls SSE error: %v", err)
+		}
+		if len(res.ToolCalls) != 3 {
+			t.Fatalf("expected 3 assembled tool calls, got %d: %+v", len(res.ToolCalls), res.ToolCalls)
+		}
+		if res.ToolCalls[0].ID != "call_a" || res.ToolCalls[0].Function.Name != "todo" || res.ToolCalls[0].Function.Arguments != `{"description":"计划","items":[]}` {
+			t.Fatalf("unexpected tc[0]: %+v", res.ToolCalls[0])
+		}
+		if res.ToolCalls[1].ID != "call_b" || res.ToolCalls[1].Function.Name != "mark" {
+			t.Fatalf("unexpected tc[1]: %+v", res.ToolCalls[1])
+		}
+		if res.ToolCalls[2].ID != "call_c" || res.ToolCalls[2].Function.Name != "timer" {
+			t.Fatalf("unexpected tc[2]: %+v", res.ToolCalls[2])
+		}
+	})
+
+	t.Run("crisis_allows_survival_use_eat_while_cancelling_go", func(t *testing.T) {
+		tb := newTestToolbox(t)
+		tb.World.Health = 5
+		tb.World.Food = 14
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Simulate reflex bumping CrisisSeq while LLM is thinking
+			tb.World.Mu.Lock()
+			tb.World.CrisisSeq++
+			tb.World.Mu.Unlock()
+			writeJSONResponse(t, w, http.StatusOK, map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []map[string]any{
+							{"id": "c_eat", "type": "function", "function": map[string]any{"name": "use", "arguments": `{"description":"紧急进食","action":"eat"}`}},
+							{"id": "c_go", "type": "function", "function": map[string]any{"name": "go", "arguments": `{"description":"走路","x":20,"y":64,"z":20}`}},
+						},
+					},
+				}},
+			})
+		}))
+		defer srv.Close()
+
+		b := New(Config{BaseURL: srv.URL, Model: "hy4-flash"})
+		if _, _, err := b.Step(context.Background(), "着火残血", tb); err != nil {
+			t.Fatalf("Step error: %v", err)
+		}
+		var eatOut, goOut string
+		for _, m := range b.history {
+			if m.Role == "tool" && m.ToolCallID == "c_eat" {
+				eatOut, _ = m.Content.(string)
+			}
+			if m.Role == "tool" && m.ToolCallID == "c_go" {
+				goOut, _ = m.Content.(string)
+			}
+		}
+		if strings.Contains(eatOut, "crisis_reflex_active") {
+			t.Fatalf("survival use(eat) must NOT be cancelled by crisis_reflex_active, got %s", eatOut)
+		}
+		if !strings.Contains(goOut, "crisis_reflex_active") {
+			t.Fatalf("stale go must still be cancelled by crisis_reflex_active, got %s", goOut)
+		}
+	})
 }

@@ -365,3 +365,35 @@ func TestVillageFarmSelfHealingUnplugAndScopedBed(t *testing.T) {
 		t.Fatalf("expected observe(mode=match, block=farmland) to match %d farmland blocks, got total=%v (%v)", len(surviving), obs["total"], obs)
 	}
 }
+
+func TestBlockTransformerAndLiquidItemClassification(t *testing.T) {
+	for _, item := range []string{"wooden_hoe", "stone_hoe", "iron_hoe", "diamond_hoe", "netherite_hoe", "iron_axe", "diamond_shovel", "honeycomb"} {
+		if !isBlockTransformerItem(item) {
+			t.Fatalf("expected %s to be recognized as MC 26.4.1 BlockTransformer item", item)
+		}
+	}
+	for _, item := range []string{"iron_pickaxe", "diamond_sword", "wheat_seeds", "water_bucket", "torch"} {
+		if isBlockTransformerItem(item) {
+			t.Fatalf("did not expect %s to be classified as BlockTransformer item", item)
+		}
+	}
+	if isLiquidItem("powder_snow_bucket") || isLiquidItem("milk_bucket") {
+		t.Fatalf("powder_snow_bucket (SolidBucketItem) and milk_bucket must NOT be treated as BucketItem liquid")
+	}
+	if !isLiquidItem("water_bucket") || !isLiquidItem("lava_bucket") || !isLiquidItem("bucket") {
+		t.Fatalf("expected water_bucket/lava_bucket/bucket to be liquid items")
+	}
+	w := world.New()
+	tb := &Toolbox{World: w}
+	if tb.hasBlockingOffhandItem() {
+		t.Fatalf("empty offhand must not report blocking item")
+	}
+	w.Inv[45] = world.Slot{Name: "shield", Count: 1}
+	if !tb.hasBlockingOffhandItem() {
+		t.Fatalf("offhand shield must report blocking item (DataComponents.BLOCKS_ATTACKS)")
+	}
+	w.Inv[45] = world.Slot{Name: "totem_of_undying", Count: 1}
+	if tb.hasBlockingOffhandItem() {
+		t.Fatalf("totem_of_undying does not have BLOCKS_ATTACKS")
+	}
+}

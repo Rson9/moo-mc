@@ -446,14 +446,21 @@ func (a *MooAgent) runReflexTick(
 				*lastHazardLogAt = time.Now()
 			}
 			tb.Ctrl.SetTarget(&safeTarget)
-			deadline := time.Now().Add(900 * time.Millisecond)
+			// Hold escape up to 2.2s (lava wading is ~0.8m/s + 0.04/tick buoyancy climb) and re-target
+			// if a closer dry bank opens up, so 1-block-deep Nether lava pockets exit cleanly in one pass.
+			deadline := time.Now().Add(2200 * time.Millisecond)
 			for time.Now().Before(deadline) && ctx.Err() == nil {
 				nx, ny, nz := w.Pos()
-				nf := w.GetBlockName(int(math.Floor(nx)), int(math.Floor(ny)), int(math.Floor(nz)))
-				if nf != "lava" && nf != "fire" && nf != "soul_fire" {
+				nix, niy, niz := int(math.Floor(nx)), int(math.Floor(ny)), int(math.Floor(nz))
+				nf := w.GetBlockName(nix, niy, niz)
+				nh := w.GetBlockName(nix, niy+1, niz)
+				if nf != "lava" && nh != "lava" && nf != "fire" && nf != "soul_fire" {
 					break
 				}
-				time.Sleep(60 * time.Millisecond)
+				if closer, ok := findNearestSafeEscape(w, nix, niy, niz); ok {
+					tb.Ctrl.SetTarget(&closer)
+				}
+				time.Sleep(50 * time.Millisecond)
 			}
 			tb.Ctrl.Stop()
 			// Immediately drink Fire Resistance if still burning, or eat safe food if food < 18!
@@ -549,15 +556,10 @@ func (a *MooAgent) runReflexTick(
 		}
 	}
 	// Active afterburn or Wither DoT survival hold: force-eat safe high-saturation food to keep food >= 18
-	// (natural regen threshold) and hold reflex control while onFire && HP is still endangered!
+	// (natural regen threshold). Do not bump CrisisSeq just for eating so Brain survival actions aren't aborted.
 	if ((onFire && !hasFireRes && hp < 18 && food < 18) || (w.EffectLevel(world.EffectWither) > 0 && hp < 16 && food < 20)) &&
 		time.Since(*lastEatAt) >= 2*time.Second {
 		*lastEatAt = time.Now()
-		if onFire && hp < 14 {
-			w.Mu.Lock()
-			w.CrisisSeq++
-			w.Mu.Unlock()
-		}
 		if eatRes := tb.Use(ctx, map[string]any{"action": "eat"}); eatRes["ok"] == true {
 			if already, _ := eatRes["alreadyFull"].(bool); !already {
 				emsg := fmt.Sprintf("燃烧/凋灵掉血强制进食回血: %v (HP=%.0f, food=%v)", eatRes["ate"], hp, eatRes["food"])

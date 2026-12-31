@@ -1,6 +1,7 @@
 package brain
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -65,6 +66,7 @@ type Config struct {
 	MemoryPath       string
 	StrategyPath     string
 	OnLog            func(level, msg string)
+	OnMacroStall     func()
 }
 
 type Message struct {
@@ -139,9 +141,10 @@ type Brain struct {
 	milestoneProvider   func() string
 	worldMemoryProvider func() string
 	strategy            StrategicPlan
-	nextWakeReason      string
-	lastTurnCooldownMs  int64
-	lastFoldHistLen     int
+	nextWakeReason         string
+	lastTurnCooldownMs     int64
+	lastFoldHistLen        int
+	consecutiveMacroStalls int
 }
 
 // SetNextWakeReason tags the upcoming Step() with the scheduler wake source for structured telemetry.
@@ -401,9 +404,11 @@ func (b *Brain) chatWithModel(ctx context.Context, model, effort string, message
 	defer cancel()
 
 	bodyMap := map[string]any{
-		"model":       model,
-		"temperature": 0.4,
-		"messages":    messages,
+		"model":          model,
+		"temperature":    0.4,
+		"messages":       messages,
+		"stream":         true,
+		"stream_options": map[string]any{"include_usage": true},
 	}
 	lowModel := strings.ToLower(model)
 	if effort != "" && !strings.Contains(lowModel, "reasoner") {
@@ -431,6 +436,7 @@ func (b *Brain) chatWithModel(ctx context.Context, model, effort string, message
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+b.cfg.APIKey)
 	if b.cfg.SessionID != "" {
 		req.Header.Set("x-opencode-session", b.cfg.SessionID)
@@ -446,6 +452,17 @@ func (b *Brain) chatWithModel(ctx context.Context, model, effort string, message
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		respBytes, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("LLM HTTP %d: %s", resp.StatusCode, truncateRunes(string(respBytes), 200))
+	}
+
+	ctype := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ctype, "text/event-stream") {
+		return parseChatCompletionsSSE(resp.Body, t0)
+	}
+
+	// Non-SSE JSON response (e.g., proxy that ignores stream:true or JSON-only gateway).
 	ttftMs := time.Since(t0).Milliseconds()
 	respBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -456,8 +473,8 @@ func (b *Brain) chatWithModel(ctx context.Context, model, effort string, message
 	if streamMs < 0 {
 		streamMs = 0
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("LLM HTTP %d: %s", resp.StatusCode, truncateRunes(string(respBytes), 200))
+	if bytes.HasPrefix(bytes.TrimSpace(respBytes), []byte("data:")) {
+		return parseChatCompletionsSSE(bytes.NewReader(respBytes), t0)
 	}
 
 	var parsed struct {
@@ -497,6 +514,206 @@ func (b *Brain) chatWithModel(ctx context.Context, model, effort string, message
 		out.FinishReason = parsed.Choices[0].FinishReason
 	}
 	return out, nil
+}
+
+// parseChatCompletionsSSE consumes an OpenAI-compatible /chat/completions Server-Sent Events stream,
+// measuring true first-delta TTFT vs streaming body duration and assembling text + indexed tool_calls + usage.
+func parseChatCompletionsSSE(r io.Reader, t0 time.Time) (*chatResult, error) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+
+	type tcAcc struct {
+		id   string
+		typ  string
+		name string
+		args strings.Builder
+	}
+	var (
+		contentBuf   strings.Builder
+		tcByIndex    = map[int]*tcAcc{}
+		tcOrder      []int
+		finishReason string
+		usage        chatUsage
+		ttftMs       int64 = -1
+		sawChunk     bool
+	)
+
+	markFirstToken := func() {
+		if ttftMs < 0 {
+			ttftMs = time.Since(t0).Milliseconds()
+		}
+	}
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, ":") || strings.HasPrefix(line, "event:") {
+			continue
+		}
+		if strings.HasPrefix(line, "{") {
+			var errObj struct {
+				Error *struct {
+					Message string `json:"message"`
+					Type    string `json:"type"`
+				} `json:"error"`
+			}
+			if json.Unmarshal([]byte(line), &errObj) == nil && errObj.Error != nil && errObj.Error.Message != "" {
+				return nil, fmt.Errorf("LLM stream error (%s): %s", errObj.Error.Type, errObj.Error.Message)
+			}
+			continue
+		}
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if payload == "" {
+			continue
+		}
+		if payload == "[DONE]" {
+			break
+		}
+		var chunk struct {
+			Error *struct {
+				Message string `json:"message"`
+				Type    string `json:"type"`
+			} `json:"error"`
+			Choices []struct {
+				FinishReason string `json:"finish_reason"`
+				Delta        struct {
+					Content          string `json:"content"`
+					Reasoning        string `json:"reasoning"`
+					ReasoningContent string `json:"reasoning_content"`
+					ToolCalls        []struct {
+						Index    int    `json:"index"`
+						ID       string `json:"id"`
+						Type     string `json:"type"`
+						Function struct {
+							Name      string `json:"name"`
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"delta"`
+			} `json:"choices"`
+			Usage *struct {
+				PromptTokens        int `json:"prompt_tokens"`
+				CompletionTokens    int `json:"completion_tokens"`
+				TotalTokens         int `json:"total_tokens"`
+				PromptTokensDetails struct {
+					CachedTokens int `json:"cached_tokens"`
+				} `json:"prompt_tokens_details"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+			continue
+		}
+		if chunk.Error != nil && chunk.Error.Message != "" {
+			return nil, fmt.Errorf("LLM stream error (%s): %s", chunk.Error.Type, chunk.Error.Message)
+		}
+		sawChunk = true
+		if chunk.Usage != nil {
+			usage.PromptTokens = chunk.Usage.PromptTokens
+			usage.CompletionTokens = chunk.Usage.CompletionTokens
+			usage.TotalTokens = chunk.Usage.TotalTokens
+			if usage.TotalTokens == 0 {
+				usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+			}
+			usage.CachedTokens = chunk.Usage.PromptTokensDetails.CachedTokens
+		}
+		if len(chunk.Choices) > 0 {
+			ch := chunk.Choices[0]
+			if ch.FinishReason != "" {
+				finishReason = ch.FinishReason
+			}
+			if ch.Delta.Reasoning != "" || ch.Delta.ReasoningContent != "" {
+				markFirstToken()
+			}
+			if ch.Delta.Content != "" {
+				markFirstToken()
+				contentBuf.WriteString(ch.Delta.Content)
+			}
+			for _, dtc := range ch.Delta.ToolCalls {
+				markFirstToken()
+				idx := dtc.Index
+				acc, exists := tcByIndex[idx]
+				if exists && dtc.ID != "" && acc.id != "" && dtc.ID != acc.id {
+					// Guard against proxies that emit index=0 for multiple distinct parallel tool calls.
+					idx = len(tcOrder)
+					for _, has := tcByIndex[idx]; has; _, has = tcByIndex[idx] {
+						idx++
+					}
+					exists = false
+				}
+				if !exists {
+					acc = &tcAcc{typ: "function"}
+					tcByIndex[idx] = acc
+					tcOrder = append(tcOrder, idx)
+				}
+				if dtc.ID != "" {
+					acc.id = dtc.ID
+				}
+				if dtc.Type != "" {
+					acc.typ = dtc.Type
+				}
+				if dtc.Function.Name != "" {
+					acc.name += dtc.Function.Name
+				}
+				if dtc.Function.Arguments != "" {
+					acc.args.WriteString(dtc.Function.Arguments)
+				}
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("LLM stream read: %w", err)
+	}
+	if !sawChunk {
+		return nil, fmt.Errorf("LLM stream ended without choices")
+	}
+
+	totalMs := time.Since(t0).Milliseconds()
+	if ttftMs < 0 {
+		ttftMs = totalMs
+	}
+	streamMs := totalMs - ttftMs
+	if streamMs < 0 {
+		streamMs = 0
+	}
+
+	// Keep tool calls sorted by protocol index for deterministic execution order.
+	for i := 1; i < len(tcOrder); i++ {
+		for j := i; j > 0 && tcOrder[j] < tcOrder[j-1]; j-- {
+			tcOrder[j], tcOrder[j-1] = tcOrder[j-1], tcOrder[j]
+		}
+	}
+	var toolCalls []ToolCall
+	for _, idx := range tcOrder {
+		acc := tcByIndex[idx]
+		var tc ToolCall
+		tc.ID = acc.id
+		tc.Type = acc.typ
+		if tc.Type == "" {
+			tc.Type = "function"
+		}
+		tc.Function.Name = acc.name
+		tc.Function.Arguments = acc.args.String()
+		toolCalls = append(toolCalls, tc)
+	}
+	if finishReason == "" {
+		if len(toolCalls) > 0 {
+			finishReason = "tool_calls"
+		} else {
+			finishReason = "stop"
+		}
+	}
+
+	return &chatResult{
+		Content:      contentBuf.String(),
+		ToolCalls:    toolCalls,
+		FinishReason: finishReason,
+		Usage:        usage,
+		LatencyMs:    totalMs,
+		TTFTMs:       ttftMs,
+		StreamMs:     streamMs,
+	}, nil
 }
 
 func isRetryableLLMError(err error) bool {
@@ -1025,6 +1242,33 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 	}
 	if len(reminderNames) > 0 {
 		b.log("REMINDER", strings.Join(reminderNames, ","))
+		hasMacroStall := false
+		for _, rn := range reminderNames {
+			if rn == "macro_stall" {
+				hasMacroStall = true
+				break
+			}
+		}
+		triggerSlow := false
+		b.mu.Lock()
+		if hasMacroStall {
+			b.consecutiveMacroStalls++
+			if b.consecutiveMacroStalls >= 3 {
+				b.consecutiveMacroStalls = 0
+				triggerSlow = true
+			}
+		} else {
+			b.consecutiveMacroStalls = 0
+		}
+		onStall := b.cfg.OnMacroStall
+		b.mu.Unlock()
+		if triggerSlow && onStall != nil {
+			onStall()
+		}
+	} else {
+		b.mu.Lock()
+		b.consecutiveMacroStalls = 0
+		b.mu.Unlock()
 	}
 
 	var preLLMDeathSeq, preLLMCrisisSeq uint64
@@ -1177,7 +1421,19 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 			})
 			continue
 		}
-		if crisisDuringThink && (fn == "go" || fn == "use" || fn == "dig" || fn == "place" || fn == "build") {
+		isSurvivalUse := false
+		if fn == "use" {
+			var uMeta struct {
+				Action string `json:"action"`
+			}
+			if json.Unmarshal([]byte(raw), &uMeta) == nil {
+				switch strings.ToLower(uMeta.Action) {
+				case "eat", "interact", "attack", "dismount", "fly":
+					isSurvivalUse = true
+				}
+			}
+		}
+		if crisisDuringThink && !isSurvivalUse && (fn == "go" || fn == "use" || fn == "dig" || fn == "place" || fn == "build") {
 			px, py, pz := tb.World.Pos()
 			tb.World.Mu.RLock()
 			chp := world.DisplayHP(tb.World.Health)

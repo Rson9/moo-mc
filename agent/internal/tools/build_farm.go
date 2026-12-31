@@ -247,6 +247,18 @@ func (tb *Toolbox) buildFarm(ctx context.Context, args map[string]any) map[strin
 			n = 1
 		}
 		note("水源", n, 1)
+		if !okw {
+			return map[string]any{
+				"ok":        false,
+				"reason":    "water_failed",
+				"shape":     "farm",
+				"footprint": fmt.Sprintf("%dx%d", plan.MaxX-plan.MinX+1, plan.MaxZ-plan.MinZ+1),
+				"floor_y":   plan.FloorY,
+				"water":     plan.Water,
+				"steps":     phases,
+				"hint":      fmt.Sprintf("中心水坑 [%d,%d,%d] 未能成功注入水源，停止后续干耕（无水耕地会很快退化为泥土）；请检查水桶或水坑周围遮挡后重试。", w[0], w[1], w[2]),
+			}
+		}
 	}
 
 	// 4. Till the soil (state-based, resumable): nearest-first snake order.

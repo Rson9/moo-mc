@@ -333,7 +333,9 @@ func (tb *Toolbox) RepairStructures(ctx context.Context, args map[string]any) ma
 	return out
 }
 
-// pourWaterAt pours a water source into the (already dug) cell: aim at the block beneath it so the water lands in the cell.
+// pourWaterAt pours a water source into the (already dug) 1x1 cell p by standing right on an adjacent rim
+// block so the downward BucketItem.use() eye-ray cleanly hits the bottom floor (p[0], p[1]-1, p[2]) top face
+// instead of clipping the rim lip and spilling floating water onto p[1]+1.
 func (tb *Toolbox) pourWaterAt(ctx context.Context, p [3]int) bool {
 	cur := tb.World.GetBlockName(p[0], p[1], p[2])
 	if cur == "water" {
@@ -343,8 +345,24 @@ func (tb *Toolbox) pourWaterAt(ctx context.Context, p [3]int) bool {
 		return false
 	}
 	px, py, pz := tb.World.Pos()
-	if dist3(float64(p[0])+0.5, float64(p[1])+0.5, float64(p[2])+0.5, px, py+1.62, pz) > 4.2 {
-		_ = tb.Ctrl.Goto(ctx, float64(p[0])+0.5, float64(p[1])+1, float64(p[2])+3.5, 2.5, 8*time.Second)
+	// Stand directly adjacent to the pit (horiz dist <= 1.5m, not 3+ blocks away) so eye ray clears the pit rim!
+	bestEdge := [3]int{p[0] + 1, p[1] + 1, p[2]}
+	bestD := math.MaxFloat64
+	foundEdge := false
+	for _, off := range [4][2]int{{1, 0}, {-1, 0}, {0, 1}, {0, -1}} {
+		ex, ey, ez := p[0]+off[0], p[1]+1, p[2]+off[1]
+		if tb.isSafeStand(ex, ey, ez) {
+			d := math.Hypot(float64(ex)+0.5-px, float64(ez)+0.5-pz)
+			if d < bestD {
+				bestD = d
+				bestEdge = [3]int{ex, ey, ez}
+				foundEdge = true
+			}
+		}
+	}
+	horizToPit := math.Hypot(float64(p[0])+0.5-px, float64(p[2])+0.5-pz)
+	if foundEdge && (horizToPit > 1.55 || horizToPit < 0.55 || math.Abs(py-float64(p[1]+1)) > 0.6) {
+		_ = tb.Ctrl.Goto(ctx, float64(bestEdge[0])+0.5, float64(bestEdge[1]), float64(bestEdge[2])+0.5, 0.45, 8*time.Second)
 	}
 	_ = tb.Use(ctx, map[string]any{"action": "interact", "item": "water_bucket", "x": float64(p[0]), "y": float64(p[1] - 1), "z": float64(p[2])})
 	for i := 0; i < 8; i++ {

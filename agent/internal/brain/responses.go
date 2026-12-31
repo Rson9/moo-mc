@@ -149,14 +149,7 @@ func (b *Brain) chatResponsesAPI(ctx context.Context, model, effort string, mess
 		return out, err
 	}
 
-	out, err := parseResponsesSSE(resp.Body, t0)
-	if out != nil {
-		out.TTFTMs = ttftMs
-		if out.LatencyMs >= ttftMs {
-			out.StreamMs = out.LatencyMs - ttftMs
-		}
-	}
-	return out, err
+	return parseResponsesSSE(resp.Body, t0)
 }
 
 func messageContentText(content any) string {
@@ -321,7 +314,13 @@ func parseResponsesSSE(r io.Reader, t0 time.Time) (*chatResult, error) {
 		textBuf     strings.Builder
 		fallbackTCs []ToolCall
 		seenCallIDs = map[string]bool{}
+		ttftMs      int64 = -1
 	)
+	markFirstDelta := func() {
+		if ttftMs < 0 {
+			ttftMs = time.Since(t0).Milliseconds()
+		}
+	}
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -379,8 +378,12 @@ func parseResponsesSSE(r io.Reader, t0 time.Time) (*chatResult, error) {
 			}
 			return nil, fmt.Errorf("LLM responses failed: %s", truncateRunes(payload, 200))
 		case "response.output_text.delta":
+			markFirstDelta()
 			textBuf.WriteString(env.Delta)
+		case "response.function_call_arguments.delta", "response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.output_item.added":
+			markFirstDelta()
 		case "response.output_item.done":
+			markFirstDelta()
 			if env.Item != nil && env.Item.Type == "function_call" {
 				cid := env.Item.CallID
 				if cid == "" {
@@ -406,11 +409,20 @@ func parseResponsesSSE(r io.Reader, t0 time.Time) (*chatResult, error) {
 		return nil, fmt.Errorf("LLM responses stream read: %w", err)
 	}
 	latencyMs := time.Since(t0).Milliseconds()
+	if ttftMs < 0 {
+		ttftMs = latencyMs
+	}
+	streamMs := latencyMs - ttftMs
+	if streamMs < 0 {
+		streamMs = 0
+	}
 	if completed != nil {
 		res, err := convertResponsesPayload(completed, latencyMs)
 		if err != nil {
 			return nil, err
 		}
+		res.TTFTMs = ttftMs
+		res.StreamMs = streamMs
 		if res.Content == "" && textBuf.Len() > 0 {
 			res.Content = textBuf.String()
 		}
@@ -430,6 +442,8 @@ func parseResponsesSSE(r io.Reader, t0 time.Time) (*chatResult, error) {
 			ToolCalls:    fallbackTCs,
 			FinishReason: finish,
 			LatencyMs:    latencyMs,
+			TTFTMs:       ttftMs,
+			StreamMs:     streamMs,
 		}, nil
 	}
 	return nil, fmt.Errorf("LLM responses stream ended without response.completed")
