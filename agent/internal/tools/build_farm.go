@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
@@ -129,7 +130,7 @@ func (tb *Toolbox) buildFarm(ctx context.Context, args map[string]any) map[strin
 		Gate:  pickInvItem(inv, "", func(n string) bool { return strings.HasSuffix(n, "_fence_gate") }),
 		Torch: inv["torch"] >= 4,
 	}
-	waterPresent := tb.World.GetBlockName(plan.Water[0], plan.Water[1], plan.Water[2]) == "water"
+	waterPresent := proto.IsWaterSource(tb.World.GetBlockState(plan.Water[0], plan.Water[1], plan.Water[2]))
 	items.Bucket = inv["water_bucket"] > 0
 
 	// Never build on top of existing structures.

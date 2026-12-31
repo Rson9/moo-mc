@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
@@ -110,13 +111,13 @@ func (tb *Toolbox) structureRecords(dim string) []*StructureRecord {
 	return out
 }
 
-// blockSatisfies reports whether the live block cur fulfils the expectation sb.
-func blockSatisfies(cur string, sb StructBlock) bool {
+// blockSatisfiesState reports whether the live block state st fulfils the expectation sb.
+func blockSatisfiesState(st int32, cur string, sb StructBlock) bool {
 	switch sb.Kind {
 	case "till":
 		return cur == "farmland"
 	case "water":
-		return cur == "water"
+		return proto.IsWaterSource(st)
 	}
 	if sb.Item == "" {
 		return true
@@ -128,11 +129,15 @@ func blockSatisfies(cur string, sb StructBlock) bool {
 func (tb *Toolbox) missingBlocks(rec *StructureRecord) []StructBlock {
 	var out []StructBlock
 	for _, sb := range rec.Blocks {
-		cur := tb.World.GetBlockName(sb.Pos[0], sb.Pos[1], sb.Pos[2])
+		if !tb.World.HasChunkAt(sb.Pos[0], sb.Pos[2]) {
+			continue
+		}
+		st := tb.World.GetBlockState(sb.Pos[0], sb.Pos[1], sb.Pos[2])
+		cur := proto.BlockNameByState(st)
 		if cur == "" {
 			continue
 		}
-		if !blockSatisfies(cur, sb) {
+		if !blockSatisfiesState(st, cur, sb) {
 			out = append(out, sb)
 		}
 	}
@@ -337,10 +342,11 @@ func (tb *Toolbox) RepairStructures(ctx context.Context, args map[string]any) ma
 // block so the downward BucketItem.use() eye-ray cleanly hits the bottom floor (p[0], p[1]-1, p[2]) top face
 // instead of clipping the rim lip and spilling floating water onto p[1]+1.
 func (tb *Toolbox) pourWaterAt(ctx context.Context, p [3]int) bool {
-	cur := tb.World.GetBlockName(p[0], p[1], p[2])
-	if cur == "water" {
+	st := tb.World.GetBlockState(p[0], p[1], p[2])
+	if proto.IsWaterSource(st) {
 		return true
 	}
+	cur := proto.BlockNameByState(st)
 	if !world.IsAir(cur) && !world.IsReplaceable(cur) {
 		return false
 	}
@@ -366,7 +372,7 @@ func (tb *Toolbox) pourWaterAt(ctx context.Context, p [3]int) bool {
 	}
 	_ = tb.Use(ctx, map[string]any{"action": "interact", "item": "water_bucket", "x": float64(p[0]), "y": float64(p[1] - 1), "z": float64(p[2])})
 	for i := 0; i < 8; i++ {
-		if tb.World.GetBlockName(p[0], p[1], p[2]) == "water" {
+		if proto.IsWaterSource(tb.World.GetBlockState(p[0], p[1], p[2])) {
 			return true
 		}
 		time.Sleep(100 * time.Millisecond)

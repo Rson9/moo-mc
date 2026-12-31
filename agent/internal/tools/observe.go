@@ -943,17 +943,6 @@ func (tb *Toolbox) observeRead(args map[string]any) map[string]any {
 
 func (tb *Toolbox) enrichBlockProps(st int32, name string, x, y, z int) map[string]any {
 	props := proto.StatePropsMap(st)
-	if name == "bubble_column" {
-		if props == nil {
-			props = map[string]any{}
-		}
-		// Vanilla bubble_column has 2 states in registry order: first is drag=true (magma down), second is drag=false (soul sand up).
-		if proto.BlockNameByState(st-1) == "bubble_column" {
-			props["drag"] = "up"
-		} else {
-			props["drag"] = "down"
-		}
-	}
 	if strings.Contains(name, "sign") {
 		if txt := tb.World.SignTextAt(x, y, z); txt != "" {
 			if props == nil {

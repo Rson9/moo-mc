@@ -283,8 +283,8 @@ func TestStructureRegistryAndDiff(t *testing.T) {
 	if got := tb2.structureRecords("overworld"); len(got) != 1 || len(got[0].Blocks) != 5 {
 		t.Fatalf("persistence broken: %+v", got)
 	}
-	if !blockSatisfies("wall_torch", StructBlock{Item: "torch"}) || blockSatisfies("air", StructBlock{Item: "oak_planks"}) {
-		t.Fatalf("blockSatisfies wrong")
+	if !blockSatisfiesState(0, "wall_torch", StructBlock{Item: "torch"}) || blockSatisfiesState(0, "air", StructBlock{Item: "oak_planks"}) {
+		t.Fatalf("blockSatisfiesState wrong")
 	}
 	// Repair with nothing in the inventory reports missing materials instead of failing silently.
 	res := tb.RepairStructures(t.Context(), map[string]any{})
@@ -395,5 +395,14 @@ func TestBlockTransformerAndLiquidItemClassification(t *testing.T) {
 	w.Inv[45] = world.Slot{Name: "totem_of_undying", Count: 1}
 	if tb.hasBlockingOffhandItem() {
 		t.Fatalf("totem_of_undying does not have BLOCKS_ATTACKS")
+	}
+
+	// Verify water structure check strictly requires level=0 source block (rejects flowing water level=1..15).
+	sb := StructBlock{Pos: [3]int{2, 63, 2}, Kind: "water", Item: "water"}
+	if !blockSatisfiesState(89, "water", sb) {
+		t.Fatalf("water[level=0] (state 89) must satisfy water source expectation")
+	}
+	if blockSatisfiesState(90, "water", sb) {
+		t.Fatalf("flowing water[level=1] (state 90) must NOT satisfy water source expectation")
 	}
 }

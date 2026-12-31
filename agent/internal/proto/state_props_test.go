@@ -6,8 +6,11 @@ import (
 )
 
 func TestStatePropsTableCoverage(t *testing.T) {
-	if got, want := len(blockStateProps), MaxBlockStateID+1; got != want {
-		t.Fatalf("len(blockStateProps) = %d, want %d", got, want)
+	if got, want := len(blockStateCombo), MaxBlockStateID+1; got != want {
+		t.Fatalf("len(blockStateCombo) = %d, want %d", got, want)
+	}
+	if len(statePropKeys) < 90 {
+		t.Fatalf("expected all 94 official MC 26.4.1 block-state properties exported, got only %d", len(statePropKeys))
 	}
 
 	// Out-of-range IDs must be safe and return zero values / nil map.
@@ -110,7 +113,7 @@ func TestStatePropsRealMC2641States(t *testing.T) {
 			t.Fatalf("double oak_slab mismatch")
 		}
 		wantDouble := map[string]any{
-			"slab_type":   "double",
+			"type":        "double",
 			"waterlogged": false,
 		}
 		if got := StatePropsMap(doubleDry); !reflect.DeepEqual(got, wantDouble) {
@@ -161,7 +164,7 @@ func TestStatePropsRealMC2641States(t *testing.T) {
 			t.Fatalf("right waterlogged chest mismatch")
 		}
 		wantRight := map[string]any{
-			"chest_type":  "right",
+			"type":        "right",
 			"facing":      "west",
 			"waterlogged": true,
 		}
@@ -234,6 +237,103 @@ func TestStatePropsRealMC2641States(t *testing.T) {
 		}
 		if got := StatePropsMap(stone); got != nil {
 			t.Fatalf("StatePropsMap(stone) = %#v, want nil", got)
+		}
+	})
+
+	t.Run("water and lava source vs flowing level", func(t *testing.T) {
+		const (
+			waterSource  int32 = 89  // water[level=0]
+			waterFlowing int32 = 90  // water[level=1]
+			waterFalling int32 = 97  // water[level=8]
+			lavaSource   int32 = 105 // lava[level=0]
+			lavaFlowing  int32 = 108 // lava[level=3]
+		)
+		if !IsWaterSource(waterSource) || !IsFluidSource(waterSource) || IsLavaSource(waterSource) {
+			t.Fatalf("water[level=0] must be a water/fluid source")
+		}
+		if IsWaterSource(waterFlowing) || IsFluidSource(waterFlowing) || IsWaterSource(waterFalling) {
+			t.Fatalf("flowing/falling water must NOT be a fluid source")
+		}
+		if !IsLavaSource(lavaSource) || !IsFluidSource(lavaSource) || IsLavaSource(lavaFlowing) {
+			t.Fatalf("lava source vs flowing classification mismatch")
+		}
+		if lvl, ok := StateLevel(waterFlowing); !ok || lvl != 1 {
+			t.Fatalf("StateLevel(water[level=1]) = (%d, %v), want (1, true)", lvl, ok)
+		}
+		wantSrc := map[string]any{"level": 0, "source": true}
+		if got := StatePropsMap(waterSource); !reflect.DeepEqual(got, wantSrc) {
+			t.Fatalf("StatePropsMap(waterSource) = %#v, want %#v", got, wantSrc)
+		}
+		wantFlow := map[string]any{"level": 1, "source": false}
+		if got := StatePropsMap(waterFlowing); !reflect.DeepEqual(got, wantFlow) {
+			t.Fatalf("StatePropsMap(waterFlowing) = %#v, want %#v", got, wantFlow)
+		}
+	})
+
+	t.Run("previously discarded properties (moisture, composter level, eye, charges, repeater, hopper)", func(t *testing.T) {
+		const (
+			farmlandDry   int32 = 6875  // moisture=0
+			farmlandWet   int32 = 6882  // moisture=7
+			composterFull int32 = 25937 // level=8
+		)
+		if m, ok := StatePropInt(farmlandDry, "moisture"); !ok || m != 0 {
+			t.Fatalf("farmland dry moisture = (%d, %v)", m, ok)
+		}
+		if m, ok := StatePropInt(farmlandWet, "moisture"); !ok || m != 7 {
+			t.Fatalf("farmland wet moisture = (%d, %v)", m, ok)
+		}
+		if l, ok := StateLevel(composterFull); !ok || l != 8 {
+			t.Fatalf("composter full level = (%d, %v)", l, ok)
+		}
+		// Spot-check dynamically across all states that eye / charges / locked / enabled exist in StatePropsMap
+		found := map[string]bool{}
+		for st := int32(0); st <= MaxBlockStateID; st++ {
+			bn := BlockNameByState(st)
+			if bn == "end_portal_frame" {
+				if v, ok := StatePropBool(st, "eye"); ok && v {
+					found["eye"] = true
+				}
+			} else if bn == "respawn_anchor" {
+				if c, ok := StatePropInt(st, "charges"); ok && c == 4 {
+					found["charges"] = true
+				}
+			} else if bn == "repeater" {
+				if d, ok := StatePropInt(st, "delay"); ok && d == 4 {
+					if l, lok := StatePropBool(st, "locked"); lok && l {
+						found["repeater"] = true
+					}
+				}
+			} else if bn == "hopper" {
+				if en, ok := StatePropBool(st, "enabled"); ok && !en {
+					found["hopper"] = true
+				}
+			}
+		}
+		for _, k := range []string{"eye", "charges", "repeater", "hopper"} {
+			if !found[k] {
+				t.Fatalf("missing exported official property %q across all MC 26.4.1 states", k)
+			}
+		}
+	})
+
+	t.Run("all official item components and JAR tags", func(t *testing.T) {
+		if !ItemHasComponent("shield", "blocks_attacks") || ItemHasComponent("diamond_sword", "blocks_attacks") {
+			t.Fatalf("ItemHasComponent blocks_attacks mismatch")
+		}
+		if !ItemHasComponent("iron_hoe", "block_transformer") || !ItemHasComponent("wheat_seeds", "compostable") {
+			t.Fatalf("ItemHasComponent block_transformer/compostable mismatch")
+		}
+		if p, ok := ItemProps("shield"); !ok || !p.BlocksAttacks {
+			t.Fatalf("ItemProps(shield).BlocksAttacks must be true")
+		}
+		if p, ok := ItemProps("honeycomb"); !ok || !p.HasBlockTransformer {
+			t.Fatalf("ItemProps(honeycomb).HasBlockTransformer must be true")
+		}
+		if p, ok := ItemProps("pufferfish_bucket"); !ok || !p.IsEntityBucket {
+			t.Fatalf("ItemProps(pufferfish_bucket).IsEntityBucket must be true")
+		}
+		if !BlockInTag("grass_block", "turns_into_farmland") || !ItemInTag("iron_hoe", "hoes") || !EntityInTag("skeleton", "skeletons") {
+			t.Fatalf("universal JAR tag lookup BlockInTag/ItemInTag/EntityInTag failed")
 		}
 	})
 }

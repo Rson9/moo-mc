@@ -23,12 +23,11 @@ func isLiquidItem(name string) bool {
 		name == "glass_bottle" || name == "fishing_rod"
 }
 
-// isBlockTransformerItem matches MC 26.4.1 items carrying DataComponents.BLOCK_TRANSFORMER
-// (data/minecraft/block_transformer/{hoe,axe,shovel,honeycomb}.json).
-// In vanilla BlockTransformer.playerHasBlockingItemUseIntent, main-hand UseItemOn returns PASS
-// when offhand holds a BLOCKS_ATTACKS item (shield) unless player.isSecondaryUseActive() (sneaking).
+// isBlockTransformerItem uses MC 26.4.1 generated item component + block_transformer metadata
+// (covering every hoe, axe, shovel, and honeycomb directly from official reports/JAR).
 func isBlockTransformerItem(name string) bool {
-	return proto.ItemHasTag(name, proto.ItemTagHoe|proto.ItemTagAxe|proto.ItemTagShovel) || name == "honeycomb"
+	p, ok := proto.ItemProps(name)
+	return ok && p.HasBlockTransformer
 }
 
 func (tb *Toolbox) hasBlockingOffhandItem() bool {
@@ -38,7 +37,11 @@ func (tb *Toolbox) hasBlockingOffhandItem() bool {
 	tb.World.Mu.RLock()
 	off := tb.World.Inv[45]
 	tb.World.Mu.RUnlock()
-	return off.Count > 0 && off.Name == "shield"
+	if off.Count <= 0 {
+		return false
+	}
+	p, ok := proto.ItemProps(off.Name)
+	return ok && p.BlocksAttacks
 }
 
 func holdUseDuration(itemName string) time.Duration {
@@ -1946,9 +1949,54 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 			isHoe = proto.ItemHasTag(held, proto.ItemTagHoe)
 		}
 		if !isBlockSwitch && (fresh == "water" || fresh == "lava" || isLiquidItem(held)) {
+			// Empty bucket can ONLY scoop full static fluid source blocks (water/lava[level=0]).
+			// Reject flowing/falling fluid (level 1..15) upfront with nearest real source hint!
+			if held == "bucket" && (fresh == "water" || fresh == "lava") {
+				st := tb.World.GetBlockState(bx, by, bz)
+				if !proto.IsFluidSource(st) {
+					lvl, _ := proto.StateLevel(st)
+					res := map[string]any{
+						"ok":     false,
+						"reason": "not_fluid_source",
+						"block":  fresh,
+						"level":  lvl,
+						"pos":    [3]int{bx, by, bz},
+						"item":   equipped,
+						"hint":   fmt.Sprintf("[%d,%d,%d] 是流动/下落 %s（level=%d），不是完整源块（level=0），空桶无法舀起。", bx, by, bz, fresh, lvl),
+					}
+					bestDist2 := 999
+					var nearestSrc [3]int
+					foundSrc := false
+					for dx := -6; dx <= 6; dx++ {
+						for dy := -3; dy <= 3; dy++ {
+							for dz := -6; dz <= 6; dz++ {
+								tx, ty, tz := bx+dx, by+dy, bz+dz
+								tst := tb.World.GetBlockState(tx, ty, tz)
+								if proto.BlockNameByState(tst) == fresh && proto.IsFluidSource(tst) {
+									d2 := dx*dx + dy*dy + dz*dz
+									if d2 < bestDist2 {
+										bestDist2 = d2
+										nearestSrc = [3]int{tx, ty, tz}
+										foundSrc = true
+									}
+								}
+							}
+						}
+					}
+					if foundSrc {
+						res["nearestSource"] = nearestSrc
+						res["hint"] = fmt.Sprintf("[%d,%d,%d] 是流动 %s（level=%d），空桶无法舀起；附近完整源块(level=0)在 [%d,%d,%d]。",
+							bx, by, bz, fresh, lvl, nearestSrc[0], nearestSrc[1], nearestSrc[2])
+					}
+					return res
+				}
+			}
 			// Vanilla BucketItem.use() raycasts from eyes along (Yaw, Pitch): when pouring a liquid onto a
 			// solid block whose top is open, aim at its exposed top face (by+0.98) instead of buried center
 			// (by+0.5) so shallow-angle rays never clip the rim of a 1x1 irrigation pit!
+			stateBefore := tb.World.GetBlockState(bx, by, bz)
+			aboveBefore := tb.World.GetBlockState(bx, by+1, bz)
+			heldBefore := tb.World.HeldItem()
 			aimY := float64(by) + 0.5
 			if world.IsSolid(fresh) && world.IsPassable(tb.World.GetBlockName(bx, by+1, bz)) {
 				aimY = float64(by) + 0.98
@@ -1961,7 +2009,23 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 			_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlayUseItem, pk.VarInt(0), pk.VarInt(tb.Ctrl.NextSeq()), pk.Float(yaw), pk.Float(pitch)))
 			time.Sleep(400 * time.Millisecond)
 			tb.syncInventoryNow()
-			return map[string]any{"ok": true, "action": "activate_item_on_block", "block": fresh, "pos": [3]int{bx, by, bz}, "item": equipped, "heldNow": tb.World.HeldItem().Name}
+			heldAfter := tb.World.HeldItem()
+			stateAfter := tb.World.GetBlockState(bx, by, bz)
+			aboveAfter := tb.World.GetBlockState(bx, by+1, bz)
+			changed := heldAfter.Name != heldBefore.Name || heldAfter.Count != heldBefore.Count || stateAfter != stateBefore || aboveAfter != aboveBefore
+			if (held == "bucket" || strings.HasSuffix(held, "_bucket")) && !changed {
+				return map[string]any{
+					"ok":      false,
+					"reason":  "no_effect",
+					"action":  "activate_item_on_block",
+					"block":   tb.World.GetBlockName(bx, by, bz),
+					"pos":     [3]int{bx, by, bz},
+					"item":    equipped,
+					"heldNow": heldAfter.Name,
+					"hint":    "使用桶后物品栏与目标格均未变化（视线被遮挡、目标不是完整水源/岩浆源或距离受限）。",
+				}
+			}
+			return map[string]any{"ok": true, "action": "activate_item_on_block", "block": tb.World.GetBlockName(bx, by, bz), "pos": [3]int{bx, by, bz}, "item": equipped, "heldNow": heldAfter.Name}
 		}
 
 		// Vanilla MC 26.4.1 BlockTransformer.playerHasBlockingItemUseIntent returns PASS for ALL

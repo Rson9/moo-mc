@@ -379,312 +379,364 @@ func genStateProps(reportsDir, outDir string) error {
 	}
 
 	maxStateID := 0
+	keySet := make(map[string]struct{})
+	valSet := make(map[string]struct{})
 	for _, b := range blocks {
 		for _, s := range b.States {
 			if s.ID > maxStateID {
 				maxStateID = s.ID
 			}
+			for k, v := range s.Properties {
+				keySet[k] = struct{}{}
+				valSet[v] = struct{}{}
+			}
 		}
 	}
 
-	const (
-		hasOpen        uint32 = 1 << 0
-		openVal        uint32 = 1 << 1
-		hasPowered     uint32 = 1 << 2
-		poweredVal     uint32 = 1 << 3
-		hasLit         uint32 = 1 << 4
-		litVal         uint32 = 1 << 5
-		hasWaterlogged uint32 = 1 << 6
-		waterloggedVal uint32 = 1 << 7
-		hasOccupied    uint32 = 1 << 8
-		occupiedVal    uint32 = 1 << 9
-		facingShift           = 10
-		halfShift             = 13
-		partShift             = 16
-		slabTypeShift         = 18
-		chestTypeShift        = 20
-		hingeShift            = 22
-		hasDrag        uint32 = 1 << 24
-		dragVal        uint32 = 1 << 25
+	keys := make([]string, 0, len(keySet))
+	for k := range keySet {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	keyIdx := make(map[string]uint16, len(keys))
+	for i, k := range keys {
+		keyIdx[k] = uint16(i)
+	}
+
+	vals := make([]string, 0, len(valSet))
+	for v := range valSet {
+		vals = append(vals, v)
+	}
+	sort.Strings(vals)
+	valIdx := make(map[string]uint16, len(vals))
+	for i, v := range vals {
+		valIdx[v] = uint16(i)
+	}
+
+	// Deduplicate all unique property combinations across ALL block states (lossless 100% export of all properties).
+	// Combo index 0 is always the empty property set {}.
+	type kvPair struct {
+		k uint16
+		v uint16
+	}
+	type comboSpan struct {
+		off uint32
+		cnt uint32
+	}
+	var (
+		propEntries []kvPair
+		combos      = []comboSpan{{0, 0}}
+		comboIDBySig = map[string]uint16{"": 0}
+		stateCombo  = make([]uint16, maxStateID+1)
 	)
 
-	stateProps := make([]uint32, maxStateID+1)
-	for _, b := range blocks {
-		for _, s := range b.States {
-			var bits uint32
-			if v, ok := s.Properties["drag"]; ok {
-				bits |= hasDrag
-				if v == "true" {
-					bits |= dragVal
+	// Sort block names for deterministic codegen output.
+	blockNames := make([]string, 0, len(blocks))
+	for bn := range blocks {
+		blockNames = append(blockNames, bn)
+	}
+	sort.Strings(blockNames)
+
+	for _, bn := range blockNames {
+		for _, s := range blocks[bn].States {
+			if len(s.Properties) == 0 {
+				stateCombo[s.ID] = 0
+				continue
+			}
+			pKeys := make([]string, 0, len(s.Properties))
+			for k := range s.Properties {
+				pKeys = append(pKeys, k)
+			}
+			sort.Strings(pKeys)
+			var sig strings.Builder
+			for _, k := range pKeys {
+				sig.WriteString(k)
+				sig.WriteByte('=')
+				sig.WriteString(s.Properties[k])
+				sig.WriteByte(';')
+			}
+			sigStr := sig.String()
+			cid, ok := comboIDBySig[sigStr]
+			if !ok {
+				off := uint32(len(propEntries))
+				for _, k := range pKeys {
+					propEntries = append(propEntries, kvPair{k: keyIdx[k], v: valIdx[s.Properties[k]]})
 				}
+				cid = uint16(len(combos))
+				combos = append(combos, comboSpan{off: off, cnt: uint32(len(pKeys))})
+				comboIDBySig[sigStr] = cid
 			}
-			if v, ok := s.Properties["open"]; ok {
-				bits |= hasOpen
-				if v == "true" {
-					bits |= openVal
-				}
-			}
-			if v, ok := s.Properties["powered"]; ok {
-				bits |= hasPowered
-				if v == "true" {
-					bits |= poweredVal
-				}
-			}
-			if v, ok := s.Properties["lit"]; ok {
-				bits |= hasLit
-				if v == "true" {
-					bits |= litVal
-				}
-			}
-			if v, ok := s.Properties["waterlogged"]; ok {
-				bits |= hasWaterlogged
-				if v == "true" {
-					bits |= waterloggedVal
-				}
-			}
-			if v, ok := s.Properties["occupied"]; ok {
-				bits |= hasOccupied
-				if v == "true" {
-					bits |= occupiedVal
-				}
-			}
-			switch s.Properties["facing"] {
-			case "north":
-				bits |= 1 << facingShift
-			case "south":
-				bits |= 2 << facingShift
-			case "east":
-				bits |= 3 << facingShift
-			case "west":
-				bits |= 4 << facingShift
-			case "up":
-				bits |= 5 << facingShift
-			case "down":
-				bits |= 6 << facingShift
-			}
-			switch s.Properties["half"] {
-			case "top":
-				bits |= 1 << halfShift
-			case "bottom":
-				bits |= 2 << halfShift
-			case "upper":
-				bits |= 3 << halfShift
-			case "lower":
-				bits |= 4 << halfShift
-			}
-			switch s.Properties["part"] {
-			case "head":
-				bits |= 1 << partShift
-			case "foot":
-				bits |= 2 << partShift
-			}
-			switch s.Properties["type"] {
-			case "top":
-				bits |= 1 << slabTypeShift
-			case "bottom":
-				bits |= 2 << slabTypeShift
-			case "double":
-				bits |= 3 << slabTypeShift
-			case "single":
-				bits |= 1 << chestTypeShift
-			case "left":
-				bits |= 2 << chestTypeShift
-			case "right":
-				bits |= 3 << chestTypeShift
-			}
-			switch s.Properties["hinge"] {
-			case "left":
-				bits |= 1 << hingeShift
-			case "right":
-				bits |= 2 << hingeShift
-			}
-			stateProps[s.ID] = bits
+			stateCombo[s.ID] = cid
 		}
 	}
 
-	type propRLE struct {
-		bits  uint32
+	type rleRun struct {
+		cid   uint16
 		count uint32
 	}
-	var runs []propRLE
-	for _, bits := range stateProps {
-		if len(runs) > 0 && runs[len(runs)-1].bits == bits {
+	var runs []rleRun
+	for _, cid := range stateCombo {
+		if len(runs) > 0 && runs[len(runs)-1].cid == cid {
 			runs[len(runs)-1].count++
 		} else {
-			runs = append(runs, propRLE{bits: bits, count: 1})
+			runs = append(runs, rleRun{cid: cid, count: 1})
 		}
 	}
 
 	var buf bytes.Buffer
-	buf.WriteString("// Code generated by cmd/codegen from MC 26.4.1 reports; DO NOT EDIT.\n\n")
+	buf.WriteString("// Code generated by cmd/codegen from MC 26.4.1 reports/blocks.json (100% lossless all-properties export); DO NOT EDIT.\n\n")
 	buf.WriteString("package proto\n\n")
-	buf.WriteString(`const (
-	statePropHasOpen        uint32 = 1 << 0
-	statePropOpen           uint32 = 1 << 1
-	statePropHasPowered     uint32 = 1 << 2
-	statePropPowered        uint32 = 1 << 3
-	statePropHasLit         uint32 = 1 << 4
-	statePropLit            uint32 = 1 << 5
-	statePropHasWaterlogged uint32 = 1 << 6
-	statePropWaterlogged    uint32 = 1 << 7
-	statePropHasOccupied    uint32 = 1 << 8
-	statePropOccupied       uint32 = 1 << 9
+	buf.WriteString("import \"strconv\"\n\n")
 
-	statePropFacingShift    = 10
-	statePropFacingMask     = 0x7
-	statePropHalfShift      = 13
-	statePropHalfMask       = 0x7
-	statePropPartShift      = 16
-	statePropPartMask       = 0x3
-	statePropSlabTypeShift  = 18
-	statePropSlabTypeMask   = 0x3
-	statePropSlabDouble     = 3
-	statePropChestTypeShift = 20
-	statePropChestTypeMask  = 0x3
-	statePropHingeShift     = 22
-	statePropHingeMask      = 0x3
-	statePropHasDrag        uint32 = 1 << 24
-	statePropDrag           uint32 = 1 << 25
-)
-
-var (
-	statePropFacingNames    = [8]string{"", "north", "south", "east", "west", "up", "down", ""}
-	statePropHalfNames      = [8]string{"", "top", "bottom", "upper", "lower", "", "", ""}
-	statePropPartNames      = [4]string{"", "head", "foot", ""}
-	statePropSlabTypeNames  = [4]string{"", "top", "bottom", "double"}
-	statePropChestTypeNames = [4]string{"", "single", "left", "right"}
-	statePropHingeNames     = [4]string{"", "left", "right", ""}
-)
-
-`)
-
-	buf.WriteString("var blockStatePropsRLE = [][2]uint32{\n")
-	for _, r := range runs {
-		fmt.Fprintf(&buf, "\t{0x%x, %d},\n", r.bits, r.count)
+	buf.WriteString("var statePropKeys = []string{\n")
+	for _, k := range keys {
+		fmt.Fprintf(&buf, "\t%q,\n", k)
 	}
 	buf.WriteString("}\n\n")
 
-	buf.WriteString(`var blockStateProps []uint32
+	buf.WriteString("var statePropVals = []string{\n")
+	for _, v := range vals {
+		fmt.Fprintf(&buf, "\t%q,\n", v)
+	}
+	buf.WriteString("}\n\n")
+
+	buf.WriteString("var statePropEntries = [][2]uint16{\n")
+	for _, e := range propEntries {
+		fmt.Fprintf(&buf, "\t{%d, %d},\n", e.k, e.v)
+	}
+	buf.WriteString("}\n\n")
+
+	buf.WriteString("var statePropCombos = [][2]uint32{\n")
+	for _, c := range combos {
+		fmt.Fprintf(&buf, "\t{%d, %d},\n", c.off, c.cnt)
+	}
+	buf.WriteString("}\n\n")
+
+	buf.WriteString("var blockStateComboRLE = [][2]uint32{\n")
+	for _, r := range runs {
+		fmt.Fprintf(&buf, "\t{%d, %d},\n", r.cid, r.count)
+	}
+	buf.WriteString("}\n\n")
+
+	buf.WriteString(`var (
+	blockStateCombo []uint16
+	statePropKeyIdx map[string]uint16
+)
 
 func init() {
-	blockStateProps = make([]uint32, 0, MaxBlockStateID+1)
-	for _, r := range blockStatePropsRLE {
+	blockStateCombo = make([]uint16, 0, MaxBlockStateID+1)
+	for _, r := range blockStateComboRLE {
+		cid := uint16(r[0])
 		for i := uint32(0); i < r[1]; i++ {
-			blockStateProps = append(blockStateProps, r[0])
+			blockStateCombo = append(blockStateCombo, cid)
 		}
+	}
+	statePropKeyIdx = make(map[string]uint16, len(statePropKeys))
+	for i, k := range statePropKeys {
+		statePropKeyIdx[k] = uint16(i)
 	}
 }
 
-func statePropBits(stateID int32) uint32 {
-	if stateID < 0 || int(stateID) >= len(blockStateProps) {
-		return 0
+// StateProp returns the raw official MC 26.4.1 block-state property value for any of the 94 vanilla properties.
+func StateProp(stateID int32, key string) (string, bool) {
+	if stateID < 0 || int(stateID) >= len(blockStateCombo) {
+		return "", false
 	}
-	return blockStateProps[stateID]
+	cid := blockStateCombo[stateID]
+	if cid == 0 {
+		return "", false
+	}
+	wantK, ok := statePropKeyIdx[key]
+	if !ok {
+		return "", false
+	}
+	sp := statePropCombos[cid]
+	lo, hi := sp[0], sp[0]+sp[1]
+	for lo < hi {
+		mid := (lo + hi) >> 1
+		mk := statePropEntries[mid][0]
+		if mk == wantK {
+			return statePropVals[statePropEntries[mid][1]], true
+		}
+		if mk < wantK {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return "", false
+}
+
+// StatePropBool returns a boolean block-state property value (e.g. open, powered, lit, waterlogged, eye, locked, enabled).
+func StatePropBool(stateID int32, key string) (bool, bool) {
+	v, ok := StateProp(stateID, key)
+	if !ok {
+		return false, false
+	}
+	if v == "true" {
+		return true, true
+	}
+	if v == "false" {
+		return false, true
+	}
+	return false, false
+}
+
+// StatePropInt returns an integer block-state property value (e.g. level, moisture, age, power, charges, delay, layers).
+func StatePropInt(stateID int32, key string) (int, bool) {
+	v, ok := StateProp(stateID, key)
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+// StateLevel returns the vanilla "level" block-state property (water/lava 0..15, composter 0..8, cauldron 1..3, light 0..15).
+func StateLevel(stateID int32) (int, bool) {
+	return StatePropInt(stateID, "level")
+}
+
+// IsWaterSource reports whether stateID is a full static water source block (water[level=0]).
+func IsWaterSource(stateID int32) bool {
+	if BlockNameByState(stateID) != "water" {
+		return false
+	}
+	lvl, ok := StatePropInt(stateID, "level")
+	return ok && lvl == 0
+}
+
+// IsLavaSource reports whether stateID is a full static lava source block (lava[level=0]).
+func IsLavaSource(stateID int32) bool {
+	if BlockNameByState(stateID) != "lava" {
+		return false
+	}
+	lvl, ok := StatePropInt(stateID, "level")
+	return ok && lvl == 0
+}
+
+// IsFluidSource reports whether stateID is a scoopable water or lava source block (level=0).
+func IsFluidSource(stateID int32) bool {
+	return IsWaterSource(stateID) || IsLavaSource(stateID)
 }
 
 func HasStateOpen(stateID int32) bool {
-	return statePropBits(stateID)&statePropHasOpen != 0
+	_, ok := StateProp(stateID, "open")
+	return ok
 }
 
 func IsStateOpen(stateID int32) bool {
-	return statePropBits(stateID)&statePropOpen != 0
+	v, _ := StatePropBool(stateID, "open")
+	return v
 }
 
 func IsStatePowered(stateID int32) bool {
-	return statePropBits(stateID)&statePropPowered != 0
+	v, _ := StatePropBool(stateID, "powered")
+	return v
 }
 
 func IsStateLit(stateID int32) bool {
-	return statePropBits(stateID)&statePropLit != 0
+	v, _ := StatePropBool(stateID, "lit")
+	return v
 }
 
 func IsStateWaterlogged(stateID int32) bool {
-	return statePropBits(stateID)&statePropWaterlogged != 0
+	v, _ := StatePropBool(stateID, "waterlogged")
+	return v
 }
 
 func IsStateOccupied(stateID int32) bool {
-	return statePropBits(stateID)&statePropOccupied != 0
+	v, _ := StatePropBool(stateID, "occupied")
+	return v
 }
 
 func IsStateBubbleDrag(stateID int32) bool {
-	return statePropBits(stateID)&statePropDrag != 0
-}
-
-func IsStateDoubleSlab(stateID int32) bool {
-	return (statePropBits(stateID)>>statePropSlabTypeShift)&statePropSlabTypeMask == statePropSlabDouble
+	v, _ := StatePropBool(stateID, "drag")
+	return v
 }
 
 func StateFacing(stateID int32) string {
-	return statePropFacingNames[(statePropBits(stateID)>>statePropFacingShift)&statePropFacingMask]
+	v, _ := StateProp(stateID, "facing")
+	return v
 }
 
 func StateHalf(stateID int32) string {
-	return statePropHalfNames[(statePropBits(stateID)>>statePropHalfShift)&statePropHalfMask]
+	v, _ := StateProp(stateID, "half")
+	return v
 }
 
 func StatePart(stateID int32) string {
-	return statePropPartNames[(statePropBits(stateID)>>statePropPartShift)&statePropPartMask]
+	v, _ := StateProp(stateID, "part")
+	return v
 }
 
 func StateSlabType(stateID int32) string {
-	return statePropSlabTypeNames[(statePropBits(stateID)>>statePropSlabTypeShift)&statePropSlabTypeMask]
+	v, ok := StateProp(stateID, "type")
+	if !ok {
+		return ""
+	}
+	if v == "top" || v == "bottom" || v == "double" {
+		return v
+	}
+	return ""
+}
+
+func IsStateDoubleSlab(stateID int32) bool {
+	return StateSlabType(stateID) == "double"
 }
 
 func StateChestType(stateID int32) string {
-	return statePropChestTypeNames[(statePropBits(stateID)>>statePropChestTypeShift)&statePropChestTypeMask]
+	v, ok := StateProp(stateID, "type")
+	if !ok {
+		return ""
+	}
+	if v == "single" || v == "left" || v == "right" {
+		return v
+	}
+	return ""
 }
 
 func StateHinge(stateID int32) string {
-	return statePropHingeNames[(statePropBits(stateID)>>statePropHingeShift)&statePropHingeMask]
+	v, _ := StateProp(stateID, "hinge")
+	return v
 }
 
+// StatePropsMap returns ALL official MC 26.4.1 block-state properties for stateID with typed bool/int/string values,
+// plus derived "mature": true for fully-grown crops and "source": bool for water/lava blocks.
 func StatePropsMap(stateID int32) map[string]any {
-	bits := statePropBits(stateID)
-	crop, hasCrop := stateCropAge[stateID]
-	if bits == 0 && !hasCrop {
+	if stateID < 0 || int(stateID) >= len(blockStateCombo) {
 		return nil
 	}
-	props := make(map[string]any, 4)
-	if bits&statePropHasOpen != 0 {
-		props["open"] = bits&statePropOpen != 0
+	cid := blockStateCombo[stateID]
+	crop, hasCrop := stateCropAge[stateID]
+	if cid == 0 && !hasCrop {
+		return nil
 	}
-	if bits&statePropHasPowered != 0 {
-		props["powered"] = bits&statePropPowered != 0
+	sp := statePropCombos[cid]
+	props := make(map[string]any, sp[1]+2)
+	for i := sp[0]; i < sp[0]+sp[1]; i++ {
+		e := statePropEntries[i]
+		k := statePropKeys[e[0]]
+		vs := statePropVals[e[1]]
+		if vs == "true" {
+			props[k] = true
+		} else if vs == "false" {
+			props[k] = false
+		} else if n, err := strconv.Atoi(vs); err == nil {
+			props[k] = n
+		} else {
+			props[k] = vs
+		}
 	}
-	if bits&statePropHasLit != 0 {
-		props["lit"] = bits&statePropLit != 0
+	if hasCrop && crop.Mature {
+		props["mature"] = true
 	}
-	if bits&statePropHasWaterlogged != 0 {
-		props["waterlogged"] = bits&statePropWaterlogged != 0
-	}
-	if bits&statePropHasOccupied != 0 {
-		props["occupied"] = bits&statePropOccupied != 0
-	}
-	if bits&statePropHasDrag != 0 {
-		props["drag"] = bits&statePropDrag != 0
-	}
-	if f := statePropFacingNames[(bits>>statePropFacingShift)&statePropFacingMask]; f != "" {
-		props["facing"] = f
-	}
-	if h := statePropHalfNames[(bits>>statePropHalfShift)&statePropHalfMask]; h != "" {
-		props["half"] = h
-	}
-	if p := statePropPartNames[(bits>>statePropPartShift)&statePropPartMask]; p != "" {
-		props["part"] = p
-	}
-	if s := statePropSlabTypeNames[(bits>>statePropSlabTypeShift)&statePropSlabTypeMask]; s != "" {
-		props["slab_type"] = s
-	}
-	if c := statePropChestTypeNames[(bits>>statePropChestTypeShift)&statePropChestTypeMask]; c != "" {
-		props["chest_type"] = c
-	}
-	if hg := statePropHingeNames[(bits>>statePropHingeShift)&statePropHingeMask]; hg != "" {
-		props["hinge"] = hg
-	}
-	if hasCrop {
-		props["age"] = int(crop.Age)
-		if crop.Mature {
-			props["mature"] = true
+	if bn := BlockNameByState(stateID); bn == "water" || bn == "lava" {
+		if lvl, ok := props["level"].(int); ok {
+			props["source"] = lvl == 0
 		}
 	}
 	return props
@@ -791,11 +843,20 @@ func resolveJarTags(jarPath string) (map[string]map[string]map[string]bool, erro
 	return resolved, nil
 }
 
-func genTags(jarPath, outDir string) error {
+func genTags(reportsDir, jarPath, outDir string) error {
 	resolved, err := resolveJarTags(jarPath)
 	if err != nil {
 		return err
 	}
+	// Derive ALL vanilla furnace fuels directly from MC 26.4.1 official item component minecraft:cooking_fuel!
+	compExtras := loadItemComponents(reportsDir, jarPath)
+	var cookingFuelItems []string
+	for itemName, ex := range compExtras {
+		if ex.FuelBurnTicks > 0 {
+			cookingFuelItems = append(cookingFuelItems, itemName)
+		}
+	}
+	sort.Strings(cookingFuelItems)
 
 	type tagSpec struct {
 		constName string
@@ -872,19 +933,7 @@ func genTags(jarPath, outDir string) error {
 		{"ItemTagRawFuel", []string{"coals", "planks", "logs_that_burn", "saplings"}, []string{"non_flammable_wood"}, []string{
 			"stick", "bamboo", "dried_kelp_block",
 		}},
-		{"ItemTagFurnaceFuel", []string{
-			"logs_that_burn", "planks", "wooden_slabs", "wooden_stairs", "wooden_fences",
-			"fence_gates", "wooden_doors", "wooden_trapdoors", "wooden_buttons",
-			"wooden_pressure_plates", "wooden_shelves", "boats", "chest_boats",
-			"wool", "wool_carpets", "banners", "saplings", "signs", "hanging_signs",
-		}, []string{"non_flammable_wood"}, []string{
-			"coal", "charcoal", "coal_block", "blaze_rod", "lava_bucket",
-			"dried_kelp_block", "stick", "bamboo", "scaffolding", "bowl", "ladder",
-			"wooden_pickaxe", "wooden_axe", "wooden_shovel", "wooden_hoe", "wooden_sword", "wooden_spear",
-			"bow", "crossbow", "fishing_rod", "crafting_table", "chest", "trapped_chest", "barrel",
-			"bookshelf", "chiseled_bookshelf", "lectern", "composter", "loom",
-			"cartography_table", "fletching_table", "smithing_table", "jukebox", "note_block", "daylight_detector",
-		}},
+		{"ItemTagFurnaceFuel", nil, nil, cookingFuelItems},
 	}
 
 	entitySpecs := []tagSpec{
@@ -930,8 +979,9 @@ func genTags(jarPath, outDir string) error {
 	entityBits := buildBits("entity_type", entitySpecs)
 
 	var buf bytes.Buffer
-	buf.WriteString("// Code generated by cmd/codegen from MC 26.4.1 jar tags; DO NOT EDIT.\n\n")
+	buf.WriteString("// Code generated by cmd/codegen from MC 26.4.1 jar tags (all 612 official block/item/entity tags + fast bitmasks); DO NOT EDIT.\n\n")
 	buf.WriteString("package proto\n\n")
+	buf.WriteString("import \"strings\"\n\n")
 
 	writeConsts := func(specs []tagSpec, typ string) {
 		buf.WriteString("const (\n")
@@ -960,14 +1010,59 @@ func genTags(jarPath, outDir string) error {
 	writeMap("itemTagBits", "uint32", itemBits)
 	writeMap("entityTagBits", "uint32", entityBits)
 
-	buf.WriteString(`func BlockTagBits(name string) uint64 { return blockTagBits[name] }
+	writeAllTags := func(varName, kind string) {
+		tagNames := make([]string, 0, len(resolved[kind]))
+		for t := range resolved[kind] {
+			tagNames = append(tagNames, t)
+		}
+		sort.Strings(tagNames)
+		fmt.Fprintf(&buf, "var %s = map[string]map[string]struct{}{\n", varName)
+		for _, t := range tagNames {
+			members := make([]string, 0, len(resolved[kind][t]))
+			for m := range resolved[kind][t] {
+				members = append(members, m)
+			}
+			sort.Strings(members)
+			fmt.Fprintf(&buf, "\t%q: {", t)
+			for i, m := range members {
+				if i > 0 {
+					buf.WriteString(", ")
+				}
+				fmt.Fprintf(&buf, "%q: {}", m)
+			}
+			buf.WriteString("},\n")
+		}
+		buf.WriteString("}\n\n")
+	}
+	writeAllTags("allBlockTags", "block")
+	writeAllTags("allItemTags", "item")
+	writeAllTags("allEntityTags", "entity_type")
+
+	buf.WriteString(`func normalizeTagKey(tag string) string {
+	tag = strings.TrimPrefix(strings.TrimSpace(tag), "#")
+	return strings.TrimPrefix(tag, "minecraft:")
+}
+
+func BlockTagBits(name string) uint64 { return blockTagBits[name] }
 func BlockHasTag(name string, tag uint64) bool { return blockTagBits[name]&tag != 0 }
+func BlockInTag(name, tag string) bool {
+	_, ok := allBlockTags[normalizeTagKey(tag)][strings.TrimPrefix(name, "minecraft:")]
+	return ok
+}
 
 func ItemTagBits(name string) uint32 { return itemTagBits[name] }
 func ItemHasTag(name string, tag uint32) bool { return itemTagBits[name]&tag != 0 }
+func ItemInTag(name, tag string) bool {
+	_, ok := allItemTags[normalizeTagKey(tag)][strings.TrimPrefix(name, "minecraft:")]
+	return ok
+}
 
 func EntityTagBits(name string) uint32 { return entityTagBits[name] }
 func EntityHasTag(name string, tag uint32) bool { return entityTagBits[name]&tag != 0 }
+func EntityInTag(name, tag string) bool {
+	_, ok := allEntityTags[normalizeTagKey(tag)][strings.TrimPrefix(name, "minecraft:")]
+	return ok
+}
 `)
 
 	return writeFormatted(filepath.Join(outDir, "tags_gen.go"), buf.Bytes())
@@ -1017,14 +1112,47 @@ type entityPropJSON struct {
 }
 
 type itemComponentExtra struct {
-	FuelBurnTicks     int32
-	ConsumeSeconds    float32
-	IsDrink           bool
-	HasHarmfulEffect  bool
-	ClearsAllEffects  bool
-	CuresPoison       bool
-	TeleportOnConsume bool
-	DeathProtection   bool
+	FuelBurnTicks       int32
+	ConsumeSeconds      float32
+	IsDrink             bool
+	HasHarmfulEffect    bool
+	ClearsAllEffects    bool
+	CuresPoison         bool
+	TeleportOnConsume   bool
+	DeathProtection     bool
+	BlocksAttacks       bool
+	HasBlockTransformer bool
+	IsCompostable       bool
+	IsBundle            bool
+	IsEntityBucket      bool
+	IsGlider            bool
+	Fireproof           bool
+	HasContainer        bool
+	IsVillagerFood      bool
+	IsBrewingFuel       bool
+	UseCooldownSec      float32
+	ComponentIDs        []string
+}
+
+func loadJarBlockTransformerItems(jarPath string) map[string]bool {
+	out := make(map[string]bool)
+	if jarPath == "" {
+		return out
+	}
+	r, err := zip.OpenReader(jarPath)
+	if err != nil {
+		return out
+	}
+	defer r.Close()
+	for _, f := range r.File {
+		if strings.HasPrefix(f.Name, "data/minecraft/block_transformer/") && strings.HasSuffix(f.Name, ".json") {
+			nm := strings.TrimSuffix(filepath.Base(f.Name), ".json")
+			if nm != "" {
+				out[nm] = true
+			}
+		}
+	}
+	return out
 }
 
 func loadFuelBurnTimesFromJar(jarPath string) map[string]int32 {
@@ -1072,6 +1200,7 @@ func isHarmfulEffectID(id string) bool {
 func loadItemComponents(reportsDir, jarPath string) map[string]itemComponentExtra {
 	out := make(map[string]itemComponentExtra)
 	burnMap := loadFuelBurnTimesFromJar(jarPath)
+	jarBT := loadJarBlockTransformerItems(jarPath)
 	compDir := filepath.Join(reportsDir, "minecraft", "components", "item")
 	entries, err := os.ReadDir(compDir)
 	if err != nil {
@@ -1093,6 +1222,13 @@ func loadItemComponents(reportsDir, jarPath string) map[string]itemComponentExtr
 			continue
 		}
 		var ex itemComponentExtra
+		compIDs := make([]string, 0, len(doc.Components))
+		for cid := range doc.Components {
+			compIDs = append(compIDs, strings.TrimPrefix(cid, "minecraft:"))
+		}
+		sort.Strings(compIDs)
+		ex.ComponentIDs = compIDs
+
 		if cfRaw, ok := doc.Components["minecraft:cooking_fuel"]; ok {
 			var cf struct {
 				BurnTime string `json:"burn_time"`
@@ -1105,6 +1241,44 @@ func loadItemComponents(reportsDir, jarPath string) map[string]itemComponentExtr
 		}
 		if _, ok := doc.Components["minecraft:death_protection"]; ok {
 			ex.DeathProtection = true
+		}
+		if _, ok := doc.Components["minecraft:blocks_attacks"]; ok {
+			ex.BlocksAttacks = true
+		}
+		if _, ok := doc.Components["minecraft:block_transformer"]; ok || jarBT[name] {
+			ex.HasBlockTransformer = true
+		}
+		if _, ok := doc.Components["minecraft:compostable"]; ok {
+			ex.IsCompostable = true
+		}
+		if _, ok := doc.Components["minecraft:bundle_contents"]; ok {
+			ex.IsBundle = true
+		}
+		if _, ok := doc.Components["minecraft:bucket_entity_data"]; ok {
+			ex.IsEntityBucket = true
+		}
+		if _, ok := doc.Components["minecraft:glider"]; ok {
+			ex.IsGlider = true
+		}
+		if _, ok := doc.Components["minecraft:damage_resistant"]; ok {
+			ex.Fireproof = true
+		}
+		if _, ok := doc.Components["minecraft:container"]; ok {
+			ex.HasContainer = true
+		}
+		if _, ok := doc.Components["minecraft:villager_food"]; ok {
+			ex.IsVillagerFood = true
+		}
+		if _, ok := doc.Components["minecraft:brewing_fuel"]; ok {
+			ex.IsBrewingFuel = true
+		}
+		if ucRaw, ok := doc.Components["minecraft:use_cooldown"]; ok {
+			var uc struct {
+				Seconds float64 `json:"seconds"`
+			}
+			if json.Unmarshal(ucRaw, &uc) == nil && uc.Seconds > 0 {
+				ex.UseCooldownSec = float32(uc.Seconds)
+			}
 		}
 		// Items carrying minecraft:suspicious_stew_effects (random hidden debuffs like Wither/Poison/Blindness)
 		// or minecraft:ominous_bottle_amplifier (applies Bad Omen / triggers Raids) must never be auto-consumed!
@@ -1201,8 +1375,9 @@ func genRuntimeProps(reportsDir, jarPath, outDir string) error {
 	compExtras := loadItemComponents(reportsDir, jarPath)
 
 	var buf bytes.Buffer
-	buf.WriteString("// Code generated by cmd/codegen from MC 26.4.1 Bootstrap runtime dump + default components; DO NOT EDIT.\n\n")
+	buf.WriteString("// Code generated by cmd/codegen from MC 26.4.1 Bootstrap runtime dump + all official item components; DO NOT EDIT.\n\n")
 	buf.WriteString("package proto\n\n")
+	buf.WriteString("import \"strings\"\n\n")
 	buf.WriteString(`type BlockRuntimeProps struct {
 	HasCollision    bool
 	EmptyShape      bool
@@ -1238,6 +1413,17 @@ type ItemRuntimeProps struct {
 	CuresPoison         bool
 	TeleportOnConsume   bool
 	DeathProtection     bool
+	BlocksAttacks       bool
+	HasBlockTransformer bool
+	IsCompostable       bool
+	IsBundle            bool
+	IsEntityBucket      bool
+	IsGlider            bool
+	Fireproof           bool
+	HasContainer        bool
+	IsVillagerFood      bool
+	IsBrewingFuel       bool
+	UseCooldownSec      float32
 	Armor               float32
 	ArmorToughness      float32
 	KnockbackResistance float32
@@ -1280,11 +1466,75 @@ type EntityRuntimeProps struct {
 		p := items[k]
 		ex := compExtras[k]
 		isFuel := p.IsFuel || ex.FuelBurnTicks > 0
-		fmt.Fprintf(&buf, "\t%q: {%d, %d, %d, %g, %v, %q, %v, %d, %g, %v, %v, %v, %v, %v, %v, %g, %g, %g, %g, %g},\n",
+		fmt.Fprintf(&buf, "\t%q: {%d, %d, %d, %g, %v, %q, %v, %d, %g, %v, %v, %v, %v, %v, %v, %v, %v, %v, %v, %v, %v, %v, %v, %v, %v, %g, %g, %g, %g, %g, %g},\n",
 			k, p.MaxStack, p.MaxDamage, p.FoodNutrition, p.FoodSaturation, p.CanAlwaysEat,
 			p.EquipSlot, isFuel, ex.FuelBurnTicks, ex.ConsumeSeconds, ex.IsDrink,
 			ex.HasHarmfulEffect, ex.ClearsAllEffects, ex.CuresPoison, ex.TeleportOnConsume, ex.DeathProtection,
+			ex.BlocksAttacks, ex.HasBlockTransformer, ex.IsCompostable, ex.IsBundle, ex.IsEntityBucket,
+			ex.IsGlider, ex.Fireproof, ex.HasContainer, ex.IsVillagerFood, ex.IsBrewingFuel, ex.UseCooldownSec,
 			p.Armor, p.ArmorToughness, p.KnockbackResistance, p.AttackDamage, p.AttackSpeed)
+	}
+	buf.WriteString("}\n\n")
+
+	// Export complete interned item-component sets for ALL 1,686 items (lossless lookup for all 70 official components).
+	compNameSet := map[string]struct{}{}
+	for _, k := range iKeys {
+		for _, cid := range compExtras[k].ComponentIDs {
+			compNameSet[cid] = struct{}{}
+		}
+	}
+	compNames := make([]string, 0, len(compNameSet))
+	for c := range compNameSet {
+		compNames = append(compNames, c)
+	}
+	sort.Strings(compNames)
+	compIdx := make(map[string]uint8, len(compNames))
+	for i, c := range compNames {
+		compIdx[c] = uint8(i)
+	}
+	var compSets [][]uint8
+	compSetID := map[string]uint16{}
+	itemToCompSet := map[string]uint16{}
+	for _, k := range iKeys {
+		cids := compExtras[k].ComponentIDs
+		if len(cids) == 0 {
+			continue
+		}
+		sig := strings.Join(cids, ",")
+		sid, ok := compSetID[sig]
+		if !ok {
+			ids := make([]uint8, len(cids))
+			for i, c := range cids {
+				ids[i] = compIdx[c]
+			}
+			sid = uint16(len(compSets))
+			compSets = append(compSets, ids)
+			compSetID[sig] = sid
+		}
+		itemToCompSet[k] = sid
+	}
+	buf.WriteString("var itemComponentNames = []string{\n")
+	for _, c := range compNames {
+		fmt.Fprintf(&buf, "\t%q,\n", c)
+	}
+	buf.WriteString("}\n\n")
+	buf.WriteString("var itemComponentSets = [][]uint8{\n")
+	for _, s := range compSets {
+		buf.WriteString("\t{")
+		for i, v := range s {
+			if i > 0 {
+				buf.WriteString(", ")
+			}
+			fmt.Fprintf(&buf, "%d", v)
+		}
+		buf.WriteString("},\n")
+	}
+	buf.WriteString("}\n\n")
+	buf.WriteString("var itemComponentSetByItem = map[string]uint16{\n")
+	for _, k := range iKeys {
+		if sid, ok := itemToCompSet[k]; ok {
+			fmt.Fprintf(&buf, "\t%q: %d,\n", k, sid)
+		}
 	}
 	buf.WriteString("}\n\n")
 
@@ -1301,7 +1551,45 @@ type EntityRuntimeProps struct {
 	}
 	buf.WriteString("}\n\n")
 
-	buf.WriteString(`func BlockProps(name string) (BlockRuntimeProps, bool) {
+	buf.WriteString(`var itemComponentIDByName map[string]uint8
+
+func init() {
+	itemComponentIDByName = make(map[string]uint8, len(itemComponentNames))
+	for i, c := range itemComponentNames {
+		itemComponentIDByName[c] = uint8(i)
+	}
+}
+
+// ItemHasComponent reports whether item carries the given official MC 26.4.1 default DataComponent
+// (with or without "minecraft:" prefix, e.g. "blocks_attacks", "block_transformer", "compostable").
+func ItemHasComponent(item, compID string) bool {
+	item = strings.TrimPrefix(item, "minecraft:")
+	compID = strings.TrimPrefix(compID, "minecraft:")
+	want, ok := itemComponentIDByName[compID]
+	if !ok {
+		return false
+	}
+	sid, ok := itemComponentSetByItem[item]
+	if !ok {
+		return false
+	}
+	set := itemComponentSets[sid]
+	lo, hi := 0, len(set)
+	for lo < hi {
+		mid := (lo + hi) >> 1
+		if set[mid] == want {
+			return true
+		}
+		if set[mid] < want {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return false
+}
+
+func BlockProps(name string) (BlockRuntimeProps, bool) {
 	p, ok := blockRuntimeProps[name]
 	return p, ok
 }
@@ -2171,7 +2459,7 @@ func main() {
 	}
 	if resolvedJar != "" {
 		if _, err := os.Stat(resolvedJar); err == nil {
-			if err := genTags(resolvedJar, *outDir); err != nil {
+			if err := genTags(*reportsDir, resolvedJar, *outDir); err != nil {
 				fmt.Fprintf(os.Stderr, "genTags: %v\n", err)
 				os.Exit(1)
 			}

@@ -167,8 +167,8 @@ func (tb *Toolbox) findPluggedIrrigationBlocks(px, py, pz, radius int) [][3]int 
 				if !world.IsPassable(tb.World.GetBlockNameLocked(bx, by+1, bz)) {
 					continue
 				}
-				xWater := tb.World.GetBlockNameLocked(bx-1, by, bz) == "water" && tb.World.GetBlockNameLocked(bx+1, by, bz) == "water"
-				zWater := tb.World.GetBlockNameLocked(bx, by, bz-1) == "water" && tb.World.GetBlockNameLocked(bx, by, bz+1) == "water"
+				xWater := proto.IsWaterSource(tb.World.GetBlockStateLocked(bx-1, by, bz)) && proto.IsWaterSource(tb.World.GetBlockStateLocked(bx+1, by, bz))
+				zWater := proto.IsWaterSource(tb.World.GetBlockStateLocked(bx, by, bz-1)) && proto.IsWaterSource(tb.World.GetBlockStateLocked(bx, by, bz+1))
 				if !xWater && !zWater {
 					continue
 				}
