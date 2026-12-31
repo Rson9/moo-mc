@@ -2,7 +2,10 @@
 
 package proto
 
-import "strings"
+import (
+	"sort"
+	"strings"
+)
 
 const (
 	BlockTagAir              uint64 = 1 << 0
@@ -53,6 +56,8 @@ const (
 	BlockTagAnvil            uint64 = 1 << 45
 	BlockTagFlowerPot        uint64 = 1 << 46
 	BlockTagLantern          uint64 = 1 << 47
+	BlockTagMovementTrap     uint64 = 1 << 48
+	BlockTagHoeTillable      uint64 = 1 << 49
 )
 
 const (
@@ -212,7 +217,7 @@ var blockTagBits = map[string]uint64{
 	"brick_stairs":                        0x400000400,
 	"brick_wall":                          0x400000040,
 	"bricks":                              0x400000000,
-	"brittle_ice":                         0x400040000,
+	"brittle_ice":                         0x1000400040000,
 	"brown_banner":                        0x808000000,
 	"brown_bed":                           0x100,
 	"brown_candle":                        0x80000000,
@@ -303,7 +308,7 @@ var blockTagBits = map[string]uint64{
 	"closed_eyeblossom":                   0x20000000,
 	"coal_block":                          0x400000000,
 	"coal_ore":                            0x400200000,
-	"coarse_dirt":                         0x1000000000,
+	"coarse_dirt":                         0x2001000000000,
 	"cobbled_deepslate":                   0x400000000,
 	"cobbled_deepslate_slab":              0x400000200,
 	"cobbled_deepslate_stairs":            0x400000400,
@@ -312,6 +317,7 @@ var blockTagBits = map[string]uint64{
 	"cobblestone_slab":                    0x400000200,
 	"cobblestone_stairs":                  0x400000400,
 	"cobblestone_wall":                    0x400000040,
+	"cobweb":                              0x1000000000000,
 	"cocoa":                               0x80800000000,
 	"composter":                           0x800000000,
 	"conduit":                             0x400000000,
@@ -445,8 +451,8 @@ var blockTagBits = map[string]uint64{
 	"diorite_slab":                        0x400000200,
 	"diorite_stairs":                      0x400000400,
 	"diorite_wall":                        0x400000040,
-	"dirt":                                0x1000000000,
-	"dirt_path":                           0x1000000000,
+	"dirt":                                0x2001000000000,
+	"dirt_path":                           0x2001000000000,
 	"dispenser":                           0x400000000,
 	"dragon_egg":                          0x20000000000,
 	"dried_kelp_block":                    0x2000000000,
@@ -498,7 +504,7 @@ var blockTagBits = map[string]uint64{
 	"granite_slab":                        0x400000200,
 	"granite_stairs":                      0x400000400,
 	"granite_wall":                        0x400000040,
-	"grass_block":                         0x1000000000,
+	"grass_block":                         0x2001000000000,
 	"gravel":                              0x21000000000,
 	"gray_banner":                         0x808000000,
 	"gray_bed":                            0x100,
@@ -914,6 +920,7 @@ var blockTagBits = map[string]uint64{
 	"potted_warped_roots":                 0x400000000000,
 	"potted_white_tulip":                  0x400000000000,
 	"potted_wither_rose":                  0x400000000000,
+	"powder_snow":                         0x1000000000000,
 	"powder_snow_cauldron":                0x400008000,
 	"powered_rail":                        0x400800000,
 	"prismarine":                          0x400000000,
@@ -989,7 +996,7 @@ var blockTagBits = map[string]uint64{
 	"resin_bricks":                        0x400000000,
 	"resin_clump":                         0x80000,
 	"respawn_anchor":                      0x10400000000,
-	"rooted_dirt":                         0x1000000000,
+	"rooted_dirt":                         0x2001000000000,
 	"rose_bush":                           0x20000000,
 	"sand":                                0x21000000000,
 	"sandstone":                           0x400000000,
@@ -1000,7 +1007,7 @@ var blockTagBits = map[string]uint64{
 	"sculk":                               0x2000000000,
 	"sculk_catalyst":                      0x2000000000,
 	"sculk_sensor":                        0x2000000000,
-	"sculk_shrieker":                      0x2000000000,
+	"sculk_shrieker":                      0x1002000000000,
 	"sculk_vein":                          0x2000000000,
 	"seagrass":                            0x80000,
 	"short_dry_grass":                     0x80000,
@@ -1098,7 +1105,7 @@ var blockTagBits = map[string]uint64{
 	"sulfur_brick_wall":                   0x400000040,
 	"sulfur_bricks":                       0x400000000,
 	"sulfur_slab":                         0x400000200,
-	"sulfur_spike":                        0x400400000,
+	"sulfur_spike":                        0x20400400000,
 	"sulfur_stairs":                       0x400000400,
 	"sulfur_wall":                         0x400000040,
 	"sunflower":                           0x20000000,
@@ -1409,7 +1416,7 @@ var itemTagBits = map[string]uint32{
 	"dark_oak_trapdoor":       0x4000,
 	"dark_oak_wood":           0x6000,
 	"daylight_detector":       0x4000,
-	"dead_bush":               0x4000,
+	"dead_bush":               0x6000,
 	"diamond_axe":             0x2,
 	"diamond_boots":           0x200,
 	"diamond_chestplate":      0x80,
@@ -1477,7 +1484,7 @@ var itemTagBits = map[string]uint32{
 	"jungle_wood":             0x6000,
 	"ladder":                  0x4000,
 	"lava_bucket":             0x4000,
-	"leaf_litter":             0x4000,
+	"leaf_litter":             0x6000,
 	"leather_boots":           0x200,
 	"leather_chestplate":      0x80,
 	"leather_helmet":          0x40,
@@ -1615,7 +1622,7 @@ var itemTagBits = map[string]uint32{
 	"red_wool_slab":           0x4000,
 	"red_wool_stairs":         0x4000,
 	"scaffolding":             0x4000,
-	"short_dry_grass":         0x4000,
+	"short_dry_grass":         0x6000,
 	"skeleton_skull":          0x800,
 	"smithing_table":          0x4000,
 	"spectral_arrow":          0x400,
@@ -1664,7 +1671,7 @@ var itemTagBits = map[string]uint32{
 	"stripped_poplar_wood":    0x6000,
 	"stripped_spruce_log":     0x6000,
 	"stripped_spruce_wood":    0x6000,
-	"tall_dry_grass":          0x4000,
+	"tall_dry_grass":          0x6000,
 	"tipped_arrow":            0x400,
 	"trapped_chest":           0x4000,
 	"turtle_helmet":           0x40,
@@ -2404,4 +2411,31 @@ func EntityHasTag(name string, tag uint32) bool { return entityTagBits[name]&tag
 func EntityInTag(name, tag string) bool {
 	_, ok := allEntityTags[normalizeTagKey(tag)][strings.TrimPrefix(name, "minecraft:")]
 	return ok
+}
+
+func sortedSetKeys(set map[string]struct{}) []string {
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// BlockTagMembers returns a sorted list of all official MC 26.4.1 block names in the given vanilla tag.
+func BlockTagMembers(tag string) []string {
+	return sortedSetKeys(allBlockTags[normalizeTagKey(tag)])
+}
+
+// ItemTagMembers returns a sorted list of all official MC 26.4.1 item names in the given vanilla tag.
+func ItemTagMembers(tag string) []string {
+	return sortedSetKeys(allItemTags[normalizeTagKey(tag)])
+}
+
+// EntityTagMembers returns a sorted list of all official MC 26.4.1 entity type names in the given vanilla tag.
+func EntityTagMembers(tag string) []string {
+	return sortedSetKeys(allEntityTags[normalizeTagKey(tag)])
 }

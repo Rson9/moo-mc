@@ -180,20 +180,24 @@ func normalizeDimName(dim string) string {
 }
 
 // classifyPOIBlock classifies a MC block into a tracked POI category, returning ("", false)
-// for ordinary terrain blocks. Uses generated protocol tags + canonical MC facility names.
+// for ordinary terrain blocks. Uses generated MC 26.4.1 Bootstrap classes & vanilla tags.
 func classifyPOIBlock(name string) (kind string, perChunk bool) {
-	if name == "" || name == "air" || name == "cave_air" || name == "void_air" {
+	if name == "" || world.IsAir(name) {
 		return "", false
 	}
-	if world.IsContainer(name) || name == "ender_chest" {
+	if world.IsContainer(name) {
 		return "chest", false
 	}
-	switch name {
-	case "crafting_table", "furnace", "blast_furnace", "smoker",
-		"enchanting_table", "anvil", "chipped_anvil", "damaged_anvil",
-		"smithing_table", "brewing_stand", "grindstone", "stonecutter",
-		"loom", "cartography_table", "composter", "cauldron", "water_cauldron", "lava_cauldron":
+	if world.IsWorkstation(name) {
 		return "workstation", false
+	}
+	if proto.BlockHasTag(name, proto.BlockTagBed) {
+		return "bed", false
+	}
+	if proto.BlockInTag(name, "iron_ores") || proto.BlockInTag(name, "diamond_ores") || name == "ancient_debris" {
+		return "ore", true
+	}
+	switch name {
 	case "nether_portal", "end_portal", "end_portal_frame", "respawn_anchor", "lodestone":
 		return "portal", false
 	case "dragon_egg":
@@ -204,11 +208,6 @@ func classifyPOIBlock(name string) (kind string, perChunk bool) {
 		return "spawner", false
 	case "farmland":
 		return "farm", true
-	case "iron_ore", "deepslate_iron_ore", "diamond_ore", "deepslate_diamond_ore", "ancient_debris":
-		return "ore", true
-	}
-	if proto.BlockHasTag(name, proto.BlockTagBed) {
-		return "bed", false
 	}
 	return "", false
 }

@@ -659,15 +659,7 @@ func (tb *Toolbox) Place(ctx context.Context, args map[string]any) map[string]an
 	}
 
 	supName := tb.World.GetBlockName(sup.refX, sup.refY, sup.refZ)
-	needSneak := world.IsContainer(supName) || world.IsFurnace(supName) || world.IsDoor(supName) ||
-		world.IsBed(supName) || world.IsFenceGate(supName) ||
-		proto.BlockHasTag(supName, proto.BlockTagTrapdoor|proto.BlockTagButton|proto.BlockTagSign|proto.BlockTagCauldron|proto.BlockTagAnvil) ||
-		supName == "hopper" || supName == "dispenser" || supName == "dropper" || supName == "crafter" ||
-		supName == "lever" || supName == "bell" || supName == "crafting_table" ||
-		supName == "enchanting_table" || supName == "lectern" || supName == "brewing_stand" ||
-		supName == "stonecutter" || supName == "grindstone" || supName == "smithing_table" ||
-		supName == "loom" || supName == "cartography_table" || supName == "repeater" ||
-		supName == "comparator" || supName == "note_block"
+	needSneak := world.IsInteractable(supName)
 	if needSneak {
 		if tb.Ctrl != nil {
 			tb.Ctrl.SetSneak(true)

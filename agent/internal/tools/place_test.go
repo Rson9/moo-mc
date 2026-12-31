@@ -145,13 +145,13 @@ func TestVanillaSmeltAndEnchantGuardrailsAndBuildValidation(t *testing.T) {
 		}
 	}
 
-	enchYes := []string{"diamond_pickaxe", "iron_chestplate", "book", "bow", "elytra", "fishing_rod", "trident"}
+	enchYes := []string{"diamond_pickaxe", "iron_chestplate", "book", "bow", "iron_spear", "fishing_rod", "trident", "mace"}
 	for _, it := range enchYes {
 		if !isVanillaEnchantable(it) {
 			t.Errorf("expected %q to be enchantable", it)
 		}
 	}
-	enchNo := []string{"rotten_flesh", "cobblestone", "iron_ingot", "oak_planks", ""}
+	enchNo := []string{"rotten_flesh", "cobblestone", "iron_ingot", "oak_planks", "elytra", "shield", ""}
 	for _, it := range enchNo {
 		if isVanillaEnchantable(it) {
 			t.Errorf("expected %q NOT to be enchantable", it)

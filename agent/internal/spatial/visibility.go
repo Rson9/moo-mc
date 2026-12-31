@@ -60,13 +60,14 @@ func IsBlockingLOSState(stateID int32) bool {
 }
 
 // VisibilityMask marks every voxel in Window as:
-//   0 = unseen (buried behind opaque blocks or inside a sealed cavity disconnected from eye)
-//   1 = visible opaque surface (touching at least one visible air/transparent voxel)
-//   2 = visible air/transparent space (connected to eye)
+//
+//	0 = unseen (buried behind opaque blocks or inside a sealed cavity disconnected from eye)
+//	1 = visible opaque surface (touching at least one visible air/transparent voxel)
+//	2 = visible air/transparent space (connected to eye)
 type VisibilityMask struct {
-	Window Box
+	Window     Box
 	DX, DY, DZ int
-	Data   []uint8
+	Data       []uint8
 }
 
 func (v *VisibilityMask) IsVisible(x, y, z int) bool {
@@ -282,17 +283,13 @@ func IsBulkFillerBlock(name string) bool {
 	if world.IsAir(name) || IsCanopyBlock(name) {
 		return true
 	}
-	switch name {
-	case "stone", "cobblestone", "dirt", "coarse_dirt", "rooted_dirt", "grass_block", "dirt_path",
-		"podzol", "mycelium", "deepslate", "cobbled_deepslate", "granite", "diorite", "andesite",
-		"tuff", "calcite", "gravel", "sand", "red_sand", "sandstone", "red_sandstone", "terracotta",
-		"netherrack", "basalt", "blackstone", "soul_sand", "soul_soil", "end_stone", "bedrock",
-		"snow", "snow_block", "ice", "packed_ice", "short_grass", "tall_grass", "fern", "large_fern",
-		"bush", "leaf_litter", "dead_bush", "seagrass", "tall_seagrass", "kelp", "kelp_plant",
-		"dandelion", "poppy", "azure_bluet", "oxeye_daisy", "cornflower", "pink_petals", "wildflowers":
+	if name == "bedrock" || name == "dirt_path" || name == "kelp" || name == "kelp_plant" || name == "seagrass" || name == "tall_seagrass" {
 		return true
 	}
-	return false
+	if proto.BlockHasTag(name, proto.BlockTagOre|proto.BlockTagLog) {
+		return false
+	}
+	return world.IsNaturalTerrain(name) || proto.BlockHasTag(name, proto.BlockTagReplaceable|proto.BlockTagFlower)
 }
 
 // SummarizeVisibleSurfaces scans box for all visible non-filler blocks (ores, logs, water, lava, crops,

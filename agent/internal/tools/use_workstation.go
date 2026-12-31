@@ -125,24 +125,10 @@ func (tb *Toolbox) readWindowProps() map[int16]int16 {
 	return out
 }
 
-// isVanillaEnchantable returns true if item can be enchanted on a vanilla Minecraft enchanting table.
+// isVanillaEnchantable returns true if item can be enchanted on a vanilla MC 26.4.1 enchanting table
+// (matches ItemStack.isEnchantable() -> DataComponents.ENCHANTABLE).
 func isVanillaEnchantable(item string) bool {
-	name := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(item)), "minecraft:")
-	if name == "" {
-		return false
-	}
-	switch name {
-	case "book", "bow", "crossbow", "trident", "fishing_rod", "shield", "elytra", "mace",
-		"flint_and_steel", "shears", "brush", "carrot_on_a_stick", "warped_fungus_on_a_stick",
-		"compass", "recovery_compass", "carved_pumpkin", "turtle_helmet":
-		return true
-	}
-	for _, suf := range []string{"_sword", "_pickaxe", "_axe", "_shovel", "_hoe", "_helmet", "_chestplate", "_leggings", "_boots"} {
-		if strings.HasSuffix(name, suf) {
-			return true
-		}
-	}
-	return false
+	return proto.ItemHasComponent(item, "enchantable")
 }
 
 // useEnchant supports inspecting all 3 enchantment table offers (levels + preview clue)

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/minorcell/moo-mc/agent/internal/proto"
@@ -22,35 +21,23 @@ func farmAbs(v int) int {
 }
 
 func isHoeTillable(name string) bool {
-	switch name {
-	case "grass_block", "dirt", "dirt_path", "coarse_dirt", "rooted_dirt":
-		return true
-	}
-	return false
+	return proto.BlockHasTag(name, proto.BlockTagHoeTillable)
 }
 
 func isFarmBorderBlock(name string) bool {
 	if name == "" {
 		return false
 	}
-	return strings.HasSuffix(name, "_log") ||
-		strings.HasSuffix(name, "_wood") ||
-		strings.HasSuffix(name, "_planks") ||
-		strings.HasSuffix(name, "_fence") ||
-		strings.HasSuffix(name, "_wall") ||
-		strings.HasSuffix(name, "_stairs") ||
-		strings.HasSuffix(name, "_slab") ||
-		name == "cobblestone" || name == "stone_bricks" || name == "bricks"
+	return proto.BlockHasTag(name, proto.BlockTagLog|proto.BlockTagFence|proto.BlockTagWall|proto.BlockTagStairs|proto.BlockTagSlab) ||
+		proto.BlockInTag(name, "planks") || proto.BlockInTag(name, "stone_bricks") ||
+		name == "cobblestone" || name == "bricks"
 }
 
 func isAnyCropBlock(name string) bool {
-	switch name {
-	case "wheat", "carrots", "potatoes", "beetroots",
-		"melon_stem", "pumpkin_stem", "attached_melon_stem", "attached_pumpkin_stem",
-		"torchflower_crop", "pitcher_crop":
+	if proto.BlockHasTag(name, proto.BlockTagCrop) {
 		return true
 	}
-	return false
+	return !world.IsSolid(name) && !world.IsFenceGate(name) && proto.BlockInTag(name, "maintains_farmland")
 }
 
 // stepBesideTillTarget ensures the player is on dry ground and NOT standing directly on top of (bx, by, bz)

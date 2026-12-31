@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -17,7 +18,7 @@ type craftRecipe struct {
 	Output      string
 	Yield       int
 	NeedsTable  bool
-	Ingredients map[string]int // exact item id, "#tag" from recipeItemTags, or "a|b" alternatives
+	Ingredients map[string]int // exact item id, "#tag" from official proto.ItemInTag, or "a|b" alternatives
 	Grid        []string       // 4-slot (2x2) or 9-slot (3x3) layout for pure-protocol C2SPlayContainerClick crafting
 }
 
@@ -26,7 +27,7 @@ var reClearedItems = regexp.MustCompile(`Removed\s+(\d+)\s+item`)
 func matchesRecipeKey(itemName, key string) bool {
 	for _, part := range strings.Split(key, "|") {
 		if strings.HasPrefix(part, "#") {
-			if set, ok := recipeItemTags[strings.TrimPrefix(part, "#")]; ok && set[itemName] {
+			if proto.ItemInTag(itemName, part) {
 				return true
 			}
 		} else if itemName == part {

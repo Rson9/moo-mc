@@ -401,13 +401,10 @@ func isSafeWater(name string) bool {
 }
 
 func isFarmCropOrSoil(name string) bool {
-	switch name {
-	case "farmland", "wheat", "carrots", "potatoes", "beetroots",
-		"melon_stem", "pumpkin_stem", "attached_melon_stem", "attached_pumpkin_stem",
-		"torchflower_crop", "pitcher_crop", "sugar_cane":
+	if name == "farmland" || name == "sugar_cane" || proto.BlockHasTag(name, proto.BlockTagCrop) {
 		return true
 	}
-	return false
+	return !world.IsSolid(name) && !world.IsFenceGate(name) && proto.BlockInTag(name, "maintains_farmland")
 }
 
 // IsProtectedWaterChannel reports whether a water cell at (x, y, z) hydrates nearby farmland/crops
@@ -527,67 +524,24 @@ const nonDiggableBlockTags = proto.BlockTagDoor |
 	proto.BlockTagFlowerPot |
 	proto.BlockTagIce
 
-// isSafeDiggableTerrain uses MC 26.4.1's generated BlockDigSpecs hardness + generated tag exclusions
-// so ALL natural terrain & canopies across every biome are diggable without a fragile whitelist.
+// isSafeDiggableTerrain uses MC 26.4.1 official terrain tags + BlockDigSpecs hardness + BlockRuntimeProps
+// so ALL natural terrain & canopies across every biome are diggable while player builds & block entities stay protected.
 func isSafeDiggableTerrain(name string) bool {
 	if !world.IsSolid(name) || proto.BlockHasTag(name, nonDiggableBlockTags) {
+		return false
+	}
+	if world.IsContainer(name) || world.IsFurnace(name) || world.IsWorkstation(name) ||
+		world.HasBlockEntity(name) || world.IsDamageHazard(name) || world.IsMovementTrap(name) {
 		return false
 	}
 	spec, ok := world.BlockDigSpecs[name]
 	if !ok || spec.Flags&world.DigFlagUnbreakable != 0 || spec.Hardness <= 0 || spec.Hardness > 3.5 {
 		return false
 	}
-	// Natural structure/terrain exceptions that end with _bricks or start with smooth_.
-	switch name {
-	case "smooth_basalt", "nether_bricks", "red_nether_bricks":
+	if world.IsNaturalTerrain(name) {
 		return true
 	}
-	// Exclude functional / player-built / valuable / hazardous prefixes & suffixes.
-	for _, pre := range []string{
-		"infested_", "waxed_", "exposed_", "weathered_", "oxidized_",
-		"chiseled_", "polished_", "cut_", "cracked_", "smooth_", "stripped_",
-	} {
-		if strings.HasPrefix(name, pre) {
-			return false
-		}
-	}
-	for _, suf := range []string{
-		"_planks", "_concrete", "_concrete_powder", "_glazed_terracotta", "_glass",
-		"_glass_pane", "_bars", "_chain", "_grate", "_bulb", "_chest",
-		"_golem_statue", "_shelf", "_candle_cake", "_head", "_skull", "_bricks", "_tiles",
-		"_lightning_rod", "_amethyst_bud", "_copper", "_copper_block",
-	} {
-		if strings.HasSuffix(name, suf) {
-			return false
-		}
-	}
-	if world.IsContainer(name) || world.IsFurnace(name) || world.IsDamageHazard(name) || world.IsMovementTrap(name) {
-		return false
-	}
-	switch name {
-	case "ice", "frosted_ice", "brittle_ice", "icicle", "ice_crystal", "sulfur_spike", "tnt",
-		"suspicious_sand", "suspicious_gravel",
-		"crafting_table", "enchanting_table", "grindstone", "smithing_table", "stonecutter",
-		"loom", "cartography_table", "fletching_table", "brewing_stand", "bell", "composter",
-		"lectern", "cauldron", "beacon", "respawn_anchor", "lodestone", "conduit", "jukebox",
-		"note_block", "bookshelf", "beehive", "bee_nest", "spawner", "trial_spawner", "vault",
-		"sculk_sensor", "calibrated_sculk_sensor", "sculk_catalyst",
-		"piston", "sticky_piston", "piston_head", "moving_piston", "observer", "target",
-		"redstone_lamp", "daylight_detector", "repeater", "comparator", "lightning_rod",
-		"iron_bars", "iron_chain", "chain", "glass", "glass_pane", "tinted_glass", "end_rod",
-		"flower_pot", "decorated_pot", "cake", "candle", "candle_cake", "lantern", "campfire",
-		"dragon_egg", "turtle_egg", "sniffer_egg", "dried_ghast", "creaking_heart", "heavy_core",
-		"sea_lantern", "glowstone", "ochre_froglight", "verdant_froglight", "pearlescent_froglight",
-		"slime_block", "honey_block", "honeycomb_block", "hay_block", "dried_kelp_block",
-		"bone_block", "sponge", "wet_sponge", "lapis_block", "gold_block", "copper_block",
-		"quartz_block", "quartz_pillar", "purpur_block", "purpur_pillar", "prismarine",
-		"dark_prismarine", "bricks", "calcite_pillar", "gilded_blackstone", "bamboo_mosaic",
-		"bamboo_block", "melon", "pumpkin", "carved_pumpkin", "jack_o_lantern", "cocoa",
-		"chorus_plant", "chorus_flower", "amethyst_cluster", "budding_amethyst",
-		"farmland", "dirt_path", "test_block", "test_instance_block":
-		return false
-	}
-	return true
+	return name == "nether_bricks" || name == "red_nether_bricks"
 }
 
 func isFallingBlock(name string) bool {
@@ -1244,19 +1198,19 @@ type astarResult struct {
 var bestSoFarCoeffs = [7]float64{1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 10.0}
 
 type astarSearch struct {
-	startTime  time.Time
-	startPos   BlockPos
-	movements  *Movements
-	goal       Goal
-	timeout    time.Duration
-	maxNodes   int
+	startTime time.Time
+	startPos  BlockPos
+	movements *Movements
+	goal      Goal
+	timeout   time.Duration
+	maxNodes  int
 
-	closedDataSet  map[BlockPos]struct{}
-	openHeap       priorityQueue
-	openDataMap    map[BlockPos]*astarNode
-	bestNode       *astarNode
-	bestSoFar      [7]*astarNode
-	bestHeuristic  [7]float64
+	closedDataSet map[BlockPos]struct{}
+	openHeap      priorityQueue
+	openDataMap   map[BlockPos]*astarNode
+	bestNode      *astarNode
+	bestSoFar     [7]*astarNode
+	bestHeuristic [7]float64
 }
 
 func newAStar(start Move, movements *Movements, goal Goal, timeout time.Duration, maxNodes int) *astarSearch {

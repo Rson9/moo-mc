@@ -168,31 +168,27 @@ func (tb *Toolbox) useBundle(args map[string]any) map[string]any {
 			}
 		}
 		return map[string]any{
-			"ok":         true,
-			"op":         "pack",
-			"bundle":     bundleName,
-			"packed":     packed,
-			"slotsUsed":  tb.InventoryUsedSlots(),
+			"ok":        true,
+			"op":        "pack",
+			"bundle":    bundleName,
+			"packed":    packed,
+			"slotsUsed": tb.InventoryUsedSlots(),
 		}
 	default:
 		return map[string]any{"ok": false, "reason": "invalid_op", "hint": "bundle 仅支持 op=pack 或 op=unpack。"}
 	}
 }
 
-// breedingFoodsForSpecies returns vanilla MC 26.4.1 breeding/lure foods for common farm animals.
+// breedingFoodsForSpecies returns official MC 26.4.1 breeding/lure foods from vanilla #<species>_food item tags.
 func breedingFoodsForSpecies(species string) []string {
-	switch strings.ToLower(strings.TrimSpace(species)) {
-	case "cow", "mooshroom", "sheep", "goat":
-		return []string{"wheat"}
-	case "pig":
-		return []string{"carrot", "potato", "beetroot"}
-	case "chicken":
-		return []string{"wheat_seeds", "beetroot_seeds", "melon_seeds", "pumpkin_seeds", "torchflower_seeds", "pitcher_pod"}
-	case "rabbit":
-		return []string{"carrot", "golden_carrot", "dandelion"}
-	default:
+	sp := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(species)), "minecraft:")
+	if sp == "" {
 		return nil
 	}
+	if sp == "mooshroom" {
+		sp = "cow" // MushroomCow extends AbstractCow in vanilla MC
+	}
+	return proto.ItemTagMembers(sp + "_food")
 }
 
 // useBreed feeds a pair of nearby livestock animals with their vanilla breeding food to sustainably
@@ -361,11 +357,7 @@ func (tb *Toolbox) isPiglinWatching(x, y, z int) (bool, float64) {
 }
 
 func isPiglinGuardedGoldBlock(name string) bool {
-	switch name {
-	case "nether_gold_ore", "gold_ore", "deepslate_gold_ore", "gold_block", "raw_gold_block", "gilded_blackstone":
-		return true
-	}
-	return false
+	return proto.BlockInTag(name, "guarded_by_piglins")
 }
 
 // useBarter tosses gold_ingot to a nearby neutral Piglin (requiring worn gold armor for safety),
@@ -496,12 +488,12 @@ func (tb *Toolbox) useBarter(ctx context.Context, args map[string]any) map[strin
 		}
 	}
 	res := map[string]any{
-		"ok":          abortedReason == "" && tossed > 0,
-		"action":      "barter",
-		"goldUsed":    tossed,
-		"gained":      gained,
-		"drops":       remDrops,
-		"tableSize":   len(proto.PiglinBarterTable),
+		"ok":        abortedReason == "" && tossed > 0,
+		"action":    "barter",
+		"goldUsed":  tossed,
+		"gained":    gained,
+		"drops":     remDrops,
+		"tableSize": len(proto.PiglinBarterTable),
 	}
 	if abortedReason != "" {
 		res["reason"] = abortedReason

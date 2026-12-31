@@ -93,9 +93,9 @@ func TestStatePropsRealMC2641States(t *testing.T) {
 
 	t.Run("oak_slab top/bottom/double", func(t *testing.T) {
 		const (
-			topDry       int32 = 16003 // type=top, waterlogged=false
-			bottomWet    int32 = 16004 // type=bottom, waterlogged=true
-			doubleDry    int32 = 16007 // type=double, waterlogged=false
+			topDry    int32 = 16003 // type=top, waterlogged=false
+			bottomWet int32 = 16004 // type=bottom, waterlogged=true
+			doubleDry int32 = 16007 // type=double, waterlogged=false
 		)
 		if got := BlockNameByState(topDry); got != "oak_slab" {
 			t.Fatalf("state %d block = %q, want oak_slab", topDry, got)
@@ -188,10 +188,10 @@ func TestStatePropsRealMC2641States(t *testing.T) {
 
 	t.Run("observer facing up/down and trapdoor top/bottom", func(t *testing.T) {
 		const (
-			obsUpPowered   int32 = 17670 // facing=up, powered=true
-			obsDownUnpow   int32 = 17673 // facing=down, powered=false
-			trapTopOpen    int32 = 9200  // facing=north, half=top, open=true
-			trapBotClosed  int32 = 9212  // facing=north, half=bottom, open=false
+			obsUpPowered  int32 = 17670 // facing=up, powered=true
+			obsDownUnpow  int32 = 17673 // facing=down, powered=false
+			trapTopOpen   int32 = 9200  // facing=north, half=top, open=true
+			trapBotClosed int32 = 9212  // facing=north, half=bottom, open=false
 		)
 		if StateFacing(obsUpPowered) != "up" || !IsStatePowered(obsUpPowered) {
 			t.Fatalf("observer up powered mismatch")
@@ -334,6 +334,40 @@ func TestStatePropsRealMC2641States(t *testing.T) {
 		}
 		if !BlockInTag("grass_block", "turns_into_farmland") || !ItemInTag("iron_hoe", "hoes") || !EntityInTag("skeleton", "skeletons") {
 			t.Fatalf("universal JAR tag lookup BlockInTag/ItemInTag/EntityInTag failed")
+		}
+	})
+
+	t.Run("complete generated registries, runtime classes, and tool specs", func(t *testing.T) {
+		if len(MobEffectNames) != 41 || MobEffectNameByID(MobEffectFreezing) != "freezing" || !IsMobEffectHarmful("freezing") || IsMobEffectHarmful("speed") {
+			t.Fatalf("MobEffect registry mismatch: len=%d freezing=%q", len(MobEffectNames), MobEffectNameByID(MobEffectFreezing))
+		}
+		if len(AttributeNames) != 40 || AttributeNameByID(AttributeBlockInteractionRange) != "block_interaction_range" {
+			t.Fatalf("Attribute registry mismatch: len=%d", len(AttributeNames))
+		}
+		if len(DataComponentTypeNames) != 123 || DataComponentTypeNameByID(DataComponentPotionContents) != "potion_contents" {
+			t.Fatalf("DataComponent registry mismatch: len=%d", len(DataComponentTypeNames))
+		}
+		if len(ParticleTypeNames) != 128 || ParticleTypeNameByID(ParticleTypeGeyser) != "geyser" {
+			t.Fatalf("ParticleType registry mismatch: len=%d", len(ParticleTypeNames))
+		}
+		if len(MenuNames) != 26 || len(BlockEntityTypeNames) != 49 || SoundEventNameByID(0) == "" {
+			t.Fatalf("Menu/BlockEntity/Sound registry mismatch")
+		}
+		if !BlockHasTag("sulfur_spike", BlockTagFalling) || !BlockHasTag("pale_moss_carpet", BlockTagCarpet) ||
+			!BlockHasTag("coarse_dirt", BlockTagHoeTillable) || !BlockHasTag("brittle_ice", BlockTagMovementTrap) {
+			t.Fatalf("Bootstrap/JAR-derived block tags mismatch")
+		}
+		if bp, ok := BlockProps("crafting_table"); !ok || !bp.IsWorkstation || !bp.IsInteractable {
+			t.Fatalf("BlockProps(crafting_table) workstation/interactable mismatch: %+v", bp)
+		}
+		if bp, ok := BlockProps("copper_chest"); !ok || !bp.IsStorageContainer || !bp.HasBlockEntity {
+			t.Fatalf("BlockProps(copper_chest) storage/entity mismatch: %+v", bp)
+		}
+		if ts, ok := ItemTool("copper_pickaxe"); !ok || len(ts.Rules) < 2 {
+			t.Fatalf("ItemTool(copper_pickaxe) missing: %+v", ts)
+		}
+		if cowFoods := ItemTagMembers("cow_food"); len(cowFoods) == 0 || cowFoods[0] != "wheat" {
+			t.Fatalf("ItemTagMembers(cow_food) = %v, want [wheat]", cowFoods)
 		}
 	})
 }

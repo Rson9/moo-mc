@@ -58,13 +58,10 @@ func IsDamageHazard(name string) bool {
 	return proto.BlockHasTag(name, proto.BlockTagDamaging)
 }
 
-// IsMovementTrap is the single source of truth for blocks that immobilize or trigger severe hazards.
+// IsMovementTrap is the single source of truth for blocks that immobilize or trigger severe hazards
+// (derived from MC 26.4.1 Bootstrap class hierarchy: PowderSnowBlock, WebBlock, SculkShriekerBlock, BrittleIceBlock).
 func IsMovementTrap(name string) bool {
-	switch name {
-	case "powder_snow", "cobweb", "sculk_shrieker", "brittle_ice":
-		return true
-	}
-	return false
+	return proto.BlockHasTag(name, proto.BlockTagMovementTrap)
 }
 
 func IsFenceGate(name string) bool {
@@ -75,19 +72,48 @@ func IsBed(name string) bool {
 	return proto.BlockHasTag(name, proto.BlockTagBed)
 }
 
+// IsContainer reports whether name is a vanilla MC 26.4.1 storage container block
+// (AbstractChestBlock, BarrelBlock, ShulkerBoxBlock, HopperBlock, DispenserBlock, CrafterBlock).
 func IsContainer(name string) bool {
-	if proto.BlockHasTag(name, proto.BlockTagShulkerBox|proto.BlockTagCopperChest) {
-		return true
-	}
-	switch name {
-	case "chest", "trapped_chest", "barrel", "ender_chest", "hopper", "dispenser", "dropper", "crafter":
-		return true
-	}
-	return false
+	p, ok := proto.BlockProps(name)
+	return ok && p.IsStorageContainer
 }
 
+// IsFurnace reports whether name is a vanilla MC 26.4.1 AbstractFurnaceBlock (furnace, blast_furnace, smoker).
 func IsFurnace(name string) bool {
-	return name == "furnace" || name == "blast_furnace" || name == "smoker"
+	p, ok := proto.BlockProps(name)
+	return ok && p.IsFurnace
+}
+
+// IsWorkstation reports whether name is a vanilla MC 26.4.1 crafting/processing/job-site workstation block.
+func IsWorkstation(name string) bool {
+	p, ok := proto.BlockProps(name)
+	return ok && p.IsWorkstation
+}
+
+// IsInteractable reports whether right-clicking name invokes BlockBehaviour.useWithoutItem in vanilla MC 26.4.1
+// (meaning placing a block against it requires sneaking).
+func IsInteractable(name string) bool {
+	p, ok := proto.BlockProps(name)
+	return ok && p.IsInteractable
+}
+
+// HasBlockEntity reports whether name implements EntityBlock in vanilla MC 26.4.1.
+func HasBlockEntity(name string) bool {
+	p, ok := proto.BlockProps(name)
+	return ok && p.HasBlockEntity
+}
+
+// IsNaturalTerrain reports whether name is a natural overworld/nether/end terrain, soil, stone,
+// snow, ice, ore, or tree-canopy block derived from official MC 26.4.1 vanilla tags.
+func IsNaturalTerrain(name string) bool {
+	if name == "" {
+		return false
+	}
+	return proto.BlockInTag(name, "sculk_replaceable") ||
+		proto.ItemInTag(name, "stone_crafting_materials") ||
+		proto.BlockInTag(name, "snow") ||
+		proto.BlockHasTag(name, proto.BlockTagLeaves|proto.BlockTagWartBlock|proto.BlockTagLog|proto.BlockTagOre|proto.BlockTagIce)
 }
 
 // IsPassable reports whether a block has no solid collision box (derived directly from MC 26.4.1
@@ -142,50 +168,85 @@ func IsReplaceable(name string) bool {
 	return false
 }
 
-// ParseToolInfo returns (toolKind, tier, baseMultiplier) for a held item name.
+func toolRuleMatchesBlock(ruleBlocks, blockName string) bool {
+	if strings.HasPrefix(ruleBlocks, "#") {
+		return proto.BlockInTag(blockName, ruleBlocks)
+	}
+	return blockName == ruleBlocks
+}
+
+// ParseToolInfo returns (toolKind, tier, baseMultiplier) derived 100% from MC 26.4.1's official
+// minecraft:tool component rules and item tags — zero hardcoded material prefixes.
 func ParseToolInfo(heldItem string) (toolKind uint8, tier uint8, mult float64) {
 	item := strings.TrimPrefix(strings.ToLower(heldItem), "minecraft:")
 	if item == "" {
 		return ToolNone, TierAny, 1.0
 	}
-	if item == "shears" {
-		return ToolShears, TierIron, 1.0
-	}
-	switch {
-	case strings.HasPrefix(item, "netherite_"):
-		tier, mult = TierDiamond, 9.0
-	case strings.HasPrefix(item, "diamond_"):
-		tier, mult = TierDiamond, 8.0
-	case strings.HasPrefix(item, "iron_"):
-		tier, mult = TierIron, 6.0
-	case strings.HasPrefix(item, "copper_"):
-		tier, mult = TierStone, 5.0
-	case strings.HasPrefix(item, "stone_"):
-		tier, mult = TierStone, 4.0
-	case strings.HasPrefix(item, "wooden_"):
-		tier, mult = TierWood, 2.0
-	case strings.HasPrefix(item, "golden_"):
-		tier, mult = TierWood, 12.0
-	default:
+	ts, hasTool := proto.ItemTool(item)
+	if !hasTool {
 		return ToolNone, TierAny, 1.0
 	}
+
 	switch {
 	case proto.ItemHasTag(item, proto.ItemTagPickaxe):
-		return ToolPickaxe, tier, mult
+		toolKind = ToolPickaxe
 	case proto.ItemHasTag(item, proto.ItemTagAxe):
-		return ToolAxe, tier, mult
+		toolKind = ToolAxe
 	case proto.ItemHasTag(item, proto.ItemTagShovel):
-		return ToolShovel, tier, mult
+		toolKind = ToolShovel
 	case proto.ItemHasTag(item, proto.ItemTagHoe):
-		return ToolHoe, tier, mult
+		toolKind = ToolHoe
 	case proto.ItemHasTag(item, proto.ItemTagSword):
-		return ToolSword, tier, 1.5
+		toolKind = ToolSword
 	default:
+		for _, r := range ts.Rules {
+			if strings.HasPrefix(r.Blocks, "#shears_") {
+				return ToolShears, TierIron, float64(ts.DefaultSpeed)
+			}
+		}
 		return ToolNone, TierAny, 1.0
 	}
+
+	mult = float64(ts.DefaultSpeed)
+	if mult <= 0 {
+		mult = 1.0
+	}
+	for _, r := range ts.Rules {
+		if r.Correct == 0 && strings.HasPrefix(r.Blocks, "#incorrect_for_") {
+			switch {
+			case !proto.BlockInTag("obsidian", r.Blocks):
+				tier = TierDiamond
+			case !proto.BlockInTag("diamond_ore", r.Blocks):
+				tier = TierIron
+			case !proto.BlockInTag("iron_ore", r.Blocks):
+				tier = TierStone
+			default:
+				tier = TierWood
+			}
+		}
+		if r.Speed > 0 && r.Speed < 1e8 && (strings.HasPrefix(r.Blocks, "#mineable/") || r.Blocks == "#sword_efficient") {
+			mult = float64(r.Speed)
+		}
+	}
+	if toolKind == ToolSword && tier == TierAny {
+		if ip, ok := proto.ItemProps(item); ok {
+			switch {
+			case ip.AttackDamage >= 7:
+				tier = TierDiamond
+			case ip.AttackDamage >= 6:
+				tier = TierIron
+			case ip.AttackDamage >= 5:
+				tier = TierStone
+			default:
+				tier = TierWood
+			}
+		}
+	}
+	return toolKind, tier, mult
 }
 
-// DigTimeMs computes the exact vanilla Minecraft / prismarine-block survival dig duration in milliseconds.
+// DigTimeMs computes the exact vanilla MC 26.4.1 survival dig duration in milliseconds directly
+// from official minecraft:tool component rules and BlockDigSpecs.
 // Returns -1 for unbreakable blocks and 0 for instant-break blocks.
 func DigTimeMs(blockName, heldItem string, effLevel, hasteLevel, fatigueLevel int, onGround, inWaterNoAqua bool) int {
 	if IsAir(blockName) || IsLiquid(blockName) {
@@ -202,37 +263,36 @@ func DigTimeMs(blockName, heldItem string, effLevel, hasteLevel, fatigueLevel in
 		return 0
 	}
 
-	toolKind, tier, toolMult := ParseToolInfo(heldItem)
 	speed := 1.0
-	isBestTool := false
-
-	if toolKind == ToolShears {
-		switch {
-		case blockName == "cobweb" || proto.BlockHasTag(blockName, proto.BlockTagLeaves):
-			speed = 15.0
-			isBestTool = true
-		case proto.BlockHasTag(blockName, proto.BlockTagWool):
-			speed = 5.0
-			isBestTool = true
-		case blockName == "vine" || blockName == "glow_lichen":
-			speed = 2.0
-			isBestTool = true
+	correctForDrops := false
+	if ts, hasTool := proto.ItemTool(heldItem); hasTool {
+		if ts.DefaultSpeed > 0 {
+			speed = float64(ts.DefaultSpeed)
 		}
-	} else if toolKind == ToolSword {
-		if blockName == "cobweb" {
-			speed = 15.0
-			isBestTool = true
-		} else if proto.BlockHasTag(blockName, proto.BlockTagSwordInstant) {
-			return 0 // sword instant-breaks bamboo / bamboo_sapling
-		} else if proto.BlockHasTag(blockName, proto.BlockTagSwordEfficient) {
-			speed = 1.5
+		speedSet := false
+		correctSet := false
+		for _, r := range ts.Rules {
+			if !toolRuleMatchesBlock(r.Blocks, blockName) {
+				continue
+			}
+			if !speedSet && r.Speed > 0 {
+				if r.Speed >= 1e8 {
+					return 0 // vanilla instant-mine rule (e.g. sword on #sword_instantly_mines)
+				}
+				speed = float64(r.Speed)
+				speedSet = true
+			}
+			if !correctSet && r.Correct >= 0 {
+				correctForDrops = r.Correct == 1
+				correctSet = true
+			}
+			if speedSet && correctSet {
+				break
+			}
 		}
-	} else if toolKind != ToolNone && toolKind == spec.Tool {
-		speed = toolMult
-		isBestTool = true
 	}
 
-	if isBestTool && effLevel > 0 {
+	if speed > 1.0 && effLevel > 0 {
 		speed += float64(effLevel*effLevel + 1)
 	}
 	if hasteLevel > 0 {
@@ -259,11 +319,7 @@ func DigTimeMs(blockName, heldItem string, effLevel, hasteLevel, fatigueLevel in
 
 	canHarvest := true
 	if spec.Flags&DigFlagRequiresTool != 0 {
-		if spec.Tool == ToolShears {
-			canHarvest = toolKind == ToolShears || (blockName == "cobweb" && toolKind == ToolSword)
-		} else if spec.Tool != ToolNone {
-			canHarvest = (toolKind == spec.Tool) && (tier >= spec.MinTier)
-		}
+		canHarvest = correctForDrops
 	}
 
 	divisor := 30.0

@@ -26384,3 +26384,923 @@ func PotionNameByID(id int32) string {
 	}
 	return PotionNames[id]
 }
+
+const (
+	MobEffectSpeed               int32 = 0  // speed
+	MobEffectSlowness            int32 = 1  // slowness
+	MobEffectHaste               int32 = 2  // haste
+	MobEffectMiningFatigue       int32 = 3  // mining_fatigue
+	MobEffectStrength            int32 = 4  // strength
+	MobEffectInstantHealth       int32 = 5  // instant_health
+	MobEffectInstantDamage       int32 = 6  // instant_damage
+	MobEffectJumpBoost           int32 = 7  // jump_boost
+	MobEffectNausea              int32 = 8  // nausea
+	MobEffectRegeneration        int32 = 9  // regeneration
+	MobEffectResistance          int32 = 10 // resistance
+	MobEffectFireResistance      int32 = 11 // fire_resistance
+	MobEffectWaterBreathing      int32 = 12 // water_breathing
+	MobEffectInvisibility        int32 = 13 // invisibility
+	MobEffectBlindness           int32 = 14 // blindness
+	MobEffectNightVision         int32 = 15 // night_vision
+	MobEffectHunger              int32 = 16 // hunger
+	MobEffectWeakness            int32 = 17 // weakness
+	MobEffectPoison              int32 = 18 // poison
+	MobEffectWither              int32 = 19 // wither
+	MobEffectHealthBoost         int32 = 20 // health_boost
+	MobEffectAbsorption          int32 = 21 // absorption
+	MobEffectSaturation          int32 = 22 // saturation
+	MobEffectGlowing             int32 = 23 // glowing
+	MobEffectLevitation          int32 = 24 // levitation
+	MobEffectLuck                int32 = 25 // luck
+	MobEffectUnluck              int32 = 26 // unluck
+	MobEffectSlowFalling         int32 = 27 // slow_falling
+	MobEffectConduitPower        int32 = 28 // conduit_power
+	MobEffectDolphinsGrace       int32 = 29 // dolphins_grace
+	MobEffectBadOmen             int32 = 30 // bad_omen
+	MobEffectHeroOfTheVillage    int32 = 31 // hero_of_the_village
+	MobEffectDarkness            int32 = 32 // darkness
+	MobEffectTrialOmen           int32 = 33 // trial_omen
+	MobEffectRaidOmen            int32 = 34 // raid_omen
+	MobEffectWindCharged         int32 = 35 // wind_charged
+	MobEffectWeaving             int32 = 36 // weaving
+	MobEffectOozing              int32 = 37 // oozing
+	MobEffectInfested            int32 = 38 // infested
+	MobEffectBreathOfTheNautilus int32 = 39 // breath_of_the_nautilus
+	MobEffectFreezing            int32 = 40 // freezing
+)
+
+var MobEffectNames = []string{
+	"speed",
+	"slowness",
+	"haste",
+	"mining_fatigue",
+	"strength",
+	"instant_health",
+	"instant_damage",
+	"jump_boost",
+	"nausea",
+	"regeneration",
+	"resistance",
+	"fire_resistance",
+	"water_breathing",
+	"invisibility",
+	"blindness",
+	"night_vision",
+	"hunger",
+	"weakness",
+	"poison",
+	"wither",
+	"health_boost",
+	"absorption",
+	"saturation",
+	"glowing",
+	"levitation",
+	"luck",
+	"unluck",
+	"slow_falling",
+	"conduit_power",
+	"dolphins_grace",
+	"bad_omen",
+	"hero_of_the_village",
+	"darkness",
+	"trial_omen",
+	"raid_omen",
+	"wind_charged",
+	"weaving",
+	"oozing",
+	"infested",
+	"breath_of_the_nautilus",
+	"freezing",
+}
+
+func MobEffectNameByID(id int32) string {
+	if id < 0 || int(id) >= len(MobEffectNames) {
+		return ""
+	}
+	return MobEffectNames[id]
+}
+
+const (
+	AttributeAirDragModifier              int32 = 0  // air_drag_modifier
+	AttributeArmor                        int32 = 1  // armor
+	AttributeArmorToughness               int32 = 2  // armor_toughness
+	AttributeAttackDamage                 int32 = 3  // attack_damage
+	AttributeAttackKnockback              int32 = 4  // attack_knockback
+	AttributeAttackSpeed                  int32 = 5  // attack_speed
+	AttributeBelowNameDistance            int32 = 6  // below_name_distance
+	AttributeBlockBreakSpeed              int32 = 7  // block_break_speed
+	AttributeBlockInteractionRange        int32 = 8  // block_interaction_range
+	AttributeBounciness                   int32 = 9  // bounciness
+	AttributeBurningTime                  int32 = 10 // burning_time
+	AttributeCameraDistance               int32 = 11 // camera_distance
+	AttributeExplosionKnockbackResistance int32 = 12 // explosion_knockback_resistance
+	AttributeEntityInteractionRange       int32 = 13 // entity_interaction_range
+	AttributeFallDamageMultiplier         int32 = 14 // fall_damage_multiplier
+	AttributeFlyingSpeed                  int32 = 15 // flying_speed
+	AttributeFollowRange                  int32 = 16 // follow_range
+	AttributeFrictionModifier             int32 = 17 // friction_modifier
+	AttributeGravity                      int32 = 18 // gravity
+	AttributeJumpStrength                 int32 = 19 // jump_strength
+	AttributeKnockbackResistance          int32 = 20 // knockback_resistance
+	AttributeLuck                         int32 = 21 // luck
+	AttributeMaxAbsorption                int32 = 22 // max_absorption
+	AttributeMaxHealth                    int32 = 23 // max_health
+	AttributeMiningEfficiency             int32 = 24 // mining_efficiency
+	AttributeMovementEfficiency           int32 = 25 // movement_efficiency
+	AttributeMovementSpeed                int32 = 26 // movement_speed
+	AttributeNameTagDistance              int32 = 27 // name_tag_distance
+	AttributeOxygenBonus                  int32 = 28 // oxygen_bonus
+	AttributeSafeFallDistance             int32 = 29 // safe_fall_distance
+	AttributeScale                        int32 = 30 // scale
+	AttributeSneakingSpeed                int32 = 31 // sneaking_speed
+	AttributeSpawnReinforcements          int32 = 32 // spawn_reinforcements
+	AttributeStepHeight                   int32 = 33 // step_height
+	AttributeSubmergedMiningSpeed         int32 = 34 // submerged_mining_speed
+	AttributeSweepingDamageRatio          int32 = 35 // sweeping_damage_ratio
+	AttributeTemptRange                   int32 = 36 // tempt_range
+	AttributeWaterMovementEfficiency      int32 = 37 // water_movement_efficiency
+	AttributeWaypointTransmitRange        int32 = 38 // waypoint_transmit_range
+	AttributeWaypointReceiveRange         int32 = 39 // waypoint_receive_range
+)
+
+var AttributeNames = []string{
+	"air_drag_modifier",
+	"armor",
+	"armor_toughness",
+	"attack_damage",
+	"attack_knockback",
+	"attack_speed",
+	"below_name_distance",
+	"block_break_speed",
+	"block_interaction_range",
+	"bounciness",
+	"burning_time",
+	"camera_distance",
+	"explosion_knockback_resistance",
+	"entity_interaction_range",
+	"fall_damage_multiplier",
+	"flying_speed",
+	"follow_range",
+	"friction_modifier",
+	"gravity",
+	"jump_strength",
+	"knockback_resistance",
+	"luck",
+	"max_absorption",
+	"max_health",
+	"mining_efficiency",
+	"movement_efficiency",
+	"movement_speed",
+	"name_tag_distance",
+	"oxygen_bonus",
+	"safe_fall_distance",
+	"scale",
+	"sneaking_speed",
+	"spawn_reinforcements",
+	"step_height",
+	"submerged_mining_speed",
+	"sweeping_damage_ratio",
+	"tempt_range",
+	"water_movement_efficiency",
+	"waypoint_transmit_range",
+	"waypoint_receive_range",
+}
+
+func AttributeNameByID(id int32) string {
+	if id < 0 || int(id) >= len(AttributeNames) {
+		return ""
+	}
+	return AttributeNames[id]
+}
+
+const (
+	DataComponentCustomData               int32 = 0   // custom_data
+	DataComponentMaxStackSize             int32 = 1   // max_stack_size
+	DataComponentMaxDamage                int32 = 2   // max_damage
+	DataComponentDamage                   int32 = 3   // damage
+	DataComponentUnbreakable              int32 = 4   // unbreakable
+	DataComponentUseEffects               int32 = 5   // use_effects
+	DataComponentCustomName               int32 = 6   // custom_name
+	DataComponentMinimumAttackCharge      int32 = 7   // minimum_attack_charge
+	DataComponentDamageType               int32 = 8   // damage_type
+	DataComponentItemName                 int32 = 9   // item_name
+	DataComponentItemModel                int32 = 10  // item_model
+	DataComponentLore                     int32 = 11  // lore
+	DataComponentRarity                   int32 = 12  // rarity
+	DataComponentEnchantments             int32 = 13  // enchantments
+	DataComponentCanPlaceOn               int32 = 14  // can_place_on
+	DataComponentCanBreak                 int32 = 15  // can_break
+	DataComponentAttributeModifiers       int32 = 16  // attribute_modifiers
+	DataComponentCustomModelData          int32 = 17  // custom_model_data
+	DataComponentTooltipDisplay           int32 = 18  // tooltip_display
+	DataComponentRepairCost               int32 = 19  // repair_cost
+	DataComponentCreativeSlotLock         int32 = 20  // creative_slot_lock
+	DataComponentEnchantmentGlintOverride int32 = 21  // enchantment_glint_override
+	DataComponentIntangibleProjectile     int32 = 22  // intangible_projectile
+	DataComponentFood                     int32 = 23  // food
+	DataComponentConsumable               int32 = 24  // consumable
+	DataComponentUseRemainder             int32 = 25  // use_remainder
+	DataComponentUseCooldown              int32 = 26  // use_cooldown
+	DataComponentDamageResistant          int32 = 27  // damage_resistant
+	DataComponentTool                     int32 = 28  // tool
+	DataComponentWeapon                   int32 = 29  // weapon
+	DataComponentAttackRange              int32 = 30  // attack_range
+	DataComponentEnchantable              int32 = 31  // enchantable
+	DataComponentEquippable               int32 = 32  // equippable
+	DataComponentRepairable               int32 = 33  // repairable
+	DataComponentGlider                   int32 = 34  // glider
+	DataComponentTooltipStyle             int32 = 35  // tooltip_style
+	DataComponentDeathProtection          int32 = 36  // death_protection
+	DataComponentBlocksAttacks            int32 = 37  // blocks_attacks
+	DataComponentPiercingWeapon           int32 = 38  // piercing_weapon
+	DataComponentKineticWeapon            int32 = 39  // kinetic_weapon
+	DataComponentAttackAnimation          int32 = 40  // attack_animation
+	DataComponentInteractAnimation        int32 = 41  // interact_animation
+	DataComponentAdditionalTradeCost      int32 = 42  // additional_trade_cost
+	DataComponentBlockTransformer         int32 = 43  // block_transformer
+	DataComponentVillagerFood             int32 = 44  // villager_food
+	DataComponentDispenseBehavior         int32 = 45  // dispense_behavior
+	DataComponentStoredEnchantments       int32 = 46  // stored_enchantments
+	DataComponentDye                      int32 = 47  // dye
+	DataComponentDyedColor                int32 = 48  // dyed_color
+	DataComponentMapId                    int32 = 49  // map_id
+	DataComponentMapDecorations           int32 = 50  // map_decorations
+	DataComponentMapPostProcessing        int32 = 51  // map_post_processing
+	DataComponentChargedProjectiles       int32 = 52  // charged_projectiles
+	DataComponentBundleContents           int32 = 53  // bundle_contents
+	DataComponentPotionContents           int32 = 54  // potion_contents
+	DataComponentPotionDurationScale      int32 = 55  // potion_duration_scale
+	DataComponentSuspiciousStewEffects    int32 = 56  // suspicious_stew_effects
+	DataComponentWritableBookContent      int32 = 57  // writable_book_content
+	DataComponentWrittenBookContent       int32 = 58  // written_book_content
+	DataComponentTrim                     int32 = 59  // trim
+	DataComponentDebugStickState          int32 = 60  // debug_stick_state
+	DataComponentEntityData               int32 = 61  // entity_data
+	DataComponentBucketEntityData         int32 = 62  // bucket_entity_data
+	DataComponentBlockEntityData          int32 = 63  // block_entity_data
+	DataComponentInstrument               int32 = 64  // instrument
+	DataComponentProvidesTrimMaterial     int32 = 65  // provides_trim_material
+	DataComponentOminousBottleAmplifier   int32 = 66  // ominous_bottle_amplifier
+	DataComponentJukeboxPlayable          int32 = 67  // jukebox_playable
+	DataComponentProvidesBannerPatterns   int32 = 68  // provides_banner_patterns
+	DataComponentRecipes                  int32 = 69  // recipes
+	DataComponentLodestoneTracker         int32 = 70  // lodestone_tracker
+	DataComponentFireworkExplosion        int32 = 71  // firework_explosion
+	DataComponentFireworks                int32 = 72  // fireworks
+	DataComponentProfile                  int32 = 73  // profile
+	DataComponentNoteBlockSound           int32 = 74  // note_block_sound
+	DataComponentBannerPatterns           int32 = 75  // banner_patterns
+	DataComponentBaseColor                int32 = 76  // base_color
+	DataComponentPotDecorations           int32 = 77  // pot_decorations
+	DataComponentContainer                int32 = 78  // container
+	DataComponentBlockState               int32 = 79  // block_state
+	DataComponentBees                     int32 = 80  // bees
+	DataComponentSulfurCubeContent        int32 = 81  // sulfur_cube_content
+	DataComponentLock                     int32 = 82  // lock
+	DataComponentContainerLoot            int32 = 83  // container_loot
+	DataComponentBreakSound               int32 = 84  // break_sound
+	DataComponentCompostable              int32 = 85  // compostable
+	DataComponentCookingFuel              int32 = 86  // cooking_fuel
+	DataComponentBrewingFuel              int32 = 87  // brewing_fuel
+	DataComponentMobVisibility            int32 = 88  // mob_visibility
+	DataComponentVillagerVariant          int32 = 89  // villager/variant
+	DataComponentWolfVariant              int32 = 90  // wolf/variant
+	DataComponentWolfSoundVariant         int32 = 91  // wolf/sound_variant
+	DataComponentWolfCollar               int32 = 92  // wolf/collar
+	DataComponentFoxVariant               int32 = 93  // fox/variant
+	DataComponentSalmonSize               int32 = 94  // salmon/size
+	DataComponentParrotVariant            int32 = 95  // parrot/variant
+	DataComponentTropicalFishPattern      int32 = 96  // tropical_fish/pattern
+	DataComponentTropicalFishBaseColor    int32 = 97  // tropical_fish/base_color
+	DataComponentTropicalFishPatternColor int32 = 98  // tropical_fish/pattern_color
+	DataComponentMooshroomVariant         int32 = 99  // mooshroom/variant
+	DataComponentRabbitVariant            int32 = 100 // rabbit/variant
+	DataComponentPigVariant               int32 = 101 // pig/variant
+	DataComponentPigSoundVariant          int32 = 102 // pig/sound_variant
+	DataComponentCowVariant               int32 = 103 // cow/variant
+	DataComponentCowSoundVariant          int32 = 104 // cow/sound_variant
+	DataComponentChickenVariant           int32 = 105 // chicken/variant
+	DataComponentChickenSoundVariant      int32 = 106 // chicken/sound_variant
+	DataComponentZombieNautilusVariant    int32 = 107 // zombie_nautilus/variant
+	DataComponentFrogVariant              int32 = 108 // frog/variant
+	DataComponentHorseVariant             int32 = 109 // horse/variant
+	DataComponentPaintingVariant          int32 = 110 // painting/variant
+	DataComponentLlamaVariant             int32 = 111 // llama/variant
+	DataComponentAxolotlVariant           int32 = 112 // axolotl/variant
+	DataComponentCatVariant               int32 = 113 // cat/variant
+	DataComponentCatSoundVariant          int32 = 114 // cat/sound_variant
+	DataComponentCatCollar                int32 = 115 // cat/collar
+	DataComponentSheepColor               int32 = 116 // sheep/color
+	DataComponentShulkerColor             int32 = 117 // shulker/color
+	DataComponentProvidesPotteryPattern   int32 = 118 // provides_pottery_pattern
+	DataComponentSignTextFront            int32 = 119 // sign_text_front
+	DataComponentSignTextBack             int32 = 120 // sign_text_back
+	DataComponentWaxed                    int32 = 121 // waxed
+	DataComponentCushionColor             int32 = 122 // cushion/color
+)
+
+var DataComponentTypeNames = []string{
+	"custom_data",
+	"max_stack_size",
+	"max_damage",
+	"damage",
+	"unbreakable",
+	"use_effects",
+	"custom_name",
+	"minimum_attack_charge",
+	"damage_type",
+	"item_name",
+	"item_model",
+	"lore",
+	"rarity",
+	"enchantments",
+	"can_place_on",
+	"can_break",
+	"attribute_modifiers",
+	"custom_model_data",
+	"tooltip_display",
+	"repair_cost",
+	"creative_slot_lock",
+	"enchantment_glint_override",
+	"intangible_projectile",
+	"food",
+	"consumable",
+	"use_remainder",
+	"use_cooldown",
+	"damage_resistant",
+	"tool",
+	"weapon",
+	"attack_range",
+	"enchantable",
+	"equippable",
+	"repairable",
+	"glider",
+	"tooltip_style",
+	"death_protection",
+	"blocks_attacks",
+	"piercing_weapon",
+	"kinetic_weapon",
+	"attack_animation",
+	"interact_animation",
+	"additional_trade_cost",
+	"block_transformer",
+	"villager_food",
+	"dispense_behavior",
+	"stored_enchantments",
+	"dye",
+	"dyed_color",
+	"map_id",
+	"map_decorations",
+	"map_post_processing",
+	"charged_projectiles",
+	"bundle_contents",
+	"potion_contents",
+	"potion_duration_scale",
+	"suspicious_stew_effects",
+	"writable_book_content",
+	"written_book_content",
+	"trim",
+	"debug_stick_state",
+	"entity_data",
+	"bucket_entity_data",
+	"block_entity_data",
+	"instrument",
+	"provides_trim_material",
+	"ominous_bottle_amplifier",
+	"jukebox_playable",
+	"provides_banner_patterns",
+	"recipes",
+	"lodestone_tracker",
+	"firework_explosion",
+	"fireworks",
+	"profile",
+	"note_block_sound",
+	"banner_patterns",
+	"base_color",
+	"pot_decorations",
+	"container",
+	"block_state",
+	"bees",
+	"sulfur_cube_content",
+	"lock",
+	"container_loot",
+	"break_sound",
+	"compostable",
+	"cooking_fuel",
+	"brewing_fuel",
+	"mob_visibility",
+	"villager/variant",
+	"wolf/variant",
+	"wolf/sound_variant",
+	"wolf/collar",
+	"fox/variant",
+	"salmon/size",
+	"parrot/variant",
+	"tropical_fish/pattern",
+	"tropical_fish/base_color",
+	"tropical_fish/pattern_color",
+	"mooshroom/variant",
+	"rabbit/variant",
+	"pig/variant",
+	"pig/sound_variant",
+	"cow/variant",
+	"cow/sound_variant",
+	"chicken/variant",
+	"chicken/sound_variant",
+	"zombie_nautilus/variant",
+	"frog/variant",
+	"horse/variant",
+	"painting/variant",
+	"llama/variant",
+	"axolotl/variant",
+	"cat/variant",
+	"cat/sound_variant",
+	"cat/collar",
+	"sheep/color",
+	"shulker/color",
+	"provides_pottery_pattern",
+	"sign_text_front",
+	"sign_text_back",
+	"waxed",
+	"cushion/color",
+}
+
+func DataComponentTypeNameByID(id int32) string {
+	if id < 0 || int(id) >= len(DataComponentTypeNames) {
+		return ""
+	}
+	return DataComponentTypeNames[id]
+}
+
+const (
+	ParticleTypeAngryVillager                int32 = 0   // angry_villager
+	ParticleTypeBlock                        int32 = 1   // block
+	ParticleTypeBlockMarker                  int32 = 2   // block_marker
+	ParticleTypeBubble                       int32 = 3   // bubble
+	ParticleTypeSulfurBubbles                int32 = 4   // sulfur_bubbles
+	ParticleTypeNoxiousGas                   int32 = 5   // noxious_gas
+	ParticleTypeNoxiousGasCloud              int32 = 6   // noxious_gas_cloud
+	ParticleTypeGeyser                       int32 = 7   // geyser
+	ParticleTypeGeyserBase                   int32 = 8   // geyser_base
+	ParticleTypeGeyserPoof                   int32 = 9   // geyser_poof
+	ParticleTypeGeyserPlume                  int32 = 10  // geyser_plume
+	ParticleTypeCloud                        int32 = 11  // cloud
+	ParticleTypeCopperFireFlame              int32 = 12  // copper_fire_flame
+	ParticleTypeCrit                         int32 = 13  // crit
+	ParticleTypeDamageIndicator              int32 = 14  // damage_indicator
+	ParticleTypeDragonBreath                 int32 = 15  // dragon_breath
+	ParticleTypeDrippingLava                 int32 = 16  // dripping_lava
+	ParticleTypeFallingLava                  int32 = 17  // falling_lava
+	ParticleTypeLandingLava                  int32 = 18  // landing_lava
+	ParticleTypeDrippingWater                int32 = 19  // dripping_water
+	ParticleTypeFallingWater                 int32 = 20  // falling_water
+	ParticleTypeDust                         int32 = 21  // dust
+	ParticleTypeDustColorTransition          int32 = 22  // dust_color_transition
+	ParticleTypeEffect                       int32 = 23  // effect
+	ParticleTypeElderGuardian                int32 = 24  // elder_guardian
+	ParticleTypeEnchantedHit                 int32 = 25  // enchanted_hit
+	ParticleTypeEnchant                      int32 = 26  // enchant
+	ParticleTypeEndRod                       int32 = 27  // end_rod
+	ParticleTypeEntityEffect                 int32 = 28  // entity_effect
+	ParticleTypeExplosionEmitter             int32 = 29  // explosion_emitter
+	ParticleTypeExplosion                    int32 = 30  // explosion
+	ParticleTypeFreezing                     int32 = 31  // freezing
+	ParticleTypeGust                         int32 = 32  // gust
+	ParticleTypeSmallGust                    int32 = 33  // small_gust
+	ParticleTypeGustEmitterLarge             int32 = 34  // gust_emitter_large
+	ParticleTypeGustEmitterSmall             int32 = 35  // gust_emitter_small
+	ParticleTypeSonicBoom                    int32 = 36  // sonic_boom
+	ParticleTypeFallingDust                  int32 = 37  // falling_dust
+	ParticleTypeFirework                     int32 = 38  // firework
+	ParticleTypeFishing                      int32 = 39  // fishing
+	ParticleTypeFlame                        int32 = 40  // flame
+	ParticleTypeInfested                     int32 = 41  // infested
+	ParticleTypeCherryLeaves                 int32 = 42  // cherry_leaves
+	ParticleTypePaleOakLeaves                int32 = 43  // pale_oak_leaves
+	ParticleTypeRedPoplarLeaves              int32 = 44  // red_poplar_leaves
+	ParticleTypeOrangePoplarLeaves           int32 = 45  // orange_poplar_leaves
+	ParticleTypeYellowPoplarLeaves           int32 = 46  // yellow_poplar_leaves
+	ParticleTypeTintedLeaves                 int32 = 47  // tinted_leaves
+	ParticleTypeSculkSoul                    int32 = 48  // sculk_soul
+	ParticleTypeSculkCharge                  int32 = 49  // sculk_charge
+	ParticleTypeSculkChargePop               int32 = 50  // sculk_charge_pop
+	ParticleTypeSoulFireFlame                int32 = 51  // soul_fire_flame
+	ParticleTypeSoul                         int32 = 52  // soul
+	ParticleTypeFlash                        int32 = 53  // flash
+	ParticleTypeHappyVillager                int32 = 54  // happy_villager
+	ParticleTypeComposter                    int32 = 55  // composter
+	ParticleTypeHeart                        int32 = 56  // heart
+	ParticleTypeInstantEffect                int32 = 57  // instant_effect
+	ParticleTypeItem                         int32 = 58  // item
+	ParticleTypeVibration                    int32 = 59  // vibration
+	ParticleTypeTrail                        int32 = 60  // trail
+	ParticleTypePauseMobGrowth               int32 = 61  // pause_mob_growth
+	ParticleTypeResetMobGrowth               int32 = 62  // reset_mob_growth
+	ParticleTypeItemSlime                    int32 = 63  // item_slime
+	ParticleTypeItemCobweb                   int32 = 64  // item_cobweb
+	ParticleTypeLargeSmoke                   int32 = 65  // large_smoke
+	ParticleTypeLava                         int32 = 66  // lava
+	ParticleTypeMycelium                     int32 = 67  // mycelium
+	ParticleTypeNote                         int32 = 68  // note
+	ParticleTypePoof                         int32 = 69  // poof
+	ParticleTypePortal                       int32 = 70  // portal
+	ParticleTypeRain                         int32 = 71  // rain
+	ParticleTypeSmoke                        int32 = 72  // smoke
+	ParticleTypeWhiteSmoke                   int32 = 73  // white_smoke
+	ParticleTypeSneeze                       int32 = 74  // sneeze
+	ParticleTypeSpit                         int32 = 75  // spit
+	ParticleTypeSquidInk                     int32 = 76  // squid_ink
+	ParticleTypeSweepAttack                  int32 = 77  // sweep_attack
+	ParticleTypeTotemOfUndying               int32 = 78  // totem_of_undying
+	ParticleTypeUnderwater                   int32 = 79  // underwater
+	ParticleTypeSplash                       int32 = 80  // splash
+	ParticleTypeWitch                        int32 = 81  // witch
+	ParticleTypeBubblePop                    int32 = 82  // bubble_pop
+	ParticleTypeCurrentDown                  int32 = 83  // current_down
+	ParticleTypeBubbleColumnUp               int32 = 84  // bubble_column_up
+	ParticleTypeNautilus                     int32 = 85  // nautilus
+	ParticleTypeDolphin                      int32 = 86  // dolphin
+	ParticleTypeCampfireCosySmoke            int32 = 87  // campfire_cosy_smoke
+	ParticleTypeCampfireSignalSmoke          int32 = 88  // campfire_signal_smoke
+	ParticleTypeDrippingHoney                int32 = 89  // dripping_honey
+	ParticleTypeFallingHoney                 int32 = 90  // falling_honey
+	ParticleTypeLandingHoney                 int32 = 91  // landing_honey
+	ParticleTypeFallingNectar                int32 = 92  // falling_nectar
+	ParticleTypeFallingSporeBlossom          int32 = 93  // falling_spore_blossom
+	ParticleTypeAsh                          int32 = 94  // ash
+	ParticleTypeCrimsonSpore                 int32 = 95  // crimson_spore
+	ParticleTypeWarpedSpore                  int32 = 96  // warped_spore
+	ParticleTypeSporeBlossomAir              int32 = 97  // spore_blossom_air
+	ParticleTypeDrippingObsidianTear         int32 = 98  // dripping_obsidian_tear
+	ParticleTypeFallingObsidianTear          int32 = 99  // falling_obsidian_tear
+	ParticleTypeLandingObsidianTear          int32 = 100 // landing_obsidian_tear
+	ParticleTypeReversePortal                int32 = 101 // reverse_portal
+	ParticleTypeWhiteAsh                     int32 = 102 // white_ash
+	ParticleTypeSmallFlame                   int32 = 103 // small_flame
+	ParticleTypeSnowflake                    int32 = 104 // snowflake
+	ParticleTypeDrippingDripstoneLava        int32 = 105 // dripping_dripstone_lava
+	ParticleTypeFallingDripstoneLava         int32 = 106 // falling_dripstone_lava
+	ParticleTypeDrippingDripstoneWater       int32 = 107 // dripping_dripstone_water
+	ParticleTypeFallingDripstoneWater        int32 = 108 // falling_dripstone_water
+	ParticleTypeGlowSquidInk                 int32 = 109 // glow_squid_ink
+	ParticleTypeGlow                         int32 = 110 // glow
+	ParticleTypeWaxOn                        int32 = 111 // wax_on
+	ParticleTypeWaxOff                       int32 = 112 // wax_off
+	ParticleTypeElectricSpark                int32 = 113 // electric_spark
+	ParticleTypeScrape                       int32 = 114 // scrape
+	ParticleTypeShriek                       int32 = 115 // shriek
+	ParticleTypeEggCrack                     int32 = 116 // egg_crack
+	ParticleTypeDustPlume                    int32 = 117 // dust_plume
+	ParticleTypeTrialSpawnerDetection        int32 = 118 // trial_spawner_detection
+	ParticleTypeTrialSpawnerDetectionOminous int32 = 119 // trial_spawner_detection_ominous
+	ParticleTypeVaultConnection              int32 = 120 // vault_connection
+	ParticleTypeDustPillar                   int32 = 121 // dust_pillar
+	ParticleTypeOminousSpawning              int32 = 122 // ominous_spawning
+	ParticleTypeRaidOmen                     int32 = 123 // raid_omen
+	ParticleTypeTrialOmen                    int32 = 124 // trial_omen
+	ParticleTypeBlockCrumble                 int32 = 125 // block_crumble
+	ParticleTypeFirefly                      int32 = 126 // firefly
+	ParticleTypeSulfurCubeGoo                int32 = 127 // sulfur_cube_goo
+)
+
+var ParticleTypeNames = []string{
+	"angry_villager",
+	"block",
+	"block_marker",
+	"bubble",
+	"sulfur_bubbles",
+	"noxious_gas",
+	"noxious_gas_cloud",
+	"geyser",
+	"geyser_base",
+	"geyser_poof",
+	"geyser_plume",
+	"cloud",
+	"copper_fire_flame",
+	"crit",
+	"damage_indicator",
+	"dragon_breath",
+	"dripping_lava",
+	"falling_lava",
+	"landing_lava",
+	"dripping_water",
+	"falling_water",
+	"dust",
+	"dust_color_transition",
+	"effect",
+	"elder_guardian",
+	"enchanted_hit",
+	"enchant",
+	"end_rod",
+	"entity_effect",
+	"explosion_emitter",
+	"explosion",
+	"freezing",
+	"gust",
+	"small_gust",
+	"gust_emitter_large",
+	"gust_emitter_small",
+	"sonic_boom",
+	"falling_dust",
+	"firework",
+	"fishing",
+	"flame",
+	"infested",
+	"cherry_leaves",
+	"pale_oak_leaves",
+	"red_poplar_leaves",
+	"orange_poplar_leaves",
+	"yellow_poplar_leaves",
+	"tinted_leaves",
+	"sculk_soul",
+	"sculk_charge",
+	"sculk_charge_pop",
+	"soul_fire_flame",
+	"soul",
+	"flash",
+	"happy_villager",
+	"composter",
+	"heart",
+	"instant_effect",
+	"item",
+	"vibration",
+	"trail",
+	"pause_mob_growth",
+	"reset_mob_growth",
+	"item_slime",
+	"item_cobweb",
+	"large_smoke",
+	"lava",
+	"mycelium",
+	"note",
+	"poof",
+	"portal",
+	"rain",
+	"smoke",
+	"white_smoke",
+	"sneeze",
+	"spit",
+	"squid_ink",
+	"sweep_attack",
+	"totem_of_undying",
+	"underwater",
+	"splash",
+	"witch",
+	"bubble_pop",
+	"current_down",
+	"bubble_column_up",
+	"nautilus",
+	"dolphin",
+	"campfire_cosy_smoke",
+	"campfire_signal_smoke",
+	"dripping_honey",
+	"falling_honey",
+	"landing_honey",
+	"falling_nectar",
+	"falling_spore_blossom",
+	"ash",
+	"crimson_spore",
+	"warped_spore",
+	"spore_blossom_air",
+	"dripping_obsidian_tear",
+	"falling_obsidian_tear",
+	"landing_obsidian_tear",
+	"reverse_portal",
+	"white_ash",
+	"small_flame",
+	"snowflake",
+	"dripping_dripstone_lava",
+	"falling_dripstone_lava",
+	"dripping_dripstone_water",
+	"falling_dripstone_water",
+	"glow_squid_ink",
+	"glow",
+	"wax_on",
+	"wax_off",
+	"electric_spark",
+	"scrape",
+	"shriek",
+	"egg_crack",
+	"dust_plume",
+	"trial_spawner_detection",
+	"trial_spawner_detection_ominous",
+	"vault_connection",
+	"dust_pillar",
+	"ominous_spawning",
+	"raid_omen",
+	"trial_omen",
+	"block_crumble",
+	"firefly",
+	"sulfur_cube_goo",
+}
+
+func ParticleTypeNameByID(id int32) string {
+	if id < 0 || int(id) >= len(ParticleTypeNames) {
+		return ""
+	}
+	return ParticleTypeNames[id]
+}
+
+const (
+	MenuGeneric9x1       int32 = 0  // generic_9x1
+	MenuGeneric9x2       int32 = 1  // generic_9x2
+	MenuGeneric9x3       int32 = 2  // generic_9x3
+	MenuGeneric9x4       int32 = 3  // generic_9x4
+	MenuGeneric9x5       int32 = 4  // generic_9x5
+	MenuGeneric9x6       int32 = 5  // generic_9x6
+	MenuGeneric3x3       int32 = 6  // generic_3x3
+	MenuCrafter3x3       int32 = 7  // crafter_3x3
+	MenuJukebox          int32 = 8  // jukebox
+	MenuAnvil            int32 = 9  // anvil
+	MenuBeacon           int32 = 10 // beacon
+	MenuBlastFurnace     int32 = 11 // blast_furnace
+	MenuBrewingStand     int32 = 12 // brewing_stand
+	MenuCrafting         int32 = 13 // crafting
+	MenuEnchantment      int32 = 14 // enchantment
+	MenuFurnace          int32 = 15 // furnace
+	MenuGrindstone       int32 = 16 // grindstone
+	MenuHopper           int32 = 17 // hopper
+	MenuLectern          int32 = 18 // lectern
+	MenuLoom             int32 = 19 // loom
+	MenuMerchant         int32 = 20 // merchant
+	MenuShulkerBox       int32 = 21 // shulker_box
+	MenuSmithing         int32 = 22 // smithing
+	MenuSmoker           int32 = 23 // smoker
+	MenuCartographyTable int32 = 24 // cartography_table
+	MenuStonecutter      int32 = 25 // stonecutter
+)
+
+var MenuNames = []string{
+	"generic_9x1",
+	"generic_9x2",
+	"generic_9x3",
+	"generic_9x4",
+	"generic_9x5",
+	"generic_9x6",
+	"generic_3x3",
+	"crafter_3x3",
+	"jukebox",
+	"anvil",
+	"beacon",
+	"blast_furnace",
+	"brewing_stand",
+	"crafting",
+	"enchantment",
+	"furnace",
+	"grindstone",
+	"hopper",
+	"lectern",
+	"loom",
+	"merchant",
+	"shulker_box",
+	"smithing",
+	"smoker",
+	"cartography_table",
+	"stonecutter",
+}
+
+func MenuNameByID(id int32) string {
+	if id < 0 || int(id) >= len(MenuNames) {
+		return ""
+	}
+	return MenuNames[id]
+}
+
+const (
+	BlockEntityTypeFurnace               int32 = 0  // furnace
+	BlockEntityTypeChest                 int32 = 1  // chest
+	BlockEntityTypeTrappedChest          int32 = 2  // trapped_chest
+	BlockEntityTypeEnderChest            int32 = 3  // ender_chest
+	BlockEntityTypeJukebox               int32 = 4  // jukebox
+	BlockEntityTypeDispenser             int32 = 5  // dispenser
+	BlockEntityTypeDropper               int32 = 6  // dropper
+	BlockEntityTypeSign                  int32 = 7  // sign
+	BlockEntityTypeHangingSign           int32 = 8  // hanging_sign
+	BlockEntityTypeMobSpawner            int32 = 9  // mob_spawner
+	BlockEntityTypeCreakingHeart         int32 = 10 // creaking_heart
+	BlockEntityTypePiston                int32 = 11 // piston
+	BlockEntityTypeBrewingStand          int32 = 12 // brewing_stand
+	BlockEntityTypeEnchantingTable       int32 = 13 // enchanting_table
+	BlockEntityTypeEndPortal             int32 = 14 // end_portal
+	BlockEntityTypeBeacon                int32 = 15 // beacon
+	BlockEntityTypeSkull                 int32 = 16 // skull
+	BlockEntityTypeDaylightDetector      int32 = 17 // daylight_detector
+	BlockEntityTypeHopper                int32 = 18 // hopper
+	BlockEntityTypeComparator            int32 = 19 // comparator
+	BlockEntityTypeBanner                int32 = 20 // banner
+	BlockEntityTypeStructureBlock        int32 = 21 // structure_block
+	BlockEntityTypeEndGateway            int32 = 22 // end_gateway
+	BlockEntityTypeCommandBlock          int32 = 23 // command_block
+	BlockEntityTypeShulkerBox            int32 = 24 // shulker_box
+	BlockEntityTypeConduit               int32 = 25 // conduit
+	BlockEntityTypeBarrel                int32 = 26 // barrel
+	BlockEntityTypeSmoker                int32 = 27 // smoker
+	BlockEntityTypeBlastFurnace          int32 = 28 // blast_furnace
+	BlockEntityTypeLectern               int32 = 29 // lectern
+	BlockEntityTypeBell                  int32 = 30 // bell
+	BlockEntityTypeJigsaw                int32 = 31 // jigsaw
+	BlockEntityTypeCampfire              int32 = 32 // campfire
+	BlockEntityTypeBeehive               int32 = 33 // beehive
+	BlockEntityTypeSculkSensor           int32 = 34 // sculk_sensor
+	BlockEntityTypeCalibratedSculkSensor int32 = 35 // calibrated_sculk_sensor
+	BlockEntityTypeSculkCatalyst         int32 = 36 // sculk_catalyst
+	BlockEntityTypeSculkShrieker         int32 = 37 // sculk_shrieker
+	BlockEntityTypeChiseledBookshelf     int32 = 38 // chiseled_bookshelf
+	BlockEntityTypeShelf                 int32 = 39 // shelf
+	BlockEntityTypeBrushableBlock        int32 = 40 // brushable_block
+	BlockEntityTypeDecoratedPot          int32 = 41 // decorated_pot
+	BlockEntityTypeCrafter               int32 = 42 // crafter
+	BlockEntityTypeTrialSpawner          int32 = 43 // trial_spawner
+	BlockEntityTypeVault                 int32 = 44 // vault
+	BlockEntityTypeTestBlock             int32 = 45 // test_block
+	BlockEntityTypeTestInstanceBlock     int32 = 46 // test_instance_block
+	BlockEntityTypeCopperGolemStatue     int32 = 47 // copper_golem_statue
+	BlockEntityTypePotentSulfur          int32 = 48 // potent_sulfur
+)
+
+var BlockEntityTypeNames = []string{
+	"furnace",
+	"chest",
+	"trapped_chest",
+	"ender_chest",
+	"jukebox",
+	"dispenser",
+	"dropper",
+	"sign",
+	"hanging_sign",
+	"mob_spawner",
+	"creaking_heart",
+	"piston",
+	"brewing_stand",
+	"enchanting_table",
+	"end_portal",
+	"beacon",
+	"skull",
+	"daylight_detector",
+	"hopper",
+	"comparator",
+	"banner",
+	"structure_block",
+	"end_gateway",
+	"command_block",
+	"shulker_box",
+	"conduit",
+	"barrel",
+	"smoker",
+	"blast_furnace",
+	"lectern",
+	"bell",
+	"jigsaw",
+	"campfire",
+	"beehive",
+	"sculk_sensor",
+	"calibrated_sculk_sensor",
+	"sculk_catalyst",
+	"sculk_shrieker",
+	"chiseled_bookshelf",
+	"shelf",
+	"brushable_block",
+	"decorated_pot",
+	"crafter",
+	"trial_spawner",
+	"vault",
+	"test_block",
+	"test_instance_block",
+	"copper_golem_statue",
+	"potent_sulfur",
+}
+
+func BlockEntityTypeNameByID(id int32) string {
+	if id < 0 || int(id) >= len(BlockEntityTypeNames) {
+		return ""
+	}
+	return BlockEntityTypeNames[id]
+}
+
+var mobEffectHarmful = map[string]bool{
+	"blindness":      true,
+	"darkness":       true,
+	"freezing":       true,
+	"hunger":         true,
+	"infested":       true,
+	"instant_damage": true,
+	"levitation":     true,
+	"mining_fatigue": true,
+	"nausea":         true,
+	"oozing":         true,
+	"poison":         true,
+	"slowness":       true,
+	"unluck":         true,
+	"weakness":       true,
+	"weaving":        true,
+	"wind_charged":   true,
+	"wither":         true,
+}
+
+// IsMobEffectHarmful reports whether a vanilla MC 26.4.1 MobEffect has MobEffectCategory.HARMFUL.
+func IsMobEffectHarmful(name string) bool {
+	if len(name) > 10 && name[:10] == "minecraft:" {
+		name = name[10:]
+	}
+	return mobEffectHarmful[name]
+}

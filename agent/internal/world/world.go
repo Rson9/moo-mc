@@ -310,21 +310,22 @@ func (w *World) recordDirtySectionLocked(cx int32, sy int, cz int32) {
 	}
 }
 
-// MC 26.4.1 minecraft:mob_effect protocol IDs (verified from registries.json).
+// MC 26.4.1 minecraft:mob_effect protocol IDs (aliased from cmd/codegen registries_gen.go).
 const (
-	EffectSpeed          int32 = 0
-	EffectSlowness       int32 = 1
-	EffectHaste          int32 = 2
-	EffectMiningFatigue  int32 = 3
-	EffectJumpBoost      int32 = 7
-	EffectFireResistance int32 = 11
-	EffectWaterBreathing int32 = 12
-	EffectPoison         int32 = 18
-	EffectWither         int32 = 19
-	EffectLevitation     int32 = 24
-	EffectSlowFalling    int32 = 27
-	EffectConduitPower   int32 = 28
-	EffectDolphinsGrace  int32 = 29
+	EffectSpeed          = proto.MobEffectSpeed
+	EffectSlowness       = proto.MobEffectSlowness
+	EffectHaste          = proto.MobEffectHaste
+	EffectMiningFatigue  = proto.MobEffectMiningFatigue
+	EffectJumpBoost      = proto.MobEffectJumpBoost
+	EffectFireResistance = proto.MobEffectFireResistance
+	EffectWaterBreathing = proto.MobEffectWaterBreathing
+	EffectPoison         = proto.MobEffectPoison
+	EffectWither         = proto.MobEffectWither
+	EffectLevitation     = proto.MobEffectLevitation
+	EffectSlowFalling    = proto.MobEffectSlowFalling
+	EffectConduitPower   = proto.MobEffectConduitPower
+	EffectDolphinsGrace  = proto.MobEffectDolphinsGrace
+	EffectFreezing       = proto.MobEffectFreezing
 )
 
 func (w *World) EffectLevel(effectID int32) int {
@@ -416,24 +417,8 @@ func (w *World) ClearEating() {
 	w.Mu.Unlock()
 }
 
-var effectNamesByID = map[int32]string{
-	0: "speed", 1: "slowness", 2: "haste", 3: "mining_fatigue", 4: "strength",
-	5: "instant_health", 6: "instant_damage", 7: "jump_boost", 8: "nausea",
-	9: "regeneration", 10: "resistance", 11: "fire_resistance", 12: "water_breathing",
-	13: "invisibility", 14: "blindness", 15: "night_vision", 16: "hunger",
-	17: "weakness", 18: "poison", 19: "wither", 20: "health_boost",
-	21: "absorption", 22: "saturation", 23: "glowing", 24: "levitation",
-	25: "luck", 26: "unluck", 27: "slow_falling", 28: "conduit_power",
-	29: "dolphins_grace", 30: "bad_omen", 31: "hero_of_the_village", 32: "darkness",
-	33: "trial_omen", 34: "raid_omen", 35: "wind_charged", 36: "weaving",
-	37: "oozing", 38: "infested", 39: "breath_of_the_nautilus",
-}
-
 func EffectNameByID(id int32) string {
-	if n, ok := effectNamesByID[id]; ok {
-		return n
-	}
-	return ""
+	return proto.MobEffectNameByID(id)
 }
 
 func New() *World {
@@ -1357,17 +1342,17 @@ func (w *World) handleUpdateAttributes(data []byte) {
 		v1 := float64(base) + addSum
 		val := (v1 + v1*multBaseSum) * multTotal
 		switch int32(attrID) {
-		case 8: // minecraft:block_interaction_range
+		case proto.AttributeBlockInteractionRange:
 			w.BlockInteractionRange = val
-		case 13: // minecraft:entity_interaction_range
+		case proto.AttributeEntityInteractionRange:
 			w.EntityInteractionRange = val
-		case 26: // minecraft:movement_speed
+		case proto.AttributeMovementSpeed:
 			w.MovementSpeed = val
-		case 31: // minecraft:sneaking_speed
+		case proto.AttributeSneakingSpeed:
 			w.SneakingSpeed = val
-		case 33: // minecraft:step_height
+		case proto.AttributeStepHeight:
 			w.StepHeight = val
-		case 37: // minecraft:water_movement_efficiency
+		case proto.AttributeWaterMovementEfficiency:
 			w.WaterMovementEfficiency = val
 		}
 	}
@@ -1849,29 +1834,33 @@ func skipParticleOption(r *bytes.Reader) bool {
 		return false
 	}
 	switch int32(pid) {
-	case 28, 47, 53: // entity_effect, tinted_leaves, flash (ColorParticleOption: Int32)
+	case proto.ParticleTypeEntityEffect, proto.ParticleTypeTintedLeaves, proto.ParticleTypeFlash,
+		proto.ParticleTypeGeyser, proto.ParticleTypeGeyserPlume: // ColorParticleOption / GeyserParticleOptions: Int32
 		var c pk.Int
 		_, err := c.ReadFrom(r)
 		return err == nil
-	case 15, 49: // dragon_breath (PowerParticleOption), sculk_charge: Float32
+	case proto.ParticleTypeDragonBreath, proto.ParticleTypeSculkCharge,
+		proto.ParticleTypeCurrentDown, proto.ParticleTypeBubbleColumnUp: // Power / SculkCharge / CurrentDown / BubbleColumnUp: Float32
 		var f pk.Float
 		_, err := f.ReadFrom(r)
 		return err == nil
-	case 23, 57, 21: // effect, instant_effect (SpellParticleOption), dust: Int32 + Float32
+	case proto.ParticleTypeEffect, proto.ParticleTypeInstantEffect, proto.ParticleTypeDust,
+		proto.ParticleTypeGeyserBase, proto.ParticleTypeGeyserPoof: // Spell / Dust / GeyserBase: Int32 + Float32
 		var skip [8]byte
 		_, err := io.ReadFull(r, skip[:])
 		return err == nil
-	case 22: // dust_color_transition: Int32 + Int32 + Float32
+	case proto.ParticleTypeDustColorTransition: // Int32 + Int32 + Float32
 		var skip [12]byte
 		_, err := io.ReadFull(r, skip[:])
 		return err == nil
-	case 1, 2, 37, 121, 125, 115: // block*, falling_dust, dust_pillar, block_crumble, shriek: VarInt
+	case proto.ParticleTypeBlock, proto.ParticleTypeBlockMarker, proto.ParticleTypeFallingDust,
+		proto.ParticleTypeDustPillar, proto.ParticleTypeBlockCrumble, proto.ParticleTypeShriek: // BlockParticleOption / Shriek: VarInt
 		var v pk.VarInt
 		_, err := v.ReadFrom(r)
 		return err == nil
-	case 58, 59, 60: // item, vibration, trail (complex): bail safely
+	case proto.ParticleTypeItem, proto.ParticleTypeVibration, proto.ParticleTypeTrail: // complex options: bail safely
 		return false
-	default: // ~110 SimpleParticleType entries: 0 extra bytes
+	default: // SimpleParticleType entries: 0 extra bytes
 		return true
 	}
 }
@@ -1913,7 +1902,7 @@ func readNetworkNBT(r *bytes.Reader) error {
 // complex/unknown so callers must stop advancing past this slot.
 func skipMC2641DataComponent(r *bytes.Reader, compID int32, slot *Slot) bool {
 	switch compID {
-	case 3: // minecraft:damage
+	case proto.DataComponentDamage:
 		var dmg pk.VarInt
 		if _, err := dmg.ReadFrom(r); err != nil {
 			return false
@@ -1921,33 +1910,39 @@ func skipMC2641DataComponent(r *bytes.Reader, compID int32, slot *Slot) bool {
 		slot.Damage = int32(dmg)
 		return true
 
-	case 1, 2, 12, 19, 31, 42, 49, 51, 66, 76, 86: // single-VarInt components (max_stack_size, max_damage, rarity, repair_cost, enchantable, additional_trade_cost, map_id, map_post_processing, ominous_bottle_amplifier, base_color, cooking_fuel)
+	case proto.DataComponentMaxStackSize, proto.DataComponentMaxDamage, proto.DataComponentRarity,
+		proto.DataComponentRepairCost, proto.DataComponentEnchantable, proto.DataComponentAdditionalTradeCost,
+		proto.DataComponentMapId, proto.DataComponentMapPostProcessing, proto.DataComponentOminousBottleAmplifier,
+		proto.DataComponentBaseColor, proto.DataComponentCookingFuel:
 		var v pk.VarInt
 		_, err := v.ReadFrom(r)
 		return err == nil
 
-	case 4, 20, 34, 121: // 0-byte unit components (unbreakable, creative_slot_lock, glider, waxed)
+	case proto.DataComponentUnbreakable, proto.DataComponentCreativeSlotLock,
+		proto.DataComponentGlider, proto.DataComponentWaxed:
 		return true
 
-	case 21: // minecraft:enchantment_glint_override
+	case proto.DataComponentEnchantmentGlintOverride:
 		var b pk.Boolean
 		_, err := b.ReadFrom(r)
 		return err == nil
 
-	case 48, 55, 85: // 4-byte scalar components (dyed_color int, potion_duration_scale float, compostable float)
+	case proto.DataComponentDyedColor, proto.DataComponentPotionDurationScale, proto.DataComponentCompostable:
 		var v pk.Int
 		_, err := v.ReadFrom(r)
 		return err == nil
 
-	case 10, 35, 74: // Identifier string components (item_model, tooltip_style, note_block_sound)
+	case proto.DataComponentItemModel, proto.DataComponentTooltipStyle, proto.DataComponentNoteBlockSound:
 		var s pk.String
 		_, err := s.ReadFrom(r)
 		return err == nil
 
-	case 0, 6, 9, 22, 61, 62, 63: // single network NBT (custom_data, custom_name, item_name, intangible_projectile, entity_data, bucket_entity_data, block_entity_data)
+	case proto.DataComponentCustomData, proto.DataComponentCustomName, proto.DataComponentItemName,
+		proto.DataComponentIntangibleProjectile, proto.DataComponentEntityData,
+		proto.DataComponentBucketEntityData, proto.DataComponentBlockEntityData:
 		return readNetworkNBT(r) == nil
 
-	case 11: // minecraft:lore (VarInt count + count * network NBT)
+	case proto.DataComponentLore:
 		var cnt pk.VarInt
 		if _, err := cnt.ReadFrom(r); err != nil || cnt < 0 || cnt > 256 {
 			return false
@@ -1959,7 +1954,7 @@ func skipMC2641DataComponent(r *bytes.Reader, compID int32, slot *Slot) bool {
 		}
 		return true
 
-	case 13, 46: // minecraft:enchantments / minecraft:stored_enchantments (VarInt count + count*(VarInt id, VarInt level))
+	case proto.DataComponentEnchantments, proto.DataComponentStoredEnchantments:
 		var cnt pk.VarInt
 		if _, err := cnt.ReadFrom(r); err != nil || cnt < 0 || cnt > 64 {
 			return false
@@ -1982,7 +1977,7 @@ func skipMC2641DataComponent(r *bytes.Reader, compID int32, slot *Slot) bool {
 		}
 		return true
 
-	case 18: // minecraft:tooltip_display (bool hide_tooltip + VarInt count + count * VarInt hidden_comp_id)
+	case proto.DataComponentTooltipDisplay:
 		var hide pk.Boolean
 		if _, err := hide.ReadFrom(r); err != nil {
 			return false
@@ -1999,12 +1994,12 @@ func skipMC2641DataComponent(r *bytes.Reader, compID int32, slot *Slot) bool {
 		}
 		return true
 
-	case 52, 53, 78: // minecraft:charged_projectiles, minecraft:bundle_contents, minecraft:container (VarInt count + Slot[])
+	case proto.DataComponentChargedProjectiles, proto.DataComponentBundleContents, proto.DataComponentContainer:
 		var cnt pk.VarInt
 		if _, err := cnt.ReadFrom(r); err != nil || cnt < 0 || cnt > 64 {
 			return false
 		}
-		if compID == 52 && cnt > 0 {
+		if compID == proto.DataComponentChargedProjectiles && cnt > 0 {
 			slot.ChargedProjectile = true
 		}
 		for i := 0; i < int(cnt); i++ {
@@ -2014,7 +2009,7 @@ func skipMC2641DataComponent(r *bytes.Reader, compID int32, slot *Slot) bool {
 		}
 		return true
 
-	case 59: // minecraft:trim (ArmorTrim: Holder<TrimMaterial> + Holder<TrimPattern>)
+	case proto.DataComponentTrim:
 		var matID pk.VarInt
 		if _, err := matID.ReadFrom(r); err != nil || matID < 0 {
 			return false
@@ -2047,7 +2042,7 @@ func skipMC2641DataComponent(r *bytes.Reader, compID int32, slot *Slot) bool {
 		}
 		return true
 
-	case 54: // minecraft:potion_contents (simple vanilla potions without custom MobEffectInstance list)
+	case proto.DataComponentPotionContents:
 		var hasPot pk.Boolean
 		if _, err := hasPot.ReadFrom(r); err != nil {
 			return false
@@ -2087,7 +2082,7 @@ func skipMC2641DataComponent(r *bytes.Reader, compID int32, slot *Slot) bool {
 		}
 		return true
 
-	case 72: // minecraft:fireworks (VarInt flightDuration + VarInt explosionsCount + FireworkExplosion[])
+	case proto.DataComponentFireworks:
 		var flightDur, expCnt pk.VarInt
 		if _, err := flightDur.ReadFrom(r); err != nil {
 			return false

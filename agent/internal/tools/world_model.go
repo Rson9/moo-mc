@@ -100,14 +100,14 @@ func isEdibleGoodFoodName(name string) bool {
 }
 
 func safeEdibleFoodNutrition(name string) (int, bool) {
-	switch name {
-	case "cooked_beef", "cooked_porkchop", "golden_carrot", "cooked_mutton", "cooked_salmon",
-		"bread", "baked_potato", "cooked_chicken", "cooked_cod", "cooked_rabbit",
-		"golden_apple", "enchanted_golden_apple", "pumpkin_pie", "rabbit_stew", "mushroom_stew",
-		"beetroot_soup", "apple", "carrot", "melon_slice", "sweet_berries", "glow_berries", "cookie", "dried_kelp":
-		return 1, true
+	ip, ok := proto.ItemProps(name)
+	if !ok || ip.FoodNutrition <= 0 || ip.ConsumeSeconds <= 0 || ip.HasHarmfulEffect || ip.TeleportOnConsume {
+		return 0, false
 	}
-	return 0, false
+	if proto.CanSmeltIn("smoker", name) {
+		return 0, false
+	}
+	return int(ip.FoodNutrition), true
 }
 
 // ComputeSemanticWorldModel aggregates objective functional metrics of the local area and
@@ -184,31 +184,29 @@ func (tb *Toolbox) ComputeSemanticWorldModel() SemanticWorldModel {
 							}
 							bx := cBaseX + lx
 							dx := bx - cx
-							switch blk {
-							case "farmland":
+							switch {
+							case blk == "farmland":
 								farmland++
-							case "wheat", "carrots", "potatoes", "beetroots":
+							case proto.BlockHasTag(blk, proto.BlockTagCrop):
 								if _, isMature, ok := proto.LookupCropAge(st); ok && isMature {
 									mature++
 								} else {
 									growing++
 								}
-							case "crafting_table", "furnace", "blast_furnace", "smoker", "anvil", "chipped_anvil", "damaged_anvil",
-								"enchanting_table", "brewing_stand", "grindstone", "smithing_table", "stonecutter", "loom":
-								wsSet[blk] = true
-							case "chest", "trapped_chest", "barrel", "shulker_box":
-								chests++
-							case "hopper", "piston", "sticky_piston", "observer", "dispenser", "dropper", "crafter", "comparator", "repeater":
+							case blk == "hopper" || blk == "dispenser" || blk == "dropper" || blk == "crafter" ||
+								blk == "piston" || blk == "sticky_piston" || blk == "observer" || blk == "comparator" || blk == "repeater":
 								autoBlocks++
-							case "dirt", "grass_block":
+							case world.IsContainer(blk):
+								chests++
+							case world.IsWorkstation(blk):
+								wsSet[blk] = true
+							case world.IsBed(blk):
+								beds++
+							case proto.BlockInTag(blk, "turns_into_farmland"):
 								if hydratedSoil < 32 && dx >= -14 && dx <= 14 && dz >= -14 && dz <= 14 &&
 									world.IsAir(tb.World.GetBlockNameLocked(bx, by+1, bz)) &&
 									tb.hasHydratedWaterNearbyLocked(bx, by, bz) {
 									hydratedSoil++
-								}
-							default:
-								if strings.HasSuffix(blk, "_bed") {
-									beds++
 								}
 							}
 						}

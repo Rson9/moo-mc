@@ -39,32 +39,48 @@ type SlotUtility struct {
 	Reason       string
 }
 
-// compressibleBlockRecipe maps a raw/ingot/crop item (requiring 9 units) to its 9-to-1 storage block.
-var compressibleBlockRecipes = map[string]string{
-	"iron_ingot":   "iron_block",
-	"raw_iron":     "raw_iron_block",
-	"gold_ingot":   "gold_block",
-	"raw_gold":     "raw_gold_block",
-	"copper_ingot": "copper_block",
-	"raw_copper":   "raw_copper_block",
-	"coal":         "coal_block",
-	"redstone":     "redstone_block",
-	"lapis_lazuli": "lapis_block",
-	"wheat":        "hay_block",
-	"diamond":      "diamond_block",
-	"emerald":      "emerald_block",
+// compressibleBlockRecipes maps every reversible 9-to-1 item->storage_block compression pair,
+// auto-derived from generated vanilla MC 26.4.1 survivalRecipes (zero hardcoded list).
+var compressibleBlockRecipes map[string]string
+
+func init() {
+	forward := make(map[string]string)
+	reverse := make(map[string]string)
+	for _, rec := range survivalRecipes {
+		if len(rec.Ingredients) != 1 {
+			continue
+		}
+		for ing, cnt := range rec.Ingredients {
+			if strings.HasPrefix(ing, "#") || strings.Contains(ing, "|") {
+				continue
+			}
+			if cnt == 9 && rec.Yield == 1 {
+				if _, isBlk := proto.BlockProps(rec.Output); isBlk {
+					forward[ing] = rec.Output
+				}
+			} else if cnt == 1 && rec.Yield == 9 {
+				reverse[ing] = rec.Output
+			}
+		}
+	}
+	compressibleBlockRecipes = make(map[string]string, len(forward))
+	for raw, blk := range forward {
+		if reverse[blk] == raw {
+			compressibleBlockRecipes[raw] = blk
+		}
+	}
 }
 
-// CountPlankEquivalents counts total wooden plank equivalents available in inv (logs/stems*4 + planks).
+// CountPlankEquivalents counts total wooden plank equivalents available in inv (logs*4 + planks).
 func CountPlankEquivalents(inv map[string]int) int {
 	planks := 0
 	for k, v := range inv {
 		if v <= 0 {
 			continue
 		}
-		if strings.HasSuffix(k, "_planks") {
+		if proto.ItemInTag(k, "planks") {
 			planks += v
-		} else if strings.HasSuffix(k, "_log") || strings.HasSuffix(k, "_stem") || strings.HasSuffix(k, "_wood") {
+		} else if proto.ItemInTag(k, "logs") {
 			planks += v * 4
 		}
 	}
@@ -112,96 +128,99 @@ func FindBestCompressibleItem(inv map[string]int) (rawItem string, blockItem str
 }
 
 func isBulkTerrainBlock(name string) bool {
+	return proto.BlockInTag(name, "sculk_replaceable") || proto.ItemInTag(name, "stone_crafting_materials")
+}
+
+func scaffoldBlockRank(name string) int {
+	if bp, ok := proto.BlockProps(name); ok {
+		if bp.IsFalling || !bp.FullCube {
+			return 20
+		}
+		switch {
+		case name == "cobblestone":
+			return 100
+		case name == "cobbled_deepslate":
+			return 92
+		case bp.BlastResistance >= 6:
+			return 84
+		case bp.BlastResistance >= 4:
+			return 76
+		case bp.BlastResistance >= 0.5:
+			return 65
+		default:
+			return 45
+		}
+	}
+	return 40
+}
+
+func isIrreplaceableRareItem(name string) bool {
+	if proto.BlockHasTag(name, proto.BlockTagShulkerBox) {
+		return true
+	}
+	if ip, ok := proto.ItemProps(name); ok && (ip.DeathProtection || ip.IsGlider || ip.Fireproof) {
+		return true
+	}
 	switch name {
-	case "cobblestone", "cobbled_deepslate", "netherrack", "blackstone", "basalt",
-		"dirt", "coarse_dirt", "rooted_dirt", "stone", "deepslate", "sand", "red_sand",
-		"gravel", "andesite", "diorite", "granite", "tuff", "calcite", "mud",
-		"soul_sand", "soul_soil", "end_stone", "sandstone", "terracotta":
+	case "diamond", "diamond_block", "emerald", "emerald_block",
+		"enchanted_golden_apple", "golden_apple",
+		"ender_pearl", "ender_eye", "blaze_rod", "blaze_powder", "nether_star",
+		"trident", "mace", "heavy_core", "heart_of_the_sea", "ghast_tear",
+		"netherite_upgrade_smithing_template":
+		return true
+	}
+	return strings.HasPrefix(name, "diamond_")
+}
+
+func isEssentialUtilityItem(name string) bool {
+	if isBundleItem(name) || proto.BlockHasTag(name, proto.BlockTagBed) || proto.ItemHasTag(name, proto.ItemTagBoat) {
+		return true
+	}
+	if ip, ok := proto.ItemProps(name); ok && ip.BlocksAttacks {
+		return true
+	}
+	switch name {
+	case "crafting_table", "furnace", "water_bucket", "bucket", "flint_and_steel",
+		"bow", "crossbow", "compass", "clock", "spyglass", "shears", "saddle":
 		return true
 	}
 	return false
 }
 
-func scaffoldBlockRank(name string) int {
-	switch name {
-	case "cobblestone":
-		return 100
-	case "cobbled_deepslate":
-		return 92
-	case "netherrack":
-		return 88
-	case "blackstone":
-		return 84
-	case "dirt":
-		return 80
-	case "basalt":
-		return 76
-	case "stone":
-		return 72
-	case "deepslate":
-		return 65
-	case "andesite", "diorite", "granite", "tuff":
-		return 55
-	default:
-		return 40
-	}
-}
-
-func isIrreplaceableRareItem(name string) bool {
-	switch name {
-	case "diamond", "diamond_block", "netherite_ingot", "netherite_block", "netherite_scrap", "ancient_debris",
-		"emerald", "emerald_block", "totem_of_undying", "enchanted_golden_apple", "golden_apple",
-		"ender_pearl", "ender_eye", "blaze_rod", "blaze_powder", "nether_star",
-		"elytra", "trident", "mace", "heavy_core", "heart_of_the_sea", "ghast_tear",
-		"netherite_upgrade_smithing_template":
-		return true
-	}
-	return strings.HasPrefix(name, "diamond_") || strings.HasPrefix(name, "netherite_") ||
-		strings.HasSuffix(name, "_shulker_box") || name == "shulker_box"
-}
-
-func isEssentialUtilityItem(name string) bool {
-	if isBundleItem(name) {
-		return true
-	}
-	switch name {
-	case "crafting_table", "furnace", "water_bucket", "bucket", "flint_and_steel",
-		"shield", "bow", "crossbow", "compass", "clock", "spyglass", "shears", "saddle":
-		return true
-	}
-	return strings.HasSuffix(name, "_bed") || strings.HasSuffix(name, "_boat")
-}
-
 func isWoodMaterial(name string) bool {
-	return strings.HasSuffix(name, "_log") || strings.HasSuffix(name, "_stem") ||
-		strings.HasSuffix(name, "_planks") || strings.HasSuffix(name, "_wood")
+	return proto.ItemInTag(name, "logs") || proto.ItemInTag(name, "planks")
 }
 
 func isValuableOreOrIngot(name string) bool {
-	switch name {
-	case "iron_ingot", "iron_block", "raw_iron", "raw_iron_block",
-		"gold_ingot", "gold_block", "raw_gold", "raw_gold_block",
-		"copper_ingot", "copper_block", "raw_copper", "raw_copper_block", "copper_nugget",
-		"coal", "coal_block", "charcoal",
-		"lapis_lazuli", "lapis_block", "redstone", "redstone_block",
-		"quartz", "gold_nugget", "iron_nugget", "amethyst_shard":
+	if proto.BlockHasTag(name, proto.BlockTagOre) || proto.ItemInTag(name, "coals") || proto.ItemInTag(name, "metal_nuggets") {
 		return true
 	}
-	return strings.HasSuffix(name, "_ore")
+	if blk, ok := compressibleBlockRecipes[name]; ok && blk != "hay_block" && blk != "bone_block" && blk != "dried_kelp_block" && blk != "slime_block" && blk != "resin_block" {
+		return true
+	}
+	switch name {
+	case "iron_block", "raw_iron_block", "gold_block", "raw_gold_block",
+		"copper_block", "raw_copper_block", "coal_block", "lapis_block", "redstone_block",
+		"quartz", "amethyst_shard":
+		return true
+	}
+	return false
 }
 
 func isLowValueClutter(name string) bool {
-	switch name {
-	case "rotten_flesh", "poisonous_potato", "spider_eye", "bone_meal",
-		"feather", "egg", "snowball", "clay_ball", "flint", "ink_sac",
-		"poppy", "dandelion", "cornflower", "oxeye_daisy", "azure_bluet",
-		"red_tulip", "orange_tulip", "white_tulip", "pink_tulip", "allium", "lilac",
-		"short_grass", "fern", "dead_bush", "kelp", "seagrass", "bamboo", "sugar_cane":
+	if ip, ok := proto.ItemProps(name); ok && ip.HasHarmfulEffect {
 		return true
 	}
-	return strings.HasSuffix(name, "_seeds") || strings.HasSuffix(name, "_sapling") ||
-		strings.HasSuffix(name, "_leaves") || strings.HasSuffix(name, "_mushroom") ||
-		strings.HasSuffix(name, "_roots") || strings.HasSuffix(name, "_fungus")
+	if proto.BlockHasTag(name, proto.BlockTagFlower|proto.BlockTagReplaceable|proto.BlockTagSapling|proto.BlockTagLeaves) ||
+		proto.ItemInTag(name, "chicken_food") || proto.ItemInTag(name, "mushrooms") || proto.ItemInTag(name, "eggs") {
+		return true
+	}
+	switch name {
+	case "bone_meal", "feather", "snowball", "clay_ball", "flint", "ink_sac",
+		"kelp", "seagrass", "bamboo", "sugar_cane":
+		return true
+	}
+	return false
 }
 
 // ScoreInventorySlots evaluates every occupied slot in main+hotbar (9..44) with default Overworld context.

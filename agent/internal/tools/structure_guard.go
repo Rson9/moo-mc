@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -40,45 +41,76 @@ const (
 	protectedBreak   = 4000.0 // pathfinder break cost (ticks) for protected blocks: effectively "walk around"
 )
 
-// isStructuralBlock reports whether name is a player-built / worked block rather than natural terrain.
+const structuralBlockTags = proto.BlockTagDoor |
+	proto.BlockTagTrapdoor |
+	proto.BlockTagFence |
+	proto.BlockTagFenceGate |
+	proto.BlockTagWall |
+	proto.BlockTagSlab |
+	proto.BlockTagStairs |
+	proto.BlockTagSign |
+	proto.BlockTagBanner |
+	proto.BlockTagButton |
+	proto.BlockTagPressurePlate |
+	proto.BlockTagCarpet |
+	proto.BlockTagWool |
+	proto.BlockTagLantern |
+	proto.BlockTagCampfire |
+	proto.BlockTagAnvil |
+	proto.BlockTagFlowerPot |
+	proto.BlockTagCandle |
+	proto.BlockTagRail |
+	proto.BlockTagShulkerBox |
+	proto.BlockTagCopperChest
+
+// craftableSolidBlocks is auto-derived from generated vanilla MC 26.4.1 survivalRecipes.
+var craftableSolidBlocks map[string]bool
+
+func init() {
+	craftableSolidBlocks = make(map[string]bool, 512)
+	for _, rec := range survivalRecipes {
+		if world.IsSolid(rec.Output) {
+			craftableSolidBlocks[rec.Output] = true
+		}
+	}
+}
+
+// isStructuralBlock reports whether name is a player-built / worked / functional block rather than
+// natural terrain, derived from MC 26.4.1 Bootstrap classes, vanilla tags, and generated recipes.
 func isStructuralBlock(name string) bool {
-	if name == "" || world.IsAir(name) {
+	if name == "" || world.IsAir(name) || name == "farmland" || name == "dirt_path" {
 		return false
 	}
-	if world.IsContainer(name) || world.IsFurnace(name) || world.IsBed(name) {
+	if world.IsContainer(name) || world.IsFurnace(name) || world.IsWorkstation(name) || world.IsBed(name) {
 		return true
 	}
-	for _, pre := range []string{"polished_", "smooth_", "cut_", "chiseled_", "stripped_", "waxed_", "cracked_"} {
-		if strings.HasPrefix(name, pre) {
-			return true
-		}
+	if proto.BlockHasTag(name, structuralBlockTags) {
+		return true
 	}
-	for _, suf := range []string{
-		"_planks", "_slab", "_stairs", "_wall", "_fence", "_fence_gate", "_door", "_trapdoor",
-		"_glass", "_glass_pane", "_wool", "_carpet", "_concrete", "_terracotta", "_bricks", "_tiles",
-		"_bed", "_sign", "_hanging_sign", "_banner", "_pressure_plate", "_button", "_shelf",
-	} {
-		if strings.HasSuffix(name, suf) {
-			return true
-		}
+	if proto.BlockInTag(name, "planks") || proto.BlockInTag(name, "impermeable") ||
+		proto.BlockInTag(name, "stone_bricks") || proto.BlockInTag(name, "bars") ||
+		proto.BlockInTag(name, "chains") || proto.BlockInTag(name, "wooden_shelves") {
+		return true
 	}
-	switch name {
-	case "crafting_table", "enchanting_table", "anvil", "chipped_anvil", "damaged_anvil",
-		"smithing_table", "brewing_stand", "grindstone", "stonecutter", "loom", "cartography_table",
-		"fletching_table", "composter", "cauldron", "bookshelf", "lectern", "bell", "barrel",
-		"glass", "glass_pane", "bricks", "iron_bars", "item_frame", "glow_item_frame", "painting",
-		"campfire", "soul_campfire", "hay_block", "lantern", "soul_lantern":
+	if world.IsNaturalTerrain(name) {
+		return false
+	}
+	if craftableSolidBlocks[name] {
+		return true
+	}
+	if world.HasBlockEntity(name) {
+		switch name {
+		case "spawner", "trial_spawner", "bee_nest", "sculk_sensor", "calibrated_sculk_sensor",
+			"sculk_catalyst", "sculk_shrieker", "creaking_heart", "end_portal", "end_gateway":
+			return false
+		}
 		return true
 	}
 	return false
 }
 
 func isTerrainSurfaceCover(name string) bool {
-	switch name {
-	case "grass_block", "dirt", "coarse_dirt", "podzol", "mycelium", "rooted_dirt", "moss_block":
-		return true
-	}
-	return false
+	return proto.BlockInTag(name, "substrate_overworld")
 }
 
 type placedKey struct {

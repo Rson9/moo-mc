@@ -13,14 +13,14 @@ import (
 // GoalOption represents one candidate physical path to satisfy a survival/progression deficit,
 // scored uniformly via risk-adjusted ROI: yield / (time_cost * (1 + risk * hp_risk_scale)).
 type GoalOption struct {
-	Goal     string  `json:"goal"`     // food | farm_sustain | gear | storage
-	Method   string  `json:"method"`   // craft_bread | chest_food | smelt_food | harvest_crops | hunt_nearby | fish_nearby | distant_village | rebuild_farm | ...
-	Label    string  `json:"label"`    // concise actionable summary with concrete items/distances
-	Score    float64 `json:"score"`    // 0..100 normalized ROI score
-	EstSec   float64 `json:"est_sec"`  // estimated completion time in seconds
-	Risk     float64 `json:"risk"`     // 0..2+ risk estimate
-	Yield    float64 `json:"yield"`    // expected nutrition / utility gain
-	Horizon  string  `json:"horizon"`  // immediate | sustainable
+	Goal     string  `json:"goal"`    // food | farm_sustain | gear | storage
+	Method   string  `json:"method"`  // craft_bread | chest_food | smelt_food | harvest_crops | hunt_nearby | fish_nearby | distant_village | rebuild_farm | ...
+	Label    string  `json:"label"`   // concise actionable summary with concrete items/distances
+	Score    float64 `json:"score"`   // 0..100 normalized ROI score
+	EstSec   float64 `json:"est_sec"` // estimated completion time in seconds
+	Risk     float64 `json:"risk"`    // 0..2+ risk estimate
+	Yield    float64 `json:"yield"`   // expected nutrition / utility gain
+	Horizon  string  `json:"horizon"` // immediate | sustainable
 	Feasible bool    `json:"feasible"`
 }
 
@@ -307,8 +307,18 @@ func (tb *Toolbox) evalFoodOptions(wm SemanticWorldModel, dim string, px, py, pz
 		})
 	}
 
-	// Option B: Smelt carried raw meat / fish / potato in furnace!
-	rawFoodCnt := inv["beef"] + inv["porkchop"] + inv["mutton"] + inv["chicken"] + inv["rabbit"] + inv["cod"] + inv["salmon"] + inv["potato"]
+	// Option B: Smelt carried raw meat / fish / potato / kelp in furnace (derived from vanilla smoker recipes)!
+	rawFoodCnt := 0
+	for itemName, cnt := range inv {
+		if cnt <= 0 {
+			continue
+		}
+		if rec, ok := proto.SmeltRecipeFor("smoker", itemName); ok {
+			if outP, ok := proto.ItemProps(rec.Output); ok && outP.FoodNutrition > 0 {
+				rawFoodCnt += cnt
+			}
+		}
+	}
 	if rawFoodCnt > 0 {
 		batch := rawFoodCnt
 		if batch > 6 {
