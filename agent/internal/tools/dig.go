@@ -481,6 +481,29 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 	return dugName, reason
 }
 
+// digBlockAtWithLeafClear digs a target block; when line-of-sight is blocked only by tree leaves
+// (common when chopping trunks under a canopy), it clears the obstructing leaves first (up to a few
+// layers) and retries instead of reporting the log as unreachable/exhausted.
+func (tb *Toolbox) digBlockAtWithLeafClear(ctx context.Context, bx, by, bz int) (string, string) {
+	targetBlk := tb.World.GetBlockName(bx, by, bz)
+	if strings.HasSuffix(targetBlk, "_leaves") {
+		return tb.digBlockAt(ctx, bx, by, bz)
+	}
+	dugName, reason := tb.digBlockAt(ctx, bx, by, bz)
+	for i := 0; i < 4 && strings.HasPrefix(reason, "blocked_by_los:"); i++ {
+		spec := strings.TrimPrefix(reason, "blocked_by_los:")
+		bName, lx, ly, lz, ok := parseBlockerSpec(spec)
+		if !ok || !strings.HasSuffix(bName, "_leaves") {
+			break
+		}
+		if _, lerr := tb.digBlockAt(ctx, lx, ly, lz); lerr != "" {
+			break
+		}
+		dugName, reason = tb.digBlockAt(ctx, bx, by, bz)
+	}
+	return dugName, reason
+}
+
 func isImmatureHarvestCrop(w *world.World, bx, by, bz int, blk string) bool {
 	if w == nil || blk == "" {
 		return false
@@ -818,7 +841,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 		}
 		beforeInv := tb.World.InvSummary()
 		preDrops := tb.snapshotItemDropIDs()
-		dugName, reason := tb.digBlockAt(ctx, bx, by, bz)
+		dugName, reason := tb.digBlockAtWithLeafClear(ctx, bx, by, bz)
 		if reason != "" {
 			px, py, pz = tb.World.Pos()
 			d := math.Round(dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py+1.62, pz)*10) / 10
@@ -1089,16 +1112,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 			lastReason = "adventure_mode"
 			break
 		}
-		dugName, reason := tb.digBlockAt(ctx, pos[0], pos[1], pos[2])
-		// Auto-clear obstructing leaves when chopping trees (Mindcraft/Baritone behavior).
-		if strings.HasPrefix(reason, "blocked_by_los:") {
-			blockerSpec := strings.TrimPrefix(reason, "blocked_by_los:")
-			if bName, bx, by, bz, ok := parseBlockerSpec(blockerSpec); ok && strings.HasSuffix(bName, "_leaves") {
-				if _, lErr := tb.digBlockAt(ctx, bx, by, bz); lErr == "" {
-					dugName, reason = tb.digBlockAt(ctx, pos[0], pos[1], pos[2])
-				}
-			}
-		}
+		dugName, reason := tb.digBlockAtWithLeafClear(ctx, pos[0], pos[1], pos[2])
 		if reason == "cancelled" {
 			lastReason = reason
 			break

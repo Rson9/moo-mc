@@ -184,6 +184,29 @@ func (p housePlan) materialNeeds(o houseOptions) map[string]int {
 	return need
 }
 
+// resolveInvMaterial resolves a generic building-material keyword (planks/log/wool/...) to a concrete
+// carried item ID; returns the original keyword unchanged when the bag has no matching item.
+func resolveInvMaterial(inv map[string]int, kw string) string {
+	kw = normalizeItemKeyword(kw)
+	if kw == "" {
+		return ""
+	}
+	if inv[kw] > 0 {
+		return kw
+	}
+	var names []string
+	for n, c := range inv {
+		if c > 0 && world.ItemKeywordMatches(n, kw) {
+			names = append(names, n)
+		}
+	}
+	if len(names) > 0 {
+		sort.Strings(names)
+		return names[0]
+	}
+	return kw
+}
+
 // pickInvItem resolves the first inventory item whose name satisfies pred, preferring exact `prefer`.
 func pickInvItem(inv map[string]int, prefer string, pred func(string) bool) string {
 	if prefer != "" && inv[prefer] > 0 {
@@ -208,15 +231,23 @@ func (tb *Toolbox) buildHouse(ctx context.Context, args map[string]any) map[stri
 	if !ok1 || !ok2 {
 		return map[string]any{"ok": false, "reason": "missing_bounds", "hint": "shape=house 需要 from/to 给出地基对角（y 为地板层高度，建议 7x7 左右）。"}
 	}
-	wall := normalizeItemKeyword(strArg(args, "item"))
+	inv := tb.World.InvSummary()
+	wall := resolveInvMaterial(inv, strArg(args, "item"))
 	if wall == "" {
 		return map[string]any{"ok": false, "reason": "missing_item", "hint": "shape=house 需要 item 作为墙体材料（如 oak_planks / cobblestone）。"}
 	}
-	inv := tb.World.InvSummary()
+	floorItem := normalizeItemKeyword(strArg(args, "floor_item"))
+	if floorItem != "" {
+		floorItem = resolveInvMaterial(inv, floorItem)
+	}
+	roofItem := normalizeItemKeyword(strArg(args, "roof_item"))
+	if roofItem != "" {
+		roofItem = resolveInvMaterial(inv, roofItem)
+	}
 	opts := houseOptions{
 		WallItem:  wall,
-		FloorItem: normalizeItemKeyword(strArg(args, "floor_item")),
-		RoofItem:  normalizeItemKeyword(strArg(args, "roof_item")),
+		FloorItem: floorItem,
+		RoofItem:  roofItem,
 		Height:    intArg(args, "height", 3),
 		DoorSide:  strArg(args, "door_side"),
 	}
@@ -230,6 +261,9 @@ func (tb *Toolbox) buildHouse(ctx context.Context, args map[string]any) map[stri
 		}
 	}
 	opts.WindowItem = normalizeItemKeyword(strArg(args, "window_item"))
+	if opts.WindowItem != "" {
+		opts.WindowItem = resolveInvMaterial(inv, opts.WindowItem)
+	}
 	isGlass := func(n string) bool { return strings.HasSuffix(n, "glass_pane") || strings.HasSuffix(n, "glass") }
 	if opts.WindowItem == "" {
 		opts.WindowItem = pickInvItem(inv, "glass_pane", func(n string) bool { return n == "glass_pane" || n == "glass" })

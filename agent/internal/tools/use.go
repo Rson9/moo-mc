@@ -2427,7 +2427,7 @@ func (tb *Toolbox) findEquippedSlotByKeyword(kw string) int {
 	defer tb.World.Mu.RUnlock()
 	for _, idx := range []int{5, 6, 7, 8, 45} {
 		s := tb.World.Inv[idx]
-		if s.Count > 0 && s.Name != "" && (s.Name == kw || strings.Contains(s.Name, kw)) {
+		if s.Count > 0 && s.Name != "" && world.ItemKeywordMatches(s.Name, kw) {
 			return idx
 		}
 	}
@@ -2546,8 +2546,42 @@ func (tb *Toolbox) useEquipSingle(args map[string]any) map[string]any {
 	}
 
 	tb.syncInventoryNow()
-	srcIdx := tb.findAnyPlayerSlotByKeyword(kw)
+	// Choose the best matching armor piece in the bag for the requested slot (not arbitrary slot order).
+	srcIdx := -1
+	bestScore := -1.0
+	tb.World.Mu.RLock()
+	for i := 9; i <= 44; i++ {
+		sl := tb.World.Inv[i]
+		if sl.Count <= 0 || sl.Name == "" || !world.ItemKeywordMatches(sl.Name, kw) {
+			continue
+		}
+		if !isValidForArmorSlot(sl.Name, targetSlot) {
+			continue
+		}
+		if sc := armorSlotScore(sl); sc > bestScore {
+			bestScore = sc
+			srcIdx = i
+		}
+	}
+	worn := tb.World.Inv[dstIdx]
+	tb.World.Mu.RUnlock()
 	if srcIdx < 0 {
+		// Idempotent equip: if the requested item is already worn in this slot (e.g. auto-equip race),
+		// report success instead of no_item (which previously triggered duplicate crafting).
+		if worn.Count > 0 && worn.Name != "" && world.ItemKeywordMatches(worn.Name, kw) {
+			out := map[string]any{"ok": true, "equipped": worn.Name, "slot": targetSlot, "alreadyEquipped": true}
+			if d := world.FormatSlotDetail(worn); d != "" {
+				out["detail"] = d
+			}
+			return out
+		}
+		// If an item with that exact keyword exists but does not fit this slot, say so explicitly.
+		if badIdx := tb.findAnyPlayerSlotByKeyword(kw); badIdx >= 0 {
+			tb.World.Mu.RLock()
+			badName := tb.World.Inv[badIdx].Name
+			tb.World.Mu.RUnlock()
+			return map[string]any{"ok": false, "reason": "incompatible_slot", "item": badName, "slot": targetSlot, "hint": fmt.Sprintf("%s 不能装备到 %s 槽位。", badName, targetSlot)}
+		}
 		return map[string]any{"ok": false, "reason": "no_item", "hint": fmt.Sprintf("背包里没有 %s", kw)}
 	}
 	tb.World.Mu.RLock()

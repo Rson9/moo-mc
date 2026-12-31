@@ -888,7 +888,7 @@ func matchesGatherTarget(blockName, target string) bool {
 	case "stone", "cobblestone":
 		return b == "stone" || b == "cobblestone" || b == "deepslate" || b == "cobbled_deepslate"
 	}
-	return strings.Contains(b, t)
+	return world.BlockKeywordMatches(b, t)
 }
 
 func (tb *Toolbox) findGatherPositions(target string, radius, limit int) [][3]int {
@@ -1021,6 +1021,66 @@ func positionsToAny(positions [][3]int) []any {
 	return out
 }
 
+// gatherFailureSummary condenses dig batch failure reasons (e.g. blocked_by_los / out_of_reach)
+// into a short human-readable note for accurate task summaries instead of claiming "exhausted".
+func gatherFailureSummary(res map[string]any) string {
+	counts := map[string]int{}
+	add := func(r string) {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			return
+		}
+		if i := strings.Index(r, ":"); i > 0 {
+			r = r[:i]
+		}
+		counts[r]++
+	}
+	switch fl := res["failed"].(type) {
+	case []any:
+		for _, e := range fl {
+			if m, ok := e.(map[string]any); ok {
+				if r, ok := m["reason"].(string); ok {
+					add(r)
+				}
+			}
+		}
+	case []map[string]any:
+		for _, m := range fl {
+			if r, ok := m["reason"].(string); ok {
+				add(r)
+			}
+		}
+	}
+	if r, ok := res["reason"].(string); ok {
+		add(r)
+	}
+	if len(counts) == 0 {
+		return ""
+	}
+	type kc struct {
+		k string
+		n int
+	}
+	var arr []kc
+	for k, n := range counts {
+		arr = append(arr, kc{k, n})
+	}
+	sort.Slice(arr, func(i, j int) bool {
+		if arr[i].n != arr[j].n {
+			return arr[i].n > arr[j].n
+		}
+		return arr[i].k < arr[j].k
+	})
+	var parts []string
+	for i, e := range arr {
+		if i >= 2 {
+			break
+		}
+		parts = append(parts, fmt.Sprintf("%s×%d", e.k, e.n))
+	}
+	return strings.Join(parts, "/")
+}
+
 func (tb *Toolbox) runGatherTask(ctx context.Context, tr *TaskRunner, id, target string, want, radius int) (string, string, map[string]int) {
 	var startDeath uint64
 	var beforeInv map[string]int
@@ -1034,6 +1094,7 @@ func (tb *Toolbox) runGatherTask(ctx context.Context, tr *TaskRunner, id, target
 	dugTotal := 0
 	emptyTries := 0
 	exploreHops := 0
+	lastFailNote := ""
 	maxGatherExploreHops := policy.Get().Goal.GatherExploreHops
 	for dugTotal < want {
 		if ctx.Err() != nil {
@@ -1049,6 +1110,9 @@ func (tb *Toolbox) runGatherTask(ctx context.Context, tr *TaskRunner, id, target
 		positions := tb.findGatherPositions(target, radius, batch)
 		if len(positions) == 0 {
 			if dugTotal > 0 {
+				if lastFailNote != "" {
+					return "completed", fmt.Sprintf("附近暂无更多可达 %s（上轮失败原因：%s），共采集 %d 个", target, lastFailNote, dugTotal), tb.diffInvSafe(beforeInv)
+				}
 				return "completed", fmt.Sprintf("附近可采 %s 已耗尽，共采集 %d 个", target, dugTotal), tb.diffInvSafe(beforeInv)
 			}
 			if exploreHops < maxGatherExploreHops {
@@ -1084,6 +1148,9 @@ func (tb *Toolbox) runGatherTask(ctx context.Context, tr *TaskRunner, id, target
 		for _, p := range positions {
 			tb.MarkBlockFailed(p[0], p[1], p[2])
 		}
+		if note := gatherFailureSummary(res); note != "" {
+			lastFailNote = note
+		}
 		reason, _ := res["reason"].(string)
 		if reason == "inv_full" || reason == "no_tool" || reason == "wrong_tool" || reason == "respawned" || reason == "adventure_mode" {
 			return "failed", fmt.Sprintf("采集中止(%s)，已采 %d/%d", reason, dugTotal, want), tb.diffInvSafe(beforeInv)
@@ -1091,6 +1158,9 @@ func (tb *Toolbox) runGatherTask(ctx context.Context, tr *TaskRunner, id, target
 		emptyTries++
 		if emptyTries >= 3 {
 			if dugTotal > 0 {
+				if lastFailNote != "" {
+					return "completed", fmt.Sprintf("附近可达 %s 暂时采不到（%s），共采集 %d 个", target, lastFailNote, dugTotal), tb.diffInvSafe(beforeInv)
+				}
 				return "completed", fmt.Sprintf("附近可达 %s 已采完，共采集 %d 个", target, dugTotal), tb.diffInvSafe(beforeInv)
 			}
 			if exploreHops < maxGatherExploreHops {

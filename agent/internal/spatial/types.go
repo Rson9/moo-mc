@@ -309,7 +309,7 @@ func MatchesPredicate(blockName, pred string) bool {
 	case "functional":
 		return IsNotableFunctionalBlock(blockName)
 	default:
-		return blockName == p || strings.Contains(blockName, p)
+		return world.BlockKeywordMatches(blockName, p)
 	}
 }
 

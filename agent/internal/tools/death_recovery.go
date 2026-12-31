@@ -140,9 +140,10 @@ func AssessDeathRecovery(w *world.World, s DeathSite, now time.Time) Recovery {
 		why = append(why, "死亡点在另一个维度")
 	}
 
-	// Probability the drops are still there and reachable: smooth in time margin, heavily discounted if destroyed.
-	pTime := sigmoid((r.RemainSec - 10 - r.EtaSec) / 15)
-	pItems := 0.9
+	// Probability the drops are still there and reachable: smooth in the time margin between ETA and despawn,
+	// 1.0 for ordinary drops (not capped at an arbitrary 0.9), heavily discounted only when destroyed.
+	pTime := sigmoid((r.RemainSec - r.EtaSec - 15) / 20)
+	pItems := 1.0
 	if s.Ruined {
 		pItems = 0.05
 		why = append(why, "死在岩浆/火焰/虚空，掉落物多半已销毁")
@@ -180,8 +181,9 @@ func AssessDeathRecovery(w *world.World, s DeathSite, now time.Time) Recovery {
 	} else if night {
 		add(0.08, "夜晚")
 	}
-	if r.DistM > 150 {
-		add(0.10, "路程远，暴露时间长")
+	if r.EtaSec > 30 {
+		// Continuous exposure risk that grows with travel time (no abrupt distance cliff).
+		add(math.Min(0.30, (r.EtaSec-30)/300*0.30), "路程远，暴露时间长")
 	}
 	risk = math.Min(risk, 0.85)
 	r.RiskPct = risk * 100

@@ -169,6 +169,10 @@ func (tb *Toolbox) Build(ctx context.Context, args map[string]any) map[string]an
 		return tb.buildStairsSync(ctx, args)
 	}
 	item := normalizeItemKeyword(strArg(args, "item"))
+	if item != "" && tb.World != nil {
+		// Resolve generic material keywords (planks/log/wool/...) to a concrete carried item before building.
+		item = resolveInvMaterial(tb.World.InvSummary(), item)
+	}
 	if shape == "" {
 		if _, hasBlocks := args["blocks"]; hasBlocks {
 			shape = "blocks"

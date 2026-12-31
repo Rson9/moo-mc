@@ -202,6 +202,22 @@ func RecallLessons(query string, limit int) []Lesson {
 		return all
 	}
 	tokens := extractLessonTokens(q)
+	// Lightweight bilingual/category alias expansion so English queries match Chinese lessons and vice versa.
+	var expanded []string
+	seenTok := make(map[string]bool)
+	for _, tok := range tokens {
+		if !seenTok[tok] {
+			seenTok[tok] = true
+			expanded = append(expanded, tok)
+		}
+		for _, alias := range lessonQueryAliases[tok] {
+			if !seenTok[alias] {
+				seenTok[alias] = true
+				expanded = append(expanded, alias)
+			}
+		}
+	}
+	tokens = expanded
 	type scored struct {
 		l     Lesson
 		score float64
@@ -257,6 +273,28 @@ func RecallLessonsWithRecent(query string, limit int) []Lesson {
 		}
 	}
 	return out
+}
+
+var lessonQueryAliases = map[string][]string{
+	"床": {"bed", "sleep", "睡觉"}, "bed": {"床", "睡觉"}, "睡觉": {"床", "bed", "sleep"}, "sleep": {"床", "睡觉"},
+	"护甲": {"armor", "helmet", "chestplate", "leggings", "boots"}, "armor": {"护甲", "甲"},
+	"甲":  {"护甲", "armor", "helmet", "chestplate", "leggings", "boots"},
+	"头盔": {"helmet"}, "胸甲": {"chestplate"}, "护腿": {"leggings"}, "靴": {"boots"}, "靴子": {"boots"},
+	"盾": {"shield"}, "盾牌": {"shield"}, "shield": {"盾", "盾牌"},
+	"剑": {"sword"}, "sword": {"剑"}, "镐": {"pickaxe"}, "pickaxe": {"镐"},
+	"羊毛": {"wool"}, "wool": {"羊毛"}, "木板": {"planks", "plank"}, "planks": {"木板"},
+	"原木": {"log", "logs"}, "木": {"wood", "log", "planks"}, "log": {"原木"},
+	"铁": {"iron"}, "iron": {"铁"}, "铜": {"copper"}, "copper": {"铜"}, "钻": {"diamond"}, "diamond": {"钻石"},
+	"煤": {"coal"}, "coal": {"煤"}, "石": {"stone", "cobblestone"},
+	"夜": {"night"}, "夜间": {"night"}, "night": {"夜", "夜间"},
+	"死亡": {"death", "died", "死"}, "death": {"死亡"}, "死": {"死亡", "death"},
+	"房": {"house", "shelter"}, "房屋": {"house"}, "house": {"房", "房屋"},
+	"箱": {"chest", "barrel"}, "chest": {"箱"}, "熔炉": {"furnace"}, "furnace": {"熔炉"},
+	"食物": {"food", "熟食", "吃"}, "food": {"食物", "熟食"}, "吃": {"food", "食物"},
+	"骷髅": {"skeleton"}, "skeleton": {"骷髅"}, "僵尸": {"zombie"}, "zombie": {"僵尸"},
+	"苦力怕": {"creeper"}, "creeper": {"苦力怕"}, "溺水": {"drown"}, "岩浆": {"lava"},
+	"种子": {"seed", "seeds"}, "seed": {"种子"}, "小麦": {"wheat"},
+	"剑盾": {"sword", "shield"},
 }
 
 func extractLessonTokens(q string) []string {

@@ -13,20 +13,7 @@ import (
 )
 
 func matchesItemKeyword(itemName, kw string) bool {
-	itemName = normalizeItemKeyword(itemName)
-	kw = normalizeItemKeyword(kw)
-	if itemName == "" || kw == "" {
-		return false
-	}
-	if itemName == kw {
-		return true
-	}
-	// When kw is itself a canonical vanilla item ID (e.g. "wheat", "bone", "bucket", "oak_log"),
-	// never substring-match derivative items ("wheat_seeds", "bone_meal", "water_bucket", "stripped_oak_log")!
-	if _, exactItem := proto.ItemProps(kw); exactItem {
-		return false
-	}
-	return strings.Contains(itemName, kw)
+	return world.ItemKeywordMatches(itemName, kw)
 }
 
 // useChestProto implements chest/barrel/shulker inspect, take, and put over pure MC 26.4.1

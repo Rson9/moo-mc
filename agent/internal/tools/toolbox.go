@@ -1266,6 +1266,15 @@ func (tb *Toolbox) ambientEnv() map[string]any {
 		}
 	}
 	sort.Strings(effects)
+	var equippedArmor []string
+	for _, as := range []struct {
+		idx   int
+		label string
+	}{{5, "head"}, {6, "chest"}, {7, "legs"}, {8, "feet"}} {
+		if sl := tb.World.Inv[as.idx]; sl.Count > 0 && sl.Name != "" {
+			equippedArmor = append(equippedArmor, as.label+":"+sl.Name)
+		}
+	}
 	var lowDur []string
 	checkSlots := []int{36 + tb.World.HeldSlot, 45, 5, 6, 7, 8}
 	for _, idx := range checkSlots {
@@ -1305,6 +1314,9 @@ func (tb *Toolbox) ambientEnv() map[string]any {
 		"time": clock,
 		"hp":   hp,
 		"food": food,
+	}
+	if len(equippedArmor) > 0 {
+		env["armor"] = equippedArmor
 	}
 	if air < 240 {
 		bubbles := (air + 29) / 30
@@ -1809,7 +1821,7 @@ func (tb *Toolbox) findWorstPlayerSlotByKeyword(raw string) int {
 	if idx := tb.findWorstPlayerSlot(func(n string) bool { return n == kw }); idx >= 0 {
 		return idx
 	}
-	return tb.findWorstPlayerSlot(func(n string) bool { return strings.Contains(n, kw) })
+	return tb.findWorstPlayerSlot(func(n string) bool { return world.ItemKeywordMatches(n, kw) })
 }
 
 // normalizeItemKeyword strips an optional "minecraft:" prefix, any trailing "[...]" or " ("
@@ -1833,7 +1845,7 @@ func (tb *Toolbox) findAnyPlayerSlotByKeyword(raw string) int {
 	if idx := tb.findAnyPlayerSlot(func(n string) bool { return n == kw }); idx >= 0 {
 		return idx
 	}
-	return tb.findAnyPlayerSlot(func(n string) bool { return strings.Contains(n, kw) })
+	return tb.findAnyPlayerSlot(func(n string) bool { return world.ItemKeywordMatches(n, kw) })
 }
 
 // ensureInHotbarByKeyword prefers an exact item name match across the entire
@@ -1847,7 +1859,7 @@ func (tb *Toolbox) ensureInHotbarByKeyword(raw string) int {
 	if slot := tb.ensureInHotbar(func(n string) bool { return n == kw }); slot >= 0 {
 		return slot
 	}
-	return tb.ensureInHotbar(func(n string) bool { return strings.Contains(n, kw) })
+	return tb.ensureInHotbar(func(n string) bool { return world.ItemKeywordMatches(n, kw) })
 }
 
 // movePlayerSlot moves or swaps srcIdx into dstIdx via pure MC 26.4.1 C2SPlayContainerClick
@@ -2079,7 +2091,7 @@ func (tb *Toolbox) findEntityByName(kw string, maxDist float64) *world.Entity {
 		if e.ID == tb.World.EntityID {
 			continue
 		}
-		if strings.Contains(strings.ToLower(e.PlayerName), kw) || strings.Contains(strings.ToLower(e.TypeName), kw) {
+		if strings.Contains(strings.ToLower(e.PlayerName), kw) || world.EntityKeywordMatches(e.TypeName, kw) {
 			d := dist3(e.X, e.Y, e.Z, px, py, pz)
 			if d <= bestDist {
 				bestDist = d
@@ -2114,7 +2126,7 @@ func (tb *Toolbox) findNearestHostile(maxDist float64, wanted string) *world.Ent
 		if math.Abs(e.Y-py) > 5 {
 			continue
 		}
-		if wanted != "" && !strings.Contains(strings.ToLower(e.TypeName), wanted) {
+		if wanted != "" && !world.EntityKeywordMatches(e.TypeName, wanted) {
 			continue
 		}
 		d := dist3(e.X, e.Y, e.Z, px, py, pz)
@@ -2236,7 +2248,7 @@ func (tb *Toolbox) findBlocksMatching(match func(string) bool, radius, limit int
 func (tb *Toolbox) findBlocksByKeyword(kw string, radius, limit int) [][3]int {
 	kw = strings.ToLower(kw)
 	return tb.findBlocksMatching(func(name string) bool {
-		return strings.Contains(name, kw)
+		return world.BlockKeywordMatches(name, kw)
 	}, radius, limit)
 }
 

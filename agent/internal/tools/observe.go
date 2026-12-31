@@ -481,6 +481,15 @@ func (tb *Toolbox) observeScan(args map[string]any) map[string]any {
 
 	tb.World.Mu.RLock()
 	offhand := tb.World.Inv[45]
+	armor := map[string]string{}
+	for _, as := range []struct {
+		idx   int
+		label string
+	}{{5, "head"}, {6, "chest"}, {7, "legs"}, {8, "feet"}} {
+		if sl := tb.World.Inv[as.idx]; sl.Count > 0 && sl.Name != "" {
+			armor[as.label] = sl.Name
+		}
+	}
 	tb.World.Mu.RUnlock()
 
 	heldLabel := held.Name
@@ -508,6 +517,9 @@ func (tb *Toolbox) observeScan(args map[string]any) map[string]any {
 	}
 	if offhandLabel != "" {
 		selfInfo["offhand"] = offhandLabel
+	}
+	if len(armor) > 0 {
+		selfInfo["armor"] = armor
 	}
 
 	out := map[string]any{
