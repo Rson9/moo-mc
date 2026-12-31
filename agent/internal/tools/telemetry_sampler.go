@@ -103,13 +103,17 @@ func (tb *Toolbox) sampleMotionVector(prev *motionSnap) {
 	}
 	tb.World.Mu.RLock()
 	ready := tb.World.PositionReady
+	lastTP := tb.World.LastTeleportAt
 	tb.World.Mu.RUnlock()
 	if !ready {
 		return
 	}
 	now := time.Now()
 	dim, px, py, pz, _, onWater, underground, isNight, hostileDist, taskKind := tb.riskContext()
-	if prev.ready && prev.dim == dim {
+	// Skip emitting a motion segment across same-dimension server teleports (e.g. End Gateway warp,
+	// Ender Pearl land, respawn, or /tp) so instantaneous jumps never produce supersonic fake speeds.
+	teleported := prev.ready && !lastTP.IsZero() && lastTP.After(prev.at)
+	if prev.ready && prev.dim == dim && !teleported {
 		dx, dy, dz := px-prev.x, py-prev.y, pz-prev.z
 		d := math.Sqrt(dx*dx + dy*dy + dz*dz)
 		dt := now.Sub(prev.at).Seconds()
@@ -119,24 +123,26 @@ func (tb *Toolbox) sampleMotionVector(prev *motionSnap) {
 			if dt > 0 {
 				speed = math.Round((d/dt)*100) / 100
 			}
-			telemetry.Emit("motion_vector", map[string]any{
-				"dim":          dim,
-				"x0":           math.Round(prev.x*100) / 100,
-				"y0":           math.Round(prev.y*100) / 100,
-				"z0":           math.Round(prev.z*100) / 100,
-				"x1":           math.Round(px*100) / 100,
-				"y1":           math.Round(py*100) / 100,
-				"z1":           math.Round(pz*100) / 100,
-				"dx":           math.Round(dx*100) / 100,
-				"dy":           math.Round(dy*100) / 100,
-				"dz":           math.Round(dz*100) / 100,
-				"speed_mps":    speed,
-				"on_water":     onWater,
-				"underground":  underground,
-				"is_night":     isNight,
-				"hostile_dist": hostileDist,
-				"task_kind":    taskKind,
-			})
+			if speed <= 45.0 {
+				telemetry.Emit("motion_vector", map[string]any{
+					"dim":          dim,
+					"x0":           math.Round(prev.x*100) / 100,
+					"y0":           math.Round(prev.y*100) / 100,
+					"z0":           math.Round(prev.z*100) / 100,
+					"x1":           math.Round(px*100) / 100,
+					"y1":           math.Round(py*100) / 100,
+					"z1":           math.Round(pz*100) / 100,
+					"dx":           math.Round(dx*100) / 100,
+					"dy":           math.Round(dy*100) / 100,
+					"dz":           math.Round(dz*100) / 100,
+					"speed_mps":    speed,
+					"on_water":     onWater,
+					"underground":  underground,
+					"is_night":     isNight,
+					"hostile_dist": hostileDist,
+					"task_kind":    taskKind,
+				})
+			}
 		}
 	}
 	*prev = motionSnap{

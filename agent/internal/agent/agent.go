@@ -798,10 +798,14 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			}
 		}
 		w.Mu.Unlock()
+		cleanDeathDim := strings.TrimPrefix(deathDim, "minecraft:")
+		if cleanDeathDim == "" {
+			cleanDeathDim = "overworld"
+		}
 		telemetry.Emit("vital", map[string]any{
 			"kind":           "death",
 			"reason":         reason,
-			"dim":            deathDim,
+			"dim":            cleanDeathDim,
 			"pos":            [3]int{int(math.Floor(deathX)), int(math.Floor(deathY)), int(math.Floor(deathZ))},
 			"feet_blk":       deathBlk,
 			"below_blk":      deathBelow,
@@ -948,26 +952,33 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 				case !onGroundNow || vyNow < -0.5:
 					damageReason = "fall"
 				}
-				telemetry.Emit("vital", map[string]any{
-					"kind":        "damage",
-					"reason":      damageReason,
-					"dim":         dimSnap,
-					"pos":         [3]int{px, py, pz},
-					"vy":          math.Round(vyNow*1000) / 1000,
-					"on_ground":   onGroundNow,
-					"below_blk":   belowBlkSnap,
-					"feet_blk":    feetBlkSnap,
-					"eye_blk":     eyeBlkSnap,
-					"hp_before":   math.Round(float64(prevHP)*10) / 10,
-					"hp_after":    math.Round(float64(h.Health)*10) / 10,
-					"hp_delta":    math.Round(float64(h.Health-prevHP)*10) / 10,
-					"food":        h.Food,
-					"air":         airNow,
-					"on_fire":     onFireNow,
-					"attacker":    attackerName,
-					"active_tool": activeToolSnap,
-					"active_task": activeTaskSnap,
-				})
+				hpDelta := math.Round(float64(h.Health-prevHP)*10) / 10
+				if hpDelta <= -0.1 {
+					cleanDim := strings.TrimPrefix(dimSnap, "minecraft:")
+					if cleanDim == "" {
+						cleanDim = "overworld"
+					}
+					telemetry.Emit("vital", map[string]any{
+						"kind":        "damage",
+						"reason":      damageReason,
+						"dim":         cleanDim,
+						"pos":         [3]int{px, py, pz},
+						"vy":          math.Round(vyNow*1000) / 1000,
+						"on_ground":   onGroundNow,
+						"below_blk":   belowBlkSnap,
+						"feet_blk":    feetBlkSnap,
+						"eye_blk":     eyeBlkSnap,
+						"hp_before":   math.Round(float64(prevHP)*10) / 10,
+						"hp_after":    math.Round(float64(h.Health)*10) / 10,
+						"hp_delta":    hpDelta,
+						"food":        h.Food,
+						"air":         airNow,
+						"on_fire":     onFireNow,
+						"attacker":    attackerName,
+						"active_tool": activeToolSnap,
+						"active_task": activeTaskSnap,
+					})
+				}
 				a.mu.Lock()
 				shouldNotify := time.Since(a.lastHurtEventAt) >= 1500*time.Millisecond || h.Health <= 6
 				if shouldNotify {

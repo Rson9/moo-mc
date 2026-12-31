@@ -565,6 +565,15 @@ func (tb *Toolbox) isRecentlyDropped(itemName string) bool {
 	return true
 }
 
+// IsKnownToolName reports whether name is one of the registered canonical agent tools.
+func IsKnownToolName(name string) bool {
+	switch name {
+	case "observe", "go", "dig", "place", "use", "mark", "todo", "build", "timer", "cmd", "chat", "im", "wiki", "task":
+		return true
+	}
+	return false
+}
+
 // DefinitionsFor returns the active tool schema list, automatically omitting `cmd`
 // when RCON is unavailable and excluding any temporarily masked tool names (e.g. `observe`).
 func DefinitionsFor(hasRCON bool, exclude ...string) []ToolDef {

@@ -1402,6 +1402,48 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 		}
 		_ = json.Unmarshal([]byte(raw), &meta)
 
+		// Reject hallucinated / malformed tool names before writing fake tool names into tool_calls telemetry.
+		if !tools.IsKnownToolName(fn) {
+			out := fmt.Sprintf(`{"ok":false,"reason":"unknown_tool","tool":%q,"hint":"不存在该工具名，请只调用已声明的标准工具（observe/go/dig/place/use/mark/todo/build/timer/cmd/chat/im/wiki/task）。"}`, fn)
+			b.log("WARN", fmt.Sprintf("拦截未知工具名 (%s)", fn))
+			stepMsgs = append(stepMsgs, Message{
+				Role:       "tool",
+				ToolCallID: tc.ID,
+				Name:       fn,
+				Content:    out,
+			})
+			continue
+		}
+
+		emitAbortedToolCall := func(reason, aborted, out string) {
+			dimSnap := "overworld"
+			var posSnap [3]int
+			var hpSnap float64
+			var foodSnap int32
+			invUsed := 0
+			if tb != nil {
+				invUsed = tb.InventoryUsedSlots()
+				if tb.World != nil {
+					if d := tb.World.DimName(); d != "" {
+						dimSnap = d
+					}
+					ax, ay, az := tb.World.Pos()
+					posSnap = [3]int{int(math.Floor(ax)), int(math.Floor(ay)), int(math.Floor(az))}
+					tb.World.Mu.RLock()
+					hpSnap = math.Round(float64(tb.World.Health)*10) / 10
+					foodSnap = tb.World.Food
+					tb.World.Mu.RUnlock()
+				}
+			}
+			telemetry.Emit("tool_call", map[string]any{
+				"tool": fn, "desc": meta.Description, "args": telemetry.TruncateRunes(raw, 600),
+				"ok": false, "reason": reason, "aborted": aborted, "dur_ms": 0,
+				"dim": dimSnap, "pos_before": posSnap, "pos_after": posSnap,
+				"hp_before": hpSnap, "hp_after": hpSnap, "food": foodSnap, "inv_used": invUsed,
+				"out": telemetry.TruncateRunes(out, 600),
+			})
+		}
+
 		if diedDuringThink {
 			px, py, pz := tb.World.Pos()
 			tb.World.Mu.RLock()
@@ -1410,10 +1452,7 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 			out := fmt.Sprintf(`{"ok":false,"reason":"respawned","respawnPos":[%d,%d,%d],"hp":%d,"hint":"你已死亡并重生于当前位置，已取消先前的动作。"}`,
 				int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz)), rhp)
 			b.log("ACT", fmt.Sprintf("取消死前过期动作 (%s) -> %s", fn, out))
-			telemetry.Emit("tool_call", map[string]any{
-				"tool": fn, "desc": meta.Description, "args": telemetry.TruncateRunes(raw, 600),
-				"ok": false, "reason": "respawned", "aborted": "died_during_think", "dur_ms": 0,
-			})
+			emitAbortedToolCall("respawned", "died_during_think", out)
 			stepMsgs = append(stepMsgs, Message{
 				Role:       "tool",
 				ToolCallID: tc.ID,
@@ -1443,10 +1482,7 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 			out := fmt.Sprintf(`{"ok":false,"reason":"crisis_reflex_active","pos":[%d,%d,%d],"hp":%d,"food":%d,"hint":"思考期间反射层已触发高危自救/撤退，已取消旧指令以防把你拉回危险区，请基于当前位置和血量重新决策。"}`,
 				int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz)), chp, cfood)
 			b.log("ACT", fmt.Sprintf("取消高危前过期动作 (%s) -> %s", fn, out))
-			telemetry.Emit("tool_call", map[string]any{
-				"tool": fn, "desc": meta.Description, "args": telemetry.TruncateRunes(raw, 600),
-				"ok": false, "reason": "crisis_reflex_active", "aborted": "crisis_during_think", "dur_ms": 0,
-			})
+			emitAbortedToolCall("crisis_reflex_active", "crisis_during_think", out)
 			stepMsgs = append(stepMsgs, Message{
 				Role:       "tool",
 				ToolCallID: tc.ID,
@@ -1458,10 +1494,7 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 		if interruptedByDamage {
 			out := `{"ok":false,"reason":"interrupted_by_damage","hint":"本轮前序动作执行期间受到攻击或死亡，已中止剩余排队动作，请优先应对威胁。"}`
 			b.log("ACT", fmt.Sprintf("中止排队动作 (%s) -> %s", fn, out))
-			telemetry.Emit("tool_call", map[string]any{
-				"tool": fn, "desc": meta.Description, "args": telemetry.TruncateRunes(raw, 600),
-				"ok": false, "reason": "interrupted_by_damage", "aborted": "prev_damage", "dur_ms": 0,
-			})
+			emitAbortedToolCall("interrupted_by_damage", "prev_damage", out)
 			stepMsgs = append(stepMsgs, Message{
 				Role:       "tool",
 				ToolCallID: tc.ID,
@@ -1473,10 +1506,7 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 		if interruptedByChat && fn != "chat" && fn != "im" {
 			out := `{"ok":false,"reason":"interrupted_by_chat","hint":"本轮前序动作期间收到玩家/频道新消息，已暂停剩余排队动作，请先查看并回应消息。"}`
 			b.log("ACT", fmt.Sprintf("暂停排队动作 (%s) -> %s", fn, out))
-			telemetry.Emit("tool_call", map[string]any{
-				"tool": fn, "desc": meta.Description, "args": telemetry.TruncateRunes(raw, 600),
-				"ok": false, "reason": "interrupted_by_chat", "aborted": "prev_chat", "dur_ms": 0,
-			})
+			emitAbortedToolCall("interrupted_by_chat", "prev_chat", out)
 			stepMsgs = append(stepMsgs, Message{
 				Role:       "tool",
 				ToolCallID: tc.ID,
