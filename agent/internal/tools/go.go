@@ -763,6 +763,7 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 		}
 
 		stepsTaken := 0
+		consecutiveNoProgress := 0
 		var lastRes motion.GotoResult
 		for step := 1; step <= maxSteps; step++ {
 			if ctx.Err() != nil {
@@ -786,9 +787,19 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 				return out
 			}
 			if !lastRes.OK {
+				if lastRes.Moved < 1.5 {
+					consecutiveNoProgress++
+					if consecutiveNoProgress >= 2 {
+						break
+					}
+				} else {
+					consecutiveNoProgress = 0
+				}
 				// Slight yaw jitter to get around obstacles on next leg.
 				ang := math.Atan2(dzDir, dxDir) + (rand.Float64()-0.5)*1.2
 				dxDir, dzDir = math.Cos(ang), math.Sin(ang)
+			} else {
+				consecutiveNoProgress = 0
 			}
 		}
 		out := tb.moveResult("search", lastRes)

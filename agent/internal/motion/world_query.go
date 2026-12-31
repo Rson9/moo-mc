@@ -184,6 +184,60 @@ func PlayerFitsAt(w *world.World, x, y, z float64, sneak bool) (ok bool, reason 
 	return true, ""
 }
 
+// MaxVerticalRiseAt computes the exact maximum upward vertical displacement (0..maxRise)
+// that the player's 0.6x1.8 (or 0.6x1.5 sneaking) AABB at pos can rise before hitting any
+// solid overhead VoxelShape collider (identical to moveEntity step-1 Y collision).
+func MaxVerticalRiseAt(w *world.World, pos Vec3, maxRise float64, sneak bool) float64 {
+	if w == nil || maxRise <= 0 {
+		return 0
+	}
+	playerBB := getPlayerBBHeight(pos, sneak)
+	playerBB.Contract(1e-4, 0, 1e-4)
+	queryBB := playerBB.Clone()
+	queryBB.Extend(0, maxRise, 0)
+	dy := maxRise
+	for _, c := range CollectWorldColliders(w, queryBB) {
+		dy = c.bb.ComputeOffsetY(playerBB, dy)
+	}
+	if dy < 0 {
+		return 0
+	}
+	return dy
+}
+
+// IsFrontBottomStairStep reports whether (bx, by, bz) is a non-inverted (half=bottom) stair block
+// whose lower 0.5m tread faces incoming horizontal travel unit vector (ux, uz), allowing vanilla
+// StepHeight (0.6m) to walk smoothly up 0.0 -> 0.5 -> 1.0 without jumping.
+func IsFrontBottomStairStep(w *world.World, bx, by, bz int, ux, uz float64) bool {
+	if w == nil {
+		return false
+	}
+	st := w.GetBlockState(bx, by, bz)
+	if st == 0 {
+		return false
+	}
+	nm := proto.BlockNameByState(st)
+	if !proto.BlockHasTag(nm, proto.BlockTagStairs) {
+		return false
+	}
+	flags := proto.BlockFlagsByState(st)
+	if flags&proto.BlockFlagHalfTop != 0 {
+		return false
+	}
+	facing := (flags & proto.BlockFlagFacingMask) >> proto.BlockFlagFacingShift
+	switch facing {
+	case proto.FacingEast:
+		return ux > 0.55 && math.Abs(uz) < 0.65
+	case proto.FacingWest:
+		return ux < -0.55 && math.Abs(uz) < 0.65
+	case proto.FacingSouth:
+		return uz > 0.55 && math.Abs(ux) < 0.65
+	case proto.FacingNorth:
+		return uz < -0.55 && math.Abs(ux) < 0.65
+	}
+	return false
+}
+
 // EntityHitbox constructs the exact 3D vanilla entity AABB using official MC 26.4.1 proto.EntityProps.
 func EntityHitbox(e *world.Entity) AABB {
 	if e == nil {

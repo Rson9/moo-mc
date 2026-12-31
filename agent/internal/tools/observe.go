@@ -1038,16 +1038,20 @@ func (tb *Toolbox) observeMatch(args map[string]any) map[string]any {
 		if r > 32 {
 			r = 32
 		}
+		ry := r
+		if ry < 10 {
+			ry = 10
+		}
 		scope = spatial.Box{
-			MinX: origin[0] - r, MinY: origin[1] - 8, MinZ: origin[2] - r,
-			MaxX: origin[0] + r, MaxY: origin[1] + 10, MaxZ: origin[2] + r,
+			MinX: origin[0] - r, MinY: origin[1] - ry, MinZ: origin[2] - r,
+			MaxX: origin[0] + r, MaxY: origin[1] + ry, MaxZ: origin[2] + r,
 		}
 	}
 
 	matchClipped := false
 	reqScope := scope.Array()
-	if scope.Volume() > 131072 {
-		scope = clipBoxAround(scope, origin, 64, 32, 64)
+	if scope.Volume() > 280000 {
+		scope = clipBoxAround(scope, origin, 64, 64, 64)
 		matchClipped = true
 	}
 

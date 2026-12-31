@@ -1214,12 +1214,9 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 
 	bp := policy.Get().Brain
 	hasRCON := tb != nil && tb.RCON != nil && tb.RCON.Password != ""
-	var excludeTools []string
 	observeMasked := false
 	if obsOnlyStreak >= bp.HardMaskObserveStreak {
-		excludeTools = append(excludeTools, "observe")
-		observeMasked = true
-		maskNote := fmt.Sprintf("【硬性护栏】你已连续 %d 轮仅调用 observe 而未行动，本轮已临时隐藏 observe 工具。请基于已知环境直接执行物理行动（go/dig/place/use/task）或回应消息。", obsOnlyStreak)
+		maskNote := fmt.Sprintf("【行动提示】已连续 %d 轮仅调用 observe，请直接调用行动工具推进目标。", obsOnlyStreak)
 		if reminderText != "" {
 			reminderText += "\n" + maskNote
 		} else {
@@ -1227,7 +1224,8 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 		}
 		reminderNames = append(reminderNames, "hard_mask_observe")
 	}
-	toolDefs := tools.DefinitionsFor(hasRCON, excludeTools...)
+	// Keep top-level tool schema 100% invariant across turns so LLM prefix cache never busts (3s vs 35s).
+	toolDefs := tools.DefinitionsFor(hasRCON)
 
 	var pendingUser *Message
 	if strings.TrimSpace(userInput) != "" {

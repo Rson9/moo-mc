@@ -1577,7 +1577,24 @@ func (ctl *Controller) step() {
 				ctrl.sneak = true
 			}
 		} else if onGround && !turningInPlace {
-			needJump := tgt.Y > pos.Y+StepHeight
+			needJump := false
+			reqRise := 0.0
+			var ux, uz float64
+			if dist > 0.05 {
+				ux, uz = dx/dist, dz/dist
+			}
+			if tgt.Y > pos.Y+StepHeight {
+				tbx, tby, tbz := int(math.Floor(tgt.X)), int(math.Floor(pos.Y)), int(math.Floor(tgt.Z))
+				abx, abz := int(math.Floor(pos.X+ux*0.45)), int(math.Floor(pos.Z+uz*0.45))
+				// Front-facing bottom stairs climb smoothly via StepHeight=0.6 (0.0 -> 0.5 -> 1.0) without jumping.
+				if dist > 0.05 && (IsFrontBottomStairStep(ctl.world, tbx, tby, tbz, ux, uz) ||
+					IsFrontBottomStairStep(ctl.world, abx, tby, abz, ux, uz)) {
+					needJump = false
+				} else {
+					needJump = true
+					reqRise = clamp(0.45, (tgt.Y-pos.Y)+0.05, 1.05)
+				}
+			}
 			feetFloor := ctl.world.GetBlockName(
 				int(math.Floor(pos.X)),
 				int(math.Floor(pos.Y-0.2)),
@@ -1587,7 +1604,6 @@ func (ctl *Controller) step() {
 				// Probe slightly ahead in world-Y space so partial-height floors (farmland/dirt_path=0.9375,
 				// soul_sand=0.875, bottom slabs=0.5) never mistake an adjacent y-level block (stepUp <= 0.6)
 				// for a wall and bunny-hop/trample farmland.
-				ux, uz := dx/dist, dz/dist
 				probeX := pos.X + ux*0.45
 				probeZ := pos.Z + uz*0.45
 				bx := int(math.Floor(probeX))
@@ -1597,7 +1613,7 @@ func (ctl *Controller) step() {
 				for by := yBase; by <= yTop; by++ {
 					st0 := ctl.world.GetBlockState(bx, by, bz)
 					nm0 := proto.BlockNameByState(st0)
-					if nm0 == "farmland" {
+					if nm0 == "farmland" || IsFrontBottomStairStep(ctl.world, bx, by, bz, ux, uz) {
 						continue
 					}
 					_, h0, s0 := blockCollisionBounds(nm0, proto.BlockFlagsByState(st0))
@@ -1614,12 +1630,27 @@ func (ctl *Controller) step() {
 					_, _, s2 := blockCollisionBounds(proto.BlockNameByState(st2), proto.BlockFlagsByState(st2))
 					if !s1 && !s2 {
 						needJump = true
+						reqRise = clamp(0.45, stepUp+0.05, 1.05)
 						break
 					}
 				}
 			}
 			if needJump {
-				ctrl.jump = true
+				// Never jump when an overhead ceiling/lintel directly above playerBB blocks reqRise!
+				if MaxVerticalRiseAt(ctl.world, pos, reqRise, wasSneaking) >= reqRise-0.02 {
+					ctrl.jump = true
+				} else {
+					// If our 0.6m AABB edge is merely clipped under a neighboring doorway/stair lintel while
+					// the current cell center has full jump headroom, slide horizontally to cell center first!
+					centerPos := Vec3{X: math.Floor(pos.X) + 0.5, Y: pos.Y, Z: math.Floor(pos.Z) + 0.5}
+					cdx, cdz := centerPos.X-pos.X, centerPos.Z-pos.Z
+					if math.Hypot(cdx, cdz) > 0.04 && MaxVerticalRiseAt(ctl.world, centerPos, reqRise, wasSneaking) >= reqRise-0.02 {
+						cYaw := float32(-math.Atan2(cdx, cdz) * 180.0 / math.Pi)
+						yaw = stepAngleDeg(yaw, cYaw, 32.0)
+						ctrl.forward = 0.85
+						ctrl.sprint = false
+					}
+				}
 			}
 		}
 	} else {

@@ -805,12 +805,28 @@ func (m *Movements) getMoveJumpUp(node BlockPos, dir [2]int, neighbors *[]Move) 
 	}
 
 	needSneak := false
-	isAutoStepUp := !placedStep && (stepTopH-baseH <= StepHeight ||
-		(proto.BlockHasTag(blockC.name, proto.BlockTagStairs) &&
-			proto.BlockFlagsByState(m.w.GetBlockState(blockC.pos.X, blockC.pos.Y, blockC.pos.Z))&proto.BlockFlagHalfTop == 0))
-	if isAutoStepUp {
-		// Auto-stepping onto a 0.5m slab or directional stair lower-step does not require a full 1.25m jump arc above node!
-		if clears, sneak := m.ceilingClearance(baseH+0.5, blockA); clears {
+	// Check both node.Y+1 (for bottom-slab start nodes where head is in dy=1) and blockA (node.Y+2):
+	// ascending to stepTopH keeps the trailing 0.10..0.30m of the 0.6m player AABB inside node's column
+	// until feet reach stepTopH, so node's column MUST have clearance at standY = stepTopH!
+	blockHead1 := m.getBlock(node, 0, 1, 0)
+	if !blockHead1.safe {
+		if clears1, sneak1 := m.ceilingClearance(stepTopH, blockHead1); clears1 && (!sneak1 || stepTopH-baseH <= StepHeight) {
+			if sneak1 {
+				needSneak = true
+			}
+		} else {
+			cost += m.safeOrBreak(blockHead1, &toBreak)
+			if cost > 100 {
+				return
+			}
+		}
+	}
+	isLowAutoStep := !placedStep && (stepTopH-baseH <= StepHeight ||
+		IsFrontBottomStairStep(m.w, blockC.pos.X, blockC.pos.Y, blockC.pos.Z, float64(dir[0]), float64(dir[1])))
+	if isLowAutoStep {
+		// Low slab (<=0.6m) or front-facing bottom stair climbs via StepHeight without a 1.25m jump arc,
+		// but still requires full body clearance at stepTopH before the trailing AABB edge exits node.
+		if clears, sneak := m.ceilingClearance(stepTopH, blockA); clears {
 			if sneak {
 				needSneak = true
 				cost += 0.4
@@ -821,8 +837,8 @@ func (m *Movements) getMoveJumpUp(node BlockPos, dir [2]int, neighbors *[]Move) 
 				return
 			}
 		}
-	} else if clears, sneak := m.ceilingClearance(baseH+1.0, blockA); clears && !sneak {
-		// High top-slab/trapdoor above start node still gives full jump clearance.
+	} else if clears, sneak := m.ceilingClearance(stepTopH, blockA); clears && !sneak {
+		// Full vertical jump requires standing jump clearance (>= stepTopH + 1.8m) above takeoff node.
 	} else {
 		cost += m.safeOrBreak(blockA, &toBreak)
 		if cost > 100 {
@@ -877,10 +893,13 @@ func (m *Movements) getMoveDiagonal(node BlockPos, dir [2]int, neighbors *[]Move
 	cost := math.Sqrt2
 
 	y := 0
+	block0 := m.getBlock(node, 0, -1, 0)
+	baseH := m.effectiveStandingHeight(node, block0)
 	blockC := m.getBlock(node, dir[0], 0, dir[1])
 	if blockC.physical {
-		// Allow diagonal +1 step-up ONLY onto stairs or bottom slabs (auto-stepped via StepHeight=0.6 without sharp full-cube corner snag).
-		isSteppable := world.IsSlab(blockC.name) || proto.BlockHasTag(blockC.name, proto.BlockTagStairs)
+		// Allow diagonal step-up ONLY onto low slabs (<= StepHeight = 0.6); stairs have 1.0m corner risers
+		// and must be climbed cardinally so the player never snags or jumps under a corner overhang.
+		isSteppable := world.IsSlab(blockC.name) && blockC.height > baseH && blockC.height-baseH <= StepHeight
 		if !isSteppable {
 			return
 		}
@@ -890,9 +909,6 @@ func (m *Movements) getMoveDiagonal(node BlockPos, dir [2]int, neighbors *[]Move
 	if isPortalShapeBlock(dstBlk.name) {
 		return
 	}
-
-	block0 := m.getBlock(node, 0, -1, 0)
-	baseH := m.effectiveStandingHeight(node, block0)
 
 	// Corner 1: (0, y, dir.z)
 	cost1 := 0.0
@@ -939,12 +955,11 @@ func (m *Movements) getMoveDiagonal(node BlockPos, dir [2]int, neighbors *[]Move
 	}
 
 	blockD := m.getBlock(node, dir[0], -1, dir[1])
-	if y == 1 { // Jump up by 1 diagonally
-		if blockC.height-baseH > 1.2 {
-			return // Too high to jump
+	if y == 1 { // Step up diagonally onto a <=0.6m slab
+		if clears, sneak := m.ceilingClearance(blockC.height, m.getBlock(node, 0, 2, 0)); !clears || sneak {
+			return
 		}
-		cost += m.safeOrBreak(m.getBlock(node, 0, 2, 0), nil)
-		if cost > 100 {
+		if clears, sneak := m.ceilingClearance(blockC.height, m.getBlock(node, dir[0], 2, dir[1])); !clears || sneak {
 			return
 		}
 		cost += 1.0
@@ -1659,9 +1674,12 @@ func pathFromPlayer(pos Vec3, path []pathWaypoint) []pathWaypoint {
 	reached := waypointReached(pos, n1.pos)
 	if minI+1 < len(path) && len(n1.toPlace) == 0 && len(n1.toBreak) == 0 {
 		n2 := path[minI+1]
+		// Never shortcut past n1 via d12 > d2 across an elevation change (jump-up / drop-down) or sneak move:
+		// dy=+1 inflates d12=1^2+1^2=2.0, which otherwise skips the flat pre-jump waypoint that exits a 2-block ceiling!
+		sameElevation := math.Abs(n2.pos.Y-n1.pos.Y) <= 0.2 && math.Abs(n1.pos.Y-pos.Y) <= 0.35 && !n1.sneak
 		d2 := distSq3(pos, n2.pos)
 		d12 := distSq3(n1.pos, n2.pos)
-		if d12 > d2 || reached {
+		if reached || (sameElevation && d12 > d2) {
 			minI++
 		}
 	}
