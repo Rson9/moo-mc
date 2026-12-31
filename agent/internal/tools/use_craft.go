@@ -93,10 +93,11 @@ func resolveCraftPlan(inv map[string]int, rec craftRecipe, times int) (map[strin
 
 // diagnoseMissingIngredients ranks all candidate recipes by fewest missing ingredients
 // and returns the closest recipe's full missing map + actionable Chinese hint.
+// Real synthesis recipes are preferred over dye/recolor variants; union alternatives are rendered readably.
 func diagnoseMissingIngredients(inv map[string]int, cands []craftRecipe, times int) (map[string]int, string) {
-	bestMissingCount := math.MaxInt32
+	bestScore := math.MaxInt32
 	var bestMissing map[string]int
-	var bestNeedsTable bool
+	bestOutput := ""
 
 	for _, rec := range cands {
 		rem := make(map[string]int, len(inv))
@@ -105,70 +106,266 @@ func diagnoseMissingIngredients(inv map[string]int, cands []craftRecipe, times i
 		}
 		missing := make(map[string]int)
 		totalMiss := 0
-		for key, perCraft := range rec.Ingredients {
-			need := perCraft * times
+
+		// Deterministic order: exact item keys first, then #tag / a|b alternative keys.
+		var exactKeys, altKeys []string
+		for key := range rec.Ingredients {
+			if !strings.HasPrefix(key, "#") && !strings.Contains(key, "|") {
+				exactKeys = append(exactKeys, key)
+			} else {
+				altKeys = append(altKeys, key)
+			}
+		}
+		sort.Strings(exactKeys)
+		sort.Strings(altKeys)
+		keys := append(exactKeys, altKeys...)
+
+		for _, key := range keys {
+			need := rec.Ingredients[key] * times
 			avail := 0
 			if !strings.HasPrefix(key, "#") && !strings.Contains(key, "|") {
-				avail = rem[key]
-				rem[key] -= min(avail, need)
+				take := min(rem[key], need)
+				rem[key] -= take
+				avail = take
 			} else {
-				for itemName, cnt := range rem {
-					if cnt > 0 && matchesRecipeKey(itemName, key) {
-						take := min(cnt, need-avail)
-						rem[itemName] -= take
-						avail += take
-						if avail >= need {
-							break
-						}
+				names := make([]string, 0, len(rem))
+				for name := range rem {
+					names = append(names, name)
+				}
+				sort.Strings(names)
+				for _, name := range names {
+					cnt := rem[name]
+					if cnt <= 0 || !matchesRecipeKey(name, key) {
+						continue
+					}
+					take := min(cnt, need-avail)
+					rem[name] -= take
+					avail += take
+					if avail >= need {
+						break
 					}
 				}
 			}
 			if avail < need {
-				short := need - avail
-				label := strings.TrimPrefix(key, "#")
-				missing[label] += short
-				totalMiss += short
+				label := readableIngredientKey(key)
+				missing[label] += need - avail
+				totalMiss += need - avail
 			}
 		}
-		if totalMiss < bestMissingCount {
-			bestMissingCount = totalMiss
+
+		score := totalMiss
+		if isDyeRecipe(rec) {
+			// Dye/recolor variants are secondary fallbacks; only use them when no synthesis recipe exists.
+			score += 100000
+		}
+		if score < bestScore {
+			bestScore = score
 			bestMissing = missing
-			bestNeedsTable = rec.NeedsTable
+			bestOutput = rec.Output
 		}
 	}
+
 	if len(bestMissing) == 0 {
 		return nil, "材料不足。"
 	}
-	keys := make([]string, 0, len(bestMissing))
+	labels := make([]string, 0, len(bestMissing))
 	for k := range bestMissing {
-		keys = append(keys, k)
+		labels = append(labels, k)
 	}
-	sort.Strings(keys)
-	parts := make([]string, 0, len(keys))
-	for _, k := range keys {
+	sort.Strings(labels)
+	parts := make([]string, 0, len(labels))
+	for _, k := range labels {
 		parts = append(parts, fmt.Sprintf("%s×%d", k, bestMissing[k]))
 	}
 	hint := "缺少材料：" + strings.Join(parts, "、")
-	if bestNeedsTable {
-		hint += "（且需要工作台）"
+	if bestOutput != "" {
+		hint += "（最接近配方：" + bestOutput + "）"
 	}
 	return bestMissing, hint
 }
 
+// isDyeRecipe reports whether a recipe is a dye/recolor transformation (uses a *_dye ingredient)
+// rather than crafting the item from raw materials.
+func isDyeRecipe(rec craftRecipe) bool {
+	for key := range rec.Ingredients {
+		if strings.HasPrefix(key, "#") || strings.Contains(key, "|") {
+			continue
+		}
+		if strings.HasSuffix(key, "_dye") {
+			return true
+		}
+	}
+	return false
+}
+
+// readableIngredientKey renders an ingredient key (exact id, #tag, or a|b|c union) for human-readable hints.
+func readableIngredientKey(key string) string {
+	if strings.Contains(key, "|") {
+		parts := strings.Split(key, "|")
+		if len(parts) > 4 {
+			// Collapse long color-family unions, e.g. 15 beds -> "任意其他颜色的bed(15种)".
+			var common []string
+			tokens := strings.Split(parts[0], "_")
+			for n := len(tokens); n > 0; n-- {
+				suffix := strings.Join(tokens[len(tokens)-n:], "_")
+				all := true
+				for _, p := range parts[1:] {
+					if !strings.HasSuffix(p, "_"+suffix) && p != suffix {
+						all = false
+						break
+					}
+				}
+				if all {
+					common = tokens[len(tokens)-n:]
+					break
+				}
+			}
+			if len(common) > 0 {
+				return fmt.Sprintf("任意其他颜色的%s（%d种）", strings.Join(common, "_"), len(parts))
+			}
+			return fmt.Sprintf("任意以下之一（%d种）", len(parts))
+		}
+		labels := make([]string, len(parts))
+		for i, p := range parts {
+			labels[i] = readableIngredientKey(p)
+		}
+		return strings.Join(labels, " 或 ")
+	}
+	if strings.HasPrefix(key, "#") {
+		tag := strings.TrimPrefix(key, "#")
+		switch tag {
+		case "planks":
+			return "任意木板(planks)"
+		case "wooden_tool_materials":
+			return "任意木板"
+		case "logs":
+			return "任意原木(logs)"
+		case "wooden_slabs":
+			return "任意木台阶"
+		case "stone_crafting_materials":
+			return "任意圆石/石头"
+		case "coals":
+			return "木炭或煤炭"
+		case "mushrooms":
+			return "任意蘑菇"
+		default:
+			if strings.HasSuffix(tag, "_logs") {
+				return "任意" + strings.TrimSuffix(tag, "_logs") + " 原木类"
+			}
+			return "任意" + tag
+		}
+	}
+	return key
+}
+
+var minecraftColorPrefixes = []string{
+	"light_blue_", "light_gray_", "black_", "blue_", "brown_", "cyan_", "gray_", "green_",
+	"lime_", "magenta_", "orange_", "pink_", "purple_", "red_", "white_", "yellow_",
+}
+
+func stripColorPrefix(name string) string {
+	for _, p := range minecraftColorPrefixes {
+		if strings.HasPrefix(name, p) {
+			return strings.TrimPrefix(name, p)
+		}
+	}
+	return name
+}
+
+// recipeTagCandidates maps a generic keyword to candidate official item-tag names
+// (e.g. bed -> beds, sword -> swords, wool_slab -> wool_slabs).
+func recipeTagCandidates(kw string) []string {
+	out := []string{kw}
+	if !strings.HasSuffix(kw, "s") {
+		out = append(out, kw+"s")
+	}
+	if strings.HasSuffix(kw, "y") {
+		out = append(out, strings.TrimSuffix(kw, "y")+"ies")
+	}
+	return out
+}
+
+func recipeTagMembers(kw string) map[string]bool {
+	for _, tag := range recipeTagCandidates(kw) {
+		members := proto.ItemTagMembers(tag)
+		if len(members) == 0 {
+			continue
+		}
+		set := make(map[string]bool, len(members))
+		for _, m := range members {
+			set[strings.TrimPrefix(m, "minecraft:")] = true
+		}
+		return set
+	}
+	return nil
+}
+
+// recipeOutputFamilyMatch matches color/suffix families such as white_cushion against keyword "cushion",
+// without letting "door" match "trapdoor" or "sign" match "hanging_sign".
+func recipeOutputFamilyMatch(out, kw string) bool {
+	rem := stripColorPrefix(out)
+	base := strings.TrimSuffix(kw, "s")
+	if rem == kw || (base != "" && rem == base) {
+		return true
+	}
+	if strings.HasSuffix(rem, "_"+kw) || (base != "" && strings.HasSuffix(rem, "_"+base)) {
+		return true
+	}
+	return false
+}
+
+func sortCraftCandidates(in []craftRecipe) []craftRecipe {
+	out := append([]craftRecipe(nil), in...)
+	sort.SliceStable(out, func(i, j int) bool {
+		di, dj := isDyeRecipe(out[i]), isDyeRecipe(out[j])
+		if di != dj {
+			return !di
+		}
+		return false
+	})
+	return out
+}
+
 func findMatchingRecipes(kw string) []craftRecipe {
-	kw = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(kw), "minecraft:"))
-	var exact, partial []craftRecipe
+	kw = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(kw)), "minecraft:")
+	if kw == "" {
+		return nil
+	}
+	var exact []craftRecipe
 	for _, r := range survivalRecipes {
 		if r.Output == kw {
 			exact = append(exact, r)
+		}
+	}
+	if len(exact) > 0 {
+		return sortCraftCandidates(exact)
+	}
+	// Resolve generic family keywords via official vanilla item tags first (bed/wool/planks/log/sword/coal/...).
+	if members := recipeTagMembers(kw); len(members) > 0 {
+		var fam []craftRecipe
+		for _, r := range survivalRecipes {
+			if members[r.Output] {
+				fam = append(fam, r)
+			}
+		}
+		if len(fam) > 0 {
+			return sortCraftCandidates(fam)
+		}
+	}
+	// Then try structured color/suffix families (cushion/harness/slab/stairs/helmet/...),
+	// falling back to substring matching only when no structured family exists.
+	var fam, partial []craftRecipe
+	for _, r := range survivalRecipes {
+		if recipeOutputFamilyMatch(r.Output, kw) {
+			fam = append(fam, r)
 		} else if strings.Contains(r.Output, kw) {
 			partial = append(partial, r)
 		}
 	}
-	if len(exact) > 0 {
-		return exact
+	if len(fam) > 0 {
+		return sortCraftCandidates(fam)
 	}
-	return partial
+	return sortCraftCandidates(partial)
 }
 
 func verifyClearedCount(resp string, expected int) bool {
@@ -181,8 +378,11 @@ func verifyClearedCount(resp string, expected int) bool {
 }
 
 func (tb *Toolbox) useCraft(ctx context.Context, args map[string]any) map[string]any {
-	itemKw := strArg(args, "item")
+	itemKw := normalizeItemKeyword(strArg(args, "item"))
 	if itemKw == "" {
+		if _, hasItems := args["items"]; hasItems {
+			return map[string]any{"ok": false, "reason": "missing_item", "hint": "craft 一次只合成一种物品，请用 item（英文物品名）+ count 指定，不要用 items 数组。"}
+		}
 		return map[string]any{"ok": false, "reason": "missing_item", "hint": "请指定要合成的物品名称 item。"}
 	}
 	times := int(numArg(args, "count", 1))
@@ -221,7 +421,7 @@ func (tb *Toolbox) useCraft(ctx context.Context, args map[string]any) map[string
 		out := map[string]any{
 			"ok":     false,
 			"reason": "missing_ingredients",
-			"item":   cands[0].Output,
+			"item":   itemKw,
 			"hint":   bestHint,
 		}
 		if len(bestMissing) > 0 {

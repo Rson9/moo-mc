@@ -861,6 +861,13 @@ func (tb *Toolbox) useCraftProto(ctx context.Context, rec craftRecipe, consume m
 
 	beforeCount := countItemInSlots(readCraftInv(), rec.Output)
 
+	// Keep the actual grid placement aligned with resolveCraftPlan's concrete `consume` assignment,
+	// so #tag / a|b variants with multiple matching stacks consume exactly what is reported.
+	remaining := make(map[string]int, len(consume))
+	for k, v := range consume {
+		remaining[k] = v
+	}
+
 	// Place `times` items into each required grid slot (1..4 or 1..9) from live window slots.
 	for cellIdx, key := range rec.Grid {
 		if key == "" {
@@ -878,7 +885,7 @@ func (tb *Toolbox) useCraftProto(ctx context.Context, rec craftRecipe, consume m
 			srcCount := 0
 			for i := 0; i < 36; i++ {
 				s := liveSlots[i]
-				if s.Count > 0 && matchesRecipeKey(s.Name, key) {
+				if s.Count > 0 && matchesRecipeKey(s.Name, key) && remaining[s.Name] > 0 {
 					srcIdx = i
 					srcCount = int(s.Count)
 					break
@@ -887,12 +894,20 @@ func (tb *Toolbox) useCraftProto(ctx context.Context, rec craftRecipe, consume m
 			if srcIdx < 0 {
 				return map[string]any{"ok": false, "reason": "missing_ingredients", "item": rec.Output, "hint": fmt.Sprintf("背包中缺少配方材料 %s。", key)}
 			}
+			picked := liveSlots[srcIdx].Name
 			winSlot := int16(invBase + srcIdx)
 			tb.clickContainerSlot(winID, winSlot, 0, clickModePickup)
 			drop := need
+			if rem := remaining[picked]; drop > rem {
+				drop = rem
+			}
 			if drop > srcCount {
 				drop = srcCount
 			}
+			if drop <= 0 {
+				return map[string]any{"ok": false, "reason": "missing_ingredients", "item": rec.Output, "hint": fmt.Sprintf("背包中缺少配方材料 %s。", key)}
+			}
+			remaining[picked] -= drop
 			for k := 0; k < drop; k++ {
 				tb.clickContainerSlot(winID, gridSlot, 1, clickModePickup)
 			}

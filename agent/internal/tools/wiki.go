@@ -295,18 +295,16 @@ func (tb *Toolbox) Wiki(ctx context.Context, args map[string]any) map[string]any
 		page = 1
 	}
 
-	// Match local survivalRecipes using normalized English item ID.
+	// Match local survivalRecipes using the shared keyword/family lookup (synthesis recipes preferred over dye variants).
 	var localRecipe map[string]any
 	qNorm := strings.TrimPrefix(strings.ToLower(strings.ReplaceAll(query, " ", "_")), "minecraft:")
-	for _, r := range survivalRecipes {
-		if r.Output == qNorm {
-			localRecipe = map[string]any{
-				"output":      r.Output,
-				"yield":       r.Yield,
-				"needsTable":  r.NeedsTable,
-				"ingredients": r.Ingredients,
-			}
-			break
+	if cs := findMatchingRecipes(qNorm); len(cs) > 0 {
+		r := cs[0]
+		localRecipe = map[string]any{
+			"output":      r.Output,
+			"yield":       r.Yield,
+			"needsTable":  r.NeedsTable,
+			"ingredients": r.Ingredients,
 		}
 	}
 
