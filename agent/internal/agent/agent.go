@@ -365,6 +365,13 @@ func (a *MooAgent) enqueuePlayerChat(sender, body string) {
 	urgent := isUrgentPeerMessage(body)
 	selfName := strings.ToLower(strings.TrimSpace(a.cfg.Username))
 	mentionsSelf := selfName != "" && strings.Contains(strings.ToLower(body), selfName)
+	if a.worldMem != nil && (isPeer || !a.isBoundOperator(s)) {
+		curDim := "overworld"
+		if a.world != nil {
+			curDim = a.world.DimName()
+		}
+		a.worldMem.ObservePeerChat(s, curDim, body)
+	}
 	telemetry.Emit("chat", map[string]any{
 		"dir":     "in",
 		"channel": "mc",

@@ -114,6 +114,8 @@ func (tb *Toolbox) ObserveDispatch(args map[string]any) map[string]any {
 		return tb.observeDiff(args)
 	case "vector":
 		return tb.observeVector(args)
+	case "recall":
+		return tb.Mark(map[string]any{"action": "recall", "query": strArg(args, "query"), "name": strArg(args, "name")})
 	default:
 		return map[string]any{
 			"ok":     false,

@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -404,5 +405,59 @@ func TestBlockTransformerAndLiquidItemClassification(t *testing.T) {
 	}
 	if blockSatisfiesState(90, "water", sb) {
 		t.Fatalf("flowing water[level=1] (state 90) must NOT satisfy water source expectation")
+	}
+}
+
+func TestSelfPlantedCropsNotProtectedAsStructureAndImmatureCropGuard(t *testing.T) {
+	w := newTestChunkWorld([2]int{0, 0})
+	tb := &Toolbox{World: w, WorldMem: NewWorldMemoryStore(filepath.Join(t.TempDir(), "wm.json"))}
+
+	// Simulate legacy placed_blocks entry on a crop coordinate planted via build(shape=farm).
+	tb.placed.mu.Lock()
+	r := tb.placedLocked()
+	r.set[placedKey{"overworld", 4, 64, 4}] = struct{}{}
+	tb.placed.mu.Unlock()
+
+	if got := tb.structureProtection(4, 64, 4, "wheat"); got != "" {
+		t.Fatalf("self-planted wheat must NEVER trigger structure protection, got %q", got)
+	}
+
+	// Find immature (age=0) and mature (age=7) wheat states from generated state table.
+	var immatureWheat, matureWheat int32
+	for st := int32(1); st < 36000; st++ {
+		if proto.BlockNameByState(st) != "wheat" {
+			continue
+		}
+		age, mat, ok := cropAgeOf(st)
+		if !ok {
+			continue
+		}
+		if age == 0 && !mat && immatureWheat == 0 {
+			immatureWheat = st
+		}
+		if mat && matureWheat == 0 {
+			matureWheat = st
+		}
+		if immatureWheat != 0 && matureWheat != 0 {
+			break
+		}
+	}
+	if immatureWheat == 0 || matureWheat == 0 {
+		t.Fatalf("failed to locate wheat immature/mature states: %d / %d", immatureWheat, matureWheat)
+	}
+
+	ch := w.Chunks[world.ChunkKey{X: 0, Z: 0}]
+	ch.SetBlockState(4, 64, 4, immatureWheat)
+	if !isImmatureHarvestCrop(w, 4, 64, 4, "wheat") {
+		t.Fatal("expected wheat[age=0] to be rejected as immature crop")
+	}
+	// Even with force=true context, digBlockAtInner must refuse to destroy immature wheat seedlings!
+	if _, reason := tb.digBlockAtInner(withForceDig(t.Context()), 4, 64, 4); reason != "immature_crop" {
+		t.Fatalf("expected digBlockAtInner with force=true to return immature_crop, got %q", reason)
+	}
+
+	ch.SetBlockState(4, 64, 4, matureWheat)
+	if isImmatureHarvestCrop(w, 4, 64, 4, "wheat") {
+		t.Fatal("mature wheat[age=7] must NOT be flagged as immature")
 	}
 }

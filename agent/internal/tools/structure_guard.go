@@ -180,15 +180,42 @@ func (r *placedRegistry) saveLocked() {
 	r.dirty = 0
 }
 
+func isHarvestableCropOrPlant(blk string) bool {
+	if blk == "" {
+		return false
+	}
+	if proto.BlockInTag(blk, "crops") || proto.BlockInTag(blk, "flowers") || proto.BlockInTag(blk, "saplings") {
+		return true
+	}
+	switch blk {
+	case "nether_wart", "cocoa", "sugar_cane", "bamboo", "sweet_berry_bush",
+		"kelp", "kelp_plant", "short_grass", "tall_grass", "fern", "large_fern", "dead_bush":
+		return true
+	}
+	return false
+}
+
 // markPlaced remembers blocks placed by the deliberate build tool so they are treated as structure.
 func (tb *Toolbox) markPlaced(dim string, ps [][3]int) {
 	if tb == nil || len(ps) == 0 {
 		return
 	}
+	var filtered [][3]int
+	for _, p := range ps {
+		if tb.World != nil {
+			if cur := tb.World.GetBlockName(p[0], p[1], p[2]); isHarvestableCropOrPlant(cur) {
+				continue
+			}
+		}
+		filtered = append(filtered, p)
+	}
+	if len(filtered) == 0 {
+		return
+	}
 	tb.placed.mu.Lock()
 	defer tb.placed.mu.Unlock()
 	r := tb.placedLocked()
-	for _, p := range ps {
+	for _, p := range filtered {
 		if len(r.set) >= maxPlacedRegistry {
 			break
 		}
@@ -279,7 +306,11 @@ func (tb *Toolbox) inHomeZone(dim string, x, y, z int) bool {
 func (tb *Toolbox) hasStructuralNeighbor(dim string, x, y, z int) bool {
 	for _, off := range [6][3]int{{1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}, {0, 1, 0}, {0, -1, 0}} {
 		nx, ny, nz := x+off[0], y+off[1], z+off[2]
-		if isStructuralBlock(tb.World.GetBlockName(nx, ny, nz)) || tb.isPlacedBlock(dim, nx, ny, nz) {
+		nb := tb.World.GetBlockName(nx, ny, nz)
+		if isHarvestableCropOrPlant(nb) {
+			continue
+		}
+		if isStructuralBlock(nb) || tb.isPlacedBlock(dim, nx, ny, nz) {
 			return true
 		}
 	}
@@ -290,6 +321,10 @@ func (tb *Toolbox) hasStructuralNeighbor(dim string, x, y, z int) bool {
 // terrain around the base. blk is the current block name at that position.
 func (tb *Toolbox) structureProtection(x, y, z int, blk string) string {
 	if tb == nil || tb.World == nil || blk == "" || world.IsAir(blk) || world.IsLiquid(blk) {
+		return ""
+	}
+	// Harvestable crops & vegetation are NEVER structural blocks, even if planted via build(shape=farm).
+	if isHarvestableCropOrPlant(blk) {
 		return ""
 	}
 	dim := tb.World.DimName()

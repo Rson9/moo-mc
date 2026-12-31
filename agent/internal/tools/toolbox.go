@@ -738,7 +738,7 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "mark",
-				Description: "长期记忆与经验库：保存/查看/删除地点书签，用 action=\"recall\" 按关键词回忆去过的箱子/熔炉/设施/书签与历史经验，或用 action=\"lesson\" 把新学到的 Minecraft 机制规律、工程做法或避坑经验持久化到经验库。",
+				Description: "记忆宫殿与经验库：保存/查看/删除地点书签；用 action=\"recall\" 按任意物品或玩法关键词检索四元状态（自身背包 + 队友状态 + 有存货箱子坐标 + 农田/工位/矿脉产区向量 + 据点门牌 + 历史经验）；或用 action=\"lesson\" 把新学到的机制规律持久化到经验库。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -746,7 +746,7 @@ func Definitions() []ToolDef {
 						"action":      map[string]any{"type": "string", "enum": []string{"save", "list", "delete", "recall", "lesson"}},
 						"name":        map[string]any{"type": "string", "description": "地点书签名（save/delete）或经验主题名（lesson）"},
 						"note":        map[string]any{"type": "string", "description": "地点备注（save）或可复用的通用经验/教训内容（lesson）"},
-						"query":       map[string]any{"type": "string", "description": "recall 时的回忆关键词，如 铁锭/iron/熔炉/箱子/传送门/农田/红石"},
+						"query":       map[string]any{"type": "string", "description": "recall 时的关键词，如 食物/food/铁锭/熔炉/锄头/樱花木/末地/农田/队友"},
 					},
 					"required": []string{"description", "action"},
 				},
@@ -1615,9 +1615,14 @@ func (tb *Toolbox) Mark(args map[string]any) map[string]any {
 		}
 		dim := "overworld"
 		var px, py, pz float64
+		var inv map[string]int
 		if tb.World != nil {
 			dim = tb.World.DimName()
 			px, py, pz = tb.World.Pos()
+			inv = tb.World.InvSummary()
+			if tb.WorldMem != nil {
+				tb.WorldMem.ObserveVisiblePeers(tb.World, tb.Username)
+			}
 		}
 		var markHits []Mark
 		ql := strings.ToLower(q)
@@ -1627,7 +1632,11 @@ func (tb *Toolbox) Mark(args map[string]any) map[string]any {
 			}
 		}
 		var poiHits []map[string]any
+		var fourTuple ResourceFourTuple
+		var loci []PalaceLocus
 		if tb.WorldMem != nil {
+			fourTuple = tb.WorldMem.RecallFourTuple(dim, px, py, pz, inv, q, 8)
+			loci = tb.WorldMem.SummarizeLoci(dim, px, py, pz, 3)
 			for _, p := range tb.WorldMem.Recall(dim, px, py, pz, q, 8) {
 				d := math.Round(dist3(px, py, pz, float64(p.Pos[0])+0.5, float64(p.Pos[1])+0.5, float64(p.Pos[2])+0.5))
 				entry := map[string]any{
@@ -1637,6 +1646,9 @@ func (tb *Toolbox) Mark(args map[string]any) map[string]any {
 					"pos":   p.Pos,
 					"dist":  d,
 				}
+				if p.Vec != ([4]int{}) {
+					entry["vec"] = p.Vec
+				}
 				if len(p.Items) > 0 {
 					entry["items"] = p.Items
 				}
@@ -1645,10 +1657,15 @@ func (tb *Toolbox) Mark(args map[string]any) map[string]any {
 		}
 		lessonHits := telemetry.RecallLessons(q, 4)
 		out := map[string]any{
-			"ok":     true,
-			"query":  q,
-			"marks":  markHits,
-			"memory": poiHits,
+			"ok":      true,
+			"query":   q,
+			"self":    fourTuple.Self,
+			"peers":   fourTuple.Peers,
+			"chests":  fourTuple.Chests,
+			"patches": fourTuple.Patches,
+			"loci":    loci,
+			"marks":   markHits,
+			"memory":  poiHits,
 		}
 		if len(lessonHits) > 0 {
 			out["lessons"] = lessonHits

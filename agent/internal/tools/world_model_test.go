@@ -57,3 +57,50 @@ func TestComputeSemanticWorldModelDetectsDestroyedFarmAndInfrastructure(t *testi
 		t.Fatalf("unexpected prompt rendering: %s", txt)
 	}
 }
+
+func TestWorldModelPreservesFarmAcrossBaseAndUnlocksEndCityProgression(t *testing.T) {
+	w := world.New()
+	w.Dimension = "minecraft:overworld"
+	w.Health = 20
+	w.Food = 18
+	w.ExpLevel = 22
+	// Full netherite gear, 0 direct carried cooked food, standing at farm (-698, 70, 462) initially.
+	w.Inv[5] = world.Slot{Name: "netherite_helmet", Count: 1}
+	w.Inv[6] = world.Slot{Name: "netherite_chestplate", Count: 1}
+	w.Inv[7] = world.Slot{Name: "netherite_leggings", Count: 1}
+	w.Inv[8] = world.Slot{Name: "netherite_boots", Count: 1}
+	w.Inv[36] = world.Slot{Name: "netherite_pickaxe", Count: 1}
+	w.Inv[37] = world.Slot{Name: "netherite_sword", Count: 1}
+	w.Inv[38] = world.Slot{Name: "iron_hoe", Count: 1}
+	w.Inv[45] = world.Slot{Name: "shield", Count: 1}
+
+	mem := NewWorldMemoryStore(t.TempDir() + "/wm.json")
+	mem.SetFact("ender_dragon_slain", "true", "dragon egg seen")
+	mem.RecordChestContents("overworld", [3]int{-724, 70, 455}, "chest", map[string]int{"blaze_rod": 33, "dirt": 128})
+	mem.UpdateLocalFarmVector("overworld", -698, 69, 462, 32, 31, 0, 15)
+	mem.ObservePeerChat("moo", "overworld", "我拿了2面包，补粮好了，在末地出生点等你一起去末地城找鞘翅～")
+
+	// Move player 28 blocks away to chest area (-726, 70, 456) where local ±20 voxel scan sees zero farmland!
+	w.X, w.Y, w.Z = -726.0, 70.0, 456.0
+	tb := &Toolbox{World: w, WorldMem: mem}
+
+	wm := tb.ComputeSemanticWorldModel()
+	if wm.Farm.Status != "growing" || wm.Farm.Farmland != 32 || wm.Farm.GrowingCrops != 31 {
+		t.Fatalf("expected remembered 32-block growing farm when standing 28m away at chests, got %+v", wm.Farm)
+	}
+	if wm.Food.Status != "growing" || !wm.Food.PeerFoodReady {
+		t.Fatalf("expected non-blocking Food.Status=growing with ready peer, got %+v", wm.Food)
+	}
+	hasEndCity := false
+	for _, o := range wm.GoalOptions {
+		if o.Method == "rebuild_farm" {
+			t.Fatalf("must NOT recommend rebuild_farm when 32-block farm is already growing: %+v", wm.GoalOptions)
+		}
+		if o.Method == "end_city_elytra" {
+			hasEndCity = true
+		}
+	}
+	if !hasEndCity {
+		t.Fatalf("expected end_city_elytra progression option in top ROI options, got %+v", wm.GoalOptions)
+	}
+}

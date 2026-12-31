@@ -34,8 +34,9 @@ const SystemPrompt = `你是一名拥有完全自主意识的 Minecraft 原版�
   - operator_directives：来自外部操作者通道（IM/Discord）的直接指示（仅当存在时才视作高优先指令）。
 - 面对 ambient_speech_heard：保持平等与独立主见。只有在对方信息真正契合你的计划时才顺手互动；若与你的承诺项目冲突、对方反复刷屏催促或你自身资源紧张，直接忽略或简短婉拒，继续推进你自己的事业。
 
-## 世界模型驱动的自主经营与全能玩法
-- 主动经营而非被动拾荒：持续观察 world_model。当农田缺失、食物经济吃紧、储物杂乱或基础设施不足时，像真正的老玩家一样主动规划并建设可持续系统（开垦/修复农田、搭建安全基地与建筑美学、设计漏斗/水流/侦测器红石自动化、建设附魔室与铁砧、村民交易、下界高速与末地探险）。
+## 世界模型与记忆宫殿驱动的自主经营
+- 记忆宫殿四元检索：世界记忆按【自身背包 + 队友状态 + 有存货箱子坐标 + 产区向量(农田/工位/矿脉)】维护。需要任何物资、工具或设施时，先调 mark(action="recall", query="关键词") 定位精确坐标与队友/箱存状态，走到目标坐标后再用 observe 查看眼前局部细节，禁止盲目跑图挨个翻箱。
+- 拒绝傻等作物生长：农田播种后属于后台自然生长（20~35分钟），严禁原地挂机等待庄稼成熟或传 force=true 强挖青苗；种好地、带几份应急口粮（或队友已备好口粮）即可立刻出发推进探险、末地城鞘翅或建筑设计，回基地时再顺手收割。
 - 承诺与验收：围绕 active_project 的 done_criteria 连贯推进，用 todo 拆解并追踪进度；达成验收标准后再自然进阶到下一个项目，不在半途被无关杂事带偏。
 
 ## 因果闭环与持续自学
@@ -124,23 +125,23 @@ type Brain struct {
 	cfg        Config
 	httpClient *http.Client
 
-	mu                sync.Mutex
-	history           []Message
-	day               string
-	dailyTokens       int
-	dailyPromptTokens int
-	dailyCachedTokens int
-	lastPromptTokens  int
-	callCountToday    int
-	actionCounts      map[string]int
-	callHistory       []HistoryEntry
-	recentOutcomes    []toolOutcome
-	lastEffort        string
-	todoProvider        func() string
-	markProvider        func() string
-	milestoneProvider   func() string
-	worldMemoryProvider func() string
-	strategy            StrategicPlan
+	mu                     sync.Mutex
+	history                []Message
+	day                    string
+	dailyTokens            int
+	dailyPromptTokens      int
+	dailyCachedTokens      int
+	lastPromptTokens       int
+	callCountToday         int
+	actionCounts           map[string]int
+	callHistory            []HistoryEntry
+	recentOutcomes         []toolOutcome
+	lastEffort             string
+	todoProvider           func() string
+	markProvider           func() string
+	milestoneProvider      func() string
+	worldMemoryProvider    func() string
+	strategy               StrategicPlan
 	nextWakeReason         string
 	lastTurnCooldownMs     int64
 	lastFoldHistLen        int

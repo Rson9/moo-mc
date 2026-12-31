@@ -78,7 +78,23 @@ func (tb *Toolbox) EvaluateGoalOptions(wm SemanticWorldModel) []GoalOption {
 	// --- 1. FOOD DEFICIT MULTI-PATH EVALUATOR ---
 	if wm.Food.Status != "healthy" || food < 14 {
 		foodOpts := tb.evalFoodOptions(wm, dim, px, py, pz, hp, nightRisk, inv)
-		all = append(all, foodOpts...)
+		if wm.Food.Status == "growing" && food >= 14 {
+			// Crops are already planted & growing in background (or teammate holds food) and we are not hungry:
+			// keep only quick, low-friction ration options (<=45s) so barren hunting/distant village treks don't drown out progression!
+			var light []GoalOption
+			for _, o := range foodOpts {
+				if o.EstSec <= 48 {
+					light = append(light, o)
+				}
+			}
+			sort.Slice(light, func(i, j int) bool { return light[i].Score > light[j].Score })
+			if len(light) > 2 {
+				light = light[:2]
+			}
+			all = append(all, light...)
+		} else {
+			all = append(all, foodOpts...)
+		}
 	}
 
 	// --- 2. SUSTAINABLE FARMING EVALUATOR ---
@@ -252,6 +268,11 @@ func (tb *Toolbox) EvaluateGoalOptions(wm SemanticWorldModel) []GoalOption {
 				Feasible: true,
 			})
 		}
+	}
+
+	// --- 5. PROGRESSION, ARCHITECTURE & STRUCTURE MAINTENANCE EVALUATOR ---
+	if wm.Food.Status != "critical" || food >= 16 {
+		all = append(all, tb.evalProgressionAndSandboxOptions(wm, dim, px, py, pz, hp, nightRisk, inv)...)
 	}
 
 	sort.Slice(all, func(i, j int) bool {
@@ -623,4 +644,124 @@ func ArmorDamageReduction(inv [46]world.Slot) float64 {
 		red = 0.90
 	}
 	return math.Round(red*1000) / 1000
+}
+
+func (tb *Toolbox) evalProgressionAndSandboxOptions(wm SemanticWorldModel, dim string, px, py, pz, hp, nightRisk float64, inv map[string]int) []GoalOption {
+	var opts []GoalOption
+
+	// 1. Structure maintenance: repair damaged registered house/farm blueprints.
+	for _, s := range wm.Structures {
+		if s.Missing >= 3 {
+			estSec := float64(s.DistM)/4.3 + float64(s.Missing)*1.8 + 8.0
+			opts = append(opts, GoalOption{
+				Goal:     "maintenance",
+				Method:   "repair_structures",
+				Label:    fmt.Sprintf("维护修复受损蓝图 %s (缺损%d/%d格, %dm) -> build(shape=repair)", s.ID, s.Missing, s.Total, s.DistM),
+				Score:    scoreOptionROI(24.0, estSec, 0.08+nightRisk*0.4, hp),
+				EstSec:   math.Round(estSec),
+				Risk:     math.Round((0.08+nightRisk*0.4)*100) / 100,
+				Yield:    24,
+				Horizon:  "sustainable",
+				Feasible: true,
+			})
+			break
+		}
+	}
+
+	// 2. Post-Dragon End City & Elytra expedition (boosted when teammate is already ready/waiting!).
+	hasElytra := inv["elytra"] > 0
+	tb.World.Mu.RLock()
+	if tb.World.Inv[6].Name == "elytra" && tb.World.Inv[6].Count > 0 {
+		hasElytra = true
+	}
+	expLvl := int(tb.World.ExpLevel)
+	tb.World.Mu.RUnlock()
+	if !hasElytra && tb.WorldMem != nil {
+		if _, cnt, ok := tb.WorldMem.FindChestWithItem(dim, px, py, pz, "elytra"); ok && cnt > 0 {
+			hasElytra = true
+		}
+	}
+	if !hasElytra && wm.Gear.ArmorPieces >= 3 && tb.WorldMem != nil {
+		dragonSlain, ok1 := tb.WorldMem.GetFact("ender_dragon_slain")
+		portalActive, ok2 := tb.WorldMem.GetFact("end_portal_active")
+		if (ok1 && dragonSlain.Value == "true") || (ok2 && portalActive.Value == "true" && dim == "the_end") {
+			yield := 95.0
+			estSec := 75.0
+			lbl := "龙已讨伐：前往末地外岛探索末地城获取鞘翅(elytra)与潜影壳"
+			for _, peer := range wm.Peers {
+				if peer.Ready && (strings.Contains(peer.Intent, "末地") || strings.Contains(peer.Intent, "鞘翅") || peer.Dim == "the_end") {
+					yield = 120.0
+					estSec = 55.0
+					lbl = fmt.Sprintf("队友 %s 已备粮就绪等待：立即汇合前往末地城获取鞘翅(elytra)", peer.Name)
+					break
+				}
+			}
+			opts = append(opts, GoalOption{
+				Goal:     "progression",
+				Method:   "end_city_elytra",
+				Label:    lbl,
+				Score:    scoreOptionROI(yield, estSec, 0.25, hp),
+				EstSec:   estSec,
+				Risk:     0.25,
+				Yield:    yield,
+				Horizon:  "sustainable",
+				Feasible: true,
+			})
+		}
+	}
+
+	// 3. Base architectural shelter design if chests/workstations exist in overworld without a registered house.
+	if dim == "overworld" && wm.Infrastructure.ChestCount >= 2 {
+		hasHouse := false
+		for _, r := range tb.structureRecords("overworld") {
+			if r.Kind == "house" {
+				hasHouse = true
+				break
+			}
+		}
+		if !hasHouse && (CountPlankEquivalents(inv) >= 32 || inv["cobblestone"]+inv["stone_bricks"] >= 48) {
+			siteHint := "附近平坦空地"
+			if wm.VectorMap != nil && wm.VectorMap.NearestFlatSite != nil {
+				fs := wm.VectorMap.NearestFlatSite
+				siteHint = fmt.Sprintf("平坦选址[%d,%d,%d]", fs[0], fs[1], fs[2])
+			}
+			opts = append(opts, GoalOption{
+				Goal:     "architecture",
+				Method:   "design_base_house",
+				Label:    fmt.Sprintf("在%s用 build(shape=house) 设计建造完整基地房屋(含墙顶门窗照明内饰)", siteHint),
+				Score:    scoreOptionROI(32.0, 55.0, 0.1+nightRisk*0.5, hp),
+				EstSec:   55,
+				Risk:     math.Round((0.1+nightRisk*0.5)*100) / 100,
+				Yield:    32,
+				Horizon:  "sustainable",
+				Feasible: true,
+			})
+		}
+	}
+
+	// 4. High-XP enchanting / anvil gear upgrade when carrying >= 15 levels.
+	if expLvl >= 15 && wm.Gear.ArmorPieces >= 3 {
+		hasEnchant := false
+		for _, ws := range wm.Infrastructure.Workstations {
+			if ws == "enchanting_table" || ws == "anvil" {
+				hasEnchant = true
+				break
+			}
+		}
+		if hasEnchant || (inv["diamond"] >= 2 && inv["obsidian"] >= 4) {
+			opts = append(opts, GoalOption{
+				Goal:     "progression",
+				Method:   "enchant_gear",
+				Label:    fmt.Sprintf("当前经验等级 %d 级：利用附魔台/铁砧强化核心装备", expLvl),
+				Score:    scoreOptionROI(26.0, 35.0, 0.05, hp),
+				EstSec:   35,
+				Risk:     0.05,
+				Yield:    26,
+				Horizon:  "sustainable",
+				Feasible: true,
+			})
+		}
+	}
+
+	return opts
 }

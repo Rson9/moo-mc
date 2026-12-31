@@ -218,8 +218,8 @@ const (
 	actionAbortDestroyBlock = 2
 	actionStopDestroyBlock  = 3
 	actionDropAllItems      = 4
-	actionDropItem       = proto.PlayerActionDropItem
-	actionReleaseUseItem = proto.PlayerActionReleaseUseItem
+	actionDropItem          = proto.PlayerActionDropItem
+	actionReleaseUseItem    = proto.PlayerActionReleaseUseItem
 )
 
 func (tb *Toolbox) hasAdjacentLava(x, y, z int) bool {
@@ -481,10 +481,26 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 	return dugName, reason
 }
 
+func isImmatureHarvestCrop(w *world.World, bx, by, bz int, blk string) bool {
+	if w == nil || blk == "" {
+		return false
+	}
+	isAgeCrop := (proto.BlockInTag(blk, "crops") && blk != "melon_stem" && blk != "pumpkin_stem") ||
+		blk == "nether_wart" || blk == "cocoa"
+	if !isAgeCrop {
+		return false
+	}
+	_, isMature, ok := proto.LookupCropAge(w.GetBlockState(bx, by, bz))
+	return ok && !isMature
+}
+
 func (tb *Toolbox) digBlockAtInner(ctx context.Context, bx, by, bz int) (string, string) {
 	blk := tb.World.GetBlockName(bx, by, bz)
 	if world.IsAir(blk) || world.IsLiquid(blk) {
 		return "", "air"
+	}
+	if isImmatureHarvestCrop(tb.World, bx, by, bz, blk) {
+		return "", "immature_crop"
 	}
 	if !isForceDig(ctx) {
 		if why := tb.structureProtection(bx, by, bz, blk); why != "" {
@@ -819,6 +835,8 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 				} else {
 					hint = "视线被实心方块挡住，无法隔墙挖掘；请先挖开表层或挡路方块。"
 				}
+			} else if reason == "immature_crop" {
+				hint = "该作物尚未成熟（此时挖掉只返还种子、0 产出并浪费 20 分钟生长期）；严禁强拆青苗，也无需原地留守傻等，请直接推进其他任务或用骨粉催熟。"
 			} else if reason == "unsafe_underfoot_dig" {
 				hint = "禁止直挖脚下支撑方块（下方是悬崖/深洞/岩浆），请先移步到旁边实体地面再挖侧边方块！"
 			} else if reason == "not_broken" {
@@ -899,9 +917,11 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 	}
 
 	cands := tb.findBlocksByKeyword(kw, 32, 24)
-	// Filter out 3-minute failedBlocks blacklist, lava-adjacent blocks, and underfoot support blocks (MC Rule #1).
+	// Filter out 3-minute failedBlocks blacklist, lava-adjacent blocks, underfoot support blocks (MC Rule #1),
+	// and immature growing crops so dig(block="wheat") only harvests mature stalks!
 	px0, py0, pz0 := tb.World.Pos()
 	filtered := make([][3]int, 0, len(cands))
+	skippedImmature := 0
 	for _, p := range cands {
 		if tb.IsBlockFailed(p[0], p[1], p[2]) {
 			continue
@@ -912,10 +932,21 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 		if isStandingSupport(px0, py0, pz0, p[0], p[1], p[2]) {
 			continue
 		}
+		if blk := tb.World.GetBlockName(p[0], p[1], p[2]); isImmatureHarvestCrop(tb.World, p[0], p[1], p[2], blk) {
+			skippedImmature++
+			continue
+		}
 		filtered = append(filtered, p)
 	}
 	cands = filtered
 	if len(cands) == 0 {
+		if skippedImmature > 0 {
+			return map[string]any{
+				"ok":     false,
+				"reason": "immature_crop",
+				"hint":   fmt.Sprintf("附近 %d 株 %s 均在生长中尚未成熟（无需原地留守等待，可先去推进探险/建造任务，回来再收）。", skippedImmature, kw),
+			}
+		}
 		return map[string]any{"ok": false, "reason": "none_dug", "hint": fmt.Sprintf("附近没找到安全可采集的 %s（已自动过滤岩浆邻接与近期不可达目标）。", kw)}
 	}
 	// Universal GOAP tool check BEFORE keyword digging (dig(block=...))!
