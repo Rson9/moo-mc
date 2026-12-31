@@ -599,10 +599,11 @@ func (tb *Toolbox) runStairTaskCore(ctx context.Context, tr *TaskRunner, id, dir
 					return "failed", "缺少可用阶梯/垫脚方块材料", tb.diffInvSafe(beforeInv)
 				}
 				_ = execStep("place", map[string]any{
-					"item": supMat, "x": float64(nx), "y": float64(curY - 1), "z": float64(nz), "_fast": true,
+					"item": supMat, "x": float64(nx), "y": float64(curY - 1), "z": float64(nz), "_fast": true, "_op_ctx": "build:stairs",
 				})
 			}
 		}
+		lastPlaceReason := ""
 		if !world.IsSolid(tb.World.GetBlockName(nx, stepY, nz)) {
 			stepMat := tb.pickStairStepItem(preferredItem)
 			if stepMat == "" {
@@ -612,7 +613,7 @@ func (tb *Toolbox) runStairTaskCore(ctx context.Context, tr *TaskRunner, id, dir
 				return "failed", "背包没有可用于搭建阶梯的实心方块或楼梯", tb.diffInvSafe(beforeInv)
 			}
 			placeArgs := map[string]any{
-				"item": stepMat, "x": float64(nx), "y": float64(stepY), "z": float64(nz), "_fast": true,
+				"item": stepMat, "x": float64(nx), "y": float64(stepY), "z": float64(nz), "_fast": true, "_op_ctx": "build:stairs",
 			}
 			if proto.BlockHasTag(stepMat, proto.BlockTagStairs) {
 				if goingDown {
@@ -622,12 +623,20 @@ func (tb *Toolbox) runStairTaskCore(ctx context.Context, tr *TaskRunner, id, dir
 				}
 				placeArgs["half"] = "bottom"
 			}
-			_ = execStep("place", placeArgs)
+			pRes := execStep("place", placeArgs)
+			lastPlaceReason, _ = pRes["reason"].(string)
+			if tb.Ctrl != nil {
+				tb.Ctrl.SetSneak(true)
+			}
 			if !world.IsSolid(tb.World.GetBlockName(nx, stepY, nz)) {
-				if built == 0 {
-					return "failed", fmt.Sprintf("在 [%d,%d,%d] 放置阶梯失败", nx, stepY, nz), tb.diffInvSafe(beforeInv)
+				why := ""
+				if lastPlaceReason != "" {
+					why = "(" + lastPlaceReason + ")"
 				}
-				return "completed", fmt.Sprintf("在 [%d,%d,%d] 无法继续放置，已完成 %d/%d 级", nx, stepY, nz, built, steps), tb.diffInvSafe(beforeInv)
+				if built == 0 {
+					return "failed", fmt.Sprintf("在 [%d,%d,%d] 放置阶梯失败%s", nx, stepY, nz, why), tb.diffInvSafe(beforeInv)
+				}
+				return "completed", fmt.Sprintf("在 [%d,%d,%d] 无法继续放置%s，已完成 %d/%d 级", nx, stepY, nz, why, built, steps), tb.diffInvSafe(beforeInv)
 			}
 		}
 

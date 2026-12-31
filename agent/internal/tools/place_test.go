@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/minorcell/moo-mc/agent/internal/motion"
 	"github.com/minorcell/moo-mc/agent/internal/proto"
@@ -330,5 +331,35 @@ func TestBatchPlaceNeverSealsOverheadInShaftAndEmitsBlockOps(t *testing.T) {
 	}
 	if cnt < 1 || px != 5 || py != 70 || pz != 5 {
 		t.Fatalf("expected block_ops to record overhead_self_seal with player_pos (5,70,5), got cnt=%d pos=(%d,%d,%d)", cnt, px, py, pz)
+	}
+
+	// 4. Reproduce live incident #11080/#7314: player straddling seam at x=5.92 (facing east yaw=-90° toward (6,70,5))
+	// must pre-align yaw and step back to x<=5.70 within tryStepClearOfTarget instead of stalling in turningInPlace!
+	ch.SetBlockState(6, 70, 5, 0)
+	ch.SetBlockState(6, 71, 5, 0)
+	w.X, w.Y, w.Z = 5.92, 70.0, 5.93
+	w.Yaw = -90 // facing +X directly toward (6,70,5), requiring 180° turn to retreat -X!
+	w.OnGround = true
+	pCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tk := time.NewTicker(10 * time.Millisecond)
+		defer tk.Stop()
+		for {
+			select {
+			case <-pCtx.Done():
+				return
+			case <-tk.C:
+				tb.Ctrl.Step()
+			}
+		}
+	}()
+	nx, _, _, cleared := tb.tryStepClearOfTarget(pCtx, 6, 70, 5, 5.92, 70.0, 5.93)
+	cancel()
+	<-done
+	if !cleared || nx+0.3 > 6.0 {
+		t.Fatalf("expected tryStepClearOfTarget to retreat clear of x=6 even after 180° turn, got cleared=%v nx=%.3f", cleared, nx)
 	}
 }

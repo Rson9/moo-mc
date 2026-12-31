@@ -259,24 +259,47 @@ func (tb *Toolbox) tryStepClearOfTarget(ctx context.Context, tx, ty, tz int, px,
 	if tb == nil || tb.Ctrl == nil || tb.World == nil {
 		return px, py, pz, false
 	}
-	dx := px - (float64(tx) + 0.5)
-	dz := pz - (float64(tz) + 0.5)
-	norm := math.Hypot(dx, dz)
-	if norm < 0.01 {
-		dx, dz, norm = 1, 0, 1
+	curBX, curBY, curBZ := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
+	var goal motion.Vec3
+	if (curBX != tx || curBZ != tz) &&
+		world.IsSolid(tb.World.GetBlockName(curBX, curBY-1, curBZ)) &&
+		world.IsPassable(tb.World.GetBlockName(curBX, curBY, curBZ)) &&
+		world.IsPassable(tb.World.GetBlockName(curBX, curBY+1, curBZ)) {
+		// Player's 0.6m AABB is straddling across the seam from (curBX, curBZ) into adjacent (tx, tz):
+		// retreat slightly past the center of (curBX, curBZ) away from (tx, tz) on already-verified solid footing.
+		ox, oz := 0.0, 0.0
+		if tx > curBX {
+			ox = -0.14
+		} else if tx < curBX {
+			ox = +0.14
+		}
+		if tz > curBZ {
+			oz = -0.14
+		} else if tz < curBZ {
+			oz = +0.14
+		}
+		goal = motion.Vec3{X: float64(curBX) + 0.5 + ox, Y: py, Z: float64(curBZ) + 0.5 + oz}
+	} else {
+		dx := px - (float64(tx) + 0.5)
+		dz := pz - (float64(tz) + 0.5)
+		norm := math.Hypot(dx, dz)
+		if norm < 0.01 {
+			dx, dz, norm = 1, 0, 1
+		}
+		ux, uz := dx/norm, dz/norm
+		goal = motion.Vec3{X: px + ux*0.55, Y: py, Z: pz + uz*0.55}
+		gx, gy, gz := int(math.Floor(goal.X)), int(math.Floor(py)), int(math.Floor(goal.Z))
+		if !world.IsSolid(tb.World.GetBlockName(gx, gy-1, gz)) ||
+			!world.IsPassable(tb.World.GetBlockName(gx, gy, gz)) ||
+			!world.IsPassable(tb.World.GetBlockName(gx, gy+1, gz)) {
+			return px, py, pz, false
+		}
 	}
-	ux, uz := dx/norm, dz/norm
-	// Nudge 0.45m further away from target block center while sneaking so cliff-edge clamping stays active.
-	goal := motion.Vec3{X: px + ux*0.45, Y: py, Z: pz + uz*0.45}
-	gx, gy, gz := int(math.Floor(goal.X)), int(math.Floor(py)), int(math.Floor(goal.Z))
-	if !world.IsSolid(tb.World.GetBlockName(gx, gy-1, gz)) ||
-		!world.IsPassable(tb.World.GetBlockName(gx, gy, gz)) ||
-		!world.IsPassable(tb.World.GetBlockName(gx, gy+1, gz)) {
-		return px, py, pz, false
-	}
+	// Pre-align yaw toward retreat goal so step() accelerates immediately instead of spending 350ms turning 180° in place!
+	tb.Ctrl.LookAtFast(goal.X, py+1.62, goal.Z)
 	tb.Ctrl.SetSneak(true)
 	tb.Ctrl.SetTarget(&goal)
-	deadline := time.Now().Add(220 * time.Millisecond)
+	deadline := time.Now().Add(500 * time.Millisecond)
 	cleared := false
 	for time.Now().Before(deadline) && ctx.Err() == nil {
 		nx, ny, nz := tb.World.Pos()
