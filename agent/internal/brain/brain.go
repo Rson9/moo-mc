@@ -1053,8 +1053,19 @@ func countTrailingObserveOnlyTurns(history []Message) int {
 func (b *Brain) foldOldObserveOutputsLocked() {
 	keptObs := 0
 	keptOther := 0
+	keptPerception := 0
 	for i := len(b.history) - 1; i >= 0; i-- {
 		m := &b.history[i]
+		if m.Role == "user" {
+			if s, ok := m.Content.(string); ok && strings.HasPrefix(strings.TrimSpace(s), "[感知帧]") {
+				keptPerception++
+				if keptPerception > 1 && len(s) > 120 {
+					// Older sensory snapshots are superseded by newer perception frames; keep only the latest full one.
+					m.Content = "[历史感知帧已折叠]"
+				}
+			}
+			continue
+		}
 		if m.Role != "tool" {
 			continue
 		}
