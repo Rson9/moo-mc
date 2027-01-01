@@ -808,14 +808,14 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "timer",
-				Description: "设置非阻塞定时提醒（最多同时 3 个，5~600 秒）。适合烧矿、农作物生长等等待期间去做别的事，到点自动唤醒提醒。",
+				Description: "设置非阻塞定时提醒（最多同时 3 个，5~1200 秒）。到点自动唤醒提醒；适合烧矿/等天亮等外部计时。判断时长优先用事实：熔炉用 smelt 返回的 eta_seconds/timer_suggestion_seconds，昼夜用 self.seconds_to_night/seconds_to_dawn；后台 task 完成会自动唤醒并写入 self.taskEvents，无需用 timer 或反复 task(status) 轮询；作物生长 20~35 分钟不受 timer 上限限制，期间去做别的事即可。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"description": desc,
 						"action":      map[string]any{"type": "string", "enum": []string{"set", "list", "cancel"}},
 						"label":       map[string]any{"type": "string", "description": "提醒标签（如 收熔炉铁锭）"},
-						"seconds":     map[string]any{"type": "number", "description": "延迟秒数（5~600）"},
+						"seconds":     map[string]any{"type": "number", "description": "延迟秒数（5~1200，超出会按区间截断并在回包标明）"},
 					},
 					"required": []string{"description"},
 				},
@@ -966,14 +966,17 @@ func (tb *Toolbox) Heartbeat() map[string]any {
 	tb.World.Mu.RUnlock()
 
 	clock, _ := formatWorldClock(dt)
+	toNight, toDawn := timeCycleFacts(dt)
 	out := map[string]any{
-		"pos":       [3]int{x, y, z},
-		"dimension": dim,
-		"gameMode":  gm,
-		"hp":        hp,
-		"food":      food,
-		"held":      held,
-		"time":      clock,
+		"pos":              [3]int{x, y, z},
+		"dimension":        dim,
+		"gameMode":         gm,
+		"hp":               hp,
+		"food":             food,
+		"held":             held,
+		"time":             clock,
+		"seconds_to_night": toNight,
+		"seconds_to_dawn":  toDawn,
 	}
 	if usedSlots >= 36 {
 		out["invFull"] = true
@@ -2319,6 +2322,16 @@ func numArg(m map[string]any, k string, def float64) float64 {
 		return def
 	}
 	return f
+}
+
+// timeCycleFacts returns real seconds until the next nightfall/daylight based on the vanilla 24000-tick day
+// (20 ticks/s; night window matches formatWorldClock: ticks 12500..23500). Pure facts for the brain to plan timers.
+func timeCycleFacts(dt int64) (secToNight, secToDawn int) {
+	const nightStart, nightEnd, period = 12500, 23500, 24000
+	d := ((dt % period) + period) % period
+	toNight := (nightStart - d + period) % period
+	toDawn := (nightEnd - d + period) % period
+	return int(math.Round(float64(toNight) / 20.0)), int(math.Round(float64(toDawn) / 20.0))
 }
 
 // formatWorldClock converts Minecraft dayTime (0..23999) into a neutral 24h in-world clock ("06:00".."23:59")

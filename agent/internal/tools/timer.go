@@ -38,8 +38,8 @@ func (ts *TimerStore) Set(label string, delay time.Duration) (time.Time, error) 
 	if delay < 5*time.Second {
 		delay = 5 * time.Second
 	}
-	if delay > 10*time.Minute {
-		delay = 10 * time.Minute
+	if delay > 20*time.Minute {
+		delay = 20 * time.Minute
 	}
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
@@ -151,13 +151,19 @@ func (tb *Toolbox) Timer(args map[string]any) map[string]any {
 		if err != nil {
 			return map[string]any{"ok": false, "reason": "timer_error", "hint": err.Error()}
 		}
+		actual := int(time.Until(fireAt).Seconds())
+		hint := fmt.Sprintf("已设定 %d 秒后的提醒（%s），期间可自由执行其他任务。", actual, label)
+		if actual != sec {
+			hint = fmt.Sprintf("请求 %d 秒超出定时器范围（5~1200 秒），已按 %d 秒设定提醒（%s）。", sec, actual, label)
+		}
 		return map[string]any{
 			"ok":      true,
 			"action":  "set",
 			"label":   label,
-			"seconds": int(time.Until(fireAt).Seconds()),
+			"seconds": actual,
+			"clamped": actual != sec,
 			"timers":  tb.Timers.List(),
-			"hint":    fmt.Sprintf("已设定 %d 秒后的提醒（%s），期间可自由执行其他任务。", sec, label),
+			"hint":    hint,
 		}
 	case "cancel":
 		label := strArg(args, "label")

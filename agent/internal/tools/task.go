@@ -215,10 +215,10 @@ func (tr *TaskRunner) updateProgress(id string, doneSteps, totalSteps int, progr
 		if progress != "" {
 			tr.active.progress = progress
 		}
-		// Lookahead pre-thinking: when entering the final step or >=70% complete with no queued next task,
+		// Lookahead pre-thinking: when entering the final step or >=90% complete with no queued next task,
 		// wake the LLM early so it can queue the next task while this one finishes with 0ms gap.
 		if !tr.active.preWoke && tr.queued == nil && tr.active.totalSteps >= 2 &&
-			(tr.active.doneSteps >= tr.active.totalSteps-1 || tr.active.doneSteps*10 >= tr.active.totalSteps*7) {
+			(tr.active.doneSteps >= tr.active.totalSteps-1 || tr.active.doneSteps*10 >= tr.active.totalSteps*9) {
 			tr.active.preWoke = true
 			shouldPreWake = true
 			onWake = tr.onWake
@@ -515,8 +515,8 @@ func (tb *Toolbox) Task(args map[string]any) map[string]any {
 		if maxSec < 10 {
 			maxSec = 10
 		}
-		if maxSec > 180 {
-			maxSec = 180
+		if maxSec > 600 {
+			maxSec = 600
 		}
 		maxDur := time.Duration(maxSec) * time.Second
 		parentCtx := tb.getSessionContext()
@@ -2691,7 +2691,7 @@ func taskToolDef(desc map[string]any) ToolDef {
 				"type": "object",
 				"properties": map[string]any{
 					"description": desc,
-					"action":      map[string]any{"type": "string", "enum": []string{"start", "queue", "status", "cancel"}, "description": "start=立即启动后台任务(替换旧任务), queue=预排队下一任务(当前任务结束后0ms无缝接棒), status=查看进度, cancel=立即中止"},
+					"action":      map[string]any{"type": "string", "enum": []string{"start", "queue", "status", "cancel"}, "description": "start=立即启动后台任务(替换旧任务), queue=预排队下一任务(当前任务结束后0ms无缝接棒), status=查看进度(运行/完成状态已自动写入每轮感知帧 self.activeTask/taskEvents，通常无需轮询), cancel=立即中止"},
 					"kind":        map[string]any{"type": "string", "enum": []string{"auto", "gather", "farm", "follow", "explore", "stash", "hunt", "bridge", "stair", "mine", "steps"}, "description": "start/queue 时必填：auto=自主持续生存巡航, gather=循环采集方块(找不到会自动外拓), farm=农田全自动经营(收割成熟作物+补种空耕地+农田被毁时自动造锄头在水边开垦重建), stash=整理存箱, hunt=狩猎食用动物(找不到会自动外拓；会猎杀半径内最近目标，不替你判断是否保留繁殖群；如需保留请手动选择目标或先繁殖), bridge=沿方向自动潜行清障连续铺桥(最多96格), stair=沿方向自动清3格净空连续向上/向下搭建斜向安全阶梯(最多32级，防窒息防摔落), mine=沿方向自动安全掘进矿道+挖沿途矿脉+插火把(最多32格), follow=持续跟随玩家, explore=探索周边, steps=后台无缝顺序执行多步队列"},
 					"target":      map[string]any{"type": "string", "description": "gather 目标方块(如 oak_log/log/coal_ore/iron_ore/stone)、stair 可选阶梯方块名、farm 作物(wheat/carrots/potatoes/beetroots)、或 follow 目标玩家名"},
 					"count":       map[string]any{"type": "integer", "description": "gather 采集数量(1~32, 默认8)、bridge 铺桥长度(4~96)、stair 阶梯级数(1~32, 默认8) 或 explore 推进段数(1~8, 默认4)"},
@@ -2699,7 +2699,7 @@ func taskToolDef(desc map[string]any) ToolDef {
 					"distance":    map[string]any{"type": "integer", "description": "follow 保持距离（格，默认4）"},
 					"direction":   map[string]any{"type": "string", "description": "bridge/stair/mine/explore 可选方向（n/s/e/w）"},
 					"vertical":    map[string]any{"type": "string", "enum": []string{"up", "down"}, "description": "kind=stair 时阶梯垂直方向：up=向上搭梯(默认), down=向下挖/铺阶梯"},
-					"max_sec":     map[string]any{"type": "integer", "description": "后台任务最长执行秒数（10~180，默认90）"},
+					"max_sec":     map[string]any{"type": "integer", "description": "后台任务最长执行秒数（10~600，默认120）；按任务距离/数量自行估算，到时会自动收尾并汇报进度"},
 					"steps": map[string]any{
 						"type":        "array",
 						"description": "kind=steps 时的连续步骤数组（最多16步），每项 {\"tool\":\"go|dig|place|use|build|chat\", \"args\":{...}}",

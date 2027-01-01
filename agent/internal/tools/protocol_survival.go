@@ -366,9 +366,62 @@ func (tb *Toolbox) useSmeltProto(ctx context.Context, op string, bx, by, bz int,
 		return fmt.Sprintf("%s×%d", s.Name, s.Count)
 	}
 
+	// Furnace container-data properties: 0 litTime, 1 litDuration, 2 cookingProgress, 3 cookingTotalTime.
+	waitTimingProps := func() {
+		deadline := time.Now().Add(180 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			tb.World.Mu.RLock()
+			hasInput := len(tb.World.OpenSlots) > 0 && tb.World.OpenSlots[0].Count > 0
+			_, hasTotal := tb.World.OpenWindowProps[3]
+			tb.World.Mu.RUnlock()
+			if !hasInput || hasTotal {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	readTiming := func() map[string]any {
+		tb.World.Mu.RLock()
+		var inCnt int
+		inName := ""
+		if len(tb.World.OpenSlots) > 0 {
+			if sl := tb.World.OpenSlots[0]; sl.Count > 0 && sl.Name != "" {
+				inCnt = int(sl.Count)
+				inName = sl.Name
+			}
+		}
+		prog, total := 0, 0
+		if tb.World.OpenWindowProps != nil {
+			prog = int(tb.World.OpenWindowProps[2])
+			total = int(tb.World.OpenWindowProps[3])
+		}
+		tb.World.Mu.RUnlock()
+		out := map[string]any{}
+		if inCnt > 0 {
+			out["input_items"] = inCnt
+			if inName != "" {
+				out["smelting_item"] = inName
+			}
+			if total > 0 {
+				if prog < 0 {
+					prog = 0
+				}
+				if prog > total {
+					prog = total
+				}
+				remTicks := (inCnt-1)*total + (total - prog)
+				out["cook_progress_ticks"] = prog
+				out["cook_total_ticks"] = total
+				out["eta_seconds"] = int(math.Round(float64(remTicks) / 20.0))
+			}
+		}
+		return out
+	}
+
 	switch op {
 	case "inspect":
-		return map[string]any{
+		waitTimingProps()
+		out := map[string]any{
 			"ok":     true,
 			"op":     "inspect",
 			"pos":    [3]int{bx, by, bz},
@@ -376,6 +429,10 @@ func (tb *Toolbox) useSmeltProto(ctx context.Context, op string, bx, by, bz int,
 			"fuel":   readSlotDesc(1),
 			"output": readSlotDesc(2),
 		}
+		for k, v := range readTiming() {
+			out[k] = v
+		}
+		return out
 
 	case "clear_input", "clear":
 		tb.World.Mu.RLock()
@@ -419,13 +476,21 @@ func (tb *Toolbox) useSmeltProto(ctx context.Context, op string, bx, by, bz int,
 			return map[string]any{"ok": false, "op": "take", "pos": [3]int{bx, by, bz}, "reason": "no_output", "hint": "熔炉产物槽目前为空。"}
 		}
 		tb.clickContainerSlot(winID, 2, 0, clickModeQuickMove)
-		return map[string]any{
+		waitTimingProps()
+		out := map[string]any{
 			"ok":    true,
 			"op":    "take",
 			"pos":   [3]int{bx, by, bz},
 			"item":  outSlot.Name,
 			"count": int(outSlot.Count),
 		}
+		for k, v := range readTiming() {
+			out[k] = v
+		}
+		if _, ok := out["eta_seconds"]; ok {
+			out["timer_suggestion_seconds"] = int(out["eta_seconds"].(int)) + 2
+		}
+		return out
 
 	case "put":
 		itemKw := strings.ToLower(strings.TrimSpace(strArg(args, "item")))
@@ -658,6 +723,13 @@ func (tb *Toolbox) useSmeltProto(ctx context.Context, op string, bx, by, bz int,
 		}
 		if fuelTip != "" {
 			out["tip"] = fuelTip
+		}
+		waitTimingProps()
+		for k, v := range readTiming() {
+			out[k] = v
+		}
+		if _, ok := out["eta_seconds"]; ok {
+			out["timer_suggestion_seconds"] = int(out["eta_seconds"].(int)) + 2
 		}
 		return out
 
