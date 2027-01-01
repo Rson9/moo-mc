@@ -7,6 +7,7 @@ import (
 	"math"
 	"math/rand"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -204,8 +205,6 @@ func (tr *TaskRunner) DrainEvents() []string {
 }
 
 func (tr *TaskRunner) updateProgress(id string, doneSteps, totalSteps int, progress string) {
-	var shouldPreWake bool
-	var onWake func()
 	tr.mu.Lock()
 	if tr.active != nil && tr.active.id == id {
 		tr.active.doneSteps = doneSteps
@@ -215,22 +214,11 @@ func (tr *TaskRunner) updateProgress(id string, doneSteps, totalSteps int, progr
 		if progress != "" {
 			tr.active.progress = progress
 		}
-		// Lookahead pre-thinking: when entering the final step or >=90% complete with no queued next task,
-		// wake the LLM early so it can queue the next task while this one finishes with 0ms gap.
-		if !tr.active.preWoke && tr.queued == nil && tr.active.totalSteps >= 2 &&
-			(tr.active.doneSteps >= tr.active.totalSteps-1 || tr.active.doneSteps*10 >= tr.active.totalSteps*9) {
-			tr.active.preWoke = true
-			shouldPreWake = true
-			onWake = tr.onWake
-		}
 	}
 	onAct := tr.onAction
 	tr.mu.Unlock()
 	if onAct != nil && progress != "" {
 		onAct(truncateRunes(progress, 36))
-	}
-	if shouldPreWake && onWake != nil {
-		onWake()
 	}
 }
 
@@ -785,6 +773,42 @@ func (tb *Toolbox) Task(args map[string]any) map[string]any {
 				return tb.runMineTask(ctx, tr, id, dir, length, targetY, hasTargetY)
 			}, hint)
 
+		case "smelt":
+			item := strings.TrimSpace(strArg(args, "item"))
+			if item == "" {
+				item = strings.TrimSpace(strArg(args, "target"))
+			}
+			if item == "" {
+				return map[string]any{"ok": false, "reason": "missing_item", "hint": "smelt 任务需要指定要烧炼的物品 item（如 raw_iron / raw_copper / raw_beef / porkchop）。"}
+			}
+			fuel := strings.TrimSpace(strArg(args, "fuel"))
+			count := intArg(args, "count", 0)
+			fuelCount := intArg(args, "fuel_count", 1)
+			if fuelCount < 1 {
+				fuelCount = 1
+			}
+			if fuelCount > 64 {
+				fuelCount = 64
+			}
+			var targetPos *[3]int
+			if raw, ok := args["to"]; ok {
+				if p, okp := parsePos3(raw); okp {
+					targetPos = &p
+				}
+			}
+			if targetPos == nil {
+				if _, ok := args["x"]; ok {
+					p := [3]int{intArg(args, "x", 0), intArg(args, "y", 0), intArg(args, "z", 0)}
+					targetPos = &p
+				}
+			}
+			if label == "" {
+				label = fmt.Sprintf("批量熔炼 %s", item)
+			}
+			return dispatch("smelt", label, 3, func(ctx context.Context, id string) (string, string, map[string]int) {
+				return tb.runSmeltTask(ctx, tr, id, item, fuel, count, fuelCount, targetPos)
+			}, "熔炼任务已启动：本地引擎会自己前往熔炉、装料/加燃料、等待烧完并取出全部产物，无需逐次 inspect/take/timer 轮询。")
+
 		case "recover", "recover_death", "death_recovery":
 			var targetPos *[3]int
 			if raw, ok := args["to"]; ok {
@@ -924,7 +948,7 @@ func (tb *Toolbox) Task(args map[string]any) map[string]any {
 			return map[string]any{
 				"ok":     false,
 				"reason": "unknown_kind:" + kind,
-				"hint":   "支持的 kind：auto / gather / farm / follow / explore / stash / hunt / bridge / stair / mine / recover / steps",
+				"hint":   "支持的 kind：auto / gather / farm / follow / explore / stash / hunt / bridge / stair / mine / smelt / recover / steps",
 			}
 		}
 
@@ -2651,6 +2675,237 @@ func (tb *Toolbox) foodAnimalNearbySummary(radius float64) string {
 	return fmt.Sprintf("半径 %.0f 格内食用动物：%s（共 %d 只，猎杀哪些由你判断）", radius, strings.Join(parts, "/"), total)
 }
 
+func slotDescCount(desc string) int {
+	desc = strings.TrimSpace(desc)
+	if desc == "" {
+		return 0
+	}
+	if i := strings.LastIndex(desc, "×"); i >= 0 && i+1 < len(desc) {
+		if n, err := strconv.Atoi(strings.TrimSpace(desc[i+len("×"):])); err == nil {
+			return n
+		}
+	}
+	return 0
+}
+
+func runSmeltResCount(res map[string]any, key string) int {
+	switch v := res[key].(type) {
+	case int:
+		return v
+	case int32:
+		return int(v)
+	case int64:
+		return int(v)
+	case float64:
+		return int(v)
+	}
+	return 0
+}
+
+func (tb *Toolbox) runSmeltTask(ctx context.Context, tr *TaskRunner, id, itemKw, fuelKw string, count, fuelCount int, targetPos *[3]int) (string, string, map[string]int) {
+	if tb.World == nil || tb.Ctrl == nil {
+		return "failed", "world_not_ready", nil
+	}
+	tb.World.Mu.RLock()
+	startDeath := tb.World.DeathSeq
+	dim := tb.World.DimName()
+	tb.World.Mu.RUnlock()
+	beforeInv := tb.World.InvSummary()
+
+	bx, by, bz := 0, 0, 0
+	found := false
+	if targetPos != nil {
+		bx, by, bz = targetPos[0], targetPos[1], targetPos[2]
+		if !world.IsFurnace(tb.World.GetBlockName(bx, by, bz)) {
+			return "failed", fmt.Sprintf("目标坐标 [%d,%d,%d] 不是熔炉/高炉/烟熏炉", bx, by, bz), nil
+		}
+		found = true
+	}
+	if !found {
+		if cands := tb.findBlocksMatching(world.IsFurnace, 20, 1); len(cands) > 0 {
+			bx, by, bz = cands[0][0], cands[0][1], cands[0][2]
+			found = true
+		}
+	}
+	if !found {
+		return "failed", fmt.Sprintf("当前维度(%s) 20 格内没有找到熔炉，请先走到熔炉旁或传 to:[x,y,z]", dim), nil
+	}
+	// Resolve the actual smeltable item name in inventory via keyword matching (exact name preferred).
+	normKw := normalizeItemKeyword(itemKw)
+	matchedItem := ""
+	avail := 0
+	keys := make([]string, 0, len(beforeInv))
+	for k := range beforeInv {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if k == normKw {
+			matchedItem = k
+			avail = beforeInv[k]
+			break
+		}
+	}
+	if matchedItem == "" {
+		for _, k := range keys {
+			if matchesItemKeyword(k, normKw) && beforeInv[k] > 0 {
+				matchedItem = k
+				avail = beforeInv[k]
+				break
+			}
+		}
+	}
+	if matchedItem == "" || avail <= 0 {
+		return "failed", fmt.Sprintf("背包里没有可烧炼的 %s", itemKw), nil
+	}
+	want := count
+	if want <= 0 || want > avail {
+		want = avail
+	}
+	if want > 64 {
+		want = 64
+	}
+
+	furnaceArgs := func(op string, extra map[string]any) map[string]any {
+		m := map[string]any{
+			"action": "smelt", "op": op,
+			"x": float64(bx), "y": float64(by), "z": float64(bz),
+		}
+		for k, v := range extra {
+			m[k] = v
+		}
+		return m
+	}
+	checkAbort := func() (bool, string) {
+		if ctx.Err() != nil {
+			return true, "熔炼任务被取消"
+		}
+		if abort, why := tb.taskDeathOrCrisis(startDeath); abort {
+			return true, why
+		}
+		return false, ""
+	}
+
+	// Walk to furnace if needed (useSmelt itself requires within ~12 blocks to find it when coords given).
+	px, py, pz := tb.World.Pos()
+	if dist3(px, py, pz, float64(bx)+0.5, float64(by), float64(bz)+0.5) > 40 {
+		tr.updateProgress(id, 0, 3, fmt.Sprintf("前往熔炉 [%d,%d,%d]", bx, by, bz))
+		goRes := tb.runPhysicalStep(ctx, "go", map[string]any{"x": float64(bx), "y": float64(by), "z": float64(bz)})
+		if abort, why := checkAbort(); abort {
+			return "cancelled", why, tb.diffInvSafe(beforeInv)
+		}
+		px, py, pz = tb.World.Pos()
+		if dist3(px, py, pz, float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5) > 5.5 {
+			if okv, _ := goRes["ok"].(bool); !okv {
+				reason, _ := goRes["reason"].(string)
+				return "failed", fmt.Sprintf("无法到达熔炉 [%d,%d,%d] (%s)", bx, by, bz, reason), tb.diffInvSafe(beforeInv)
+			}
+		}
+	}
+
+	tr.updateProgress(id, 0, 3, fmt.Sprintf("装入 %s×%d", matchedItem, want))
+	putIn := tb.runPhysicalStep(ctx, "use", furnaceArgs("put", map[string]any{
+		"item": matchedItem, "slot": "input", "count": float64(want),
+	}))
+	if okv, _ := putIn["ok"].(bool); !okv {
+		reason, _ := putIn["reason"].(string)
+		hint, _ := putIn["hint"].(string)
+		return "failed", fmt.Sprintf("装入熔炉输入槽失败(%s): %s", reason, hint), tb.diffInvSafe(beforeInv)
+	}
+	if fuelKw != "" {
+		tr.updateProgress(id, 0, 3, fmt.Sprintf("添加燃料 %s×%d", fuelKw, fuelCount))
+		putFuel := tb.runPhysicalStep(ctx, "use", furnaceArgs("put", map[string]any{
+			"item": fuelKw, "slot": "fuel", "count": float64(fuelCount),
+		}))
+		if okv, _ := putFuel["ok"].(bool); !okv {
+			// Existing fuel in slot that is full/different is not fatal; inspect will tell us if burning can proceed.
+			if r, _ := putFuel["reason"].(string); r != "slot_full" && r != "slot_occupied" {
+				hint, _ := putFuel["hint"].(string)
+				return "failed", fmt.Sprintf("添加燃料失败(%s): %s", r, hint), tb.diffInvSafe(beforeInv)
+			}
+		}
+	}
+
+	tr.updateProgress(id, 1, 3, fmt.Sprintf("等待熔炼 %s 完成...", matchedItem))
+	smelted := 0
+	noProgress := 0
+	lastInputCount := -1
+	lastOutputDesc := ""
+	for {
+		if abort, why := checkAbort(); abort {
+			return "cancelled", why, tb.diffInvSafe(beforeInv)
+		}
+		insp := tb.runPhysicalStep(ctx, "use", furnaceArgs("inspect", nil))
+		if okv, _ := insp["ok"].(bool); !okv {
+			reason, _ := insp["reason"].(string)
+			return "failed", fmt.Sprintf("检查熔炉失败(%s)", reason), tb.diffInvSafe(beforeInv)
+		}
+		inputDesc, _ := insp["input"].(string)
+		outputDesc, _ := insp["output"].(string)
+		fuelDesc, _ := insp["fuel"].(string)
+		outCnt := slotDescCount(outputDesc)
+		inCnt := slotDescCount(inputDesc)
+		if outCnt > 0 {
+			take := tb.runPhysicalStep(ctx, "use", furnaceArgs("take", nil))
+			if okv, _ := take["ok"].(bool); !okv {
+				reason, _ := take["reason"].(string)
+				hint, _ := take["hint"].(string)
+				return "failed", fmt.Sprintf("取出熔炉产物失败(%s): %s（已取出 %d）", reason, hint, smelted), tb.diffInvSafe(beforeInv)
+			}
+			cnt := runSmeltResCount(take, "count")
+			if cnt <= 0 {
+				cnt = outCnt
+			}
+			smelted += cnt
+			tr.updateProgress(id, 2, 3, fmt.Sprintf("已取出 %s×%d（累计 %d）", matchedItem, cnt, smelted))
+			noProgress = 0
+			lastInputCount = -1
+			lastOutputDesc = ""
+			continue
+		}
+		if inCnt == 0 {
+			break // no input left and no output waiting
+		}
+		// Track whether furnace is actually making progress; if fuel slot empty and progress frozen,
+		// stop quickly with need_fuel instead of burning the whole task timeout.
+		if inCnt == lastInputCount && outputDesc == lastOutputDesc {
+			noProgress++
+		} else {
+			noProgress = 0
+		}
+		lastInputCount = inCnt
+		lastOutputDesc = outputDesc
+		if fuelDesc == "" && noProgress >= 2 && smelted == 0 {
+			// Try adding one more fuel unit if available and requested/known.
+			if fuelKw != "" {
+				putFuel := tb.runPhysicalStep(ctx, "use", furnaceArgs("put", map[string]any{
+					"item": fuelKw, "slot": "fuel", "count": float64(fuelCount),
+				}))
+				if okv, _ := putFuel["ok"].(bool); okv {
+					noProgress = 0
+					continue
+				}
+			}
+			return "failed", fmt.Sprintf("熔炉没有燃料/火已熄灭，剩余 %s×%d 未烧完", matchedItem, inCnt), tb.diffInvSafe(beforeInv)
+		}
+		wait := 800 * time.Millisecond
+		if eta, ok := insp["eta_seconds"].(int); ok && eta > 0 && eta < 2 {
+			wait = 400 * time.Millisecond
+		}
+		select {
+		case <-ctx.Done():
+			return "cancelled", "熔炼任务被取消", tb.diffInvSafe(beforeInv)
+		case <-time.After(wait):
+		}
+	}
+
+	delta := tb.diffInvSafe(beforeInv)
+	if smelted > 0 {
+		return "completed", fmt.Sprintf("熔炼完成：%s 共烧好并取出 %d 个", matchedItem, smelted), delta
+	}
+	return "completed", fmt.Sprintf("熔炼任务结束：%s 未产出新物品（熔炉输入可能已被清空或无燃料）", matchedItem), delta
+}
+
 func (tb *Toolbox) runRecoverTask(ctx context.Context, tr *TaskRunner, id string, pos [3]int, radius int, equip bool) (string, string, map[string]int) {
 	if tb.World == nil {
 		return "failed", "world_not_ready", nil
@@ -2845,11 +3100,14 @@ func taskToolDef(desc map[string]any) ToolDef {
 				"properties": map[string]any{
 					"description": desc,
 					"action":      map[string]any{"type": "string", "enum": []string{"start", "queue", "status", "cancel"}, "description": "start=立即启动后台任务(替换旧任务), queue=预排队下一任务(当前任务结束后0ms无缝接棒), status=查看进度(运行/完成状态已自动写入每轮感知帧 self.activeTask/taskEvents，通常无需轮询), cancel=立即中止"},
-					"kind":        map[string]any{"type": "string", "enum": []string{"auto", "gather", "farm", "follow", "explore", "stash", "hunt", "bridge", "stair", "mine", "recover", "steps"}, "description": "start/queue 时必填：auto=自主持续生存巡航, gather=循环采集方块(找不到会自动外拓), farm=农田全自动经营(收割成熟作物+补种空耕地+农田被毁时自动造锄头在水边开垦重建), stash=整理存箱, hunt=狩猎食用动物(找不到会自动外拓；会猎杀半径内最近目标，不替你判断是否保留繁殖群；如需保留请手动选择目标或先繁殖), bridge=沿方向自动潜行清障连续铺桥(最多96格), stair=沿方向自动清3格净空连续向上/向下搭建斜向安全阶梯(最多32级，防窒息防摔落), mine=沿方向自动安全掘进矿道+挖沿途矿脉+插火把(最多32格), follow=持续跟随玩家, explore=探索周边, recover=回收死亡掉落点(自动前往坐标/最近死亡点→批量清扫全部掉落→穿回最好护甲/盾牌，一次调用无需逐步操作), steps=后台无缝顺序执行多步队列"},
+					"kind":        map[string]any{"type": "string", "enum": []string{"auto", "gather", "farm", "follow", "explore", "stash", "hunt", "bridge", "stair", "mine", "smelt", "recover", "steps"}, "description": "start/queue 时必填：auto=自主持续生存巡航, gather=循环采集方块(找不到会自动外拓), farm=农田全自动经营(收割成熟作物+补种空耕地+农田被毁时自动造锄头在水边开垦重建), stash=整理存箱, hunt=狩猎食用动物(找不到会自动外拓；会猎杀半径内最近目标，不替你判断是否保留繁殖群；如需保留请手动选择目标或先繁殖), bridge=沿方向自动潜行清障连续铺桥(最多96格), stair=沿方向自动清3格净空连续向上/向下搭建斜向安全阶梯(最多32级，防窒息防摔落), mine=沿方向自动安全掘进矿道+挖沿途矿脉+插火把(最多32格), smelt=一侧调用完成熔炉装料+加燃料+等待+取出全部产物(传 item/target、可选 fuel/fuel_count/count/to), follow=持续跟随玩家, explore=探索周边, recover=回收死亡掉落点(自动前往坐标/最近死亡点→批量清扫全部掉落→穿回最好护甲/盾牌，一次调用无需逐步操作), steps=后台无缝顺序执行多步队列"},
 					"target":      map[string]any{"type": "string", "description": "gather 目标方块(如 oak_log/log/coal_ore/iron_ore/stone)、stair 可选阶梯方块名、farm 作物(wheat/carrots/potatoes/beetroots)、或 follow 目标玩家名"},
 					"items":       map[string]any{"type": "array", "description": "可选：stash 任务要存入箱子的物品清单 [{item,count}]（不填则用默认整理启发式）；由你决定存什么"},
-					"to":          map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "mine 任务可选目标坐标 [x,y,z]（朝坐标掘进接近）；recover 任务可选死亡点坐标 [x,y,z]（省略则用当前维度最近的未过期死亡记录）"},
-					"count":       map[string]any{"type": "integer", "description": "gather 采集数量(1~32, 默认8)、bridge 铺桥长度(4~96)、stair 阶梯级数(1~32, 默认8) 或 explore 推进段数(1~8, 默认4)"},
+					"to":          map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "mine 任务可选目标坐标 [x,y,z]（朝坐标掘进接近）；recover 任务可选死亡点坐标 [x,y,z]（省略则用当前维度最近的未过期死亡记录）；smelt 任务可选熔炉坐标 [x,y,z]"},
+					"item":        map[string]any{"type": "string", "description": "smelt 任务要烧炼的物品名（如 raw_iron / raw_copper / raw_beef / porkchop）"},
+					"fuel":        map[string]any{"type": "string", "description": "smelt 任务可选燃料物品名（如 coal / charcoal / oak_planks）"},
+					"fuel_count":  map[string]any{"type": "integer", "description": "smelt 任务添加的燃料数量（默认1，最大64）"},
+					"count":       map[string]any{"type": "integer", "description": "gather 采集数量(1~32, 默认8)、smelt 要烧炼的总数量(省略则全部匹配背包)、bridge 铺桥长度(4~96)、stair 阶梯级数(1~32, 默认8) 或 explore 推进段数(1~8, 默认4)"},
 					"radius":      map[string]any{"type": "integer", "description": "搜索半径（gather 默认28，farm 默认16，recover 默认16，范围8~32）"},
 					"equip":       map[string]any{"type": "boolean", "description": "recover 可选：清扫后是否自动穿回背包中最好的护甲/盾牌（默认 true）"},
 					"distance":    map[string]any{"type": "integer", "description": "follow 保持距离（格，默认4）"},
