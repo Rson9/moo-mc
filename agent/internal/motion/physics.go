@@ -176,6 +176,11 @@ type Controller struct {
 	lastOnGround   bool
 	lastSeenTP     time.Time
 
+	// Cross-call navigation failure memory (short TTL; makes repeated Goto calls avoid known bad digs/places/cells)
+	navMu     sync.Mutex
+	navFailed map[BlockPos]time.Time
+	navStuck  map[BlockPos]time.Time
+
 	// Internal physics state (guarded by ctl.mu for race-free OnServerPosition / step access)
 	isInWeb          bool
 	jumpTicks        int

@@ -1112,10 +1112,12 @@ func (m *Movements) getMoveDown(node BlockPos, neighbors *[]Move) {
 	})
 }
 
-// getMoveUp mirrors Movements.getMoveUp in lib/movements.js (climbable ladders, water swim-up, and 1x1 pillaring).
+// getMoveUp handles climbables, water swim-up (including digging flooded ceilings), and 1x1 pillaring
+// (including digging headroom through a ceiling when CanDig is enabled).
 func (m *Movements) getMoveUp(node BlockPos, neighbors *[]Move) {
 	block1 := m.getBlock(node, 0, 0, 0)
 	block2 := m.getBlock(node, 0, 2, 0)
+	blockAbove := m.getBlock(node, 0, 1, 0)
 
 	cost := 1.0
 	var toBreak []BlockPos
@@ -1124,19 +1126,27 @@ func (m *Movements) getMoveUp(node BlockPos, neighbors *[]Move) {
 		return
 	}
 
-	// Water swim-up: ONLY rise 1 block when submerged AND the cell above is also water
-	// (never generate a floating air node above the water surface; shore exits use getMoveWaterExit).
+	// Water swim-up: if the cell above is water (or we can break its ceiling and let adjacent water fill it),
+	// rise one block.
 	if block1.liquid && block1.safe {
-		blockAbove := m.getBlock(node, 0, 1, 0)
-		if !blockAbove.safe || !blockAbove.liquid {
+		if blockAbove.safe && blockAbove.liquid {
+			*neighbors = append(*neighbors, Move{
+				pos:     BlockPos{X: node.X, Y: node.Y + 1, Z: node.Z},
+				cost:    cost + m.LiquidCost,
+				toBreak: toBreak,
+			})
 			return
 		}
-		*neighbors = append(*neighbors, Move{
-			pos:     BlockPos{X: node.X, Y: node.Y + 1, Z: node.Z},
-			cost:    cost + m.LiquidCost,
-			toBreak: toBreak,
-		})
-		return
+		if m.CanDig && m.safeToBreak(blockAbove) {
+			cost += m.digBlockCost(blockAbove.pos)
+			toBreak = append(toBreak, blockAbove.pos)
+			*neighbors = append(*neighbors, Move{
+				pos:     BlockPos{X: node.X, Y: node.Y + 1, Z: node.Z},
+				cost:    cost + m.LiquidCost,
+				toBreak: toBreak,
+			})
+			return
+		}
 	}
 
 	if block1.climbable {
@@ -1150,9 +1160,12 @@ func (m *Movements) getMoveUp(node BlockPos, neighbors *[]Move) {
 
 	// 1x1 pillar up when Allow1By1Towers & CanPlace are enabled (any expanded node already has solid footing).
 	if m.Allow1By1Towers && m.CanPlace && !m.FailedBlocks[node] && block1.safe && node.Y < 318 {
-		blockAbove := m.getBlock(node, 0, 1, 0)
 		if !blockAbove.safe {
-			return
+			if !(m.CanDig && m.safeToBreak(blockAbove)) {
+				return
+			}
+			cost += m.digBlockCost(blockAbove.pos)
+			toBreak = append(toBreak, blockAbove.pos)
 		}
 		*neighbors = append(*neighbors, Move{
 			pos:     BlockPos{X: node.X, Y: node.Y + 1, Z: node.Z},
@@ -1306,8 +1319,17 @@ type astarNode struct {
 
 type priorityQueue []*astarNode
 
-func (pq priorityQueue) Len() int           { return len(pq) }
-func (pq priorityQueue) Less(i, j int) bool { return pq[i].f < pq[j].f }
+func (pq priorityQueue) Len() int { return len(pq) }
+func (pq priorityQueue) Less(i, j int) bool {
+	if pq[i].f != pq[j].f {
+		return pq[i].f < pq[j].f
+	}
+	// Tie-break toward the goal (smaller h) and deeper nodes (larger g) for faster convergence in 3D caves.
+	if pq[i].h != pq[j].h {
+		return pq[i].h < pq[j].h
+	}
+	return pq[i].g > pq[j].g
+}
 func (pq priorityQueue) Swap(i, j int) {
 	pq[i], pq[j] = pq[j], pq[i]
 	pq[i].index = i
@@ -2037,6 +2059,58 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 	return ctl.GotoGoal(ctx, newGoalNear(gx, gy, gz, rangeDist), &gp, rangeDist, timeout)
 }
 
+const (
+	navFailedTTL = 60 * time.Second
+	navStuckTTL  = 25 * time.Second
+)
+
+// navFailSnapshots returns non-expired failed break/place blocks and recently-stuck cells.
+func (ctl *Controller) navFailSnapshots(now time.Time) (map[BlockPos]bool, map[BlockPos]int) {
+	ctl.navMu.Lock()
+	defer ctl.navMu.Unlock()
+	failed := make(map[BlockPos]bool)
+	for bp, exp := range ctl.navFailed {
+		if now.Before(exp) {
+			failed[bp] = true
+		} else {
+			delete(ctl.navFailed, bp)
+		}
+	}
+	visited := make(map[BlockPos]int)
+	for bp, exp := range ctl.navStuck {
+		if now.Before(exp) {
+			visited[bp] = 2
+		} else {
+			delete(ctl.navStuck, bp)
+		}
+	}
+	return failed, visited
+}
+
+func (ctl *Controller) markNavFailed(bp BlockPos) {
+	if ctl == nil {
+		return
+	}
+	ctl.navMu.Lock()
+	if ctl.navFailed == nil {
+		ctl.navFailed = make(map[BlockPos]time.Time)
+	}
+	ctl.navFailed[bp] = time.Now().Add(navFailedTTL)
+	ctl.navMu.Unlock()
+}
+
+func (ctl *Controller) markNavStuck(bp BlockPos) {
+	if ctl == nil {
+		return
+	}
+	ctl.navMu.Lock()
+	if ctl.navStuck == nil {
+		ctl.navStuck = make(map[BlockPos]time.Time)
+	}
+	ctl.navStuck[bp] = time.Now().Add(navStuckTTL)
+	ctl.navMu.Unlock()
+}
+
 // GotoGoal navigates toward any Goal implementation (GoalNear, GoalXZ, GoalCompositeAny,
 // GoalInvert, GoalLookAtBlock) with hostility avoidance, 50ms path-cell invalidation,
 // background lookahead path splicing, cooperative temporary reflex pausing, and door closing.
@@ -2088,6 +2162,10 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 			ctl.SetSneak(false)
 		}
 		ctl.fullStop()
+		if ret.Reason == "stuck" || ret.Reason == "no_path" {
+			px, py, pz := ctl.world.Pos()
+			ctl.markNavStuck(BlockPos{X: int(math.Floor(px)), Y: int(math.Floor(py)), Z: int(math.Floor(pz))})
+		}
 		telemetry.Emit("pathfind", map[string]any{
 			"dim":            dimName,
 			"start":          [3]int{startBP.X, startBP.Y, startBP.Z},
@@ -2117,8 +2195,15 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 	stuckReplans := 0
 	openedDoors := make(map[[2]int]time.Time)
 	openedDoorPos := make(map[[2]int]BlockPos)
-	visitedCounts := make(map[BlockPos]int, 64)
-	failedBlocks := make(map[BlockPos]bool)
+	persistFailed, persistStuck := ctl.navFailSnapshots(time.Now())
+	visitedCounts := persistStuck
+	if visitedCounts == nil {
+		visitedCounts = make(map[BlockPos]int, 64)
+	}
+	failedBlocks := persistFailed
+	if failedBlocks == nil {
+		failedBlocks = make(map[BlockPos]bool)
+	}
 	lastVisitedCell := BlockPos{X: math.MinInt32}
 
 	type spliceResult struct {
@@ -2340,6 +2425,7 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 						ctl.fullStop()
 						if !ops.BreakBlock(ctx, bp.X, bp.Y, bp.Z) {
 							failedBlocks[bp] = true
+							ctl.markNavFailed(bp)
 							failedOp = true
 							break
 						}
@@ -2369,6 +2455,7 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 						}
 						if !okPlace {
 							failedBlocks[act.pos] = true
+							ctl.markNavFailed(act.pos)
 							failedOp = true
 							break
 						}
