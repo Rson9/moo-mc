@@ -1596,12 +1596,28 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 	return res
 }
 
+func sleepOverlaySuccess(msg string) bool {
+	l := strings.ToLower(msg)
+	return strings.Contains(l, "skipping_night") || strings.Contains(l, "sleep.skipped")
+}
+
+func sleepOverlayReject(msg string) bool {
+	l := strings.ToLower(msg)
+	return strings.Contains(l, "no_sleep") || strings.Contains(l, "not_possible") ||
+		strings.Contains(l, "too_far") || strings.Contains(l, "obstructed") ||
+		strings.Contains(l, "occupied") || strings.Contains(l, "not_enough_players")
+}
+
 func (tb *Toolbox) useSleep(ctx context.Context, args map[string]any) map[string]any {
 	tb.World.Mu.RLock()
 	dim := strings.TrimPrefix(tb.World.Dimension, "minecraft:")
+	alreadySleeping := tb.World.Sleeping
 	tb.World.Mu.RUnlock()
 	if dim != "" && dim != "overworld" {
 		return map[string]any{"ok": false, "reason": "wrong_dimension", "hint": "下界或末地不能睡床（会爆炸）！"}
+	}
+	if alreadySleeping {
+		return map[string]any{"ok": true, "sleeping": true, "alreadySleeping": true, "hint": "你已经在睡觉中，无需重复上床；夜晚会自动跳过。"}
 	}
 
 	var bx, by, bz int
@@ -1654,6 +1670,11 @@ func (tb *Toolbox) useSleep(ctx context.Context, args map[string]any) map[string
 		return map[string]any{"ok": false, "reason": "too_far", "bed": [3]int{bx, by, bz}, "hint": "走不到床边（距离超过 3 格够不到）。"}
 	}
 
+	tb.World.Mu.RLock()
+	startDmgSeq := tb.World.DamageSeq
+	startDeathSeq := tb.World.DeathSeq
+	beforeDayMod := ((tb.World.DayTime % 24000) + 24000) % 24000
+	tb.World.Mu.RUnlock()
 	clickAt := time.Now()
 	tb.Ctrl.LookAt(float64(bx)+0.5, float64(by)+0.3, float64(bz)+0.5)
 	time.Sleep(60 * time.Millisecond)
@@ -1765,6 +1786,9 @@ func (tb *Toolbox) useSleep(ctx context.Context, args map[string]any) map[string
 				}
 				return out
 			}
+			if sleepOverlaySuccess(overlayMsg) {
+				return map[string]any{"ok": true, "sleeping": true, "bed": [3]int{bx, by, bz}, "serverMsg": overlayMsg, "hint": "已躺上床，正在跳过夜晚。"}
+			}
 			// Not sleeping: return exact server reason + nearby hostiles within 8 blocks!
 			var nearbyHostiles []string
 			tb.World.Mu.RLock()
@@ -1799,8 +1823,89 @@ func (tb *Toolbox) useSleep(ctx context.Context, args map[string]any) map[string
 			return res
 		}
 	}
-	if overlayMsg != "" {
-		return map[string]any{"ok": false, "reason": "sleep_rejected", "bed": [3]int{bx, by, bz}, "serverMsg": overlayMsg, "hint": "服务端提示：" + overlayMsg}
+	// No RCON: verify via world state / overlay messages. In vanilla singleplayer the server sends
+	// "sleep.skipping_night" (a SUCCESS overlay) when sleep starts, plus sleeping state or a day-time jump.
+	successSeen := sleepOverlaySuccess(overlayMsg)
+	wokeByDaySkip := false
+	sleepingNow := false
+	overlayLatest := overlayMsg
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			break
+		}
+		tb.World.Mu.RLock()
+		if tb.World.LastOverlayAt.After(clickAt) {
+			overlayLatest = tb.World.LastOverlayMsg
+		}
+		sleepingNow = tb.World.Sleeping
+		dt := tb.World.DayTime
+		hurt := tb.World.DamageSeq > startDmgSeq || tb.World.DeathSeq > startDeathSeq
+		tb.World.Mu.RUnlock()
+		if hurt {
+			return map[string]any{"ok": false, "reason": "interrupted_by_damage", "bed": [3]int{bx, by, bz}, "hint": "睡眠中途受到攻击，已惊醒。"}
+		}
+		if sleepOverlaySuccess(overlayLatest) {
+			successSeen = true
+		}
+		mod := ((dt % 24000) + 24000) % 24000
+		// Time jumped into morning (or backward from night) => night was skipped.
+		if beforeDayMod >= 12000 && mod < 12000 {
+			wokeByDaySkip = true
+			break
+		}
+		if successSeen {
+			if !sleepingNow || mod < 12000 {
+				break
+			}
+		} else if sleepingNow {
+			successSeen = true
+		} else if sleepOverlayReject(overlayLatest) {
+			break
+		}
+		time.Sleep(120 * time.Millisecond)
+	}
+	if successSeen || wokeByDaySkip || sleepingNow {
+		out := map[string]any{"ok": true, "sleeping": sleepingNow && !wokeByDaySkip, "wokeUp": wokeByDaySkip, "bed": [3]int{bx, by, bz}}
+		if overlayLatest != "" {
+			out["serverMsg"] = overlayLatest
+		}
+		if wokeByDaySkip {
+			out["hint"] = "已睡觉跳过夜晚并醒来，重生点已设置。"
+		} else {
+			out["hint"] = "已躺上床，正在跳过夜晚。"
+		}
+		return out
+	}
+	if sleepOverlayReject(overlayLatest) {
+		// Give concrete actionable reason using current day time / nearby hostiles.
+		var nearbyHostiles []string
+		tb.World.Mu.RLock()
+		dt := tb.World.DayTime
+		for _, e := range tb.World.Entities {
+			if world.HostileNames[e.TypeName] &&
+				math.Abs(e.X-(float64(bx)+0.5)) <= 8.5 &&
+				math.Abs(e.Z-(float64(bz)+0.5)) <= 8.5 &&
+				math.Abs(e.Y-float64(by)) <= 5.5 {
+				nearbyHostiles = append(nearbyHostiles, e.TypeName)
+			}
+		}
+		tb.World.Mu.RUnlock()
+		clock, phase := formatWorldClock(dt)
+		hint := "服务端提示：" + overlayLatest
+		if phase == "day" {
+			hint = fmt.Sprintf("现在是白天（当前时间 %s），需要等到夜晚或雷暴才能睡。", clock)
+		} else if len(nearbyHostiles) > 0 {
+			hint = fmt.Sprintf("附近 8 格内有敌对生物(%s)，清理后再睡。", strings.Join(nearbyHostiles, ","))
+		}
+		res := map[string]any{"ok": false, "reason": "sleep_rejected", "bed": [3]int{bx, by, bz}, "time": clock, "serverMsg": overlayLatest, "hint": hint}
+		if len(nearbyHostiles) > 0 {
+			res["nearbyHostiles"] = nearbyHostiles
+		}
+		return res
+	}
+	if overlayLatest != "" {
+		return map[string]any{"ok": false, "reason": "sleep_rejected", "bed": [3]int{bx, by, bz}, "serverMsg": overlayLatest, "hint": "服务端提示：" + overlayLatest}
 	}
 	return map[string]any{"ok": true, "bed": [3]int{bx, by, bz}}
 }

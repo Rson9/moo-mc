@@ -481,19 +481,39 @@ func (tb *Toolbox) digBlockAt(ctx context.Context, bx, by, bz int) (string, stri
 	return dugName, reason
 }
 
-// digBlockAtWithLeafClear digs a target block; when line-of-sight is blocked only by tree leaves
-// (common when chopping trunks under a canopy), it clears the obstructing leaves first (up to a few
-// layers) and retries instead of reporting the log as unreachable/exhausted.
-func (tb *Toolbox) digBlockAtWithLeafClear(ctx context.Context, bx, by, bz int) (string, string) {
-	targetBlk := tb.World.GetBlockName(bx, by, bz)
-	if strings.HasSuffix(targetBlk, "_leaves") {
-		return tb.digBlockAt(ctx, bx, by, bz)
+// isClearableLosObstruction reports whether a line-of-sight blocker is a natural diggable obstruction
+// (tree leaves, soil/stone/deepslate/gravel/sand terrain, another log or ore) that can be safely removed
+// to reach the requested target, rather than air/liquid/bedrock/man-made or protected blocks.
+func isClearableLosObstruction(name string) bool {
+	if name == "" || world.IsAir(name) || world.IsLiquid(name) {
+		return false
 	}
+	switch name {
+	case "bedrock", "barrier", "command_block", "structure_block", "jigsaw", "spawner", "chest", "trapped_chest", "ender_chest", "barrel", "furnace", "blast_furnace", "smoker", "crafting_table":
+		return false
+	}
+	if strings.HasSuffix(name, "_leaves") {
+		return true
+	}
+	if proto.BlockHasTag(name, proto.BlockTagLog|proto.BlockTagOre|proto.BlockTagReplaceable) {
+		return true
+	}
+	return spatial.IsBulkFillerBlock(name)
+}
+
+// digBlockAtWithObstructionClear digs a target block; when line-of-sight is blocked by natural terrain
+// (leaves, stone/dirt/gravel, an ore/log in the way), it clears the obstruction first (up to a few layers)
+// and retries instead of reporting the target as blocked/exhausted.
+func (tb *Toolbox) digBlockAtWithObstructionClear(ctx context.Context, bx, by, bz int) (string, string) {
+	targetBlk := tb.World.GetBlockName(bx, by, bz)
 	dugName, reason := tb.digBlockAt(ctx, bx, by, bz)
-	for i := 0; i < 4 && strings.HasPrefix(reason, "blocked_by_los:"); i++ {
+	if reason == "" {
+		return dugName, reason
+	}
+	for i := 0; i < 5 && strings.HasPrefix(reason, "blocked_by_los:"); i++ {
 		spec := strings.TrimPrefix(reason, "blocked_by_los:")
 		bName, lx, ly, lz, ok := parseBlockerSpec(spec)
-		if !ok || !strings.HasSuffix(bName, "_leaves") {
+		if !ok || bName == targetBlk || !isClearableLosObstruction(bName) {
 			break
 		}
 		if _, lerr := tb.digBlockAt(ctx, lx, ly, lz); lerr != "" {
@@ -841,7 +861,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 		}
 		beforeInv := tb.World.InvSummary()
 		preDrops := tb.snapshotItemDropIDs()
-		dugName, reason := tb.digBlockAtWithLeafClear(ctx, bx, by, bz)
+		dugName, reason := tb.digBlockAtWithObstructionClear(ctx, bx, by, bz)
 		if reason != "" {
 			px, py, pz = tb.World.Pos()
 			d := math.Round(dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py+1.62, pz)*10) / 10
@@ -1112,7 +1132,7 @@ func (tb *Toolbox) Dig(ctx context.Context, args map[string]any) map[string]any 
 			lastReason = "adventure_mode"
 			break
 		}
-		dugName, reason := tb.digBlockAtWithLeafClear(ctx, pos[0], pos[1], pos[2])
+		dugName, reason := tb.digBlockAtWithObstructionClear(ctx, pos[0], pos[1], pos[2])
 		if reason == "cancelled" {
 			lastReason = reason
 			break

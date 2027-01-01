@@ -232,6 +232,23 @@ func (tb *Toolbox) InventoryUsedSlots() int {
 	return used
 }
 
+// valuableStashReserve is the modest on-person reserve kept for crafting/emergency; surplus is stashable.
+func valuableStashReserve(name string) int {
+	switch name {
+	case "coal", "charcoal":
+		return 16
+	case "diamond", "emerald":
+		return 3
+	case "lapis_lazuli", "redstone", "quartz", "amethyst_shard":
+		return 16
+	case "iron_block", "gold_block", "copper_block", "coal_block", "diamond_block", "emerald_block",
+		"raw_iron_block", "raw_gold_block", "raw_copper_block":
+		return 2
+	default:
+		return 8
+	}
+}
+
 // EdibleFoodCount returns total count of safe edible food items in main/hotbar inventory.
 func (tb *Toolbox) EdibleFoodCount() int {
 	if tb == nil || tb.World == nil {
@@ -264,6 +281,22 @@ func ComputeStashPlan(inv [46]world.Slot) []chestTransferReq {
 		stashMap[u.Name] += u.Count
 		if prev, ok := minWeight[u.Name]; !ok || u.CarryUtility < prev {
 			minWeight[u.Name] = u.CarryUtility
+		}
+	}
+	// Surplus valuable resources beyond a modest working reserve should be banked before risky trips.
+	// Valuable ore/ingot slots are normally Keep (weight 82), so without this pass the stash task could
+	// never protect iron/coal/gold/etc. from being lost on death.
+	valTotal := make(map[string]int)
+	for i := 9; i <= 44; i++ {
+		sl := inv[i]
+		if sl.Count > 0 && sl.Name != "" && isValuableOreOrIngot(sl.Name) {
+			valTotal[sl.Name] += int(sl.Count)
+		}
+	}
+	for name, total := range valTotal {
+		if excess := total - valuableStashReserve(name); excess > 0 && excess > stashMap[name] {
+			stashMap[name] = excess
+			minWeight[name] = 25
 		}
 	}
 
