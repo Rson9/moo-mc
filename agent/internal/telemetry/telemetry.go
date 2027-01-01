@@ -453,25 +453,6 @@ CREATE TABLE IF NOT EXISTS struct_events (
 );
 CREATE INDEX IF NOT EXISTS idx_struct_events_ts ON struct_events(ts_ms);
 
--- Content-addressed spatio-temporal vector map snapshots (8-dim semantic feature vector + quadtree rectangles).
-CREATE TABLE IF NOT EXISTS chunk_vectors (
-	id INTEGER PRIMARY KEY AUTOINCREMENT,
-	ts_ms INTEGER NOT NULL,
-	dim TEXT NOT NULL DEFAULT '',
-	cx INTEGER NOT NULL DEFAULT 0,
-	cz INTEGER NOT NULL DEFAULT 0,
-	digest INTEGER NOT NULL DEFAULT 0,
-	prev_digest INTEGER NOT NULL DEFAULT 0,
-	trigger TEXT NOT NULL DEFAULT '',
-	leaves INTEGER NOT NULL DEFAULT 0,
-	max_err INTEGER NOT NULL DEFAULT 0,
-	class_mask INTEGER NOT NULL DEFAULT 0,
-	feat_vec BLOB NOT NULL,
-	vec_blob BLOB NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_chunk_vectors_ts ON chunk_vectors(ts_ms);
-CREATE INDEX IF NOT EXISTS idx_chunk_vectors_coord ON chunk_vectors(dim, cx, cz);
-
 -- Compact 3D trajectory polyline vectors & risk-exposure context.
 CREATE TABLE IF NOT EXISTS motion_vectors (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1208,7 +1189,7 @@ func (l *logger) pruneOld() {
 		"brain_turns", "tool_calls", "compactions", "vitals", "reflexes",
 		"tasks", "chats", "pathfinds", "goal_decisions", "inv_evals",
 		"auto_steps", "rl_traces", "lifecycles", "planner_runs", "misc_events",
-		"block_ops", "progress", "struct_events", "chunk_vectors", "motion_vectors",
+		"block_ops", "progress", "struct_events", "motion_vectors",
 	}
 	for _, tbl := range tables {
 		_, _ = l.db.Exec("DELETE FROM "+tbl+" WHERE ts_ms < ?", cutoff)
@@ -1395,23 +1376,6 @@ func (l *logger) insertOne(tx *sql.Tx, ev *rawEvent) {
 			`INSERT INTO struct_events(ts_ms,kind,sid,skind,total,missing,done,remaining,dur_ms,detail) VALUES(?,?,?,?,?,?,?,?,?,?)`,
 			ev.tsMs, asStr(f["kind"]), asStr(f["sid"]), asStr(f["skind"]), asInt(f["total"]), asInt(f["missing"]),
 			asInt(f["done"]), asInt(f["remaining"]), asInt(f["dur_ms"]), asStr(f["detail"]),
-		)
-	case "chunk_vector":
-		featVec, _ := f["feat_vec"].([]byte)
-		if featVec == nil {
-			featVec = []byte{}
-		}
-		vecBlob, _ := f["vec_blob"].([]byte)
-		if vecBlob == nil {
-			vecBlob = []byte{}
-		}
-		_, _ = tx.Exec(
-			`INSERT INTO chunk_vectors(ts_ms,dim,cx,cz,digest,prev_digest,trigger,leaves,max_err,class_mask,feat_vec,vec_blob)
-			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-			ev.tsMs, asStr(f["dim"]), asInt(f["cx"]), asInt(f["cz"]),
-			asInt(f["digest"]), asInt(f["prev_digest"]), asStr(f["trigger"]),
-			asInt(f["leaves"]), asInt(f["max_err"]), asInt(f["class_mask"]),
-			featVec, vecBlob,
 		)
 	case "motion_vector":
 		_, _ = tx.Exec(

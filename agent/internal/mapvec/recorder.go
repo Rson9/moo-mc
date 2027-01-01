@@ -2,11 +2,9 @@ package mapvec
 
 import (
 	"context"
-	"math"
 	"sync/atomic"
 	"time"
 
-	"github.com/minorcell/moo-mc/agent/internal/telemetry"
 	"github.com/minorcell/moo-mc/agent/internal/world"
 )
 
@@ -66,40 +64,13 @@ func (r *Recorder) Notify(kind world.ChunkEvent, dim string, key world.ChunkKey,
 	}
 }
 
-func (r *Recorder) commitSummary(dim string, sum Summary, trigger string, nearPlayer bool) {
-	changed, prevDigest, enc := r.Store.Put(dim, sum)
+func (r *Recorder) commitSummary(dim string, sum Summary, trigger string) {
+	changed, _, _ := r.Store.Put(dim, sum)
 	if !changed {
 		return
 	}
 	r.Changed.Add(1)
-	// Log spatio-temporal vector delta into telemetry.db whenever a chunk changed via block edit
-	// or sits within the player's active 5-chunk radius (captures base builds, farm tilling,
-	// creeper craters, and nearby terrain evolution without flooding distant horizon loads).
-	if nearPlayer || prevDigest != 0 || trigger == "changed" {
-		telemetry.Emit("chunk_vector", map[string]any{
-			"dim":         dim,
-			"cx":          int(sum.CX),
-			"cz":          int(sum.CZ),
-			"digest":      int64(sum.Digest),
-			"prev_digest": int64(prevDigest),
-			"trigger":     trigger,
-			"leaves":      len(sum.Leaves),
-			"max_err":     int(sum.MaxErr),
-			"class_mask":  int(sum.Mask),
-			"feat_vec":    append([]byte(nil), sum.Feat[:]...),
-			"vec_blob":    append([]byte(nil), enc...),
-		})
-	}
-}
-
-func isNearPlayer(w *world.World, cx, cz int32) bool {
-	if w == nil {
-		return false
-	}
-	px, _, pz := w.Pos()
-	pcx, pcz := int32(int(math.Floor(px))>>4), int32(int(math.Floor(pz))>>4)
-	dx, dz := cx-pcx, cz-pcz
-	return dx >= -5 && dx <= 5 && dz >= -5 && dz <= 5
+	// Map vectors stay in the dedicated navigation map store (map_vectors.bin), never telemetered.
 }
 
 func (r *Recorder) Run(ctx context.Context, w *world.World) {
@@ -125,7 +96,7 @@ func (r *Recorder) Run(ctx context.Context, w *world.World) {
 					sum := BuildSummary(e.ch, e.dim, DefaultTol, t0.Unix())
 					r.Encoded.Add(1)
 					r.EncodeNs.Add(time.Since(t0).Nanoseconds())
-					r.commitSummary(e.dim, sum, "unload", isNearPlayer(w, e.key.X, e.key.Z))
+					r.commitSummary(e.dim, sum, "unload")
 				}
 			case world.ChunkLoaded:
 				k := pkey{e.dim, e.key}
@@ -159,7 +130,7 @@ func (r *Recorder) Run(ctx context.Context, w *world.World) {
 				if has {
 					r.Encoded.Add(1)
 					r.EncodeNs.Add(time.Since(t0).Nanoseconds())
-					r.commitSummary(k.dim, sum, pe.trigger, isNearPlayer(w, k.key.X, k.key.Z))
+					r.commitSummary(k.dim, sum, pe.trigger)
 				}
 				done++
 			}
