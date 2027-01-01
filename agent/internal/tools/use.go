@@ -521,7 +521,74 @@ func (tb *Toolbox) useFishingRod(ctx context.Context) map[string]any {
 	}
 }
 
+// useEat eats one item by default; until_full=true or count>1 loops locally until full/requested
+// count/context cancellation/no food remains, avoiding repeated LLM eat calls.
 func (tb *Toolbox) useEat(ctx context.Context, args map[string]any) map[string]any {
+	untilFull := boolArg(args, "until_full", false)
+	count := intArg(args, "count", 1)
+	if untilFull {
+		count = 64
+	}
+	if count < 1 {
+		count = 1
+	}
+	if count > 64 {
+		count = 64
+	}
+	if count == 1 && !untilFull {
+		return tb.useEatOnce(ctx, args)
+	}
+	ateItems := []string{}
+	var last map[string]any
+	for i := 0; i < count; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		if untilFull {
+			tb.World.Mu.RLock()
+			curFood := tb.World.Food
+			tb.World.Mu.RUnlock()
+			if curFood >= 20 {
+				break
+			}
+		}
+		res := tb.useEatOnce(ctx, args)
+		last = res
+		if okv, _ := res["ok"].(bool); !okv {
+			if len(ateItems) == 0 {
+				return res
+			}
+			break
+		}
+		if already, _ := res["alreadyFull"].(bool); already {
+			break
+		}
+		if nm, _ := res["ate"].(string); nm != "" {
+			ateItems = append(ateItems, nm)
+		}
+		if count == 1 {
+			break
+		}
+	}
+	if len(ateItems) == 0 {
+		if last != nil {
+			return last
+		}
+		return map[string]any{"ok": false, "reason": "no_food", "hint": "没有可食用食物。"}
+	}
+	tb.World.Mu.RLock()
+	finalFood := tb.World.Food
+	tb.World.Mu.RUnlock()
+	out := map[string]any{"ok": true, "ate": ateItems[len(ateItems)-1], "ate_items": ateItems, "count": len(ateItems), "food": finalFood}
+	if last != nil {
+		if fv, ok := last["food"]; ok {
+			out["food"] = fv
+		}
+	}
+	return out
+}
+
+func (tb *Toolbox) useEatOnce(ctx context.Context, args map[string]any) map[string]any {
 	tb.World.Mu.RLock()
 	oldFood := tb.World.Food
 	tb.World.Mu.RUnlock()
@@ -2561,6 +2628,16 @@ func inferDefaultEquipSlot(itemName string) string {
 }
 
 func (tb *Toolbox) useEquip(args map[string]any) map[string]any {
+	kw := strings.ToLower(strings.TrimSpace(strArg(args, "item")))
+	if kw == "best" || boolArg(args, "auto", false) || strings.EqualFold(strArg(args, "op"), "best") {
+		upgraded := tb.AutoEquipBestGear()
+		out := map[string]any{"ok": true, "equipped": upgraded}
+		if len(upgraded) == 0 {
+			out["already_best"] = true
+			out["hint"] = "当前已穿的护甲/副手已是最优，无需更换。"
+		}
+		return out
+	}
 	if batch := parseBatchItems(args); len(batch) > 0 {
 		var equipped []map[string]any
 		var failed []map[string]any

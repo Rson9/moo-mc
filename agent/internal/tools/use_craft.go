@@ -596,6 +596,14 @@ func (tb *Toolbox) useCraftInternal(ctx context.Context, args map[string]any, de
 	keepTable, _ := args["_keep_table"].(bool)
 	if chosen.NeedsTable {
 		tables := tb.findBlocksByKeyword("crafting_table", 12, 1)
+		if len(tables) == 0 && inv["crafting_table"] == 0 && depth < 4 && !seen["crafting_table"] {
+			// Outcome-complete: if we lack a nearby table but can craft one from carried materials, do it once.
+			sub := tb.useCraftInternal(ctx, map[string]any{"item": "crafting_table", "count": 1}, depth+1, seen)
+			if okv, _ := sub["ok"].(bool); okv {
+				tb.syncInventoryNow()
+				inv = tb.World.InvSummary()
+			}
+		}
 		if len(tables) == 0 && inv["crafting_table"] > 0 {
 			// Auto-place a carried crafting_table nearby (including adjacent wall tops dy=+1,
 			// step-downs dy=-1, and 2-block-away bridge cells) and reclaim it after crafting!

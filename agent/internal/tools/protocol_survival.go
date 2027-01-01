@@ -472,6 +472,31 @@ func (tb *Toolbox) useSmeltProto(ctx context.Context, op string, bx, by, bz int,
 			outSlot = tb.World.OpenSlots[2]
 		}
 		tb.World.Mu.RUnlock()
+		if (outSlot.Count <= 0 || outSlot.Name == "") && boolArg(args, "wait", false) {
+			maxWait := time.Duration(intArg(args, "wait_seconds", 30)) * time.Second
+			if maxWait < 2*time.Second {
+				maxWait = 2 * time.Second
+			}
+			if maxWait > 90*time.Second {
+				maxWait = 90 * time.Second
+			}
+			waitEnd := time.Now().Add(maxWait)
+			for time.Now().Before(waitEnd) && ctx.Err() == nil {
+				time.Sleep(250 * time.Millisecond)
+				tb.World.Mu.RLock()
+				if len(tb.World.OpenSlots) > 2 {
+					outSlot = tb.World.OpenSlots[2]
+				}
+				var inSlot world.Slot
+				if len(tb.World.OpenSlots) > 0 {
+					inSlot = tb.World.OpenSlots[0]
+				}
+				tb.World.Mu.RUnlock()
+				if (outSlot.Count > 0 && outSlot.Name != "") || inSlot.Count <= 0 {
+					break
+				}
+			}
+		}
 		if outSlot.Count <= 0 || outSlot.Name == "" {
 			return map[string]any{"ok": false, "op": "take", "pos": [3]int{bx, by, bz}, "reason": "no_output", "hint": "熔炉产物槽目前为空。"}
 		}
