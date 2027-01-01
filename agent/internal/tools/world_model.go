@@ -487,12 +487,7 @@ func (m SemanticWorldModel) RenderForPrompt() string {
 		base += fmt.Sprintf(" | 向量地形=[已记%d区块, 平坦建址:[%d,%d,%d], 林:%d%%, 水:%d%%]",
 			m.VectorMap.ChunksKnown, fs[0], fs[1], fs[2], m.VectorMap.ForestPct, m.VectorMap.WaterPct)
 	}
-	if len(m.GoalOptions) > 0 {
-		var parts []string
-		for i, o := range m.GoalOptions {
-			parts = append(parts, fmt.Sprintf("%d.[%s/%s] %s (ROI分:%.0f, ~%.0fs, 险:%.2f)", i+1, o.Goal, o.Horizon, o.Label, o.Score, o.EstSec, o.Risk))
-		}
-		base += "\n目标达成ROI评估（高分优先）：" + strings.Join(parts, " ; ")
-	}
+	// NOTE: GoalOptions carries heuristic ROI scores/time/risk estimates; they are internal advisory
+	// analytics and intentionally NOT injected into the LLM prompt as authoritative priorities.
 	return base
 }

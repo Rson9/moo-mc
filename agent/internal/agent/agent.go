@@ -289,6 +289,9 @@ func (a *MooAgent) buildPerceptionFrame(tb *tools.Toolbox, queued []string, incl
 			if len(st.NextSteps) > 0 {
 				proj["next_steps"] = st.NextSteps
 			}
+			if st.CerebellumFocus != "" {
+				proj["cerebellum_focus"] = st.CerebellumFocus
+			}
 			frame["active_project"] = proj
 		}
 	}
@@ -1226,6 +1229,10 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			return ""
 		}
 		st := a.brain.GetStrategyPlan()
+		// Slow brain explicitly chooses the cerebellum focus as a fact; text is fallback only.
+		if f := strings.ToLower(strings.TrimSpace(st.CerebellumFocus)); f != "" {
+			return f
+		}
 		hint := st.Stage + " " + st.Strategy
 		if len(st.NextSteps) > 0 {
 			hint += " " + st.NextSteps[0]

@@ -78,7 +78,12 @@ func (tb *Toolbox) resolveAutoFocus(base string) string {
 		return f
 	}
 	if tb != nil && tb.PlanHint != nil {
-		if f := classifyPlanFocus(tb.PlanHint()); f != "" {
+		hint := strings.ToLower(strings.TrimSpace(tb.PlanHint()))
+		// Slow brain may provide an explicit focus token directly (LLM decision, no keyword mapping).
+		if hint == "survival" || isPlanFocus(hint) {
+			return hint
+		}
+		if f := classifyPlanFocus(hint); f != "" {
 			return f
 		}
 	}

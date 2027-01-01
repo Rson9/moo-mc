@@ -408,7 +408,7 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 			telemetry.SaveLesson(plan.Stage, plan.Lesson, plan.Stage, "planner")
 		}
 		a.brain.SetStrategyPlan(plan)
-		a.Log("SYS", fmt.Sprintf("[PLANNER] 慢脑战略更新 (%s, trigger=%s) -> 阶段「%s」: %s", plan.Model, wakeReason, plan.Stage, plan.Strategy))
+		a.Log("SYS", fmt.Sprintf("[PLANNER] 慢脑战略更新 (%s, trigger=%s) -> 阶段「%s」: %s | cerebellum_focus=%s", plan.Model, wakeReason, plan.Stage, plan.Strategy, plan.CerebellumFocus))
 
 		// Never clobber Fast Brain's healthy active tactical todos; only seed if empty/done or gated ResetTodos.
 		curTodos := a.todos.List()
