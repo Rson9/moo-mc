@@ -448,55 +448,74 @@ def _obs_from_progress_row(p_row, elev_delta=0.0, has_chasm=False):
     return vec
 
 
-def load_real_traces_sqlite(db_path):
-    """Multi-table real telemetry loader for MOOW v2 (36-dim, 16-action):
+def load_real_traces_sqlite(db_path, world_id="", since_ms=0, until_ms=0):
+    """Multi-table real telemetry loader for MOOW v2 (36-dim, 16-action), scoped to one world/time window:
       1) Native v4 (144B) rl_traces + v3 (128B) rl_traces backfilled to 36-dim via `progress` & `pathfinds`
       2) Mined real transitions for new v2 actions (`repair_structure`, `bridge_gap`, `expedition_advance`,
          and steep-elevation negative margins) from `struct_events`, `tasks`, `tool_calls`, and `pathfinds`
-      3) Layer-3 build-epoch off-policy filtering (masks pre-d336e8e3 crop-guard false farm failures)."""
+      3) Layer-3 build-epoch off-policy filtering (masks pre-d336e8e3 crop-guard false farm failures).
+      `world_id` / `since_ms` / `until_ms` prevent cross-world or stale-policy contamination."""
     if not db_path or not os.path.exists(db_path):
         return None
     action_to_idx = {name: i for i, name in enumerate(ACTION_NAMES)}
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
-        prog_rows = conn.execute(
-            """
-            SELECT ts_ms, build, dim, x, y, z, hp, food, inv_used, inv_value, pick_tier,
+        if world_id and (since_ms <= 0 or until_ms <= 0):
+            wrow = conn.execute("SELECT first_ts_ms, last_ts_ms FROM worlds WHERE id = ?", (world_id,)).fetchone()
+            if wrow:
+                if since_ms <= 0 and wrow[0]:
+                    since_ms = int(wrow[0])
+                if until_ms <= 0 and wrow[1]:
+                    until_ms = int(wrow[1]) + 60_000
+            elif since_ms <= 0:
+                r = conn.execute("SELECT MIN(ts_ms) FROM rl_traces WHERE world_id = ?", (world_id,)).fetchone()
+                if r and r[0]:
+                    since_ms = int(r[0])
+        if until_ms <= 0:
+            until_ms = 10**15
+        ts_where = "ts_ms >= ? AND ts_ms <= ?"
+        prog_q = f"""SELECT ts_ms, build, dim, x, y, z, hp, food, inv_used, inv_value, pick_tier,
                    edible, focus, todo, farmland, crops_mature, struct_total, struct_missing,
                    hostile_dist, underground, is_night
-            FROM progress ORDER BY ts_ms ASC
-            """
-        ).fetchall()
+            FROM progress WHERE {ts_where}"""
+        prog_args = [since_ms, until_ms]
+        if world_id:
+            prog_q += " AND world_id = ?"
+            prog_args.append(world_id)
+        prog_q += " ORDER BY ts_ms ASC"
+        prog_rows = conn.execute(prog_q, prog_args).fetchall()
         pf_rows = conn.execute(
-            """
-            SELECT ts_ms, dim, sy, gy, ok, reason, blocks_placed
-            FROM pathfinds ORDER BY ts_ms ASC
-            """
+            f"""SELECT ts_ms, dim, sy, gy, ok, reason, blocks_placed
+            FROM pathfinds WHERE {ts_where} ORDER BY ts_ms ASC""",
+            (since_ms, until_ms),
         ).fetchall()
-        rl_rows = conn.execute(
-            """
-            SELECT ts_ms, dim, obs_blob, action, reward, source, delta_inv_val, delta_y, delta_hp,
+        rl_q = f"""SELECT ts_ms, dim, obs_blob, action, reward, source, delta_inv_val, delta_y, delta_hp,
                    ok, valid_mask, obs_schema_ver
             FROM rl_traces
             WHERE obs_schema_ver IN (3, 4)
               AND length(obs_blob) IN (128, 144)
               AND chosen_by != 'explore'
-            ORDER BY ts_ms ASC
-            """
-        ).fetchall()
+              AND {ts_where}"""
+        rl_args = [since_ms, until_ms]
+        if world_id:
+            rl_q += " AND world_id = ?"
+            rl_args.append(world_id)
+        rl_q += " ORDER BY ts_ms ASC"
+        rl_rows = conn.execute(rl_q, rl_args).fetchall()
         repair_rows = conn.execute(
-            "SELECT ts_ms, done, missing, total FROM struct_events WHERE kind='repair' AND done > 0 ORDER BY ts_ms ASC"
+            f"SELECT ts_ms, done, missing, total FROM struct_events WHERE kind='repair' AND done > 0 AND {ts_where} ORDER BY ts_ms ASC",
+            (since_ms, until_ms),
         ).fetchall()
         bridge_rows = conn.execute(
-            "SELECT ts_ms, status, done_steps FROM tasks WHERE phase='end' AND kind='bridge' ORDER BY ts_ms ASC"
+            f"SELECT ts_ms, status, done_steps FROM tasks WHERE phase='end' AND kind='bridge' AND {ts_where} ORDER BY ts_ms ASC",
+            (since_ms, until_ms),
         ).fetchall()
         exp_go_rows = conn.execute(
-            """
-            SELECT ts_ms, dim, args, ok, reason, x0, y0, z0, x1, y1, z1, hp0, hp1
+            f"""SELECT ts_ms, dim, args, ok, reason, x0, y0, z0, x1, y1, z1, hp0, hp1
             FROM tool_calls
-            WHERE tool='go' AND dim IN ('the_end', 'the_nether') AND dup = 0
-            ORDER BY ts_ms ASC
-            """
+            WHERE tool='go' AND dim IN ('the_end', 'the_nether') AND dup = 0 AND {ts_where}
+            ORDER BY ts_ms ASC""",
+            (since_ms, until_ms),
         ).fetchall()
     finally:
         conn.close()
@@ -598,10 +617,15 @@ def load_real_traces_sqlite(db_path):
             m[idx] = 1.0
 
         if ok_flag == 1:
-            inv_bonus = 0.0 if act in ("stash", "drop_clutter") else 0.02 * max(-20.0, min(50.0, float(d_inv or 0.0)))
-            dyn_rew = float(rew) + inv_bonus + 0.15 * float(d_hp or 0.0)
-            if act == "escape_surface" and float(rew) > 0 and (d_y or 0) > 0:
-                dyn_rew += min(1.5, 0.15 * float(d_y))
+            # KPI-aligned weighting: favor transitions that improved real survival/value outcomes
+            # (inventory value delta, HP delta, upward escape) instead of hand-authored per-action reward shaping.
+            inv_term = 0.0 if act in ("stash", "drop_clutter") else 0.03 * max(-20.0, min(50.0, float(d_inv or 0.0)))
+            hp_term = 0.12 * float(d_hp or 0.0)
+            dyn_rew = 0.35 + inv_term + hp_term
+            if act == "escape_surface" and (d_y or 0) > 0:
+                dyn_rew += min(1.0, 0.10 * float(d_y))
+            if float(rew) < 0:  # keep explicit failure-labelled positives weak
+                dyn_rew *= 0.5
             if dyn_rew <= 0:
                 continue
             obs_list.append(vec)
@@ -764,8 +788,8 @@ def sample_sim_replay_states(lib, prior_seq, n_states=16384):
     return np.concatenate(collected, axis=0)
 
 
-def finetune_goal_from_sqlite(lib, goal_seq, db_path, device, epochs=32, lr=7e-4, replay_kl_coef=0.85):
-    data = load_real_traces_sqlite(db_path)
+def finetune_goal_from_sqlite(lib, goal_seq, db_path, device, epochs=32, lr=7e-4, replay_kl_coef=0.85, world_id="", since_ms=0, until_ms=0):
+    data = load_real_traces_sqlite(db_path, world_id=world_id, since_ms=since_ms, until_ms=until_ms)
     if data is None:
         return goal_seq
     obs_np, act_np, w_np, mask_np, sign_np = data
@@ -868,11 +892,27 @@ def main():
     base_dir = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
     out_path = os.path.join(base_dir, "policy_weights.bin")
     db_path = None
+    world_id = ""
+    since_ms = 0
+    until_ms = 0
     args = sys.argv[1:]
+    skip_next = False
     for i, a in enumerate(args):
-        if a == "--telemetry-db" and i + 1 < len(args):
-            db_path = args[i + 1]
-        elif not a.startswith("-") and (i == 0 or args[i - 1] != "--telemetry-db"):
+        if skip_next:
+            skip_next = False
+            continue
+        if a in ("--telemetry-db", "--world-id", "--since-ms", "--until-ms") and i + 1 < len(args):
+            val = args[i + 1]
+            skip_next = True
+            if a == "--telemetry-db":
+                db_path = val
+            elif a == "--world-id":
+                world_id = val
+            elif a == "--since-ms":
+                since_ms = int(val)
+            elif a == "--until-ms":
+                until_ms = int(val)
+        elif not a.startswith("-"):
             out_path = a
     device = torch.device(
         "cuda" if torch.cuda.is_available()
@@ -883,7 +923,7 @@ def main():
     sim_rew0, sim_deaths0 = eval_policy_on_sim(lib, goal_seq)
     print(f"[eval-sim] Pre-finetune greedy sim reward={sim_rew0:+.3f}/step (deaths={sim_deaths0}/256)")
     if db_path:
-        goal_seq = finetune_goal_from_sqlite(lib, goal_seq, db_path, device)
+        goal_seq = finetune_goal_from_sqlite(lib, goal_seq, db_path, device, world_id=world_id, since_ms=since_ms, until_ms=until_ms)
         sim_rew1, sim_deaths1 = eval_policy_on_sim(lib, goal_seq)
         print(f"[eval-sim] Post-finetune greedy sim reward={sim_rew1:+.3f}/step (deaths={sim_deaths1}/256)")
         assert sim_rew1 >= 1.05, f"Catastrophic forgetting detected: sim_rew1={sim_rew1:+.3f}"

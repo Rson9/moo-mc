@@ -731,10 +731,28 @@ func (tb *Toolbox) Task(args map[string]any) map[string]any {
 			if length > 32 {
 				length = 32
 			}
+			var targetPos *[3]int
+			if raw, ok := args["to"]; ok {
+				if p, okp := parsePos3(raw); okp {
+					targetPos = &p
+				}
+			}
+			if targetPos == nil {
+				if raw := strings.TrimSpace(strArg(args, "target")); strings.Count(raw, ",") == 2 {
+					var tx, ty, tz int
+					if n, err := fmt.Sscanf(raw, "%d,%d,%d", &tx, &ty, &tz); err == nil && n == 3 {
+						p := [3]int{tx, ty, tz}
+						targetPos = &p
+					}
+				}
+			}
 			hasTargetY := false
 			targetY := 0
 			if _, ok := args["target_y"]; ok {
 				targetY = intArg(args, "target_y", 0)
+				hasTargetY = true
+			} else if targetPos != nil {
+				targetY = targetPos[1]
 				hasTargetY = true
 			} else if ore := strings.ToLower(strings.TrimSpace(strArg(args, "target"))); ore != "" {
 				switch {
@@ -751,15 +769,21 @@ func (tb *Toolbox) Task(args map[string]any) map[string]any {
 				}
 			}
 			if label == "" {
-				if hasTargetY {
+				if targetPos != nil {
+					label = fmt.Sprintf("朝目标 [%d,%d,%d] 掘进接近", targetPos[0], targetPos[1], targetPos[2])
+				} else if hasTargetY {
 					label = fmt.Sprintf("后台阶梯下潜至 Y=%d 并掘进矿道 %d 格", targetY, length)
 				} else {
 					label = fmt.Sprintf("后台自动掘进矿道 %d 格", length)
 				}
 			}
+			hint := "后台自动掘进矿道已启动，本地引擎将自动下潜至目标矿层、防岩浆、开采沿途矿脉并插火把；也可传 to:[x,y,z] 朝已知坐标（如 out_of_reach 的矿石）掘进接近。"
 			return dispatch("mine", label, length, func(ctx context.Context, id string) (string, string, map[string]int) {
+				if targetPos != nil {
+					return tb.runMineTask(ctx, tr, id, dir, length, targetY, hasTargetY, *targetPos)
+				}
 				return tb.runMineTask(ctx, tr, id, dir, length, targetY, hasTargetY)
-			}, "后台自动掘进矿道已启动，本地引擎将自动下潜至目标矿层、防岩浆、开采沿途矿脉并插火把。")
+			}, hint)
 
 		case "steps":
 			rawSteps, ok := args["steps"].([]any)
@@ -2699,6 +2723,7 @@ func taskToolDef(desc map[string]any) ToolDef {
 					"kind":        map[string]any{"type": "string", "enum": []string{"auto", "gather", "farm", "follow", "explore", "stash", "hunt", "bridge", "stair", "mine", "steps"}, "description": "start/queue 时必填：auto=自主持续生存巡航, gather=循环采集方块(找不到会自动外拓), farm=农田全自动经营(收割成熟作物+补种空耕地+农田被毁时自动造锄头在水边开垦重建), stash=整理存箱, hunt=狩猎食用动物(找不到会自动外拓；会猎杀半径内最近目标，不替你判断是否保留繁殖群；如需保留请手动选择目标或先繁殖), bridge=沿方向自动潜行清障连续铺桥(最多96格), stair=沿方向自动清3格净空连续向上/向下搭建斜向安全阶梯(最多32级，防窒息防摔落), mine=沿方向自动安全掘进矿道+挖沿途矿脉+插火把(最多32格), follow=持续跟随玩家, explore=探索周边, steps=后台无缝顺序执行多步队列"},
 					"target":      map[string]any{"type": "string", "description": "gather 目标方块(如 oak_log/log/coal_ore/iron_ore/stone)、stair 可选阶梯方块名、farm 作物(wheat/carrots/potatoes/beetroots)、或 follow 目标玩家名"},
 					"items":       map[string]any{"type": "array", "description": "可选：stash 任务要存入箱子的物品清单 [{item,count}]（不填则用默认整理启发式）；由你决定存什么"},
+					"to":          map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "mine 任务可选目标坐标 [x,y,z]：自动朝该坐标掘进/下潜接近（适合接近看得到但 out_of_reach 的矿石）"},
 					"count":       map[string]any{"type": "integer", "description": "gather 采集数量(1~32, 默认8)、bridge 铺桥长度(4~96)、stair 阶梯级数(1~32, 默认8) 或 explore 推进段数(1~8, 默认4)"},
 					"radius":      map[string]any{"type": "integer", "description": "搜索半径（gather 默认28，farm 默认16）"},
 					"distance":    map[string]any{"type": "integer", "description": "follow 保持距离（格，默认4）"},

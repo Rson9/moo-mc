@@ -260,7 +260,7 @@ func (tb *Toolbox) runBridgeTask(ctx context.Context, tr *TaskRunner, id, dir st
 // runMineTask digs a safe 1x2 tunnel (or staircase descent to targetY when hasTargetY && curY > targetY)
 // locally in Go (0 LLM calls), automatically checking for adjacent lava, expanding exposed ore veins,
 // bridging floor pits, and placing torches every 7 blocks.
-func (tb *Toolbox) runMineTask(ctx context.Context, tr *TaskRunner, id, dir string, length, targetY int, hasTargetY bool) (string, string, map[string]int) {
+func (tb *Toolbox) runMineTask(ctx context.Context, tr *TaskRunner, id, dir string, length, targetY int, hasTargetY bool, targetPos ...[3]int) (string, string, map[string]int) {
 	if tb.World == nil {
 		return "failed", "world_not_ready", nil
 	}
@@ -284,12 +284,23 @@ func (tb *Toolbox) runMineTask(ctx context.Context, tr *TaskRunner, id, dir stri
 	curX := int(math.Floor(px))
 	curY := int(math.Floor(py))
 	curZ := int(math.Floor(pz))
+	var tgt *[3]int
+	if len(targetPos) > 0 {
+		tgt = &targetPos[0]
+	}
 
 	dugSteps := 0
 	oresMined := 0
 	consecutiveFails := 0
 	totalBudget := length
-	if hasTargetY && curY > targetY {
+	if tgt != nil {
+		hdist := absIntLocal(tgt[0]-curX) + absIntLocal(tgt[2]-curZ)
+		desc := 0
+		if hasTargetY && curY > targetY {
+			desc = min(curY-targetY, 48)
+		}
+		totalBudget = min(128, max(length, hdist+desc+4))
+	} else if hasTargetY && curY > targetY {
 		descent := curY - targetY
 		if descent > 48 {
 			descent = 48
@@ -314,6 +325,47 @@ func (tb *Toolbox) runMineTask(ctx context.Context, tr *TaskRunner, id, dir stri
 			}
 		}
 
+		// When targeting known coordinates, recompute the horizontal direction each step and stop when close.
+		if tgt != nil {
+			tx, tz := tgt[0]-curX, tgt[2]-curZ
+			if absIntLocal(tx) <= 1 && absIntLocal(tz) <= 1 && absIntLocal(tgt[1]-curY) <= 2 {
+				break
+			}
+			dx, dz = 0, 0
+			if absIntLocal(tx) >= absIntLocal(tz) {
+				if tx > 0 {
+					dx = 1
+				} else if tx < 0 {
+					dx = -1
+				} else if tz > 0 {
+					dz = 1
+				} else if tz < 0 {
+					dz = -1
+				}
+			} else {
+				if tz > 0 {
+					dz = 1
+				} else if tz < 0 {
+					dz = -1
+				} else if tx > 0 {
+					dx = 1
+				} else if tx < 0 {
+					dx = -1
+				}
+			}
+			if dx > 0 {
+				dirLabel = "东"
+			} else if dx < 0 {
+				dirLabel = "西"
+			} else if dz > 0 {
+				dirLabel = "南"
+			} else if dz < 0 {
+				dirLabel = "北"
+			}
+			if dx == 0 && dz == 0 {
+				break
+			}
+		}
 		descending := hasTargetY && curY > targetY
 		nx := curX + dx
 		ny := curY
@@ -407,6 +459,13 @@ func (tb *Toolbox) runMineTask(ctx context.Context, tr *TaskRunner, id, dir stri
 	}
 	if dugSteps == 0 && oresMined == 0 {
 		return "failed", fmt.Sprintf("向%s掘进矿道受阻（0 格进展，终点 [%d,%d,%d]）", dirLabel, curX, curY, curZ), tb.diffInvSafe(beforeInv)
+	}
+	if tgt != nil {
+		reach := absIntLocal(tgt[0]-curX)+absIntLocal(tgt[1]-curY)+absIntLocal(tgt[2]-curZ) <= 4
+		return "completed", fmt.Sprintf("向目标 [%d,%d,%d] 掘进 %d 格，终点 [%d,%d,%d]（距离目标 %d 格，%s，顺手采矿 %d 块）",
+			tgt[0], tgt[1], tgt[2], dugSteps, curX, curY, curZ,
+			absIntLocal(tgt[0]-curX)+absIntLocal(tgt[1]-curY)+absIntLocal(tgt[2]-curZ),
+			map[bool]string{true: "已进入可达范围", false: "尚未接近"}[reach], oresMined), tb.diffInvSafe(beforeInv)
 	}
 	return "completed", fmt.Sprintf("向%s自动矿道掘进完成（%d 格，顺手采矿 %d 块，终点 [%d,%d,%d]）", dirLabel, dugSteps, oresMined, curX, curY, curZ), tb.diffInvSafe(beforeInv)
 }

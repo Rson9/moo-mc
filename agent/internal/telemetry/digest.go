@@ -404,6 +404,15 @@ func WorldDigest() string {
 		if total > 0 {
 			lines = append(lines, fmt.Sprintf("小脑自主步：%d 次；动作分布：%s", total, strings.Join(items, "、")))
 		}
+		recentSince := now - 30*60*1000
+		if recentSince < firstTs {
+			recentSince = firstTs
+		}
+		var rn int
+		var ravg float64
+		if err := db.QueryRow(`SELECT COUNT(*), COALESCE(AVG(reward),0) FROM auto_steps WHERE ts_ms >= ?`, recentSince).Scan(&rn, &ravg); err == nil && rn > 0 {
+			lines = append(lines, fmt.Sprintf("小脑近30分钟：%d 步，平均奖励%+.2f", rn, ravg))
+		}
 	}
 
 	// 4c. Cumulative tool/action failure reasons (facts for the slow brain to spot recurring blockers).
