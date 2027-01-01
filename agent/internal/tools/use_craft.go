@@ -418,14 +418,42 @@ func (tb *Toolbox) useCraft(ctx context.Context, args map[string]any) map[string
 		// Rank candidate recipes by fewest missing ingredients and compute recursive raw-material hints
 		// (Voyager failedCraftFeedback + Mindcraft getDetailedCraftingPlan).
 		bestMissing, bestHint := diagnoseMissingIngredients(inv, cands, times)
+		// Add factual acquisition context (e.g. nearby furnace + carried smelt precursors) so the brain
+		// can pick the next concrete step instead of retrying the same craft blindly.
+		var facts []string
+		for k := range bestMissing {
+			if inputs := proto.SmeltInputsFor(k); len(inputs) > 0 {
+				var carried []string
+				for _, in := range inputs {
+					if c := inv[in]; c > 0 {
+						carried = append(carried, fmt.Sprintf("%s×%d", in, c))
+					}
+				}
+				if len(carried) > 0 {
+					nearFurnace := len(tb.findBlocksByKeyword("furnace", 12, 1)) > 0 || inv["furnace"] > 0
+					furn := "附近无熔炉"
+					if nearFurnace {
+						furn = "附近有熔炉"
+					}
+					facts = append(facts, fmt.Sprintf("%s 可用背包原料熔炼：%s（%s）", k, strings.Join(carried, "、"), furn))
+				}
+			}
+		}
+		hint := bestHint
+		if len(facts) > 0 {
+			hint += "；" + strings.Join(facts, "；")
+		}
 		out := map[string]any{
 			"ok":     false,
 			"reason": "missing_ingredients",
 			"item":   itemKw,
-			"hint":   bestHint,
+			"hint":   hint,
 		}
 		if len(bestMissing) > 0 {
 			out["missing"] = bestMissing
+		}
+		if len(facts) > 0 {
+			out["acquisition_facts"] = facts
 		}
 		return out
 	}

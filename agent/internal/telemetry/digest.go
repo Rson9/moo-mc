@@ -387,6 +387,41 @@ func WorldDigest() string {
 			thinkPct, bTurns, float64(bMs)/1000, pRuns, float64(pMs)/1000, toolPct, tCalls))
 	}
 
+	// 4b. Cerebellum (local autonomous policy) behavior facts: action volume and reward outcomes.
+	if arows, err := db.Query(`SELECT chosen_goal, COUNT(*), COALESCE(AVG(reward),0) FROM auto_steps WHERE ts_ms >= ? GROUP BY chosen_goal ORDER BY COUNT(*) DESC LIMIT 8`, firstTs); err == nil {
+		var total int
+		var items []string
+		for arows.Next() {
+			var goal string
+			var n int
+			var avg float64
+			if arows.Scan(&goal, &n, &avg) == nil {
+				total += n
+				items = append(items, fmt.Sprintf("%s×%d(平均奖励%+.2f)", goal, n, avg))
+			}
+		}
+		arows.Close()
+		if total > 0 {
+			lines = append(lines, fmt.Sprintf("小脑自主步：%d 次；动作分布：%s", total, strings.Join(items, "、")))
+		}
+	}
+
+	// 4c. Cumulative tool/action failure reasons (facts for the slow brain to spot recurring blockers).
+	if frows, err := db.Query(`SELECT COALESCE(NULLIF(reason,''),tool), COUNT(*) c FROM tool_calls WHERE ts_ms >= ? AND ok = 0 GROUP BY 1 ORDER BY c DESC LIMIT 5`, firstTs); err == nil {
+		var parts []string
+		for frows.Next() {
+			var reason string
+			var n int
+			if frows.Scan(&reason, &n) == nil && reason != "" {
+				parts = append(parts, fmt.Sprintf("%s×%d", reason, n))
+			}
+		}
+		frows.Close()
+		if len(parts) > 0 {
+			lines = append(lines, "工具失败主因："+strings.Join(parts, "、"))
+		}
+	}
+
 	// 5. Progress snapshot: inventory value curve, pick tier, structures.
 	if len(snaps) > 0 {
 		last := snaps[len(snaps)-1]
@@ -413,7 +448,7 @@ func WorldDigest() string {
 	}
 
 	out := strings.Join(lines, "\n")
-	return TruncateRunes(out, 2200)
+	return TruncateRunes(out, 3200)
 }
 
 func shortToolCall(tool, args string, ok bool, reason string) string {
@@ -548,6 +583,22 @@ func RecentDeathsDigest(limit int) string {
 					}
 					parts = append(parts, "丢失:"+strings.Join(its, ","))
 				}
+			}
+		}
+		// Recent cerebellum (auto_steps) decisions before death, if the bot was in autonomous mode.
+		cq := `SELECT chosen_goal, COALESCE(action,''), COALESCE(reward,0), COALESCE(focus,'') FROM auto_steps WHERE ts_ms BETWEEN ? AND ? ORDER BY ts_ms DESC LIMIT 2`
+		if crows, err := db.Query(cq, d.ts-180000, d.ts); err == nil {
+			var carr []string
+			for crows.Next() {
+				var goal, action, focus string
+				var rew float64
+				if crows.Scan(&goal, &action, &rew, &focus) == nil && goal != "" {
+					carr = append(carr, fmt.Sprintf("%s→%s(奖励%+.1f)", goal, action, rew))
+				}
+			}
+			crows.Close()
+			if len(carr) > 0 {
+				parts = append(parts, "小脑:"+strings.Join(carr, " / "))
 			}
 		}
 		// Last 3 actions before death.

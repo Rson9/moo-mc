@@ -45,6 +45,48 @@ var DefaultReminderRules = []ReminderRule{
 		Name:  "causal_no_progress",
 		Match: matchCausalNoProgress,
 	},
+	{
+		Name:  "repeated_same_failure",
+		Match: matchRepeatedSameFailure,
+	},
+}
+
+// matchRepeatedSameFailure notices the same failure reason recurring across the last few
+// non-read actions even when other steps intervene (e.g. repeatedly crafting an item that
+// keeps failing with missing_ingredients). It only reports the pattern as a fact/hint.
+func matchRepeatedSameFailure(history []Message) string {
+	reasons := map[string]int{}
+	checked := 0
+	for i := len(history) - 1; i >= 0 && checked < 8; i-- {
+		m := history[i]
+		if m.Role != "tool" || m.Name == "observe" || m.Name == "wiki" || m.Name == "todo" || m.Name == "mark" || m.Name == "task" {
+			continue
+		}
+		checked++
+		s, ok := m.Content.(string)
+		if !ok {
+			continue
+		}
+		var out map[string]any
+		if json.Unmarshal([]byte(s), &out) != nil {
+			continue
+		}
+		if okv, exists := out["ok"].(bool); exists && !okv {
+			if r, _ := out["reason"].(string); r != "" {
+				reasons[r]++
+			}
+		}
+	}
+	top, topN := "", 0
+	for r, n := range reasons {
+		if n > topN || (n == topN && r < top) {
+			top, topN = r, n
+		}
+	}
+	if topN >= 2 {
+		return fmt.Sprintf("最近 %d 次非查询动作里有 %d 次因同一原因 `%s` 失败；请先核对当前库存/工具/工位等事实，或换一个可行方案，不要重复同一调用。", checked, topN, top)
+	}
+	return ""
 }
 
 // BuildSystemReminder evaluates rules against history and returns an ephemeral
