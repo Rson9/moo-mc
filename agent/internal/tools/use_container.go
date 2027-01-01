@@ -169,12 +169,9 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 			sub := map[string]any{"op": op, "item": spec.Item}
 			if hasXYZ(args) {
 				sub["x"], sub["y"], sub["z"] = args["x"], args["y"], args["z"]
-			} else if op == "put" && lastPos != nil {
-				// Keep puts in the same chest; for batch take let each item locate a remembered chest containing it.
-				if p, ok := lastPos.([3]int); ok {
-					sub["x"], sub["y"], sub["z"] = float64(p[0]), float64(p[1]), float64(p[2])
-				}
 			}
+			// Without explicit coords, let each batch item independently pick a non-full chest (put)
+			// or a remembered chest containing it (take) so stacks spill across chests in one call.
 			if spec.HasCount {
 				sub["count"] = float64(spec.Count)
 			}
@@ -197,6 +194,14 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 		}
 		if len(failList) > 0 {
 			out["failed"] = failList
+		}
+		if len(okList) == 0 && len(failList) > 0 {
+			if r, _ := failList[0]["reason"].(string); r != "" {
+				out["reason"] = r
+			}
+			if r, _ := out["reason"].(string); r == "chest_full" || r == "all_chests_full" {
+				out["hint"] = "所有已知箱子都已满，无法继续存放；请先取出杂物、制作新箱子或丢弃低价值物品。"
+			}
 		}
 		return out
 	}
@@ -229,12 +234,16 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 	}
 	if !found {
 		cands := tb.findBlocksMatching(world.IsContainer, 12, 1)
-		if len(cands) > 0 {
-			bx, by, bz = cands[0][0], cands[0][1], cands[0][2]
+		for _, cp := range cands {
+			if op == "put" && tb.IsChestFullRecently(cp) {
+				continue
+			}
+			bx, by, bz = cp[0], cp[1], cp[2]
 			found = true
 			if mv := tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 2.5, 0); mv.Reason == "interrupted_by_damage" {
 				return map[string]any{"ok": false, "reason": "interrupted_by_damage", "pos": [3]int{bx, by, bz}, "hint": "走近容器途中受到攻击，已中止。"}
 			}
+			break
 		}
 	}
 	if !found && tb.WorldMem != nil {
@@ -254,6 +263,9 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 		}
 	}
 	if !found {
+		if op == "put" && len(tb.findBlocksMatching(world.IsContainer, 12, 1)) > 0 {
+			return map[string]any{"ok": false, "op": "put", "reason": "all_chests_full", "hint": "附近/已知箱子近期都已标记为满，无法存物；先取出杂物、制作新箱或丢弃低价值物品。"}
+		}
 		return map[string]any{"ok": false, "reason": "not_found", "hint": "附近 12 格（及已记忆 40 格范围）内没找到箱子或木桶。"}
 	}
 	px, py, pz := tb.World.Pos()
@@ -537,6 +549,12 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 		})
 		tb.World.Mu.RUnlock()
 
+		totalMatching := 0
+		tb.World.Mu.RLock()
+		for _, idx := range order {
+			totalMatching += int(tb.World.Inv[idx].Count)
+		}
+		tb.World.Mu.RUnlock()
 		put := 0
 		var putName string
 		var batch []string
@@ -621,6 +639,9 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 			return map[string]any{"ok": false, "op": "put", "reason": "rcon_error", "error": err.Error()}
 		}
 		tb.syncInventoryNow()
+		if put < min(want, totalMatching) {
+			tb.MarkChestFull([3]int{bx, by, bz})
+		}
 		return map[string]any{"ok": true, "op": "put", "pos": [3]int{bx, by, bz}, "item": putName, "count": put}
 
 	default:

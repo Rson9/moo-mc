@@ -2019,6 +2019,19 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 		if len(positions) > 32 {
 			positions = positions[:32]
 		}
+		if itemKw := normalizeItemKeyword(strArg(args, "item")); itemKw != "" {
+			tb.World.Mu.RLock()
+			prevSlot := tb.World.HeldSlot
+			tb.World.Mu.RUnlock()
+			slot := tb.ensureInHotbarByKeyword(itemKw)
+			if slot < 0 {
+				return map[string]any{"ok": false, "reason": "no_item", "hint": fmt.Sprintf("背包里没有 %s", itemKw)}
+			}
+			tb.selectHotbar(slot)
+			if prevSlot >= 0 && prevSlot != slot {
+				defer tb.selectHotbar(prevSlot)
+			}
+		}
 		results := make([]map[string]any, 0, len(positions))
 		okCount, failCount := 0, 0
 		for _, p := range positions {
@@ -2033,6 +2046,7 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 				sub[k] = v
 			}
 			sub["x"], sub["y"], sub["z"] = float64(p[0]), float64(p[1]), float64(p[2])
+			sub["_no_restore"] = true
 			res := tb.useInteract(ctx, sub)
 			okv, _ := res["ok"].(bool)
 			if okv {
@@ -2077,7 +2091,17 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 		if slot < 0 {
 			return map[string]any{"ok": false, "reason": "no_item", "hint": fmt.Sprintf("背包里没有 %s", itemKw)}
 		}
-		tb.selectHotbar(slot)
+		if !boolArg(args, "_no_restore", false) {
+			tb.World.Mu.RLock()
+			prevSlot := tb.World.HeldSlot
+			tb.World.Mu.RUnlock()
+			tb.selectHotbar(slot)
+			if prevSlot >= 0 && prevSlot != slot {
+				defer tb.selectHotbar(prevSlot)
+			}
+		} else {
+			tb.selectHotbar(slot)
+		}
 		equipped = tb.World.HeldItem().Name
 	}
 
@@ -2194,6 +2218,7 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 			if world.IsAir(targetName) {
 				if belowName == soil {
 					by--
+					targetName = soil
 				} else if belowName == "dirt" || belowName == "grass_block" || belowName == "rooted_dirt" || belowName == "coarse_dirt" {
 					return map[string]any{
 						"ok":     false,
@@ -2204,6 +2229,39 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 						"item":   equipped,
 						"hint":   fmt.Sprintf("种子目标下方 [%d,%d,%d] 是 %s，不是 %s：先用锄头翻成%s再播种。", bx, by-1, bz, belowName, soil, soil),
 					}
+				}
+			} else if isAnyCropBlock(targetName) && belowName == soil {
+				return map[string]any{"ok": true, "action": "activate_block", "already_planted": true, "block": targetName, "pos": [3]int{bx, by, bz}, "item": equipped, "hint": "该耕地已经有作物，无需重复播种。"}
+			}
+			if targetName == soil {
+				above := tb.World.GetBlockName(bx, by+1, bz)
+				if above != "" && !world.IsAir(above) {
+					if isAnyCropBlock(above) {
+						return map[string]any{"ok": true, "action": "activate_block", "already_planted": true, "block": above, "pos": [3]int{bx, by, bz}, "item": equipped, "hint": "该耕地已经有作物，无需重复播种。"}
+					}
+					return map[string]any{"ok": false, "action": "activate_block", "reason": "above_occupied", "block": above, "pos": [3]int{bx, by, bz}, "item": equipped, "hint": fmt.Sprintf("耕地上方 [%d,%d,%d] 被 %s 占用，无法播种。", bx, by+1, bz, above)}
+				}
+			}
+		} else if strings.HasSuffix(heldLow, "_sapling") || heldLow == "mangrove_propagule" {
+			isSaplingSoil := func(n string) bool {
+				switch n {
+				case "grass_block", "dirt", "coarse_dirt", "rooted_dirt", "podzol", "mycelium", "moss_block", "mud":
+					return true
+				}
+				return false
+			}
+			targetName := tb.World.GetBlockName(bx, by, bz)
+			belowName := tb.World.GetBlockName(bx, by-1, bz)
+			if world.IsAir(targetName) {
+				if isSaplingSoil(belowName) {
+					by--
+				} else if belowName == "leaf_litter" || belowName == "farmland" {
+					return map[string]any{"ok": false, "reason": "needs_soil", "action": "activate_block", "block": belowName, "pos": [3]int{bx, by - 1, bz}, "item": equipped, "hint": fmt.Sprintf("树苗下方 [%d,%d,%d] 是 %s，需要草地/泥土类方块。", bx, by-1, bz, belowName)}
+				}
+			} else if !isSaplingSoil(targetName) && targetName != "air" {
+				// clicking a non-soil block with a sapling cannot plant; return exact fact early
+				if targetName == "leaf_litter" || targetName == "stick" || world.IsPassable(targetName) {
+					return map[string]any{"ok": false, "reason": "needs_soil", "action": "activate_block", "block": targetName, "pos": [3]int{bx, by, bz}, "item": equipped, "hint": fmt.Sprintf("目标方块是 %s，不是可种树苗的土壤；请点击草地/泥土方块本身。", targetName)}
 				}
 			}
 		}
@@ -2222,6 +2280,9 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 		fresh := tb.World.GetBlockName(bx, by, bz)
 		if held == "" {
 			held = tb.World.HeldItem().Name
+		}
+		if isHoe && fresh == "farmland" {
+			return map[string]any{"ok": true, "action": "activate_block", "already_tilled": true, "block": fresh, "pos": [3]int{bx, by, bz}, "item": equipped, "hint": "该方块已经是耕地，无需重复锄地。"}
 		}
 		if world.IsAir(fresh) && !isLiquidItem(held) {
 			return map[string]any{
