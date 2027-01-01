@@ -1385,6 +1385,40 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 		}
 	}
 
+	// If the process restarted during a death-recovery window (deploy/crash), the live death alert
+	// was lost even though the death POI and its despawn deadline persisted in world memory.
+	// Re-enqueue the remaining factual recovery context once so the brain can decide to recover.
+	if tb != nil && tb.World != nil && tb.WorldMem != nil {
+		if poi, ok := tb.WorldMem.LatestDeathPOI(tb.World.DimName()); ok {
+			remain := 300 - (time.Now().Unix() - poi.UpdatedAt)
+			if remain > 0 {
+				type ikv struct {
+					k string
+					v int
+				}
+				items := make([]ikv, 0, len(poi.Items))
+				for k, v := range poi.Items {
+					if v > 0 {
+						items = append(items, ikv{k, v})
+					}
+				}
+				sort.Slice(items, func(i, j int) bool {
+					if items[i].v != items[j].v {
+						return items[i].v > items[j].v
+					}
+					return items[i].k < items[j].k
+				})
+				parts := make([]string, 0, 4)
+				for i := 0; i < len(items) && i < 4; i++ {
+					parts = append(parts, fmt.Sprintf("%s×%d", items[i].k, items[i].v))
+				}
+				a.enqueueInput(fmt.Sprintf("[死亡掉落提醒] 检测到尚未过期的死亡掉落点 %s(%d,%d,%d)，约 %d 秒后消失，记录物品：%s。是否回收由你判断；要回收就一次 task(action=\"start\", kind=\"recover\", to=[%d,%d,%d], radius=16)，本地引擎会前往并批量扫回全部掉落并穿回可用装备。",
+					poi.Dim, poi.Pos[0], poi.Pos[1], poi.Pos[2], remain, strings.Join(parts, "、"),
+					poi.Pos[0], poi.Pos[1], poi.Pos[2]))
+			}
+		}
+	}
+
 	playerRetries := 0
 	continuingTools := false
 	burstSteps := 0
