@@ -296,6 +296,37 @@ func (tb *Toolbox) moveResult(mode string, res motion.GotoResult, target ...[3]i
 		},
 		"hint": hint,
 	}
+	if d := res.Diag; d != nil {
+		out["diagnostic"] = d
+		var facts []string
+		if d.InWater {
+			facts = append(facts, "你在水中")
+		}
+		if d.Underground {
+			if d.RoofY != 0 {
+				facts = append(facts, fmt.Sprintf("地下(roof_y=%d)", d.RoofY))
+			} else {
+				facts = append(facts, "地下")
+			}
+		}
+		facts = append(facts, fmt.Sprintf("头顶净空%d格", d.Headroom))
+		if d.NextAction != "" {
+			facts = append(facts, fmt.Sprintf("原路径下一步=%s→[%d,%d,%d]", d.NextAction, d.NextBlock[0], d.NextBlock[1], d.NextBlock[2]))
+		}
+		if len(d.NextBreak) > 0 {
+			facts = append(facts, fmt.Sprintf("计划挖块%d个", len(d.NextBreak)))
+		}
+		if len(d.NextPlace) > 0 {
+			facts = append(facts, fmt.Sprintf("计划放块%d个", len(d.NextPlace)))
+		}
+		if len(d.FailedBlocks) > 0 {
+			facts = append(facts, fmt.Sprintf("近期失败格%d个", len(d.FailedBlocks)))
+		}
+		if d.PathRemaining > 0 {
+			facts = append(facts, fmt.Sprintf("剩余路点%d", d.PathRemaining))
+		}
+		out["hint"] = hint + " 现场事实：" + strings.Join(facts, "，") + "。"
+	}
 	if under, roofY := motion.IsUnderground(tb.World, motion.BlockPos{X: res.Pos[0], Y: res.Pos[1], Z: res.Pos[2]}); under {
 		out["underground"] = true
 		out["roof_y"] = roofY

@@ -1757,11 +1757,30 @@ func (ctl *Controller) checkWaypointDoors(wp pathWaypoint, curPos Vec3, openedDo
 
 // GotoResult reports the outcome of a Goto navigation request.
 type GotoResult struct {
-	OK      bool    `json:"ok"`
-	Arrived bool    `json:"arrived"`
-	Moved   float64 `json:"moved"`
-	Pos     [3]int  `json:"pos"`
-	Reason  string  `json:"reason,omitempty"`
+	OK      bool      `json:"ok"`
+	Arrived bool      `json:"arrived"`
+	Moved   float64   `json:"moved"`
+	Pos     [3]int    `json:"pos"`
+	Reason  string    `json:"reason,omitempty"`
+	Diag    *GotoDiag `json:"diag,omitempty"`
+}
+
+// GotoDiag carries structured, factual diagnostics when path following fails or stalls,
+// so the brain can decide an alternative strategy (waypoints, mining, stairs, retreat, ...).
+type GotoDiag struct {
+	InWater       bool     `json:"in_water,omitempty"`
+	Underground   bool     `json:"underground,omitempty"`
+	RoofY         int      `json:"roof_y,omitempty"`
+	Headroom      int      `json:"headroom"`
+	NextBlock     [3]int   `json:"next_block,omitempty"`
+	NextAction    string   `json:"next_action,omitempty"` // walk/jump/sneak/swim/break/place
+	NextBreak     [][3]int `json:"next_break,omitempty"`
+	NextPlace     [][3]int `json:"next_place,omitempty"`
+	FailedBlocks  [][3]int `json:"failed_blocks,omitempty"`
+	PathRemaining int      `json:"path_remaining,omitempty"`
+	Replans       int      `json:"replans,omitempty"`
+	NodesExpanded int      `json:"nodes_expanded,omitempty"`
+	PlanMs        int64    `json:"plan_ms,omitempty"`
 }
 
 func (ctl *Controller) startBlockForPos(cx, cy, cz float64) BlockPos {
@@ -2156,6 +2175,8 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 	}
 	sneakingForMagma := false
 	sneakingForPath := false
+	var path []pathWaypoint
+	var failedBlocks map[BlockPos]bool
 	defer func() {
 		ctl.SetInGotoWalk(false)
 		if sneakingForMagma || sneakingForPath {
@@ -2165,6 +2186,65 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 		if ret.Reason == "stuck" || ret.Reason == "no_path" {
 			px, py, pz := ctl.world.Pos()
 			ctl.markNavStuck(BlockPos{X: int(math.Floor(px)), Y: int(math.Floor(py)), Z: int(math.Floor(pz))})
+		}
+		if !ret.OK || ret.Reason != "" {
+			cx, cy, cz := ctl.world.Pos()
+			ix, iy, iz := int(math.Floor(cx)), int(math.Floor(cy)), int(math.Floor(cz))
+			feetB := ctl.world.GetBlockName(ix, iy, iz)
+			headB := ctl.world.GetBlockName(ix, iy+1, iz)
+			d := &GotoDiag{
+				InWater:       isWaterLike(feetB) || isWaterLike(headB),
+				Headroom:      0,
+				PathRemaining: len(path),
+				Replans:       totalReplans,
+				NodesExpanded: totalNodesExpanded,
+				PlanMs:        totalPlanMs,
+			}
+			under, roof := IsUnderground(ctl.world, BlockPos{X: ix, Y: iy, Z: iz})
+			d.Underground, d.RoofY = under, roof
+			for dy := 1; dy <= 8; dy++ {
+				if world.IsSolid(ctl.world.GetBlockName(ix, iy+dy, iz)) {
+					break
+				}
+				d.Headroom++
+			}
+			if len(path) > 0 {
+				wp := path[0]
+				d.NextBlock = [3]int{wp.block.X, wp.block.Y, wp.block.Z}
+				switch {
+				case len(wp.toBreak) > 0:
+					d.NextAction = "break"
+					for i, bp := range wp.toBreak {
+						if i >= 3 {
+							break
+						}
+						d.NextBreak = append(d.NextBreak, [3]int{bp.X, bp.Y, bp.Z})
+					}
+				case len(wp.toPlace) > 0:
+					d.NextAction = "place"
+					for i, act := range wp.toPlace {
+						if i >= 3 {
+							break
+						}
+						if !act.useOne {
+							d.NextPlace = append(d.NextPlace, [3]int{act.pos.X, act.pos.Y, act.pos.Z})
+						}
+					}
+				case wp.sneak:
+					d.NextAction = "sneak"
+				case d.InWater:
+					d.NextAction = "swim"
+				default:
+					d.NextAction = "walk"
+				}
+			}
+			for bp := range failedBlocks {
+				if len(d.FailedBlocks) >= 5 {
+					break
+				}
+				d.FailedBlocks = append(d.FailedBlocks, [3]int{bp.X, bp.Y, bp.Z})
+			}
+			ret.Diag = d
 		}
 		telemetry.Emit("pathfind", map[string]any{
 			"dim":            dimName,
@@ -2185,7 +2265,6 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 		})
 	}()
 
-	var path []pathWaypoint
 	var expectedStates map[BlockPos]int32
 	lastNodeTime := time.Now()
 	lastProgressTime := time.Now()
@@ -2200,7 +2279,7 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 	if visitedCounts == nil {
 		visitedCounts = make(map[BlockPos]int, 64)
 	}
-	failedBlocks := persistFailed
+	failedBlocks = persistFailed
 	if failedBlocks == nil {
 		failedBlocks = make(map[BlockPos]bool)
 	}

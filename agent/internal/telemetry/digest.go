@@ -415,6 +415,20 @@ func WorldDigest() string {
 		}
 	}
 
+	// 4b2. Pathfinding health facts: success/arrival rate, failure reasons, search effort.
+	var pfN, pfOK, pfArr, pfStuck, pfNoPath, pfTimeout, pfBroken, pfPlaced int64
+	var pfNodes, pfPlanMs int64
+	if err := db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(ok),0), COALESCE(SUM(arrived),0),
+		COALESCE(SUM(CASE WHEN reason='stuck' THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN reason='no_path' THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN reason='timeout' THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(blocks_broken),0), COALESCE(SUM(blocks_placed),0),
+		COALESCE(CAST(AVG(nodes_expanded) AS INTEGER),0), COALESCE(CAST(AVG(plan_ms) AS INTEGER),0)
+		FROM pathfinds WHERE ts_ms >= ?`, firstTs).Scan(&pfN, &pfOK, &pfArr, &pfStuck, &pfNoPath, &pfTimeout, &pfBroken, &pfPlaced, &pfNodes, &pfPlanMs); err == nil && pfN > 0 {
+		lines = append(lines, fmt.Sprintf("寻路：%d次，成功%.0f%%/到达%.0f%%（stuck %d, no_path %d, timeout %d；均扩节点%d，均规划%dms；破%d/放%d块）",
+			pfN, float64(pfOK)*100/float64(pfN), float64(pfArr)*100/float64(pfN), pfStuck, pfNoPath, pfTimeout, pfNodes, pfPlanMs, pfBroken, pfPlaced))
+	}
+
 	// 4c. Cumulative tool/action failure reasons (facts for the slow brain to spot recurring blockers).
 	if frows, err := db.Query(`SELECT COALESCE(NULLIF(reason,''),tool), COUNT(*) c FROM tool_calls WHERE ts_ms >= ? AND ok = 0 GROUP BY 1 ORDER BY c DESC LIMIT 5`, firstTs); err == nil {
 		var parts []string
