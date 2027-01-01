@@ -425,8 +425,6 @@ CREATE TABLE IF NOT EXISTS progress (
 	chunks INTEGER NOT NULL DEFAULT 0,
 	pois INTEGER NOT NULL DEFAULT 0,
 	on_water INTEGER NOT NULL DEFAULT 0,
-	vec_chunks INTEGER NOT NULL DEFAULT 0,
-	vec_bytes INTEGER NOT NULL DEFAULT 0,
 	scan_done INTEGER NOT NULL DEFAULT 0,
 	scan_skip INTEGER NOT NULL DEFAULT 0,
 	supply_hits INTEGER NOT NULL DEFAULT 0,
@@ -515,9 +513,10 @@ func Init(dir string) {
 	addColumnIfMissing(db, "lessons", "used_count", "INTEGER NOT NULL DEFAULT 0")
 	addColumnIfMissing(db, "lessons", "last_used_ms", "INTEGER NOT NULL DEFAULT 0")
 	addColumnIfMissing(db, "lessons", "evidence", "TEXT NOT NULL DEFAULT ''")
+	dropColumnIfExists(db, "progress", "vec_chunks")
+	dropColumnIfExists(db, "progress", "vec_bytes")
+	_, _ = db.Exec("DROP TABLE IF EXISTS chunk_vectors")
 	for _, pc := range [][2]string{
-		{"vec_chunks", "INTEGER NOT NULL DEFAULT 0"},
-		{"vec_bytes", "INTEGER NOT NULL DEFAULT 0"},
 		{"scan_done", "INTEGER NOT NULL DEFAULT 0"},
 		{"scan_skip", "INTEGER NOT NULL DEFAULT 0"},
 		{"supply_hits", "INTEGER NOT NULL DEFAULT 0"},
@@ -807,7 +806,7 @@ func QueryRecentStats(sinceMs int64, curDim string) RecentStats {
 		}
 	}
 
-	// 5. Spatial & coordinate correlation (motion_vectors + block_ops + progress/struct_events + chunk_vectors)
+	// 5. Spatial & coordinate correlation (motion_vectors + block_ops + progress/struct_events)
 	{
 		type mvSeg struct {
 			ts                     int64
@@ -1359,15 +1358,15 @@ func (l *logger) insertOne(tx *sql.Tx, ev *rawEvent) {
 	case "progress":
 		x, y, z := asPos3(f["pos"])
 		_, _ = tx.Exec(
-			`INSERT INTO progress(ts_ms,build,dim,x,y,z,hp,food,inv_used,inv_value,pick_tier,edible,focus,stage,todo,task_kind,farmland,crops_mature,crops_growing,hydrated,structures,struct_total,struct_missing,chunks,pois,on_water,vec_chunks,vec_bytes,scan_done,scan_skip,supply_hits,supply_misses,hostile_dist,underground,is_night,world_id)
-			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			`INSERT INTO progress(ts_ms,build,dim,x,y,z,hp,food,inv_used,inv_value,pick_tier,edible,focus,stage,todo,task_kind,farmland,crops_mature,crops_growing,hydrated,structures,struct_total,struct_missing,chunks,pois,on_water,scan_done,scan_skip,supply_hits,supply_misses,hostile_dist,underground,is_night,world_id)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			ev.tsMs, asStr(f["build"]), asStr(f["dim"]), x, y, z, asFloat(f["hp"]), asInt(f["food"]),
 			asInt(f["inv_used"]), asFloat(f["inv_value"]), asInt(f["pick_tier"]), asInt(f["edible"]),
 			asStr(f["focus"]), asStr(f["stage"]), asStr(f["todo"]), asStr(f["task_kind"]),
 			asInt(f["farmland"]), asInt(f["crops_mature"]), asInt(f["crops_growing"]), asInt(f["hydrated"]),
 			asInt(f["structures"]), asInt(f["struct_total"]), asInt(f["struct_missing"]),
 			asInt(f["chunks"]), asInt(f["pois"]), boolToInt(asBool(f["on_water"])),
-			asInt(f["vec_chunks"]), asInt(f["vec_bytes"]), asInt(f["scan_done"]), asInt(f["scan_skip"]),
+			asInt(f["scan_done"]), asInt(f["scan_skip"]),
 			asInt(f["supply_hits"]), asInt(f["supply_misses"]), asFloat(f["hostile_dist"]),
 			boolToInt(asBool(f["underground"])), boolToInt(asBool(f["is_night"])), WorldID(),
 		)
@@ -1409,6 +1408,27 @@ func (l *logger) insertOne(tx *sql.Tx, ev *rawEvent) {
 			b = []byte("{}")
 		}
 		_, _ = tx.Exec(`INSERT INTO misc_events(ts_ms,event,payload) VALUES(?,?,?)`, ev.tsMs, ev.event, b)
+	}
+}
+
+func dropColumnIfExists(db *sql.DB, table, col string) {
+	rows, err := db.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return
+	}
+	has := false
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notnull, pk int
+		var dflt any
+		if rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk) == nil && name == col {
+			has = true
+		}
+	}
+	rows.Close()
+	if has {
+		_, _ = db.Exec("ALTER TABLE " + table + " DROP COLUMN " + col)
 	}
 }
 

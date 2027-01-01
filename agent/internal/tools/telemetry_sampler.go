@@ -187,10 +187,6 @@ func (tb *Toolbox) sampleProgress() {
 		scanDone = tb.WorldMem.ChunksScanned.Load()
 		scanSkip = tb.WorldMem.ChunksSkipped.Load()
 	}
-	vecChunks, vecBytes := 0, 0
-	if tb.MapVec != nil {
-		vecChunks, vecBytes = tb.MapVec.Totals()
-	}
 	stage := ""
 	if tb.PlanHint != nil {
 		stage = telemetry.TruncateRunes(strings.TrimSpace(tb.PlanHint()), 60)
@@ -203,7 +199,6 @@ func (tb *Toolbox) sampleProgress() {
 		"farmland": wm.Farm.Farmland, "crops_mature": wm.Farm.MatureCrops, "crops_growing": wm.Farm.GrowingCrops,
 		"hydrated": wm.Farm.HydratedSoilNear, "structures": len(sts), "struct_total": total, "struct_missing": missing,
 		"chunks": chunks, "pois": pois, "on_water": onWater,
-		"vec_chunks": vecChunks, "vec_bytes": vecBytes,
 		"scan_done": scanDone, "scan_skip": scanSkip,
 		"supply_hits": tb.SupplyHits.Load(), "supply_misses": tb.SupplyMisses.Load(),
 		"hostile_dist": hostileDist, "underground": underground, "is_night": isNight,
