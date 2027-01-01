@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/minorcell/moo-mc/agent/internal/proto"
 	"github.com/minorcell/moo-mc/agent/internal/world"
@@ -660,7 +661,110 @@ func parseFurnaceSNBT(raw string) (input, fuel, output any) {
 	return input, fuel, output
 }
 
+func smeltArgsHaveInput(args map[string]any) bool {
+	if b := parseBatchItems(args); len(b) > 0 {
+		for _, sp := range b {
+			if strings.ToLower(sp.Slot) != "fuel" {
+				return true
+			}
+		}
+		return false
+	}
+	if strings.TrimSpace(strArg(args, "input")) != "" {
+		return true
+	}
+	if strings.TrimSpace(strArg(args, "item")) != "" && !strings.EqualFold(strArg(args, "slot"), "fuel") {
+		return true
+	}
+	return false
+}
+
+// useSmelt is outcome-complete by default for put with a smeltable input:
+// it loads the furnace, waits for the batch to finish, and takes all output in one call.
+// Pass wait=false to only load and return immediately.
 func (tb *Toolbox) useSmelt(ctx context.Context, args map[string]any) map[string]any {
+	op := strings.ToLower(strArg(args, "op"))
+	if op == "" {
+		op = "inspect"
+	}
+	if op == "put" && boolArg(args, "wait", true) && smeltArgsHaveInput(args) {
+		putRes := tb.useSmeltCore(ctx, args)
+		if okv, _ := putRes["ok"].(bool); !okv {
+			return putRes
+		}
+		var bp [3]int
+		switch p := putRes["pos"].(type) {
+		case [3]int:
+			bp = p
+		case []int:
+			if len(p) >= 3 {
+				bp = [3]int{p[0], p[1], p[2]}
+			}
+		}
+		if bp[0] == 0 && bp[1] == 0 && bp[2] == 0 {
+			return putRes
+		}
+		waitSec := intArg(args, "wait_seconds", 90)
+		if waitSec < 2 {
+			waitSec = 2
+		}
+		if waitSec > 180 {
+			waitSec = 180
+		}
+		deadline := time.Now().Add(time.Duration(waitSec) * time.Second)
+		smelted := 0
+		var taken []map[string]any
+		timedOut := false
+		for time.Now().Before(deadline) && ctx.Err() == nil {
+			insp := tb.useSmeltCore(ctx, map[string]any{"op": "inspect", "x": float64(bp[0]), "y": float64(bp[1]), "z": float64(bp[2])})
+			if okv, _ := insp["ok"].(bool); !okv {
+				break
+			}
+			inCnt := slotDescCount(strArg(insp, "input"))
+			outCnt := slotDescCount(strArg(insp, "output"))
+			if outCnt > 0 {
+				take := tb.useSmeltCore(ctx, map[string]any{"op": "take", "x": float64(bp[0]), "y": float64(bp[1]), "z": float64(bp[2])})
+				if okv, _ := take["ok"].(bool); okv {
+					cnt := int(numArg(take, "count", float64(outCnt)))
+					if cnt <= 0 {
+						cnt = outCnt
+					}
+					smelted += cnt
+					taken = append(taken, map[string]any{"item": take["item"], "count": cnt})
+					continue
+				}
+				break
+			}
+			if inCnt <= 0 {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				timedOut = false
+			case <-time.After(800 * time.Millisecond):
+			}
+			if time.Now().After(deadline) {
+				timedOut = true
+			}
+		}
+		putRes["op"] = "smelt"
+		putRes["auto_collected"] = true
+		putRes["smelted_count"] = smelted
+		if len(taken) > 0 {
+			putRes["taken"] = taken
+		}
+		if timedOut {
+			putRes["wait_timeout"] = true
+			putRes["hint"] = fmt.Sprintf("熔炉自动等待 %d 秒后仍有输入未烧完；已同步取出 %d 个产物，可稍后用 task(kind=smelt) 继续。", waitSec, smelted)
+		} else {
+			putRes["hint"] = fmt.Sprintf("已自动装料、等待并取出熔炉产物共 %d 个。", smelted)
+		}
+		return putRes
+	}
+	return tb.useSmeltCore(ctx, args)
+}
+
+func (tb *Toolbox) useSmeltCore(ctx context.Context, args map[string]any) map[string]any {
 	op := strings.ToLower(strArg(args, "op"))
 	if op == "" {
 		op = "inspect"
@@ -699,7 +803,7 @@ func (tb *Toolbox) useSmelt(ctx context.Context, args map[string]any) map[string
 						sub["x"], sub["y"], sub["z"] = float64(p[0]), float64(p[1]), float64(p[2])
 					}
 				}
-				r := tb.useSmelt(ctx, sub)
+				r := tb.useSmeltCore(ctx, sub)
 				if p, ok := r["pos"]; ok {
 					lastPos = p
 				}

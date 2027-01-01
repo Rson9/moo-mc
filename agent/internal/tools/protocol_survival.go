@@ -472,7 +472,7 @@ func (tb *Toolbox) useSmeltProto(ctx context.Context, op string, bx, by, bz int,
 			outSlot = tb.World.OpenSlots[2]
 		}
 		tb.World.Mu.RUnlock()
-		if (outSlot.Count <= 0 || outSlot.Name == "") && boolArg(args, "wait", false) {
+		if (outSlot.Count <= 0 || outSlot.Name == "") && boolArg(args, "wait", true) {
 			maxWait := time.Duration(intArg(args, "wait_seconds", 30)) * time.Second
 			if maxWait < 2*time.Second {
 				maxWait = 2 * time.Second
