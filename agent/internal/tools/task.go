@@ -785,6 +785,47 @@ func (tb *Toolbox) Task(args map[string]any) map[string]any {
 				return tb.runMineTask(ctx, tr, id, dir, length, targetY, hasTargetY)
 			}, hint)
 
+		case "recover", "recover_death", "death_recovery":
+			var targetPos *[3]int
+			if raw, ok := args["to"]; ok {
+				if p, okp := parsePos3(raw); okp {
+					targetPos = &p
+				}
+			}
+			if targetPos == nil {
+				if _, ok := args["x"]; ok {
+					p := [3]int{intArg(args, "x", 0), intArg(args, "y", 0), intArg(args, "z", 0)}
+					targetPos = &p
+				}
+			}
+			if targetPos == nil && tb.WorldMem != nil && tb.World != nil {
+				if poi, ok := tb.WorldMem.LatestDeathPOI(tb.World.DimName()); ok {
+					p := poi.Pos
+					targetPos = &p
+				}
+			}
+			if targetPos == nil {
+				return map[string]any{"ok": false, "reason": "missing_target", "hint": "recover 任务需要死亡点坐标 to:[x,y,z]，或当前维度存在未过期的死亡点记录。当前没有找到死亡掉落记录。"}
+			}
+			radius := intArg(args, "radius", 16)
+			if radius < 8 {
+				radius = 8
+			}
+			if radius > 32 {
+				radius = 32
+			}
+			equip := true
+			if v, ok := args["equip"].(bool); ok {
+				equip = v
+			}
+			if label == "" {
+				label = fmt.Sprintf("回收死亡掉落点 [%d,%d,%d]", targetPos[0], targetPos[1], targetPos[2])
+			}
+			p := *targetPos
+			return dispatch("recover", label, 3, func(ctx context.Context, id string) (string, string, map[string]int) {
+				return tb.runRecoverTask(ctx, tr, id, p, radius, equip)
+			}, "死亡掉落回收任务已启动：本地引擎会自行前往死亡点、批量扫回全部掉落物并穿回最好的护甲/盾牌，无需逐步 go/pickup/equip。")
+
 		case "steps":
 			rawSteps, ok := args["steps"].([]any)
 			if !ok {
@@ -883,7 +924,7 @@ func (tb *Toolbox) Task(args map[string]any) map[string]any {
 			return map[string]any{
 				"ok":     false,
 				"reason": "unknown_kind:" + kind,
-				"hint":   "支持的 kind：auto / gather / farm / follow / explore / steps",
+				"hint":   "支持的 kind：auto / gather / farm / follow / explore / stash / hunt / bridge / stair / mine / recover / steps",
 			}
 		}
 
@@ -2610,6 +2651,90 @@ func (tb *Toolbox) foodAnimalNearbySummary(radius float64) string {
 	return fmt.Sprintf("半径 %.0f 格内食用动物：%s（共 %d 只，猎杀哪些由你判断）", radius, strings.Join(parts, "/"), total)
 }
 
+func (tb *Toolbox) runRecoverTask(ctx context.Context, tr *TaskRunner, id string, pos [3]int, radius int, equip bool) (string, string, map[string]int) {
+	if tb.World == nil {
+		return "failed", "world_not_ready", nil
+	}
+	tb.World.Mu.RLock()
+	startDeath := tb.World.DeathSeq
+	tb.World.Mu.RUnlock()
+	beforeInv := tb.World.InvSummary()
+	px, py, pz := tb.World.Pos()
+	tx, ty, tz := float64(pos[0])+0.5, float64(pos[1]), float64(pos[2])+0.5
+	dist := dist3(px, py, pz, tx, ty, tz)
+
+	if dist > 2.5 {
+		tr.updateProgress(id, 0, 3, fmt.Sprintf("前往死亡点 [%d,%d,%d] (%.0f 格)", pos[0], pos[1], pos[2], dist))
+		goRes := tb.runPhysicalStep(ctx, "go", map[string]any{
+			"x": float64(pos[0]), "y": float64(pos[1]), "z": float64(pos[2]),
+		})
+		if ctx.Err() != nil {
+			return "cancelled", "前往死亡点途中被取消", tb.diffInvSafe(beforeInv)
+		}
+		if abort, why := tb.taskDeathOrCrisis(startDeath); abort {
+			return "cancelled", why, tb.diffInvSafe(beforeInv)
+		}
+		// If travel failed and we are still far outside the pickup radius, report factual failure
+		// instead of scanning current surroundings for unrelated drops.
+		px, py, pz = tb.World.Pos()
+		if dist3(px, py, pz, tx, ty, tz) > float64(radius) {
+			if okv, _ := goRes["ok"].(bool); !okv {
+				reason, _ := goRes["reason"].(string)
+				if reason == "" {
+					reason = "unknown"
+				}
+				return "failed", fmt.Sprintf("无法到达死亡点 [%d,%d,%d]（%s），距离仍 %.0f 格，未开始拾取", pos[0], pos[1], pos[2], reason, dist3(px, py, pz, tx, ty, tz)), tb.diffInvSafe(beforeInv)
+			}
+		}
+	}
+
+	tr.updateProgress(id, 1, 3, fmt.Sprintf("批量清扫死亡点 %.0f 格内全部掉落物", float64(radius)))
+	pickRes := tb.runPhysicalStep(ctx, "go", map[string]any{"mode": "pickup", "radius": float64(radius)})
+	if ctx.Err() != nil {
+		return "cancelled", "清扫掉落物途中被取消", tb.diffInvSafe(beforeInv)
+	}
+	if abort, why := tb.taskDeathOrCrisis(startDeath); abort {
+		return "cancelled", why, tb.diffInvSafe(beforeInv)
+	}
+
+	tr.updateProgress(id, 2, 3, "自动穿回最好的护甲与盾牌")
+	var upgraded []string
+	if equip {
+		tb.ActionMu.Lock()
+		upgraded = tb.AutoEquipBestGear()
+		tb.ActionMu.Unlock()
+	}
+
+	delta := tb.diffInvSafe(beforeInv)
+	pickedCount := 0
+	if v, ok := pickRes["picked_count"].(int); ok {
+		pickedCount = v
+	}
+	parts := []string{}
+	if pickedCount > 0 {
+		parts = append(parts, fmt.Sprintf("扫回 %d 处掉落物", pickedCount))
+	} else {
+		reason, _ := pickRes["reason"].(string)
+		if reason == "no_dropped_item" {
+			parts = append(parts, "到达后未发现仍在场的掉落物（可能已过 5 分钟消失或掉进岩浆/虚空）")
+		} else if reason != "" {
+			parts = append(parts, "批量拾取结束("+reason+")")
+		} else {
+			parts = append(parts, "批量拾取完成")
+		}
+	}
+	if len(upgraded) > 0 {
+		parts = append(parts, "自动穿回："+strings.Join(upgraded, "、"))
+	}
+	if equip && len(upgraded) == 0 {
+		parts = append(parts, "装备槽已是最优/无可穿回装备")
+	}
+	if delta != nil {
+		parts = append(parts, fmt.Sprintf("背包变化：%d 类物品", len(delta)))
+	}
+	return "completed", fmt.Sprintf("死亡点 [%d,%d,%d] 回收完成：%s", pos[0], pos[1], pos[2], strings.Join(parts, "；")), delta
+}
+
 func (tb *Toolbox) runHuntTask(ctx context.Context, tr *TaskRunner, id string, count, radius int) (string, string, map[string]int) {
 	if tb.World == nil {
 		return "failed", "world_not_ready", nil
@@ -2720,12 +2845,13 @@ func taskToolDef(desc map[string]any) ToolDef {
 				"properties": map[string]any{
 					"description": desc,
 					"action":      map[string]any{"type": "string", "enum": []string{"start", "queue", "status", "cancel"}, "description": "start=立即启动后台任务(替换旧任务), queue=预排队下一任务(当前任务结束后0ms无缝接棒), status=查看进度(运行/完成状态已自动写入每轮感知帧 self.activeTask/taskEvents，通常无需轮询), cancel=立即中止"},
-					"kind":        map[string]any{"type": "string", "enum": []string{"auto", "gather", "farm", "follow", "explore", "stash", "hunt", "bridge", "stair", "mine", "steps"}, "description": "start/queue 时必填：auto=自主持续生存巡航, gather=循环采集方块(找不到会自动外拓), farm=农田全自动经营(收割成熟作物+补种空耕地+农田被毁时自动造锄头在水边开垦重建), stash=整理存箱, hunt=狩猎食用动物(找不到会自动外拓；会猎杀半径内最近目标，不替你判断是否保留繁殖群；如需保留请手动选择目标或先繁殖), bridge=沿方向自动潜行清障连续铺桥(最多96格), stair=沿方向自动清3格净空连续向上/向下搭建斜向安全阶梯(最多32级，防窒息防摔落), mine=沿方向自动安全掘进矿道+挖沿途矿脉+插火把(最多32格), follow=持续跟随玩家, explore=探索周边, steps=后台无缝顺序执行多步队列"},
+					"kind":        map[string]any{"type": "string", "enum": []string{"auto", "gather", "farm", "follow", "explore", "stash", "hunt", "bridge", "stair", "mine", "recover", "steps"}, "description": "start/queue 时必填：auto=自主持续生存巡航, gather=循环采集方块(找不到会自动外拓), farm=农田全自动经营(收割成熟作物+补种空耕地+农田被毁时自动造锄头在水边开垦重建), stash=整理存箱, hunt=狩猎食用动物(找不到会自动外拓；会猎杀半径内最近目标，不替你判断是否保留繁殖群；如需保留请手动选择目标或先繁殖), bridge=沿方向自动潜行清障连续铺桥(最多96格), stair=沿方向自动清3格净空连续向上/向下搭建斜向安全阶梯(最多32级，防窒息防摔落), mine=沿方向自动安全掘进矿道+挖沿途矿脉+插火把(最多32格), follow=持续跟随玩家, explore=探索周边, recover=回收死亡掉落点(自动前往坐标/最近死亡点→批量清扫全部掉落→穿回最好护甲/盾牌，一次调用无需逐步操作), steps=后台无缝顺序执行多步队列"},
 					"target":      map[string]any{"type": "string", "description": "gather 目标方块(如 oak_log/log/coal_ore/iron_ore/stone)、stair 可选阶梯方块名、farm 作物(wheat/carrots/potatoes/beetroots)、或 follow 目标玩家名"},
 					"items":       map[string]any{"type": "array", "description": "可选：stash 任务要存入箱子的物品清单 [{item,count}]（不填则用默认整理启发式）；由你决定存什么"},
-					"to":          map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "mine 任务可选目标坐标 [x,y,z]：自动朝该坐标掘进/下潜接近（适合接近看得到但 out_of_reach 的矿石）"},
+					"to":          map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "mine 任务可选目标坐标 [x,y,z]（朝坐标掘进接近）；recover 任务可选死亡点坐标 [x,y,z]（省略则用当前维度最近的未过期死亡记录）"},
 					"count":       map[string]any{"type": "integer", "description": "gather 采集数量(1~32, 默认8)、bridge 铺桥长度(4~96)、stair 阶梯级数(1~32, 默认8) 或 explore 推进段数(1~8, 默认4)"},
-					"radius":      map[string]any{"type": "integer", "description": "搜索半径（gather 默认28，farm 默认16）"},
+					"radius":      map[string]any{"type": "integer", "description": "搜索半径（gather 默认28，farm 默认16，recover 默认16，范围8~32）"},
+					"equip":       map[string]any{"type": "boolean", "description": "recover 可选：清扫后是否自动穿回背包中最好的护甲/盾牌（默认 true）"},
 					"distance":    map[string]any{"type": "integer", "description": "follow 保持距离（格，默认4）"},
 					"direction":   map[string]any{"type": "string", "description": "bridge/stair/mine/explore 可选方向（n/s/e/w）"},
 					"vertical":    map[string]any{"type": "string", "enum": []string{"up", "down"}, "description": "kind=stair 时阶梯垂直方向：up=向上搭梯(默认), down=向下挖/铺阶梯"},

@@ -218,12 +218,35 @@ func (r Recovery) Brief(s DeathSite) string {
 	for i := 0; i < len(top) && i < 4; i++ {
 		parts = append(parts, fmt.Sprintf("%s×%d", top[i].k, top[i].v))
 	}
-	return fmt.Sprintf("死亡掉落点 %s(%d,%d,%d)，主要掉落：%s，价值≈%.0f分钟工作量。距你约%.0f格(步行≈%.0f秒)，掉落物约%.0f秒后消失；取回成功率≈%.0f%%，路上再死的风险≈%.0f%%(%s)；预计净收益≈%+.0f分钟（正值越大越值得，接近0或为负就不值得）。是否回去由你结合当前任务和处境自己决定；要去就 go(mode=\"point\")到该点后 go(mode=\"pickup\")，途中血量<10或遇强敌可随时放弃。",
-		s.Dim, s.Pos[0], s.Pos[1], s.Pos[2], strings.Join(parts, "、"), r.ValueMin, r.DistM, r.EtaSec, math.Max(r.RemainSec, 0), r.PSuccess*100, r.RiskPct, r.Reason, r.Net)
+	return fmt.Sprintf("死亡掉落点 %s(%d,%d,%d)，主要掉落：%s，价值≈%.0f分钟工作量。距你约%.0f格(步行≈%.0f秒)，掉落物约%.0f秒后消失；取回成功率≈%.0f%%，路上再死的风险≈%.0f%%(%s)；预计净收益≈%+.0f分钟（正值越大越值得，接近0或为负就不值得）。是否回去由你结合当前任务和处境自己决定；要去就一次调用 task(action=\"start\", kind=\"recover\", to=[%d,%d,%d], radius=16)，本地引擎会自己走到该点、批量扫回全部掉落物并自动穿回最好的护甲/盾牌，无需逐步 go/pickup/equip；途中血量<10或遇强敌可随时放弃。",
+		s.Dim, s.Pos[0], s.Pos[1], s.Pos[2], strings.Join(parts, "、"), r.ValueMin, r.DistM, r.EtaSec, math.Max(r.RemainSec, 0), r.PSuccess*100, r.RiskPct, r.Reason, r.Net, s.Pos[0], s.Pos[1], s.Pos[2])
 }
 
 func deathPOIStale(p POI, nowUnix int64) bool {
 	return p.Kind == "death" && nowUnix-p.UpdatedAt > deathPOIKeepSec
+}
+
+// LatestDeathPOI returns the most recent non-expired death drop site in the given dimension.
+func (wm *WorldMemoryStore) LatestDeathPOI(dim string) (POI, bool) {
+	if wm == nil {
+		return POI{}, false
+	}
+	dim = normalizeDimName(dim)
+	now := time.Now().Unix()
+	wm.mu.RLock()
+	defer wm.mu.RUnlock()
+	var best POI
+	found := false
+	for _, p := range wm.pois {
+		if p.Kind != "death" || normalizeDimName(p.Dim) != dim || deathPOIStale(p, now) {
+			continue
+		}
+		if !found || p.UpdatedAt > best.UpdatedAt {
+			best = p
+			found = true
+		}
+	}
+	return best, found
 }
 
 // RecordDeath remembers the death site (queryable by the lost items' names for 5 minutes, then forgotten).
