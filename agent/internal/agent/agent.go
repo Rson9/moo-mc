@@ -1187,6 +1187,11 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 		imBackend = a.discord
 	}
 	ctrl := motion.NewController(client, w)
+	navWorld := telemetry.WorldID()
+	if navWorld == "" {
+		navWorld = "default"
+	}
+	ctrl.SetNavMemoryPath(filepath.Join(a.cfg.DataDir, "nav_memory_"+navWorld+".json"))
 	w.LoadVisitedChunks(filepath.Join(a.cfg.DataDir, "visited_chunks.bin"))
 	defer w.SaveVisitedChunks()
 	timers := tools.NewTimerStore(func(label string) {

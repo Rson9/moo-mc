@@ -462,6 +462,18 @@ func (w *World) GetBlockState(x, y, z int) int32 {
 	return w.GetBlockStateLocked(x, y, z)
 }
 
+// GetBlockStateChecked returns the block state and whether its chunk is currently loaded,
+// using a single RLock (hot path for pathfinder neighbor generation).
+func (w *World) GetBlockStateChecked(x, y, z int) (int32, bool) {
+	w.Mu.RLock()
+	defer w.Mu.RUnlock()
+	ch, ok := w.Chunks[ChunkKey{X: int32(x >> 4), Z: int32(z >> 4)}]
+	if !ok {
+		return 0, false
+	}
+	return ch.GetBlockState(x&15, y, z&15), true
+}
+
 func (w *World) GetBlockStateLocked(x, y, z int) int32 {
 	ch, ok := w.Chunks[ChunkKey{X: int32(x >> 4), Z: int32(z >> 4)}]
 	if !ok {

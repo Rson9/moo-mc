@@ -180,6 +180,8 @@ type Controller struct {
 	navMu     sync.Mutex
 	navFailed map[BlockPos]time.Time
 	navStuck  map[BlockPos]time.Time
+	navPath   string
+	navDirty  bool
 
 	// Internal physics state (guarded by ctl.mu for race-free OnServerPosition / step access)
 	isInWeb          bool

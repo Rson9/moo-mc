@@ -142,6 +142,7 @@ type Movements struct {
 	VisitedPenalty                 map[BlockPos]int
 	FailedBlocks                   map[BlockPos]bool
 	AllowWaterBreak                bool // allow digging water-adjacent blocks while already submerged/flooded
+	blockCache                     map[BlockPos]blockInfo
 }
 
 func isNaturalRoofBlock(name string) bool {
@@ -359,6 +360,7 @@ func newDefaultMovements(w *world.World) *Movements {
 		DigCost:                        10.0,
 		PlaceCost:                      12.0,
 		MinY:                           world.OverworldMinY,
+		blockCache:                     make(map[BlockPos]blockInfo, 512),
 	}
 }
 
@@ -437,13 +439,20 @@ func IsProtectedWaterChannel(w *world.World, x, y, z int) bool {
 func (m *Movements) getBlock(pos BlockPos, dx, dy, dz int) blockInfo {
 	bx, by, bz := pos.X+dx, pos.Y+dy, pos.Z+dz
 	bp := BlockPos{X: bx, Y: by, Z: bz}
-	if !m.w.HasChunkAt(bx, bz) {
-		return blockInfo{
-			pos:    bp,
-			height: float64(by),
+	if m.blockCache != nil {
+		if bi, ok := m.blockCache[bp]; ok {
+			return bi
 		}
 	}
-	st := m.w.GetBlockState(bx, by, bz)
+	st, loaded := m.w.GetBlockStateChecked(bx, by, bz)
+	if !loaded {
+		bi := blockInfo{pos: bp, height: float64(by)}
+		if m.blockCache != nil && len(m.blockCache) < 65536 {
+			m.blockCache[bp] = bi
+		}
+		return bi
+	}
+	cacheable := m.blockCache != nil && len(m.blockCache) < 65536
 	flags := proto.BlockFlagsByState(st)
 	name := proto.BlockNameByState(st)
 	avoid := isBlockToAvoid(name)
@@ -483,7 +492,7 @@ func (m *Movements) getBlock(pos BlockPos, dx, dy, dz int) blockInfo {
 		h = float64(by) + 0.0625
 	}
 
-	return blockInfo{
+	bi := blockInfo{
 		pos:       bp,
 		name:      name,
 		safe:      safe,
@@ -493,6 +502,10 @@ func (m *Movements) getBlock(pos BlockPos, dx, dy, dz int) blockInfo {
 		openable:  openable,
 		height:    h,
 	}
+	if cacheable {
+		m.blockCache[bp] = bi
+	}
+	return bi
 }
 
 const nonDiggableBlockTags = proto.BlockTagDoor |
@@ -1199,6 +1212,22 @@ func (m *Movements) getMoveWaterExit(node BlockPos, dir [2]int, neighbors *[]Mov
 	if blockC.name == "farmland" && !m.RetreatSafe {
 		cost += 35.0
 	}
+	// Exiting water raises the feet to the shore block's top while the trailing AABB edge is still
+	// over the water column. Without enough vertical clearance in the TAKEOFF column (e.g. a 1-block
+	// flooded tunnel with stone at node.Y+2), the swim/jump is physically blocked even though the
+	// destination air cell looks valid. Require/dig that clearance so A* never plans an impossible exit.
+	needSneak := false
+	if clears, sneak := m.ceilingClearance(blockC.height, m.getBlock(node, 0, 2, 0)); clears {
+		if sneak {
+			needSneak = true
+			cost += 0.4
+		}
+	} else {
+		cost += m.safeOrBreak(m.getBlock(node, 0, 2, 0), &toBreak)
+		if cost > 100 {
+			return
+		}
+	}
 	cost += m.passOrOpen(blockB, &toPlace, &toBreak)
 	if cost > 100 {
 		return
@@ -1212,6 +1241,7 @@ func (m *Movements) getMoveWaterExit(node BlockPos, dir [2]int, neighbors *[]Mov
 		cost:    cost,
 		toBreak: toBreak,
 		toPlace: toPlace,
+		sneak:   needSneak,
 	})
 }
 
@@ -2115,6 +2145,7 @@ func (ctl *Controller) markNavFailed(bp BlockPos) {
 		ctl.navFailed = make(map[BlockPos]time.Time)
 	}
 	ctl.navFailed[bp] = time.Now().Add(navFailedTTL)
+	ctl.navDirty = true
 	ctl.navMu.Unlock()
 }
 
@@ -2127,6 +2158,7 @@ func (ctl *Controller) markNavStuck(bp BlockPos) {
 		ctl.navStuck = make(map[BlockPos]time.Time)
 	}
 	ctl.navStuck[bp] = time.Now().Add(navStuckTTL)
+	ctl.navDirty = true
 	ctl.navMu.Unlock()
 }
 
@@ -2187,6 +2219,7 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 			px, py, pz := ctl.world.Pos()
 			ctl.markNavStuck(BlockPos{X: int(math.Floor(px)), Y: int(math.Floor(py)), Z: int(math.Floor(pz))})
 		}
+		ctl.saveNavMemory()
 		if !ret.OK || ret.Reason != "" {
 			cx, cy, cz := ctl.world.Pos()
 			ix, iy, iz := int(math.Floor(cx)), int(math.Floor(cy)), int(math.Floor(cz))
