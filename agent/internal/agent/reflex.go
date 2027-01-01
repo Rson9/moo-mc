@@ -60,41 +60,12 @@ func (a *MooAgent) reflexLoop(ctx context.Context, tb *tools.Toolbox) {
 					continue
 				}
 			}
-			rp := policy.Get().Reflex
-			// Non-destructive temporary pause for mid-journey eating at a movement safe-point
-			// ONLY while GotoGoal is actively walking between waypoints (never during chest/enchant/place/dig!).
-			if tb.Ctrl.IsInGotoWalk() && time.Since(lastEatAt) >= time.Duration(rp.EatCooldownSec)*time.Second && tb.Ctrl.SafeToCancel() {
-				tb.World.Mu.RLock()
-				hp, food, posReady := tb.World.Health, tb.World.Food, tb.World.PositionReady
-				mainBusy := tb.World.UsingMainHand || tb.World.DigActive
-				prevSlot := tb.World.HeldSlot
-				tb.World.Mu.RUnlock()
-				if posReady && !mainBusy && hp > 0 && (food <= rp.EatFoodThreshold || (hp <= rp.EatHealHPThreshold && food < 20)) {
-					tb.Ctrl.PauseForTemporary()
-					ok := tb.ReflexEat(ctx)
-					// Restore previous hotbar slot so interrupted tool/walk keeps expected held item.
-					if prevSlot >= 0 && prevSlot < 9 {
-						_ = tb.Client.WritePacket(pk.Marshal(proto.C2SPlaySetCarriedItem, pk.Short(prevSlot)))
-						tb.World.Mu.Lock()
-						tb.World.HeldSlot = prevSlot
-						tb.World.Mu.Unlock()
-					}
-					tb.Ctrl.ResumeFromTemporary()
-					lastEatAt = time.Now()
-					if ok {
-						a.Log("SYS", fmt.Sprintf("[REFLEX] 临时暂停进食回血 (HP=%.0f, food=%d)，已自动续跑", hp, food))
-					}
-				}
-			}
 			continue
 		}
 
 		a.runReflexTick(ctx, tb, &lastEatAt, &lastDefendAt, &lastRetreatAt, &lastHazardLogAt)
 		if time.Since(lastMaintenanceAt) >= time.Duration(policy.Get().Reflex.MaintenanceSec)*time.Second {
 			lastMaintenanceAt = time.Now()
-			if up := tb.AutoEquipBestGear(); len(up) > 0 {
-				a.Log("SYS", fmt.Sprintf("[REFLEX] 自动换上更优装备: %s", strings.Join(up, ", ")))
-			}
 			tb.EnsureHotbarInvariants()
 			tb.World.SaveVisitedChunks()
 			if tb.WorldMem != nil {

@@ -400,8 +400,8 @@ func (tb *Toolbox) collectFarmBedTillable(px, py, pz, radius int) [][3]int {
 				dj := (allHydrated[j][0]-px)*(allHydrated[j][0]-px) + (allHydrated[j][2]-pz)*(allHydrated[j][2]-pz)
 				return di < dj
 			})
-			for i := 0; i < len(allHydrated) && i < 8; i++ {
-				selected[allHydrated[i]] = true
+			for _, c := range allHydrated {
+				selected[c] = true
 			}
 		}
 	}
@@ -409,12 +409,9 @@ func (tb *Toolbox) collectFarmBedTillable(px, py, pz, radius int) [][3]int {
 	// Existing farmland without a framed border (e.g. a single manually tilled plot): allow gradual expansion
 	// onto hydrated tillable soil within 2 cells of the existing farmland (up to the 28-cell task cap).
 	// Whether to expand or not is decided by the brain calling task(kind=farm); no border/zone hard gate.
-	if len(farmlandByY) > 0 && len(selected) < 28 {
+	if len(farmlandByY) > 0 {
 		for y, flist := range farmlandByY {
 			for _, c := range allHydrated {
-				if len(selected) >= 28 {
-					break
-				}
 				if c[1] != y || selected[c] {
 					continue
 				}
@@ -437,9 +434,6 @@ func (tb *Toolbox) collectFarmBedTillable(px, py, pz, radius int) [][3]int {
 		out = append(out, pos)
 	}
 	sortFarmSnakeOrder(out)
-	if len(out) > 28 {
-		out = out[:28]
-	}
 	return out
 }
 

@@ -634,12 +634,30 @@ func (tb *Toolbox) Task(args map[string]any) map[string]any {
 			}, "后台探索已启动，角色会持续漫游并在结束后汇报发现。")
 
 		case "stash":
-			if label == "" {
-				label = "后台自动整理并存入多余杂物与旧工具"
+			var explicitReqs []chestTransferReq
+			if batch := parseBatchItems(args); len(batch) > 0 {
+				invNow := tb.World.InvSummary()
+				for _, spec := range batch {
+					cnt := spec.Count
+					if cnt <= 0 {
+						cnt = invNow[spec.Item]
+					}
+					if cnt > 0 {
+						explicitReqs = append(explicitReqs, chestTransferReq{Item: spec.Item, Count: cnt})
+					}
+				}
 			}
+			if label == "" {
+				if len(explicitReqs) > 0 {
+					label = "后台按指定清单存箱"
+				} else {
+					label = "后台自动整理并存入多余杂物与旧工具"
+				}
+			}
+			hint := "后台自动整理背包任务已启动；也可在 items 里明确指定要存的物品与数量（由你决定存什么）。"
 			return dispatch("stash", label, 1, func(ctx context.Context, id string) (string, string, map[string]int) {
-				return tb.runStashTask(ctx, tr, id)
-			}, "后台自动整理背包任务已启动，将把旧工具与多余杂物存入最近已知箱子。")
+				return tb.runStashTask(ctx, tr, id, explicitReqs)
+			}, hint)
 
 		case "hunt":
 			count := intArg(args, "count", 3)
@@ -1282,13 +1300,9 @@ func (tb *Toolbox) runFarmTask(ctx context.Context, tr *TaskRunner, id, crop str
 			dj := (mature[j][0]-px)*(mature[j][0]-px) + (mature[j][2]-pz)*(mature[j][2]-pz)
 			return di < dj
 		})
-		mature = mature[:24]
 	}
 	sortFarmSnakeOrder(mature)
 	sortFarmSnakeOrder(emptyFarmland)
-	if len(emptyFarmland) > 24 {
-		emptyFarmland = emptyFarmland[:24]
-	}
 
 	harvested := 0
 	replanted := 0
@@ -1795,28 +1809,27 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 		planTgt, hasPlanTgt := tb.parsePlanTargetCoords()
 		canBridgeNow := extraObs.HasChasmOrVoidGap && tb.pickBridgeBlock() != ""
 		canStairNow := hasPlanTgt && absIntLocal(planTgt[1]-bp.Y) >= 3 && tb.pickStairStepItem("") != ""
+		// Capability-only mask: every action is allowed whenever it is physically possible with current
+		// facts (item/station/target/monster present). No health/food/slot/focus policy thresholds here:
+		// the brain (slow-brain strategy + learned GoalNet/IAUS weights) decides what is worth doing.
 		validNNMask := map[string]bool{
-			"eat":                food <= 14 && tb.EdibleFoodCount() > 0,
-			"escape_surface":     isOverworld && underground && bp.Y < 58,
+			"eat":                tb.EdibleFoodCount() > 0,
+			"escape_surface":     isOverworld && underground,
 			"craft_tool":         obsVec[31] > 0.5,
 			"smelt_iron":         canSmelt,
-			"stash":              hasNearbyChest && usedSlots >= 28 && (lowestWeight < 40 || valuableStoreSlots > 0),
-			"drop_clutter":       !hasNearbyChest && !canExpand && usedSlots >= 34 && trashSlots > 0,
-			"pickup_drop":        hasNearbyDrop && usedSlots < 34,
-			"hunt":               isOverworld && tb.EdibleFoodCount() < 6 && hasFoodAnimal,
-			"farm":               hasMatureCrop,
+			"stash":              hasNearbyChest && len(ComputeStashPlan(invCopy)) > 0,
+			"drop_clutter":       trashSlots > 0,
+			"pickup_drop":        hasNearbyDrop && usedSlots < 36,
+			"hunt":               isOverworld && hasFoodAnimal,
+			"farm":               isOverworld && hasMatureCrop,
 			"gather_wood":        hasNearWood,
 			"gather_ore":         hasNearOre,
 			"explore":            true,
-			"repair_structure":   hasDamagedStruct && (focus == "build" || focus == "base" || focus == "farm" || !isPlanFocus(focus)),
-			"bridge_gap":         canBridgeNow && (focus == "bridge" || focus == "expedition" || !isPlanFocus(focus)),
-			"build_stairs":       canStairNow && (focus == "climb" || focus == "expedition" || focus == "build" || focus == "mine"),
-			"expedition_advance": hasPlanTgt && (focus == "expedition" || focus == "bridge" || focus == "climb"),
+			"repair_structure":   hasDamagedStruct,
+			"bridge_gap":         canBridgeNow,
+			"build_stairs":       canStairNow,
+			"expedition_advance": hasPlanTgt,
 		}
-		// Plan alignment: open-ended gathering / wandering only when it serves the committed plan.
-		validNNMask["gather_ore"] = validNNMask["gather_ore"] && planAllowsGather(focus, "ore")
-		validNNMask["gather_wood"] = validNNMask["gather_wood"] && planAllowsGather(focus, "wood")
-		validNNMask["explore"] = validNNMask["explore"] && planAllowsExplore(focus)
 		var validMaskBits uint32
 		validList := make([]string, 0, len(nnGoalActionKinds))
 		for i, k := range nnGoalActionKinds {
@@ -1828,9 +1841,8 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			}
 		}
 
-		// Hard survival invariants stay strictly under GOAP safety guard; all other decisions
-		// flow through Action-Masked GoalNet selection with 8% epsilon-exploration over valid actions!
-		lethalEmergency := hp < 10 || food <= 6 || (isOverworld && underground && bp.Y < 45)
+		// All decisions flow through the action-masked learned GoalNet (with epsilon exploration over
+		// physically possible actions); GOAP/IAUS remains only as a fallback when no neural net is loaded.
 		applyActionChoice := func(kind, by string) {
 			chosenBy = by
 			switch kind {
@@ -1857,20 +1869,18 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			}
 		}
 		gp := policy.Get().Goal
-		if !lethalEmergency && goal.Kind != "compress_inv" && goal.Kind != "expand_storage" {
-			if nnProbs := PredictNeuralGoalScoresMasked(obsVec, validNNMask); nnProbs != nil {
-				for k, p := range nnProbs {
-					if p > nnTopProb {
-						nnTopProb = p
-						nnTopKind = k
-					}
+		if nnProbs := PredictNeuralGoalScoresMasked(obsVec, validNNMask); nnProbs != nil {
+			for k, p := range nnProbs {
+				if p > nnTopProb {
+					nnTopProb = p
+					nnTopKind = k
 				}
-				if len(validList) > 1 && rand.Float64() < gp.ExploreEpsilon {
-					pick := validList[rand.Intn(len(validList))]
-					applyActionChoice(pick, "explore")
-				} else if nnTopKind != "" && nnTopProb >= gp.NNMinProb && failedGoals[nnTopKind] == 0 {
-					applyActionChoice(nnTopKind, "nn")
-				}
+			}
+			if len(validList) > 1 && rand.Float64() < gp.ExploreEpsilon {
+				pick := validList[rand.Intn(len(validList))]
+				applyActionChoice(pick, "explore")
+			} else if nnTopKind != "" && failedGoals[nnTopKind] == 0 {
+				applyActionChoice(nnTopKind, "nn")
 			}
 		}
 
@@ -1996,11 +2006,6 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 				"dur_ms":      durMs,
 				"focus":       focus,
 			})
-		}
-
-		if !lethalEmergency && !planAlignedGoal(focus, goal) {
-			tr.updateProgress(id, actions, 0, fmt.Sprintf("计划聚焦(%s)下无对口的本地动作，原地待命", focus))
-			return "completed", fmt.Sprintf("计划聚焦(%s)：本地小脑没有与当前计划一致的动作，已停手待命，交回大脑执行计划（本轮共 %d 项动作）", focus, actions), tb.diffInvSafe(beforeInv)
 		}
 
 		switch goal.Kind {
@@ -2410,10 +2415,6 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			}
 		}
 
-		// Baseline exploration only when there is no committed plan to stay coherent with.
-		if !planAllowsExplore(focus) {
-			return "completed", fmt.Sprintf("计划聚焦(%s)：附近没有对口的目标，不乱跑，交回大脑（本轮共 %d 项动作）", focus, actions), tb.diffInvSafe(beforeInv)
-		}
 		tr.updateProgress(id, actions, 0, "巡航探索周边地形")
 		res := tb.runPhysicalStep(ctx, "go", map[string]any{"mode": "explore"})
 		if okv, _ := res["ok"].(bool); okv {
@@ -2465,7 +2466,7 @@ func (tb *Toolbox) hasAdjacentPlaceSpot(bp motion.BlockPos) bool {
 	return false
 }
 
-func (tb *Toolbox) runStashTask(ctx context.Context, tr *TaskRunner, id string) (string, string, map[string]int) {
+func (tb *Toolbox) runStashTask(ctx context.Context, tr *TaskRunner, id string, explicit ...[]chestTransferReq) (string, string, map[string]int) {
 	if tb.World == nil {
 		return "failed", "world_not_ready", nil
 	}
@@ -2476,6 +2477,9 @@ func (tb *Toolbox) runStashTask(ctx context.Context, tr *TaskRunner, id string) 
 	beforeInv := tb.World.InvSummary()
 
 	reqs := ComputeStashPlan(invCopy)
+	if len(explicit) > 0 && len(explicit[0]) > 0 {
+		reqs = explicit[0]
+	}
 	if len(reqs) == 0 {
 		return "completed", "背包已很整洁，暂无多余杂物或旧工具可存", nil
 	}
@@ -2694,6 +2698,7 @@ func taskToolDef(desc map[string]any) ToolDef {
 					"action":      map[string]any{"type": "string", "enum": []string{"start", "queue", "status", "cancel"}, "description": "start=立即启动后台任务(替换旧任务), queue=预排队下一任务(当前任务结束后0ms无缝接棒), status=查看进度(运行/完成状态已自动写入每轮感知帧 self.activeTask/taskEvents，通常无需轮询), cancel=立即中止"},
 					"kind":        map[string]any{"type": "string", "enum": []string{"auto", "gather", "farm", "follow", "explore", "stash", "hunt", "bridge", "stair", "mine", "steps"}, "description": "start/queue 时必填：auto=自主持续生存巡航, gather=循环采集方块(找不到会自动外拓), farm=农田全自动经营(收割成熟作物+补种空耕地+农田被毁时自动造锄头在水边开垦重建), stash=整理存箱, hunt=狩猎食用动物(找不到会自动外拓；会猎杀半径内最近目标，不替你判断是否保留繁殖群；如需保留请手动选择目标或先繁殖), bridge=沿方向自动潜行清障连续铺桥(最多96格), stair=沿方向自动清3格净空连续向上/向下搭建斜向安全阶梯(最多32级，防窒息防摔落), mine=沿方向自动安全掘进矿道+挖沿途矿脉+插火把(最多32格), follow=持续跟随玩家, explore=探索周边, steps=后台无缝顺序执行多步队列"},
 					"target":      map[string]any{"type": "string", "description": "gather 目标方块(如 oak_log/log/coal_ore/iron_ore/stone)、stair 可选阶梯方块名、farm 作物(wheat/carrots/potatoes/beetroots)、或 follow 目标玩家名"},
+					"items":       map[string]any{"type": "array", "description": "可选：stash 任务要存入箱子的物品清单 [{item,count}]（不填则用默认整理启发式）；由你决定存什么"},
 					"count":       map[string]any{"type": "integer", "description": "gather 采集数量(1~32, 默认8)、bridge 铺桥长度(4~96)、stair 阶梯级数(1~32, 默认8) 或 explore 推进段数(1~8, 默认4)"},
 					"radius":      map[string]any{"type": "integer", "description": "搜索半径（gather 默认28，farm 默认16）"},
 					"distance":    map[string]any{"type": "integer", "description": "follow 保持距离（格，默认4）"},

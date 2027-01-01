@@ -370,24 +370,18 @@ func (a *MooAgent) strategicPlannerLoop(ctx context.Context, tb *tools.Toolbox) 
 		// Deterministic Go circuit-breaker gate for reset_todos:
 		// Allow reset when severe anomaly triggers (outside cooldown) OR when a macro milestone changed
 		// (e.g. dragon_egg / ender_dragon completion) so stale old-phase todos can be cleared cleanly!
-		resetCooldownMs := int64((time.Duration(policy.Get().Planner.ResetCooldownMin) * time.Minute) / time.Millisecond)
 		commitNowMs := time.Now().UnixMilli()
 		milestoneOverride := wakeReason == "milestone" ||
 			strings.HasPrefix(wakeReason, "milestone_") ||
 			strings.HasPrefix(wakeReason, "milestone:")
 		if plan.ResetTodos {
-			inCooldown := lastResetAtMs > 0 && (commitNowMs-lastResetAtMs) < resetCooldownMs
 			deathReview := wakeReason == "death"
-			switch {
-			case deathReview && !milestoneOverride:
+			if deathReview && !milestoneOverride {
 				// A death is review evidence, not a reset button: keep long-horizon project todos.
 				plan.ResetTodos = false
 				a.Log("SYS", "[PLANNER] 死亡触发复盘：保留在建待办，仅更新战略与经验（不推进水位线）")
-			case inCooldown && !milestoneOverride:
-				a.Log("SYS", fmt.Sprintf("[PLANNER] 慢脑请求重置待办但距上次重置不足%d分钟，仅更新战略不清空当前待办", policy.Get().Planner.ResetCooldownMin))
-				plan.ResetTodos = false
-			default:
-				// Non-death slow-brain reviews may reset stale todos when the planner explicitly decides so from evidence.
+			} else {
+				// Non-death slow-brain reviews own this decision: trust the planner's explicit reset request.
 				a.Log("SYS", fmt.Sprintf("[PLANNER] 慢脑基于复盘放行重置待办(trigger=%s)并推进持久化水位线", wakeReason))
 			}
 		}

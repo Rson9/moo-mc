@@ -23,7 +23,6 @@ import (
 
 const (
 	farmMinSize = 3
-	farmMaxSize = 9
 )
 
 type farmPlan struct {
@@ -43,9 +42,6 @@ func planFarm(from, to [3]int) (farmPlan, string) {
 	w, d := maxX-minX+1, maxZ-minZ+1
 	if w < farmMinSize || d < farmMinSize {
 		return farmPlan{}, fmt.Sprintf("farm footprint too small (%dx%d), min %dx%d", w, d, farmMinSize, farmMinSize)
-	}
-	if w > farmMaxSize || d > farmMaxSize {
-		return farmPlan{}, fmt.Sprintf("farm footprint too large (%dx%d), max %dx%d (one water source hydrates 4 blocks around)", w, d, farmMaxSize, farmMaxSize)
 	}
 	p := farmPlan{FloorY: min(from[1], to[1]), MinX: minX, MaxX: maxX, MinZ: minZ, MaxZ: maxZ}
 	cx, cz := (minX+maxX)/2, (minZ+maxZ)/2
@@ -168,9 +164,6 @@ func (tb *Toolbox) buildFarm(ctx context.Context, args map[string]any) map[strin
 	var missing []string
 	if items.Hoe == "" {
 		missing = append(missing, "锄头(任意 *_hoe)")
-	}
-	if items.Seed == "" {
-		missing = append(missing, "种子(wheat_seeds 等)")
 	}
 	if !waterPresent && !items.Bucket {
 		if inv["bucket"] > 0 {
@@ -330,7 +323,7 @@ func (tb *Toolbox) buildFarm(ctx context.Context, args map[string]any) map[strin
 		}
 	}
 	planted := 0
-	for i := 0; i < len(plantCells) && stopped() == ""; i += houseChunk {
+	for i := 0; i < len(plantCells) && items.Seed != "" && stopped() == ""; i += houseChunk {
 		end := min(i+houseChunk, len(plantCells))
 		raw := make([]any, 0, end-i)
 		for _, c := range plantCells[i:end] {
@@ -409,6 +402,8 @@ func (tb *Toolbox) buildFarm(ctx context.Context, args map[string]any) map[strin
 		out["hint"] = fmt.Sprintf("连续尝试后本轮新开垦 0 格（总计 %d/%d 格），请勿继续重复调用 build(shape=farm)，优先收割现有耕地或另选空地。", tilled, soilTotal)
 	} else if tilled < soilTotal {
 		out["hint"] = fmt.Sprintf("本次新开垦 %d 格，还有 %d 格未耕（多为上方被占/不是草泥地），可检查障碍后再补耕。", newlyTilled, soilTotal-tilled)
+	} else if items.Seed == "" {
+		out["hint"] = fmt.Sprintf("已开垦 %d 格（无种子，未播种）；拿到种子后用 task kind=farm 补种即可。", tilled)
 	} else if planted < len(plantCells) {
 		out["hint"] = fmt.Sprintf("已开垦 %d 格，种子只够播种 %d 格（缺口 %d 格）；补种子后再用 task kind=farm 补种即可。", tilled, planted, len(plantCells)-planted)
 	}

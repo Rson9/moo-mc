@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"time"
 
@@ -523,11 +524,10 @@ func (tb *Toolbox) useFishingRod(ctx context.Context) map[string]any {
 func (tb *Toolbox) useEat(ctx context.Context, args map[string]any) map[string]any {
 	tb.World.Mu.RLock()
 	oldFood := tb.World.Food
-	oldHP := tb.World.Health
 	tb.World.Mu.RUnlock()
 	reqFood := normalizeItemKeyword(strArg(args, "item"))
 	if reqFood != "" {
-		if slot := tb.ensureInHotbar(func(n string) bool { return drinkDuration(n) > 0 && (n == reqFood || strings.Contains(n, reqFood)) }); slot >= 0 {
+		if slot := tb.ensureInHotbar(func(n string) bool { return drinkDuration(n) > 0 && world.ItemKeywordMatches(n, reqFood) }); slot >= 0 {
 			tb.selectHotbar(slot)
 			held := tb.World.HeldItem().Name
 			if dur := drinkDuration(held); dur > 0 {
@@ -537,19 +537,42 @@ func (tb *Toolbox) useEat(ctx context.Context, args map[string]any) map[string]a
 	}
 	canEatWhenFull := reqFood == "golden_apple" || reqFood == "enchanted_golden_apple" || reqFood == "chorus_fruit" || reqFood == "milk_bucket" || reqFood == "honey_bottle"
 	if oldFood >= 20 && !canEatWhenFull {
-		// Allow eating golden_apple even at full hunger when hurt.
-		if oldHP < 20 && tb.ensureInHotbar(func(n string) bool { return n == "golden_apple" || n == "enchanted_golden_apple" }) >= 0 {
-			reqFood = "golden_apple"
-		} else {
-			return map[string]any{"ok": true, "alreadyFull": true, "food": 20, "hint": "饱食度已满，不用再吃了。"}
-		}
+		return map[string]any{"ok": true, "alreadyFull": true, "food": 20, "hint": "饱食度已满，不用再吃了。"}
 	}
 	slot := -1
 	if kw := reqFood; kw != "" {
 		slot = tb.ensureInHotbar(func(n string) bool { return world.FoodNames[n] && n == kw })
 		if slot < 0 {
-			slot = tb.ensureInHotbar(func(n string) bool { return world.FoodNames[n] && strings.Contains(n, kw) })
+			slot = tb.ensureInHotbar(func(n string) bool { return world.FoodNames[n] && world.ItemKeywordMatches(n, kw) })
 		}
+	}
+	if slot < 0 && reqFood != "" {
+		// Explicit item was requested: report factual inventory instead of silently eating something else.
+		type fc struct {
+			n string
+			c int
+		}
+		var avail []fc
+		for n, c := range tb.World.InvSummary() {
+			if c > 0 && world.FoodNames[n] {
+				avail = append(avail, fc{n, c})
+			}
+		}
+		sort.Slice(avail, func(i, j int) bool { return avail[i].n < avail[j].n })
+		var parts []string
+		for i, a := range avail {
+			if i >= 8 {
+				break
+			}
+			parts = append(parts, fmt.Sprintf("%s×%d", a.n, a.c))
+		}
+		hint := fmt.Sprintf("背包里没有 %s。", reqFood)
+		if len(parts) > 0 {
+			hint += "现有可食用物品：" + strings.Join(parts, "、") + "；可换用其中一种或留空 item 让我选最优食物。"
+		} else {
+			hint += "背包里也没有其他可食用物品。"
+		}
+		return map[string]any{"ok": false, "reason": "no_food", "item": reqFood, "hint": hint}
 	}
 	if slot < 0 {
 		if best := tb.bestFoodName(); best != "" {
@@ -1228,7 +1251,6 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 	swingDelay := weaponAttackCooldown(tb.World.HeldItem().Name) + 25*time.Millisecond
 
 	tb.World.Mu.RLock()
-	startHP := tb.World.Health
 	startDeathSeq := tb.World.DeathSeq
 	tb.World.Mu.RUnlock()
 	preDrops := tb.snapshotItemDropIDs()
@@ -1242,7 +1264,6 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 	lastDist := initDist
 	lastTargetPos := [3]int{int(math.Floor(target.X)), int(math.Floor(target.Y)), int(math.Floor(target.Z))}
 	lastMoveBlocked := false
-	lowHPStop := false
 	deadStop := false
 
 	// Natural combat termination: target defeated, self dead/respawned, target escaped, self low HP (<=6),
@@ -1292,14 +1313,6 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		hasOffhandShield = tb.World.Inv[45].Count > 0 && tb.World.Inv[45].Name == "shield" && !tb.World.IsItemOnCooldownLocked("shield", time.Now())
 		tb.World.Mu.RUnlock()
 
-		lowHPFloor := float32(3.5)
-		if nearbyHostileCnt >= 2 {
-			lowHPFloor = 6.5
-		}
-		if curHP <= lowHPFloor && curHP < startHP && hits > 0 {
-			lowHPStop = true
-			break
-		}
 		if time.Since(lastHitAt) >= 4500*time.Millisecond {
 			break
 		}
@@ -1563,7 +1576,7 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		"defeated": !stillAlive,
 		"hp":       hp,
 	}
-	if !stillAlive && !lowHPStop {
+	if !stillAlive {
 		// Wait briefly for Minecraft death drops to spawn, then sweep reachable drops around the kill site
 		// so invDelta reflects everything collected and drops:[] confirms nothing was left behind.
 		select {
@@ -1577,11 +1590,6 @@ func (tb *Toolbox) useAttack(ctx context.Context, args map[string]any) map[strin
 		res["ok"] = false
 		res["reason"] = "dead"
 		res["hint"] = "攻击过程中已死亡/重生，已中止攻击。"
-	} else if lowHPStop && stillAlive {
-		res["reason"] = "low_hp"
-		res["dist"] = math.Round(lastDist*10) / 10
-		res["targetPos"] = lastTargetPos
-		res["hint"] = "血量降至危险线（≤6），已暂停攻击，请优先吃食物、举盾或撤退。"
 	} else if hits == 0 && stillAlive {
 		res["dist"] = math.Round(lastDist*10) / 10
 		res["targetPos"] = lastTargetPos

@@ -1489,47 +1489,47 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 		// pair (s_t, a_t) causally instead of leaking post-action state s_{t+1}!
 		preExpertObs, preExpertAct, preExpertDim, hasPreExpert := tb.SnapshotBrainExpertObs(fn, raw)
 		execStart := time.Now()
-		var out string
+		// The brain decides whether to repeat an action: a recent identical call is reported as a
+		// factual warning field, never a hard block (the action still executes normally).
+		omitAround := len(res.ToolCalls) > 1 && i < len(res.ToolCalls)-1
+		out := tb.ExecuteWithOptions(ctx, fn, raw, omitAround)
 		if dup {
-			out = `{"ok":false,"reason":"duplicate_call","hint":"你刚刚已经在同一片区域反复重复这个操作且没有新进展，请换一个目标或调整做法。"}`
-		} else {
-			omitAround := len(res.ToolCalls) > 1 && i < len(res.ToolCalls)-1
-			out = tb.ExecuteWithOptions(ctx, fn, raw, omitAround)
-			outHash := hashOutput(out)
-			outOK := true
-			var parsedOK struct {
-				OK *bool `json:"ok"`
-			}
-			if json.Unmarshal([]byte(out), &parsedOK) == nil && parsedOK.OK != nil {
-				outOK = *parsedOK.OK
-			}
-			var npx, npy, npz float64
-			if tb.World != nil {
-				npx, npy, npz = tb.World.Pos()
-			}
-			newPos := [3]int{int(math.Round(npx)), int(math.Round(npy)), int(math.Round(npz))}
-			b.mu.Lock()
-			worldChanged := fn == "dig" || fn == "place" || fn == "build" || fn == "cmd"
-			if !worldChanged && fn == "use" {
-				var ua struct {
-					Action string `json:"action"`
-				}
-				if json.Unmarshal([]byte(raw), &ua) == nil && strings.EqualFold(ua.Action, "interact") {
-					worldChanged = true
-				}
-			}
-			if outOK && worldChanged {
-				// World state changed: invalidate stale failed go/place duplicate-call history immediately!
-				b.recentOutcomes = nil
-			}
-			if fn != "chat" {
-				b.recentOutcomes = append(b.recentOutcomes, toolOutcome{Sig: sig, Pos: newPos, OutHash: outHash, OK: outOK})
-				if len(b.recentOutcomes) > 10 {
-					b.recentOutcomes = b.recentOutcomes[len(b.recentOutcomes)-10:]
-				}
-			}
-			b.mu.Unlock()
+			out = annotateJSONField(out, "repeat_warning", "你刚刚在附近执行过相同动作且上次没有产生状态变化；本次仍已执行，是否继续/换策略由你判断。")
 		}
+		outHash := hashOutput(out)
+		outOK := true
+		var parsedOK struct {
+			OK *bool `json:"ok"`
+		}
+		if json.Unmarshal([]byte(out), &parsedOK) == nil && parsedOK.OK != nil {
+			outOK = *parsedOK.OK
+		}
+		var npx, npy, npz float64
+		if tb.World != nil {
+			npx, npy, npz = tb.World.Pos()
+		}
+		newPos := [3]int{int(math.Round(npx)), int(math.Round(npy)), int(math.Round(npz))}
+		b.mu.Lock()
+		worldChanged := fn == "dig" || fn == "place" || fn == "build" || fn == "cmd"
+		if !worldChanged && fn == "use" {
+			var ua struct {
+				Action string `json:"action"`
+			}
+			if json.Unmarshal([]byte(raw), &ua) == nil && strings.EqualFold(ua.Action, "interact") {
+				worldChanged = true
+			}
+		}
+		if outOK && worldChanged {
+			// World state changed: invalidate stale failed go/place duplicate-call history immediately!
+			b.recentOutcomes = nil
+		}
+		if fn != "chat" {
+			b.recentOutcomes = append(b.recentOutcomes, toolOutcome{Sig: sig, Pos: newPos, OutHash: outHash, OK: outOK})
+			if len(b.recentOutcomes) > 10 {
+				b.recentOutcomes = b.recentOutcomes[len(b.recentOutcomes)-10:]
+			}
+		}
+		b.mu.Unlock()
 		execDurMs := time.Since(execStart).Milliseconds()
 		var parsedMeta struct {
 			OK     *bool  `json:"ok"`
@@ -1611,6 +1611,22 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 	b.mu.Unlock()
 	b.compactIfNeeded(ctx, 12)
 	return "", true, nil
+}
+
+// annotateJSONField adds a factual note field to a JSON object tool result without altering other fields.
+func annotateJSONField(out, key, val string) string {
+	var m map[string]any
+	if json.Unmarshal([]byte(out), &m) != nil || m == nil {
+		return out
+	}
+	if _, exists := m[key]; exists {
+		return out
+	}
+	m[key] = val
+	if b, err := json.Marshal(m); err == nil {
+		return string(b)
+	}
+	return out
 }
 
 func truncateRunes(s string, n int) string {
