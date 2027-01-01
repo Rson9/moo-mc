@@ -336,31 +336,34 @@ func (a *MooAgent) runReflexTick(
 		return
 	}
 
-	// 1. Hazard escape: lava / fire / drowning (skip fire/lava panic when Fire Resistance is active).
+	// 1. Hazard escape: ALL damaging blocks (lava, fire, magma_block, campfire, cactus, sweet_berry_bush,
+	// wither_rose, pointed_dripstone) & movement traps (powder_snow, cobweb) via generated tags.
 	hasFireRes := w.EffectLevel(world.EffectFireResistance) > 0
-	inFireOrLava := !hasFireRes && (feetBlk == "lava" || headBlk == "lava" || feetBlk == "fire" || headBlk == "fire" || feetBlk == "soul_fire")
-	// 1b. FIRST step out of lava/fire before doing any 1.75s drink animation (avoids eating ~14 HP standing in lava!).
-	if inFireOrLava {
+	belowBlk := w.GetBlockName(ix, iy-1, iz)
+	hazardBlk, onHazardBlock := detectActiveBlockHazard(feetBlk, headBlk, belowBlk, hasFireRes)
+	// Step out of any active hazard block before anything else; keep hazard-escape physical and tag-driven.
+	if onHazardBlock {
 		if safeTarget, ok := findNearestSafeEscape(w, ix, iy, iz); ok {
 			w.Mu.Lock()
 			w.CrisisSeq++
 			w.Mu.Unlock()
 			if time.Since(*lastHazardLogAt) > 3*time.Second {
-				msg := fmt.Sprintf("脚下处于 %s，自动脱离至 [%d,%d,%d]", feetBlk, int(math.Floor(safeTarget.X)), int(math.Floor(safeTarget.Y)), int(math.Floor(safeTarget.Z)))
+				msg := fmt.Sprintf("脚下/身处危险方块 %s，自动脱离至 [%d,%d,%d]", hazardBlk, int(math.Floor(safeTarget.X)), int(math.Floor(safeTarget.Y)), int(math.Floor(safeTarget.Z)))
 				a.Log("SYS", "[REFLEX] "+msg)
 				tb.RecordReflexEvent(msg)
 				*lastHazardLogAt = time.Now()
 			}
 			tb.Ctrl.SetTarget(&safeTarget)
 			// Hold escape up to 2.2s (lava wading is ~0.8m/s + 0.04/tick buoyancy climb) and re-target
-			// if a closer dry bank opens up, so 1-block-deep Nether lava pockets exit cleanly in one pass.
+			// if a closer safe cell opens up, so 1-block-deep Nether lava pockets exit cleanly in one pass.
 			deadline := time.Now().Add(2200 * time.Millisecond)
 			for time.Now().Before(deadline) && ctx.Err() == nil {
 				nx, ny, nz := w.Pos()
 				nix, niy, niz := int(math.Floor(nx)), int(math.Floor(ny)), int(math.Floor(nz))
 				nf := w.GetBlockName(nix, niy, niz)
 				nh := w.GetBlockName(nix, niy+1, niz)
-				if nf != "lava" && nh != "lava" && nf != "fire" && nf != "soul_fire" {
+				nb := w.GetBlockName(nix, niy-1, niz)
+				if _, stillBad := detectActiveBlockHazard(nf, nh, nb, hasFireRes); !stillBad {
 					break
 				}
 				if closer, ok := findNearestSafeEscape(w, nix, niy, niz); ok {
@@ -666,9 +669,9 @@ func findRetreatTargetWithLOS(w *world.World, eng *spatial.Engine, px, py, pz fl
 					below := w.GetBlockName(tx, ty-1, tz)
 					feet := w.GetBlockName(tx, ty, tz)
 					head := w.GetBlockName(tx, ty+1, tz)
-					if !world.IsSolid(below) || world.IsDamageHazard(below) ||
-						!world.IsPassable(feet) || world.IsDamageHazard(feet) || feet == "lava" ||
-						!world.IsPassable(head) || head == "lava" {
+					if !world.IsSolid(below) || world.IsDamageHazard(below) || world.IsMovementTrap(below) ||
+						!world.IsPassable(feet) || world.IsDamageHazard(feet) || world.IsMovementTrap(feet) ||
+						!world.IsPassable(head) || world.IsDamageHazard(head) || world.IsMovementTrap(head) {
 						continue
 					}
 					// Score: +25 per ranged threat with broken LOS + min hostile separation - travel distance
@@ -741,9 +744,9 @@ func findRetreatTarget(w *world.World, px, py, pz float64, hostiles []world.Enti
 					below := w.GetBlockName(tx, ty-1, tz)
 					feet := w.GetBlockName(tx, ty, tz)
 					head := w.GetBlockName(tx, ty+1, tz)
-					if world.IsSolid(below) && below != "lava" && below != "magma_block" && below != "cactus" && below != "fire" &&
-						world.IsPassable(feet) && feet != "lava" && feet != "fire" && feet != "soul_fire" &&
-						world.IsPassable(head) && head != "lava" && head != "fire" &&
+					if world.IsSolid(below) && !world.IsDamageHazard(below) && !world.IsMovementTrap(below) &&
+						world.IsPassable(feet) && !world.IsDamageHazard(feet) && !world.IsMovementTrap(feet) &&
+						world.IsPassable(head) && !world.IsDamageHazard(head) && !world.IsMovementTrap(head) &&
 						!isAdjacentToLavaOrCliff(w, tx, ty, tz) {
 						return float64(tx) + 0.5, float64(ty), float64(tz) + 0.5, true
 					}
@@ -773,6 +776,40 @@ func isAdjacentToLavaOrCliff(w *world.World, x, y, z int) bool {
 	return false
 }
 
+// isFireBasedHazard reports blocks whose damage is completely negated by Fire Resistance.
+func isFireBasedHazard(name string) bool {
+	switch name {
+	case "lava", "fire", "soul_fire", "magma_block", "campfire", "soul_campfire":
+		return true
+	}
+	return false
+}
+
+// detectActiveBlockHazard checks feet, head, and supporting block below against the generated
+// BlockTagDamaging + IsMovementTrap tables so the reflex layer immediately steps off magma_block,
+// campfire, cactus, sweet_berry_bush, wither_rose, pointed_dripstone, powder_snow, cobweb, lava, and fire.
+func detectActiveBlockHazard(feet, head, below string, hasFireRes bool) (string, bool) {
+	check := func(b string) bool {
+		if b == "" {
+			return false
+		}
+		if hasFireRes && isFireBasedHazard(b) {
+			return false
+		}
+		return world.IsDamageHazard(b) || world.IsMovementTrap(b)
+	}
+	if check(feet) {
+		return feet, true
+	}
+	if check(head) {
+		return head, true
+	}
+	if check(below) {
+		return below, true
+	}
+	return "", false
+}
+
 func findNearestSafeEscape(w *world.World, ix, iy, iz int) (motion.Vec3, bool) {
 	bestDist2 := 999
 	var best motion.Vec3
@@ -787,13 +824,13 @@ func findNearestSafeEscape(w *world.World, ix, iy, iz int) (motion.Vec3, bool) {
 				below := w.GetBlockName(tx, ty-1, tz)
 				feet := w.GetBlockName(tx, ty, tz)
 				head := w.GetBlockName(tx, ty+1, tz)
-				if !world.IsSolid(below) || below == "lava" || below == "fire" || below == "soul_fire" || below == "magma_block" || below == "cactus" {
+				if !world.IsSolid(below) || world.IsDamageHazard(below) || world.IsMovementTrap(below) {
 					continue
 				}
-				if !world.IsPassable(feet) || feet == "lava" || feet == "fire" || feet == "soul_fire" {
+				if !world.IsPassable(feet) || world.IsDamageHazard(feet) || world.IsMovementTrap(feet) {
 					continue
 				}
-				if !world.IsPassable(head) || head == "lava" || head == "fire" || head == "soul_fire" {
+				if !world.IsPassable(head) || world.IsDamageHazard(head) || world.IsMovementTrap(head) {
 					continue
 				}
 				d2 := dx*dx + dy*dy + dz*dz
