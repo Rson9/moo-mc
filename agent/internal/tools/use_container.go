@@ -795,6 +795,13 @@ func (tb *Toolbox) useSmelt(ctx context.Context, args map[string]any) map[string
 		} else {
 			op = "inspect"
 		}
+		// Materialize the inferred op for downstream useSmeltCore calls without mutating caller's map.
+		cp := make(map[string]any, len(args)+1)
+		for k, v := range args {
+			cp[k] = v
+		}
+		cp["op"] = op
+		args = cp
 	}
 	if op == "put" && boolArg(args, "wait", true) && smeltArgsHaveInput(args) {
 		putRes := tb.useSmeltCore(ctx, args)
