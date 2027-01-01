@@ -2721,7 +2721,11 @@ func (tb *Toolbox) useEquipSingle(args map[string]any) map[string]any {
 	kw := strings.ToLower(strArg(args, "item"))
 	targetSlot := strings.ToLower(strArg(args, "slot"))
 	if targetSlot == "" {
-		targetSlot = "hand"
+		if kw != "" && kw != "none" && kw != "air" {
+			targetSlot = inferDefaultEquipSlot(kw)
+		} else {
+			targetSlot = "hand"
+		}
 	}
 
 	// Support explicit unequip (op="unequip" or item="none"/"air") for armor/offhand slots.
