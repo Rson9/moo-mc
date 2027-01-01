@@ -22,7 +22,7 @@ import (
 //	...
 
 const (
-	farmMinSize = 5
+	farmMinSize = 3
 	farmMaxSize = 9
 )
 
@@ -110,7 +110,7 @@ func (tb *Toolbox) buildFarm(ctx context.Context, args map[string]any) map[strin
 	from, ok1 := parsePos3(args["from"])
 	to, ok2 := parsePos3(args["to"])
 	if !ok1 || !ok2 {
-		return map[string]any{"ok": false, "reason": "missing_bounds", "hint": "shape=farm 需要 from/to 给出农田对角（y=地面层高度，5x5~9x9，水源放在正中）。"}
+		return map[string]any{"ok": false, "reason": "missing_bounds", "hint": "shape=farm 需要 from/to 给出农田对角（y=地面层高度，3x3~9x9；中心有水则用中心，附近有天然水源也可，否则需要水桶）。"}
 	}
 	plan, why := planFarm(from, to)
 	if why != "" {
@@ -131,6 +131,19 @@ func (tb *Toolbox) buildFarm(ctx context.Context, args map[string]any) map[strin
 		Torch: inv["torch"] >= 4,
 	}
 	waterPresent := proto.IsWaterSource(tb.World.GetBlockState(plan.Water[0], plan.Water[1], plan.Water[2]))
+	naturalWater := [3]int{}
+	hasNaturalWater := false
+	if !waterPresent {
+		if wpos, ok := tb.findFarmNaturalWater(plan); ok {
+			// Existing natural water within hydration range: use it as the irrigation source and turn the
+			// former center cell back into soil (no bucket needed).
+			naturalWater = wpos
+			hasNaturalWater = true
+			plan.Water = wpos
+			waterPresent = true
+			plan.Soil = append(plan.Soil, [3]int{(plan.MinX + plan.MaxX) / 2, plan.FloorY, (plan.MinZ + plan.MaxZ) / 2})
+		}
+	}
 	items.Bucket = inv["water_bucket"] > 0
 	if !waterPresent && !items.Bucket && inv["bucket"] > 0 {
 		if src, ok := tb.findNearbyWaterSource(14); ok {
@@ -368,15 +381,16 @@ func (tb *Toolbox) buildFarm(ctx context.Context, args map[string]any) map[strin
 
 	telemetry.Emit("struct_event", map[string]any{"kind": "farm_build", "sid": plan.record(dim, items).ID, "skind": "farm", "total": soilTotal, "done": tilled, "remaining": soilTotal - tilled, "detail": fmt.Sprintf("newly_tilled=%d planted=%d/%d", newlyTilled, planted, len(plantCells)), "dur_ms": time.Since(deadline.Add(-maxBuildBudget)).Milliseconds()})
 	out := map[string]any{
-		"ok":           true,
-		"shape":        "farm",
-		"footprint":    fmt.Sprintf("%dx%d", plan.MaxX-plan.MinX+1, plan.MaxZ-plan.MinZ+1),
-		"floor_y":      plan.FloorY,
-		"water":        plan.Water,
-		"tilled":       tilled,
-		"newly_tilled": newlyTilled,
-		"planted":      planted,
-		"steps":        phases,
+		"ok":            true,
+		"shape":         "farm",
+		"footprint":     fmt.Sprintf("%dx%d", plan.MaxX-plan.MinX+1, plan.MaxZ-plan.MinZ+1),
+		"floor_y":       plan.FloorY,
+		"water":         plan.Water,
+		"natural_water": hasNaturalWater,
+		"tilled":        tilled,
+		"newly_tilled":  newlyTilled,
+		"planted":       planted,
+		"steps":         phases,
 	}
 	if r := stopped(); r != "" {
 		out["reason"] = r
@@ -395,8 +409,62 @@ func (tb *Toolbox) buildFarm(ctx context.Context, args map[string]any) map[strin
 		out["hint"] = fmt.Sprintf("连续尝试后本轮新开垦 0 格（总计 %d/%d 格），请勿继续重复调用 build(shape=farm)，优先收割现有耕地或另选空地。", tilled, soilTotal)
 	} else if tilled < soilTotal {
 		out["hint"] = fmt.Sprintf("本次新开垦 %d 格，还有 %d 格未耕（多为上方被占/不是草泥地），可检查障碍后再补耕。", newlyTilled, soilTotal-tilled)
+	} else if planted < len(plantCells) {
+		out["hint"] = fmt.Sprintf("已开垦 %d 格，种子只够播种 %d 格（缺口 %d 格）；补种子后再用 task kind=farm 补种即可。", tilled, planted, len(plantCells)-planted)
+	}
+	if hasNaturalWater {
+		out["irrigation_source"] = fmt.Sprintf("使用附近天然水源 [%d,%d,%d]，无需水桶", naturalWater[0], naturalWater[1], naturalWater[2])
 	}
 	return out
+}
+
+// findFarmNaturalWater finds an existing natural water source within hydration range (Chebyshev <=4,
+// same floor level or one above) of the plot, maximizing how many plot cells it hydrates.
+func (tb *Toolbox) findFarmNaturalWater(plan farmPlan) ([3]int, bool) {
+	center := [3]int{(plan.MinX + plan.MaxX) / 2, plan.FloorY, (plan.MinZ + plan.MaxZ) / 2}
+	cells := append([][3]int{center}, plan.Soil...)
+	best := [3]int{}
+	bestScore := 0
+	bestDist := math.MaxFloat64
+	found := false
+	tb.World.Mu.RLock()
+	defer tb.World.Mu.RUnlock()
+	for x := plan.MinX - 4; x <= plan.MaxX+4; x++ {
+		for z := plan.MinZ - 4; z <= plan.MaxZ+4; z++ {
+			if x >= plan.MinX && x <= plan.MaxX && z >= plan.MinZ && z <= plan.MaxZ {
+				continue // keep the chosen plot footprint clean; use water outside it
+			}
+			for dy := 0; dy <= 1; dy++ {
+				y := plan.FloorY + dy
+				if !proto.IsWaterSource(tb.World.GetBlockStateLocked(x, y, z)) {
+					continue
+				}
+				score := 0
+				for _, c := range cells {
+					if c[0] == center[0] && c[2] == center[2] && c[1] == center[1] {
+						continue // center handled separately; it's always hydrated if covered by score check below
+					}
+					if farmAbs(x-c[0]) <= 4 && farmAbs(z-c[2]) <= 4 && (y == c[1] || y == c[1]+1) {
+						score++
+					}
+				}
+				if farmAbs(x-center[0]) <= 4 && farmAbs(z-center[2]) <= 4 && (y == center[1] || y == center[1]+1) {
+					score++
+				}
+				if score == 0 {
+					continue
+				}
+				dist := math.Abs(float64(x-center[0])) + math.Abs(float64(z-center[2]))
+				if score > bestScore || (score == bestScore && dist < bestDist) {
+					bestScore = score
+					bestDist = dist
+					best = [3]int{x, y, z}
+					found = true
+				}
+			}
+		}
+	}
+	return best, found
 }
 
 // findNearbyWaterSource scans within radius blocks for a still water source block (fluid level == 0)

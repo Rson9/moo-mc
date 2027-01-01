@@ -228,7 +228,9 @@ func (b *Brain) buildSystemPromptLocked() string {
 	if b.cfg.Goal != "" {
 		out += "\n\n## 当前主线目标\n" + b.cfg.Goal
 	}
-	out += b.renderStrategyLocked()
+	// NOTE: dynamic strategy/milestones are intentionally NOT embedded here so the system message
+	// stays byte-identical across turns for maximum provider prefix-cache reuse (83% -> higher).
+	// They are delivered per-turn in the perception frame (active_project / milestones) instead.
 	return out
 }
 
@@ -1133,13 +1135,7 @@ func (b *Brain) foldOldObserveOutputsLocked() {
 func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (string, bool, error) {
 	b.mu.Lock()
 	sysContent := b.buildSystemPromptLocked()
-	milestoneFn := b.milestoneProvider
 	b.mu.Unlock()
-	if milestoneFn != nil {
-		if ms := strings.TrimSpace(milestoneFn()); ms != "" {
-			sysContent += "\n\n## 持久世界进度与里程碑（不可遗忘）\n" + ms
-		}
-	}
 	systemMsg := Message{Role: "system", Content: sysContent}
 
 	b.mu.Lock()

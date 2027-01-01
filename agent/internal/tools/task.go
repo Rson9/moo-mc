@@ -1244,6 +1244,15 @@ func (tb *Toolbox) runFarmTask(ctx context.Context, tr *TaskRunner, id, crop str
 	// so the two opposing water sources re-form an infinite water source before we scan hydrated soil!
 	unplugged := tb.unplugFarmIrrigation(ctx, tr, id, px, py, pz, radius)
 
+	// If we have no wheat seeds at all (and thus cannot plant/replant), gathering short grass is a factual
+	// prerequisite; do it before scanning so any seeds found can be used in this same pass.
+	if seedItem == "wheat_seeds" && tb.World.InvSummary()[seedItem] == 0 {
+		if grassPos := tb.findGatherPositions("short_grass", 20, 8); len(grassPos) > 0 {
+			tr.updateProgress(id, 0, len(grassPos), "没有小麦种子，先割草收集种子")
+			_ = tb.runPhysicalStep(ctx, "dig", map[string]any{"positions": positionsToAny(grassPos)})
+		}
+	}
+
 	tb.World.Mu.RLock()
 	px, py, pz = int(math.Floor(tb.World.X)), int(math.Floor(tb.World.Y)), int(math.Floor(tb.World.Z))
 	var mature [][3]int
@@ -2517,33 +2526,15 @@ func (tb *Toolbox) findNearestFoodAnimal(radius float64) (string, [3]float64, bo
 	if tb.World == nil {
 		return "", [3]float64{}, false
 	}
-	edible := tb.EdibleFoodCount()
 	tb.World.Mu.RLock()
 	defer tb.World.Mu.RUnlock()
 	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
-	starving := tb.World.Food <= 6 && edible == 0
-
-	// Sustainable livestock conservation: count nearby herds by species so we preserve
-	// at least 2 breeding-pair animals per species unless actively starving!
-	speciesCount := make(map[string]int)
-	for _, e := range tb.World.Entities {
-		if e == nil || e.ID == tb.World.EntityID || !isFoodAnimal(e.TypeName) {
-			continue
-		}
-		if dist3(px, py, pz, e.X, e.Y, e.Z) <= math.Max(radius, 32.0) {
-			speciesCount[e.TypeName]++
-		}
-	}
-
 	bestD := radius
 	bestName := ""
 	var bestPos [3]float64
 	found := false
 	for _, e := range tb.World.Entities {
 		if e == nil || e.ID == tb.World.EntityID || !isFoodAnimal(e.TypeName) {
-			continue
-		}
-		if !starving && speciesCount[e.TypeName] <= 2 {
 			continue
 		}
 		d := dist3(px, py, pz, e.X, e.Y, e.Z)
@@ -2555,6 +2546,40 @@ func (tb *Toolbox) findNearestFoodAnimal(radius float64) (string, [3]float64, bo
 		}
 	}
 	return bestName, bestPos, found
+}
+
+// foodAnimalNearbySummary returns factual counts of loaded food animals within radius for the brain to judge.
+func (tb *Toolbox) foodAnimalNearbySummary(radius float64) string {
+	if tb.World == nil {
+		return ""
+	}
+	tb.World.Mu.RLock()
+	defer tb.World.Mu.RUnlock()
+	px, py, pz := tb.World.X, tb.World.Y, tb.World.Z
+	counts := map[string]int{}
+	total := 0
+	for _, e := range tb.World.Entities {
+		if e == nil || e.ID == tb.World.EntityID || !isFoodAnimal(e.TypeName) {
+			continue
+		}
+		if dist3(px, py, pz, e.X, e.Y, e.Z) <= radius {
+			counts[e.TypeName]++
+			total++
+		}
+	}
+	if total == 0 {
+		return fmt.Sprintf("半径 %.0f 格内当前没有加载到的食用动物", radius)
+	}
+	keys := make([]string, 0, len(counts))
+	for k := range counts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var parts []string
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s×%d", k, counts[k]))
+	}
+	return fmt.Sprintf("半径 %.0f 格内食用动物：%s（共 %d 只，猎杀哪些由你判断）", radius, strings.Join(parts, "/"), total)
 }
 
 func (tb *Toolbox) runHuntTask(ctx context.Context, tr *TaskRunner, id string, count, radius int) (string, string, map[string]int) {
@@ -2587,7 +2612,7 @@ func (tb *Toolbox) runHuntTask(ctx context.Context, tr *TaskRunner, id string, c
 				_ = tb.runPhysicalStep(ctx, "go", map[string]any{"mode": "explore"})
 				continue
 			}
-			return "failed", fmt.Sprintf("向外扩展搜索 %d 次后仍未发现牛/猪/羊/鸡可狩猎", exploreHops), tb.diffInvSafe(beforeInv)
+			return "failed", fmt.Sprintf("向外扩展搜索 %d 次后%s", exploreHops, tb.foodAnimalNearbySummary(float64(radius))), tb.diffInvSafe(beforeInv)
 		}
 		attempts++
 		tr.updateProgress(id, hunted, count, fmt.Sprintf("追击并狩猎 %s (%d/%d)", name, hunted+1, count))
@@ -2667,7 +2692,7 @@ func taskToolDef(desc map[string]any) ToolDef {
 				"properties": map[string]any{
 					"description": desc,
 					"action":      map[string]any{"type": "string", "enum": []string{"start", "queue", "status", "cancel"}, "description": "start=立即启动后台任务(替换旧任务), queue=预排队下一任务(当前任务结束后0ms无缝接棒), status=查看进度, cancel=立即中止"},
-					"kind":        map[string]any{"type": "string", "enum": []string{"auto", "gather", "farm", "follow", "explore", "stash", "hunt", "bridge", "stair", "mine", "steps"}, "description": "start/queue 时必填：auto=自主持续生存巡航, gather=循环采集方块(找不到会自动外拓), farm=农田全自动经营(收割成熟作物+补种空耕地+农田被毁时自动造锄头在水边开垦重建), stash=整理存箱, hunt=狩猎食用动物(找不到会自动外拓), bridge=沿方向自动潜行清障连续铺桥(最多96格), stair=沿方向自动清3格净空连续向上/向下搭建斜向安全阶梯(最多32级，防窒息防摔落), mine=沿方向自动安全掘进矿道+挖沿途矿脉+插火把(最多32格), follow=持续跟随玩家, explore=探索周边, steps=后台无缝顺序执行多步队列"},
+					"kind":        map[string]any{"type": "string", "enum": []string{"auto", "gather", "farm", "follow", "explore", "stash", "hunt", "bridge", "stair", "mine", "steps"}, "description": "start/queue 时必填：auto=自主持续生存巡航, gather=循环采集方块(找不到会自动外拓), farm=农田全自动经营(收割成熟作物+补种空耕地+农田被毁时自动造锄头在水边开垦重建), stash=整理存箱, hunt=狩猎食用动物(找不到会自动外拓；会猎杀半径内最近目标，不替你判断是否保留繁殖群；如需保留请手动选择目标或先繁殖), bridge=沿方向自动潜行清障连续铺桥(最多96格), stair=沿方向自动清3格净空连续向上/向下搭建斜向安全阶梯(最多32级，防窒息防摔落), mine=沿方向自动安全掘进矿道+挖沿途矿脉+插火把(最多32格), follow=持续跟随玩家, explore=探索周边, steps=后台无缝顺序执行多步队列"},
 					"target":      map[string]any{"type": "string", "description": "gather 目标方块(如 oak_log/log/coal_ore/iron_ore/stone)、stair 可选阶梯方块名、farm 作物(wheat/carrots/potatoes/beetroots)、或 follow 目标玩家名"},
 					"count":       map[string]any{"type": "integer", "description": "gather 采集数量(1~32, 默认8)、bridge 铺桥长度(4~96)、stair 阶梯级数(1~32, 默认8) 或 explore 推进段数(1~8, 默认4)"},
 					"radius":      map[string]any{"type": "integer", "description": "搜索半径（gather 默认28，farm 默认16）"},

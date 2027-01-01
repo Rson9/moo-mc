@@ -286,8 +286,14 @@ func (a *MooAgent) buildPerceptionFrame(tb *tools.Toolbox, queued []string, incl
 			if st.DoneCriteria != "" {
 				proj["done_when"] = st.DoneCriteria
 			}
+			if len(st.NextSteps) > 0 {
+				proj["next_steps"] = st.NextSteps
+			}
 			frame["active_project"] = proj
 		}
+	}
+	if ms := strings.TrimSpace(a.renderMilestones()); ms != "" {
+		frame["milestones"] = ms
 	}
 	if len(sysEvents) > 0 {
 		frame["system_events"] = sysEvents
@@ -1034,7 +1040,7 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 					})
 				}
 				a.mu.Lock()
-				shouldNotify := time.Since(a.lastHurtEventAt) >= 1500*time.Millisecond || h.Health <= 6
+				shouldNotify := time.Since(a.lastHurtEventAt) >= 3*time.Second || h.Health <= 6
 				if shouldNotify {
 					a.lastHurtEventAt = time.Now()
 				}
@@ -1559,7 +1565,7 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 				} else {
 					wakeReason = "task_wait_trigger"
 				}
-			case <-time.After(30 * time.Second):
+			case <-time.After(120 * time.Second):
 				wakeReason = "task_wait_timeout"
 			}
 			continue

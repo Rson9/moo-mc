@@ -377,7 +377,7 @@ func (tb *Toolbox) collectFarmBedTillable(px, py, pz, radius int) [][3]int {
 		}
 	} else if len(selected) == 0 && len(allHydrated) > 0 {
 		// No existing farmland at all: check if there is a 100%-trampled framed village trench (_log/_fence around 1-wide water);
-		// otherwise only till up to 8 emergency shoreline tiles when outside base home zone.
+		// otherwise allow up to 8 hydrated shoreline tiles so an explicit farm task can start a field anywhere.
 		for _, c := range allHydrated {
 			bx, by, bz := c[0], c[1], c[2]
 			framed := false
@@ -394,7 +394,7 @@ func (tb *Toolbox) collectFarmBedTillable(px, py, pz, radius int) [][3]int {
 				selected[c] = true
 			}
 		}
-		if len(selected) == 0 && !tb.inHomeZone(dim, px, py, pz) {
+		if len(selected) == 0 {
 			sort.Slice(allHydrated, func(i, j int) bool {
 				di := (allHydrated[i][0]-px)*(allHydrated[i][0]-px) + (allHydrated[i][2]-pz)*(allHydrated[i][2]-pz)
 				dj := (allHydrated[j][0]-px)*(allHydrated[j][0]-px) + (allHydrated[j][2]-pz)*(allHydrated[j][2]-pz)
@@ -402,6 +402,32 @@ func (tb *Toolbox) collectFarmBedTillable(px, py, pz, radius int) [][3]int {
 			})
 			for i := 0; i < len(allHydrated) && i < 8; i++ {
 				selected[allHydrated[i]] = true
+			}
+		}
+	}
+
+	// Existing farmland without a framed border (e.g. a single manually tilled plot): allow gradual expansion
+	// onto hydrated tillable soil within 2 cells of the existing farmland (up to the 28-cell task cap).
+	// Whether to expand or not is decided by the brain calling task(kind=farm); no border/zone hard gate.
+	if len(farmlandByY) > 0 && len(selected) < 28 {
+		for y, flist := range farmlandByY {
+			for _, c := range allHydrated {
+				if len(selected) >= 28 {
+					break
+				}
+				if c[1] != y || selected[c] {
+					continue
+				}
+				near := false
+				for _, f := range flist {
+					if farmAbs(c[0]-f[0]) <= 2 && farmAbs(c[2]-f[1]) <= 2 {
+						near = true
+						break
+					}
+				}
+				if near {
+					selected[c] = true
+				}
 			}
 		}
 	}
