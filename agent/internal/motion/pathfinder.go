@@ -141,6 +141,7 @@ type Movements struct {
 	RetreatSafe                    bool
 	VisitedPenalty                 map[BlockPos]int
 	FailedBlocks                   map[BlockPos]bool
+	AllowWaterBreak                bool // allow digging water-adjacent blocks while already submerged/flooded
 }
 
 func isNaturalRoofBlock(name string) bool {
@@ -552,11 +553,18 @@ func (m *Movements) safeToBreak(b blockInfo) bool {
 	if m.FailedBlocks[b.pos] {
 		return false
 	}
-	// Never break a block touching lava/water on any side or above.
+	// Never break a block touching lava, and normally avoid breaching water pockets too.
+	// Exception (AllowWaterBreak): when the player is already submerged in a flooded cave,
+	// digging through water-adjacent stone can no longer flood a dry area and is needed to escape.
 	for _, off := range [5][3]int{{1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}, {0, 1, 0}} {
 		nb := m.getBlock(b.pos, off[0], off[1], off[2])
 		if nb.liquid || nb.name == "lava" {
-			return false
+			if nb.name == "lava" {
+				return false
+			}
+			if !m.AllowWaterBreak {
+				return false
+			}
 		}
 		if off[1] == 1 && isFallingBlock(nb.name) {
 			return false
@@ -1918,6 +1926,16 @@ func (ctl *Controller) planTwoStageWithTimeout(startBlock BlockPos, goal Goal, g
 		thinkTimeout = defaultThinkTimeout
 	}
 	startH := goal.Heuristic(startBlock)
+	inWaterNow := false
+	if ctl.world != nil {
+		ctl.world.Mu.RLock()
+		wx, wy, wz := ctl.world.X, ctl.world.Y, ctl.world.Z
+		ix, iy, iz := int(math.Floor(wx)), int(math.Floor(wy)), int(math.Floor(wz))
+		feetB := ctl.world.GetBlockNameLocked(ix, iy, iz)
+		headB := ctl.world.GetBlockNameLocked(ix, iy+1, iz)
+		ctl.world.Mu.RUnlock()
+		inWaterNow = isWaterLike(feetB) || isWaterLike(headB)
+	}
 	avoid := buildHostileAvoidance(ctl.world, goalHint)
 	preferSurf := shouldPreferSurface(ctl.world, startBlock, goal, goalHint)
 	retreatSafe := false
@@ -1967,6 +1985,7 @@ func (ctl *Controller) planTwoStageWithTimeout(startBlock BlockPos, goal Goal, g
 		tm.RetreatSafe = retreatSafe
 		tm.VisitedPenalty = visited
 		tm.FailedBlocks = failedBlocks
+		tm.AllowWaterBreak = inWaterNow
 		if retreatSafe {
 			tm.MaxDropDown = 2
 			// Never stop to dig/tower while fleeing lethal hostiles!

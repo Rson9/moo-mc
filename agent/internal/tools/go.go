@@ -163,6 +163,59 @@ func (tb *Toolbox) BlockOps() *motion.BlockOps {
 	}
 }
 
+// adjustGoTargetToStandable keeps a valid standing target unchanged; if the requested (x,y,z)
+// points inside a solid/non-standable cell (e.g. a crafting table/furnace block coordinate or a
+// cell with blocked headroom), snaps to the nearest physically standable cell around it.
+func (tb *Toolbox) adjustGoTargetToStandable(tx, ty, tz, px, py, pz float64) (float64, float64, float64, bool) {
+	if tb == nil || tb.World == nil {
+		return tx, ty, tz, false
+	}
+	wx, wy, wz := int(math.Floor(tx)), int(math.Floor(ty)), int(math.Floor(tz))
+	standable := func(x, y, z int) bool {
+		feet := tb.World.GetBlockName(x, y, z)
+		head := tb.World.GetBlockName(x, y+1, z)
+		below := tb.World.GetBlockName(x, y-1, z)
+		if world.IsSolid(feet) || world.IsSolid(head) {
+			return false
+		}
+		return world.IsSolid(below) || world.IsLiquid(below) || world.IsClimbable(below)
+	}
+	if standable(wx, wy, wz) {
+		return tx, ty, tz, false
+	}
+	bestDist := math.MaxFloat64
+	best := [3]int{wx, wy, wz}
+	found := false
+	for r := 1; r <= 2; r++ {
+		for dx := -r; dx <= r; dx++ {
+			for dz := -r; dz <= r; dz++ {
+				if max(absIntLocal(dx), absIntLocal(dz)) != r {
+					continue
+				}
+				for _, dy := range []int{1, 0, -1} {
+					x, y, z := wx+dx, wy+dy, wz+dz
+					if !standable(x, y, z) {
+						continue
+					}
+					d := math.Hypot(float64(x)+0.5-px, float64(z)+0.5-pz)
+					if d < bestDist {
+						bestDist = d
+						best = [3]int{x, y, z}
+						found = true
+					}
+				}
+			}
+		}
+		if found {
+			break
+		}
+	}
+	if !found {
+		return tx, ty, tz, false
+	}
+	return float64(best[0]) + 0.5, float64(best[1]), float64(best[2]) + 0.5, true
+}
+
 func (tb *Toolbox) moveResult(mode string, res motion.GotoResult, target ...[3]int) map[string]any {
 	if res.OK {
 		out := map[string]any{
@@ -804,12 +857,23 @@ func (tb *Toolbox) Go(ctx context.Context, args map[string]any) map[string]any {
 				ty = float64(tb.surfaceY(int(math.Floor(tx)), int(math.Floor(py)), int(math.Floor(tz))))
 			}
 		}
+		usedExactY := false
+		if _, hasY := args["y"]; hasY || strArg(args, "mark") != "" {
+			if ntx, nty, ntz, adjusted := tb.adjustGoTargetToStandable(tx, ty, tz, px, py, pz); adjusted {
+				tx, ty, tz = ntx, nty, ntz
+				usedExactY = true
+			}
+		}
 		var res motion.GotoResult
 		if _, hasY := args["y"]; !hasY && strArg(args, "mark") == "" {
 			// When only x & z are specified, use GoalXZ so A* reaches the column at any elevation.
 			res = tb.Ctrl.GotoGoal(ctx, motion.NewGoalXZ(int(math.Floor(tx)), int(math.Floor(tz)), 1.5), nil, 0, 0)
 		} else {
-			res = tb.Ctrl.Goto(ctx, tx, ty, tz, 0.45, 0)
+			arriveRange := 0.45
+			if usedExactY {
+				arriveRange = 0.9
+			}
+			res = tb.Ctrl.Goto(ctx, tx, ty, tz, arriveRange, 0)
 			if !res.OK && (res.Reason == "no_path" || res.Reason == "stuck") && math.Abs(ty-py) >= 3 && math.Hypot(tx-px, tz-pz) <= 32 {
 				if hRes, used := tb.tryHierarchicalFloorGoto(ctx, tx, ty, tz); used {
 					res = hRes
