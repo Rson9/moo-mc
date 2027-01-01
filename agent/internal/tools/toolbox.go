@@ -645,7 +645,7 @@ func Definitions() []ToolDef {
 			Parameters: map[string]any{"type": "object", "properties": map[string]any{
 				"description": desc,
 				"x":           num, "y": num, "z": num,
-				"positions": map[string]any{"type": "array", "items": posArr, "description": "批量坐标(最多16)"},
+				"positions": map[string]any{"type": "array", "items": posArr, "description": "批量坐标(最多32)"},
 				"block":     map[string]any{"type": "string"},
 				"count":     num,
 				"force":     map[string]any{"type": "boolean", "description": "拆除人工建筑/保护方块时传true"},
@@ -658,7 +658,7 @@ func Definitions() []ToolDef {
 				"description": desc,
 				"item":        map[string]any{"type": "string"},
 				"x":           num, "y": num, "z": num,
-				"positions": map[string]any{"type": "array", "items": posArr, "description": "批量坐标(最多16)"},
+				"positions": map[string]any{"type": "array", "items": posArr, "description": "批量坐标(最多32)"},
 				"facing":    map[string]any{"type": "string", "enum": []string{"north", "south", "east", "west", "up", "down"}},
 				"half":      map[string]any{"type": "string", "enum": []string{"bottom", "top"}},
 			}, "required": []string{"description", "item"}},
@@ -1356,7 +1356,7 @@ func parseBatchPositions(args map[string]any) [][3]int {
 				})
 			}
 		}
-		if len(out) >= 16 {
+		if len(out) >= 32 {
 			break
 		}
 	}

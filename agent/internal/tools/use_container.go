@@ -682,31 +682,119 @@ func parseFurnaceSNBT(raw string) (input, fuel, output any) {
 	return input, fuel, output
 }
 
-func smeltArgsHaveInput(args map[string]any) bool {
-	if b := parseBatchItems(args); len(b) > 0 {
-		for _, sp := range b {
-			if strings.ToLower(sp.Slot) != "fuel" {
-				return true
+// smeltBatchSpecs normalizes every accepted smelt argument form into explicit put specs:
+// item/input + fuel + fuel_count, items=[{item,count,slot}], and mixed forms. It keeps the
+// single-item slot classification unchanged (blank slot auto-detects input vs fuel downstream).
+func smeltBatchSpecs(args map[string]any) []batchItemSpec {
+	topItem := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(strArg(args, "item"))), "minecraft:")
+	topInput := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(strArg(args, "input"))), "minecraft:")
+	topFuel := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(strArg(args, "fuel"))), "minecraft:")
+	topSlot := strings.ToLower(strings.TrimSpace(strArg(args, "slot")))
+	topCount := int(numArg(args, "count", 0))
+	if topCount < 0 {
+		topCount = 0
+	}
+	fuelCount := int(numArg(args, "fuel_count", 0))
+	if fuelCount < 0 {
+		fuelCount = 0
+	}
+
+	specs := parseBatchItems(args)
+	if len(specs) == 0 {
+		inItem := topInput
+		if inItem == "" {
+			inItem = topItem
+		}
+		if inItem != "" {
+			sp := batchItemSpec{Item: inItem, Slot: topSlot}
+			c := topCount
+			if strings.EqualFold(sp.Slot, "fuel") && fuelCount > 0 {
+				c = fuelCount
+			}
+			if c > 0 {
+				sp.Count = c
+				sp.HasCount = true
+			}
+			specs = append(specs, sp)
+		}
+		if topFuel != "" {
+			sp := batchItemSpec{Item: topFuel, Slot: "fuel"}
+			if fuelCount > 0 {
+				sp.Count = fuelCount
+				sp.HasCount = true
+			}
+			specs = append(specs, sp)
+		}
+		return specs
+	}
+
+	hasInput, hasFuel := false, false
+	for i := range specs {
+		if specs[i].Slot == "" && topSlot != "" {
+			specs[i].Slot = topSlot
+		}
+		isFuel := strings.EqualFold(specs[i].Slot, "fuel")
+		if !specs[i].HasCount {
+			if isFuel && fuelCount > 0 {
+				specs[i].Count = fuelCount
+				specs[i].HasCount = true
+			} else if !isFuel && topCount > 0 {
+				specs[i].Count = topCount
+				specs[i].HasCount = true
 			}
 		}
-		return false
+		if isFuel {
+			hasFuel = true
+		} else {
+			hasInput = true
+		}
 	}
-	if strings.TrimSpace(strArg(args, "input")) != "" {
-		return true
+	if topFuel != "" && !hasFuel {
+		sp := batchItemSpec{Item: topFuel, Slot: "fuel"}
+		if fuelCount > 0 {
+			sp.Count = fuelCount
+			sp.HasCount = true
+		}
+		specs = append(specs, sp)
 	}
-	if strings.TrimSpace(strArg(args, "item")) != "" && !strings.EqualFold(strArg(args, "slot"), "fuel") {
-		return true
+	if !hasInput {
+		inItem := topInput
+		if inItem == "" {
+			inItem = topItem
+		}
+		if inItem != "" {
+			sp := batchItemSpec{Item: inItem, Slot: topSlot}
+			if topCount > 0 {
+				sp.Count = topCount
+				sp.HasCount = true
+			}
+			specs = append(specs, sp)
+		}
+	}
+	return specs
+}
+
+func smeltArgsHaveInput(args map[string]any) bool {
+	for _, sp := range smeltBatchSpecs(args) {
+		if !strings.EqualFold(sp.Slot, "fuel") {
+			return true
+		}
 	}
 	return false
 }
 
 // useSmelt is outcome-complete by default for put with a smeltable input:
 // it loads the furnace, waits for the batch to finish, and takes all output in one call.
-// Pass wait=false to only load and return immediately.
+// Pass wait=false to only load and return immediately. If no op is given, any load/fuel
+// argument implies put; an empty call inspects the furnace.
 func (tb *Toolbox) useSmelt(ctx context.Context, args map[string]any) map[string]any {
 	op := strings.ToLower(strArg(args, "op"))
 	if op == "" {
-		op = "inspect"
+		if len(smeltBatchSpecs(args)) > 0 {
+			op = "put"
+		} else {
+			op = "inspect"
+		}
 	}
 	if op == "put" && boolArg(args, "wait", true) && smeltArgsHaveInput(args) {
 		putRes := tb.useSmeltCore(ctx, args)
@@ -791,70 +879,60 @@ func (tb *Toolbox) useSmeltCore(ctx context.Context, args map[string]any) map[st
 		op = "inspect"
 	}
 	if op == "put" {
-		batch := parseBatchItems(args)
-		if len(batch) == 0 {
-			inItem := strings.TrimPrefix(strings.ToLower(strArg(args, "input")), "minecraft:")
-			if inItem == "" {
-				inItem = strings.TrimPrefix(strings.ToLower(strArg(args, "item")), "minecraft:")
-			}
-			fuelItem := strings.TrimPrefix(strings.ToLower(strArg(args, "fuel")), "minecraft:")
-			if inItem != "" && fuelItem != "" {
-				batch = []batchItemSpec{
-					{Item: inItem, Slot: "input"},
-					{Item: fuelItem, Slot: "fuel"},
-				}
-			}
-		}
-		if len(batch) > 0 {
-			var okList []map[string]any
-			var failList []map[string]any
-			var lastPos any
-			for _, spec := range batch {
-				sub := map[string]any{"op": "put", "item": spec.Item}
-				if spec.Slot != "" {
-					sub["slot"] = spec.Slot
-				}
-				if spec.HasCount {
-					sub["count"] = float64(spec.Count)
-				}
-				if hasXYZ(args) {
-					sub["x"], sub["y"], sub["z"] = args["x"], args["y"], args["z"]
-				} else if lastPos != nil {
-					if p, ok := lastPos.([3]int); ok {
-						sub["x"], sub["y"], sub["z"] = float64(p[0]), float64(p[1]), float64(p[2])
+		// Internal recursive calls carry __smelt_normalized so each spec executes as a single put.
+		if !boolArg(args, "__smelt_normalized", false) {
+			batch := smeltBatchSpecs(args)
+			if len(batch) > 0 {
+				var okList []map[string]any
+				var failList []map[string]any
+				var lastPos any
+				for _, spec := range batch {
+					sub := map[string]any{"op": "put", "item": spec.Item, "__smelt_normalized": true}
+					if spec.Slot != "" {
+						sub["slot"] = spec.Slot
+					}
+					if spec.HasCount {
+						sub["count"] = float64(spec.Count)
+					}
+					if hasXYZ(args) {
+						sub["x"], sub["y"], sub["z"] = args["x"], args["y"], args["z"]
+					} else if lastPos != nil {
+						if p, ok := lastPos.([3]int); ok {
+							sub["x"], sub["y"], sub["z"] = float64(p[0]), float64(p[1]), float64(p[2])
+						}
+					}
+					r := tb.useSmeltCore(ctx, sub)
+					if p, ok := r["pos"]; ok {
+						lastPos = p
+					}
+					if r["ok"] == true {
+						okList = append(okList, map[string]any{"item": r["item"], "count": r["count"], "slot": r["slot"]})
+					} else {
+						fe := map[string]any{"item": spec.Item, "reason": r["reason"]}
+						if h, _ := r["hint"].(string); h != "" {
+							fe["hint"] = h
+						}
+						failList = append(failList, fe)
+						if r["reason"] == "interrupted_by_damage" {
+							break
+						}
 					}
 				}
-				r := tb.useSmeltCore(ctx, sub)
-				if p, ok := r["pos"]; ok {
-					lastPos = p
+				out := map[string]any{"ok": len(okList) > 0, "op": "put", "loaded": okList}
+				if lastPos != nil {
+					out["pos"] = lastPos
 				}
-				if r["ok"] == true {
-					okList = append(okList, map[string]any{"item": r["item"], "count": r["count"], "slot": r["slot"]})
-				} else {
-					fe := map[string]any{"item": spec.Item, "reason": r["reason"]}
-					if h, _ := r["hint"].(string); h != "" {
-						fe["hint"] = h
-					}
-					failList = append(failList, fe)
-					if r["reason"] == "interrupted_by_damage" {
-						break
+				if len(failList) > 0 {
+					out["failed"] = failList
+					if len(okList) == 0 {
+						out["reason"] = failList[0]["reason"]
+						if h, _ := failList[0]["hint"].(string); h != "" {
+							out["hint"] = h
+						}
 					}
 				}
+				return out
 			}
-			out := map[string]any{"ok": len(okList) > 0, "op": "put", "loaded": okList}
-			if lastPos != nil {
-				out["pos"] = lastPos
-			}
-			if len(failList) > 0 {
-				out["failed"] = failList
-				if len(okList) == 0 {
-					out["reason"] = failList[0]["reason"]
-					if h, _ := failList[0]["hint"].(string); h != "" {
-						out["hint"] = h
-					}
-				}
-			}
-			return out
 		}
 	}
 	var bx, by, bz int

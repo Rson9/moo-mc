@@ -1634,6 +1634,55 @@ func (wm *WorldMemoryStore) BestFarmPatch(dim string, px, py, pz float64) (pos [
 	return best.Pos, best.Vec, farmStatusFromVec(best.Vec, best.UpdatedAt, now), ageSec, true
 }
 
+// NearbyBeds returns remembered bed POIs sorted by distance, collapsing the two halves of one bed
+// into a single logical bed (halves sit within one block of each other).
+func (wm *WorldMemoryStore) NearbyBeds(dim string, px, py, pz, maxDist float64, limit int) []POI {
+	if wm == nil {
+		return nil
+	}
+	d := normalizeDimName(dim)
+	type cand struct {
+		p POI
+		d float64
+	}
+	var list []cand
+	wm.mu.RLock()
+	for k := range wm.byDim[d] {
+		p := wm.pois[k]
+		if p.Kind != "bed" {
+			continue
+		}
+		dist := dist3(px, py, pz, float64(p.Pos[0])+0.5, float64(p.Pos[1])+0.5, float64(p.Pos[2])+0.5)
+		if maxDist > 0 && dist > maxDist {
+			continue
+		}
+		list = append(list, cand{p: p, d: dist})
+	}
+	wm.mu.RUnlock()
+	sort.Slice(list, func(i, j int) bool { return list[i].d < list[j].d })
+	out := make([]POI, 0, limit)
+	for _, c := range list {
+		dup := false
+		for _, b := range out {
+			dx := c.p.Pos[0] - b.Pos[0]
+			dy := c.p.Pos[1] - b.Pos[1]
+			dz := c.p.Pos[2] - b.Pos[2]
+			if dx*dx+dy*dy+dz*dz <= 2 {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		out = append(out, c.p)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
 // DimensionFacilityOverview aggregates remembered base facilities within maxDist (or across the dimension
 // when maxDist <= 0) so moving between base rooms never causes false "0 chests / no workstation" amnesia.
 func (wm *WorldMemoryStore) DimensionFacilityOverview(dim string, px, py, pz, maxDist float64) (workstations []string, chests, beds int) {

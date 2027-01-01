@@ -778,9 +778,12 @@ func (a *MooAgent) connectAndServe(parentCtx context.Context) {
 			return
 		}
 		lastRespawnAt = now
+		// Death "loop" at a survival timescale: dying again within 5 minutes after a recent
+		// respawn (gathering/recovering gear often takes 2-5 min, well beyond the old 90s window).
+		const deathLoopWindow = 5 * time.Minute
 		kept := recentDeaths[:0]
 		for _, ts := range recentDeaths {
-			if now.Sub(ts) <= 90*time.Second {
+			if now.Sub(ts) <= deathLoopWindow {
 				kept = append(kept, ts)
 			}
 		}

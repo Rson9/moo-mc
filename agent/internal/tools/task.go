@@ -2348,11 +2348,11 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			prePickInv := tb.World.InvSummary()
 			res := tb.runPhysicalStep(ctx, "go", map[string]any{
 				"x": math.Floor(dropPos[0]), "y": math.Floor(dropPos[1]), "z": math.Floor(dropPos[2]),
-				"radius": 0.8,
+				"radius": 0.65,
 			})
+			netFresh := 0
 			if okv, _ := res["ok"].(bool); okv {
 				postPickInv := tb.World.InvSummary()
-				netFresh := 0
 				for item, cnt := range postPickInv {
 					diff := cnt - prePickInv[item]
 					if diff <= 0 {
@@ -2363,14 +2363,17 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 					}
 					netFresh += diff
 				}
-				var pickRew float32
-				if netFresh > 0 {
-					pickRew = 1.6
-				}
-				logTrace("pickup_drop", pickRew)
+			}
+			if netFresh > 0 {
+				logTrace("pickup_drop", 1.6)
+				prevGoalKind = "pickup_drop"
+				failedGoals["pickup_drop"] = 0
 				actions++
 				continue
 			}
+			// Reached the spot but the drop was not collected (unreachable/stale/own drop): count a
+			// failure so IAUS exponential backoff stops re-picking the same inaccessible stack forever.
+			failedGoals["pickup_drop"]++
 			logTrace("pickup_drop", -0.5)
 			continue
 

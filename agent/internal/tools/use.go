@@ -1683,6 +1683,83 @@ func sleepOverlayReject(msg string) bool {
 		strings.Contains(l, "occupied") || strings.Contains(l, "not_enough_players")
 }
 
+func (tb *Toolbox) noteRespawnBed(bx, by, bz int) {
+	if tb.WorldMem == nil {
+		return
+	}
+	tb.WorldMem.SetFact("respawn_bed", fmt.Sprintf("[%d,%d,%d]", bx, by, bz), "最近成功睡眠的床与重生点")
+}
+
+// knownBedFacts summarizes remembered beds and the last known respawn bed so a failed sleep
+// reports where to go instead of a dead-end "附近没有空床".
+func (tb *Toolbox) knownBedFacts(dim string) ([]map[string]any, string) {
+	if tb.WorldMem == nil || tb.World == nil {
+		return nil, ""
+	}
+	px, py, pz := tb.World.Pos()
+	type bedFact struct {
+		pos     [3]int
+		block   string
+		dist    float64
+		respawn bool
+	}
+	var rPos [3]int
+	hasR := false
+	if f, ok := tb.WorldMem.GetFact("respawn_bed"); ok {
+		var rx, ry, rz int
+		if _, err := fmt.Sscanf(f.Value, "[%d,%d,%d]", &rx, &ry, &rz); err == nil {
+			rPos = [3]int{rx, ry, rz}
+			hasR = true
+		}
+	}
+	closeTo := func(a, b [3]int) bool {
+		dx, dy, dz := a[0]-b[0], a[1]-b[1], a[2]-b[2]
+		return dx*dx+dy*dy+dz*dz <= 4
+	}
+	var list []bedFact
+	for _, p := range tb.WorldMem.NearbyBeds(dim, px, py, pz, 512, 4) {
+		bf := bedFact{pos: p.Pos, block: p.Block, dist: math.Hypot(float64(p.Pos[0])+0.5-px, float64(p.Pos[2])+0.5-pz)}
+		if hasR && closeTo(p.Pos, rPos) {
+			bf.respawn = true
+		}
+		list = append(list, bf)
+	}
+	if hasR {
+		found := false
+		for _, bf := range list {
+			if bf.respawn {
+				found = true
+				break
+			}
+		}
+		if !found {
+			list = append(list, bedFact{pos: rPos, block: "bed", dist: math.Hypot(float64(rPos[0])+0.5-px, float64(rPos[2])+0.5-pz), respawn: true})
+		}
+	}
+	if len(list) == 0 {
+		return nil, ""
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].dist < list[j].dist })
+	if len(list) > 3 {
+		list = list[:3]
+	}
+	out := make([]map[string]any, 0, len(list))
+	parts := make([]string, 0, len(list))
+	for _, bf := range list {
+		out = append(out, map[string]any{
+			"pos": [3]int{bf.pos[0], bf.pos[1], bf.pos[2]}, "block": bf.block,
+			"dist": int(math.Round(bf.dist)), "respawn": bf.respawn,
+		})
+		tag := ""
+		if bf.respawn {
+			tag = "，重生点"
+		}
+		parts = append(parts, fmt.Sprintf("%s[%d,%d,%d] 约%d格%s", bf.block, bf.pos[0], bf.pos[1], bf.pos[2], int(math.Round(bf.dist)), tag))
+	}
+	hint := "已知床位置：" + strings.Join(parts, "；") + "。需要时先走到床边再 sleep，或传 x/y/z 指定。"
+	return out, hint
+}
+
 func (tb *Toolbox) useSleep(ctx context.Context, args map[string]any) map[string]any {
 	tb.World.Mu.RLock()
 	dim := strings.TrimPrefix(tb.World.Dimension, "minecraft:")
@@ -1732,7 +1809,12 @@ func (tb *Toolbox) useSleep(ctx context.Context, args map[string]any) map[string
 		if occupiedFound {
 			return map[string]any{"ok": false, "reason": "bed_occupied", "hint": "附近的床都被占用了，找另一张空床或等别人起床。"}
 		}
-		return map[string]any{"ok": false, "reason": "not_a_bed", "hint": "附近 14 格内没有空床。"}
+		res := map[string]any{"ok": false, "reason": "not_a_bed", "hint": "附近 14 格内没有空床。"}
+		if beds, extra := tb.knownBedFacts(dim); len(beds) > 0 {
+			res["known_beds"] = beds
+			res["hint"] = "附近 14 格内没有空床。" + extra
+		}
+		return res
 	}
 
 	if mv := tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 2.2, 0); mv.Reason == "interrupted_by_damage" {
@@ -1801,6 +1883,7 @@ func (tb *Toolbox) useSleep(ctx context.Context, args map[string]any) map[string
 		tb.World.Mu.Lock()
 		tb.World.Sleeping = false
 		tb.World.Mu.Unlock()
+		tb.noteRespawnBed(bx, by, bz)
 		return map[string]any{
 			"ok":            true,
 			"insomniaReset": true,
@@ -1886,9 +1969,11 @@ func (tb *Toolbox) useSleep(ctx context.Context, args map[string]any) map[string
 						out["hint"] = "你已成功躺在床上，正在等待夜晚跳过。"
 					}
 				}
+				tb.noteRespawnBed(bx, by, bz)
 				return out
 			}
 			if sleepOverlaySuccess(overlayMsg) {
+				tb.noteRespawnBed(bx, by, bz)
 				return map[string]any{"ok": true, "sleeping": true, "bed": [3]int{bx, by, bz}, "serverMsg": overlayMsg, "hint": "已躺上床，正在跳过夜晚。"}
 			}
 			// Not sleeping: return exact server reason + nearby hostiles within 8 blocks!
@@ -1977,6 +2062,7 @@ func (tb *Toolbox) useSleep(ctx context.Context, args map[string]any) map[string
 		} else {
 			out["hint"] = "已躺上床，正在跳过夜晚。"
 		}
+		tb.noteRespawnBed(bx, by, bz)
 		return out
 	}
 	if sleepOverlayReject(overlayLatest) {

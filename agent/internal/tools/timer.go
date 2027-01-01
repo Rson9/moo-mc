@@ -2,6 +2,7 @@ package tools
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -119,7 +120,7 @@ func (ts *TimerStore) List() []map[string]any {
 	out := make([]map[string]any, 0, len(keys))
 	for _, k := range keys {
 		t := ts.timers[k]
-		rem := int(t.FireAt.Sub(now).Seconds())
+		rem := int(math.Ceil(t.FireAt.Sub(now).Seconds()))
 		if rem < 0 {
 			rem = 0
 		}
@@ -147,21 +148,35 @@ func (tb *Toolbox) Timer(args map[string]any) map[string]any {
 	case "set":
 		label := strArg(args, "label")
 		sec := int(numArg(args, "seconds", 60))
-		fireAt, err := tb.Timers.Set(label, time.Duration(sec)*time.Second)
+		clampedSec := sec
+		if clampedSec < 5 {
+			clampedSec = 5
+		}
+		if clampedSec > 1200 {
+			clampedSec = 1200
+		}
+		fireAt, err := tb.Timers.Set(label, time.Duration(clampedSec)*time.Second)
 		if err != nil {
 			return map[string]any{"ok": false, "reason": "timer_error", "hint": err.Error()}
 		}
-		actual := int(time.Until(fireAt).Seconds())
-		hint := fmt.Sprintf("已设定 %d 秒后的提醒（%s），期间可自由执行其他任务。", actual, label)
-		if actual != sec {
-			hint = fmt.Sprintf("请求 %d 秒超出定时器范围（5~1200 秒），已按 %d 秒设定提醒（%s）。", sec, actual, label)
+		clamped := clampedSec != sec
+		remain := int(math.Ceil(time.Until(fireAt).Seconds()))
+		if remain < 5 {
+			remain = 5
+		}
+		if remain > clampedSec {
+			remain = clampedSec
+		}
+		hint := fmt.Sprintf("已设定 %d 秒后的提醒（%s），期间可自由执行其他任务。", remain, label)
+		if clamped {
+			hint = fmt.Sprintf("请求 %d 秒超出定时器范围（5~1200 秒），已按 %d 秒设定提醒（%s）。", sec, remain, label)
 		}
 		return map[string]any{
 			"ok":      true,
 			"action":  "set",
 			"label":   label,
-			"seconds": actual,
-			"clamped": actual != sec,
+			"seconds": remain,
+			"clamped": clamped,
 			"timers":  tb.Timers.List(),
 			"hint":    hint,
 		}
