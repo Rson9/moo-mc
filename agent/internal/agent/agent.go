@@ -1565,20 +1565,43 @@ func (a *MooAgent) thinkLoop(ctx context.Context, tb *tools.Toolbox) {
 		if tb.HasActiveTask() {
 			burstSteps = 0
 			continuingTools = false
-			select {
-			case <-ctx.Done():
-				return
-			case <-a.triggerCh:
+			// Wait for the local task to actually finish/abort; periodic 5s rechecks only observe
+			// task state and NEVER wake the LLM by themselves (long gather/mine tasks up to 600s
+			// must not trigger mid-task observe/task(status) polling turns).
+			for tb.HasActiveTask() {
+				select {
+				case <-ctx.Done():
+					return
+				case <-a.triggerCh:
+					a.mu.RLock()
+					hasPending := len(a.pendingInputs) > 0
+					recentWebTouch := time.Since(a.lastWebViewAt) < 1500*time.Millisecond && !hasPending
+					a.mu.RUnlock()
+					if hasPending || recentWebTouch {
+						break
+					}
+					if !tb.HasActiveTask() {
+						break
+					}
+					// Spurious/prewake event while still running: keep waiting without waking LLM.
+					continue
+				case <-time.After(5 * time.Second):
+					// Re-check loop condition; stay silent while task remains active.
+					continue
+				}
+				break
+			}
+			if tb.HasActiveTask() {
 				a.mu.RLock()
 				recentWebTouch := time.Since(a.lastWebViewAt) < 1500*time.Millisecond && len(a.pendingInputs) == 0
 				a.mu.RUnlock()
-				if recentWebTouch && tb.HasActiveTask() {
+				if recentWebTouch {
 					wakeReason = "task_wait_web_poll"
 				} else {
 					wakeReason = "task_wait_trigger"
 				}
-			case <-time.After(120 * time.Second):
-				wakeReason = "task_wait_timeout"
+			} else {
+				wakeReason = "task_wait_trigger"
 			}
 			continue
 		}

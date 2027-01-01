@@ -262,8 +262,8 @@ func (tr *TaskRunner) start(parentCtx context.Context, kind, label string, maxDu
 	if maxDur <= 0 {
 		maxDur = 90 * time.Second
 	}
-	if maxDur > 180*time.Second {
-		maxDur = 180 * time.Second
+	if maxDur > 600*time.Second {
+		maxDur = 600 * time.Second
 	}
 	taskCtx, cancel := context.WithTimeout(parentCtx, maxDur)
 	id := fmt.Sprintf("task-%d", tr.seq.Add(1))
