@@ -501,6 +501,10 @@ func (tb *Toolbox) tpCoordsCmd(x, y, z float64) string {
 }
 
 func (tb *Toolbox) findNearestDroppedItem(keyword string, maxDist float64) *world.Entity {
+	return tb.findNearestDroppedItemFiltered(keyword, maxDist, nil)
+}
+
+func (tb *Toolbox) findNearestDroppedItemFiltered(keyword string, maxDist float64, skip map[int32]bool) *world.Entity {
 	if tb.World == nil {
 		return nil
 	}
@@ -511,7 +515,7 @@ func (tb *Toolbox) findNearestDroppedItem(keyword string, maxDist float64) *worl
 	var best *world.Entity
 	bestD := maxDist
 	for _, e := range tb.World.Entities {
-		if e == nil || e.TypeName != "item" {
+		if e == nil || e.TypeName != "item" || skip[e.ID] {
 			continue
 		}
 		if kw != "" && !matchesItemKeyword(e.ItemName, kw) {
@@ -527,8 +531,9 @@ func (tb *Toolbox) findNearestDroppedItem(keyword string, maxDist float64) *worl
 	return best
 }
 
-// goPickupDrop walks or swims directly into the nearest matching dropped item entity
-// (within 0.65m pickup magnet range, live-tracking drifting items in water currents).
+// goPickupDrop walks or swims to nearby matching dropped item entities and sweeps up all reachable
+// stacks in one call (not just the single nearest one), tracking drifting items and skipping items
+// that cannot be picked up so one unreachable stack never blocks the rest.
 func (tb *Toolbox) goPickupDrop(ctx context.Context, keyword string, maxRadius float64) map[string]any {
 	if tb.World == nil || tb.Ctrl == nil {
 		return map[string]any{"ok": false, "mode": "pickup", "reason": "not_ready"}
@@ -536,8 +541,105 @@ func (tb *Toolbox) goPickupDrop(ctx context.Context, keyword string, maxRadius f
 	if maxRadius <= 0 || maxRadius > 32 {
 		maxRadius = 24
 	}
-	e := tb.findNearestDroppedItem(keyword, maxRadius)
-	if e == nil {
+	if keyword == "item" || keyword == "drop" || keyword == "drops" {
+		keyword = ""
+	}
+	beforeInv := tb.World.InvSummary()
+	deadline := time.Now().Add(30 * time.Second)
+	failed := map[int32]bool{}
+	pickedNames := []string{}
+	attempted := 0
+	sawDrop := false
+	var lastRes motion.GotoResult
+	pickedAny := false
+
+	for time.Now().Before(deadline) && ctx.Err() == nil {
+		e := tb.findNearestDroppedItemFiltered(keyword, maxRadius, failed)
+		if e == nil {
+			break
+		}
+		sawDrop = true
+		// Skip item types that cannot fit into the current inventory; mark failed so we still
+		// try other nearby stacks in the same sweep.
+		tb.World.Mu.RLock()
+		room := tb.canPickupItemLocked(e.ItemName)
+		tb.World.Mu.RUnlock()
+		if !room {
+			failed[e.ID] = true
+			continue
+		}
+		attempted++
+		itemLabel := e.ItemName
+		if itemLabel == "" {
+			itemLabel = "item"
+		}
+		targetID := e.ID
+		targetPicked := false
+		interrupted := false
+		perTargetDeadline := time.Now().Add(7 * time.Second)
+		legs := 0
+		for time.Now().Before(perTargetDeadline) && time.Now().Before(deadline) && ctx.Err() == nil && legs < 5 {
+			legs++
+			// 0.65m enters MC's 1.0m pickup magnet hitbox cleanly both on land and swimming in water.
+			lastRes = tb.Ctrl.Goto(ctx, e.X, e.Y, e.Z, 0.65, 2500*time.Millisecond)
+			time.Sleep(160 * time.Millisecond)
+
+			tb.World.Mu.RLock()
+			dead := tb.World.Health <= 0
+			cur, stillThere := tb.World.Entities[targetID]
+			if stillThere && cur != nil {
+				cp := *cur
+				e = &cp
+			}
+			tb.World.Mu.RUnlock()
+
+			if dead {
+				interrupted = true
+				break
+			}
+			if !stillThere {
+				targetPicked = true
+				break
+			}
+			if lastRes.Reason == "interrupted_by_damage" || lastRes.Reason == "interrupted_by_message" || lastRes.Reason == "cancelled" {
+				interrupted = true
+				break
+			}
+			if lastRes.Arrived {
+				time.Sleep(220 * time.Millisecond)
+				tb.World.Mu.RLock()
+				_, stillThere = tb.World.Entities[targetID]
+				tb.World.Mu.RUnlock()
+				if !stillThere {
+					targetPicked = true
+				}
+				break // joined/arrived: if still present, mark failed and move on to next stack
+			}
+		}
+		if targetPicked {
+			pickedAny = true
+			pickedNames = append(pickedNames, itemLabel)
+		} else {
+			failed[targetID] = true
+		}
+		if interrupted {
+			break
+		}
+	}
+
+	delta := tb.diffInvSafe(beforeInv)
+	if len(delta) > 0 {
+		pickedAny = true
+	}
+	if attempted == 0 && !pickedAny {
+		if sawDrop {
+			return map[string]any{
+				"ok":     false,
+				"mode":   "pickup",
+				"reason": "inventory_full",
+				"hint":   "附近有掉落物，但背包没有空位或可叠加空间，先整理/存箱再来捡。",
+			}
+		}
 		return map[string]any{
 			"ok":     false,
 			"mode":   "pickup",
@@ -545,71 +647,31 @@ func (tb *Toolbox) goPickupDrop(ctx context.Context, keyword string, maxRadius f
 			"hint":   fmt.Sprintf("附近 %.0f 格内没有匹配的地面或水面掉落物。", maxRadius),
 		}
 	}
-	beforeInv := tb.World.InvSummary()
-	itemLabel := e.ItemName
-	if itemLabel == "" {
-		itemLabel = "item"
-	}
-	targetID := e.ID
-	deadline := time.Now().Add(15 * time.Second)
-	var lastRes motion.GotoResult
-	pickedUp := false
-
-	for time.Now().Before(deadline) {
-		if ctx.Err() != nil {
-			break
-		}
-		// 0.65m enters MC's 1.0m pickup magnet hitbox cleanly both on land and swimming in water!
-		lastRes = tb.Ctrl.Goto(ctx, e.X, e.Y, e.Z, 0.65, 2500*time.Millisecond)
-		time.Sleep(180 * time.Millisecond)
-
-		tb.World.Mu.RLock()
-		dead := tb.World.Health <= 0
-		cur, stillThere := tb.World.Entities[targetID]
-		if stillThere && cur != nil {
-			cp := *cur
-			e = &cp
-		}
-		tb.World.Mu.RUnlock()
-
-		if dead {
-			break
-		}
-		if !stillThere {
-			pickedUp = true
-			break
-		}
-		if lastRes.Reason == "interrupted_by_damage" || lastRes.Reason == "interrupted_by_message" || lastRes.Reason == "cancelled" {
-			break
-		}
-		if lastRes.Arrived {
-			// Give server a brief moment to grant the pickup if we're right on top of it.
-			time.Sleep(250 * time.Millisecond)
-			tb.World.Mu.RLock()
-			_, stillThere = tb.World.Entities[targetID]
-			tb.World.Mu.RUnlock()
-			if !stillThere {
-				pickedUp = true
-				break
-			}
-		}
-	}
-
 	out := tb.moveResult("pickup", lastRes)
-	out["target_item"] = itemLabel
-	out["picked_up"] = pickedUp
-	if delta := tb.diffInvSafe(beforeInv); len(delta) > 0 {
+	if len(delta) > 0 {
 		out["invDelta"] = delta
-		pickedUp = true
-		out["picked_up"] = true
 	}
-	if pickedUp {
+	if len(pickedNames) > 0 {
+		out["picked"] = pickedNames
+		out["picked_count"] = len(pickedNames)
+		out["target_item"] = pickedNames[len(pickedNames)-1]
+	}
+	out["picked_up"] = pickedAny
+	if pickedAny {
 		out["ok"] = true
-		out["hint"] = fmt.Sprintf("已贴脸捡起掉落物 %s。", itemLabel)
+		summary := strings.Join(pickedNames, "、")
+		if summary == "" {
+			summary = "附近掉落物"
+		}
+		msg := fmt.Sprintf("已拾取附近掉落物：%s。", summary)
+		if len(failed) > 0 {
+			msg += fmt.Sprintf("另有 %d 个未能拾取（可能不可达或背包已满）。", len(failed))
+		}
+		out["hint"] = msg
 	} else if out["ok"] == true {
 		out["ok"] = false
 		out["reason"] = "pickup_failed"
-		out["hint"] = fmt.Sprintf("已靠近 %s 但未能拾取（可能背包已满或被水流冲走）。", itemLabel)
+		out["hint"] = fmt.Sprintf("已靠近附近掉落物但未能拾取（可能背包已满或被水流冲走）。")
 	}
 	return out
 }
