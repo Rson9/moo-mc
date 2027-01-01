@@ -1900,6 +1900,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 		planTgt, hasPlanTgt := tb.parsePlanTargetCoords()
 		canBridgeNow := extraObs.HasChasmOrVoidGap && tb.pickBridgeBlock() != ""
 		canStairNow := hasPlanTgt && absIntLocal(planTgt[1]-bp.Y) >= 3 && tb.pickStairStepItem("") != ""
+		gp := policy.Get().Goal
 		// Capability-only mask: every action is allowed whenever it is physically possible with current
 		// facts (item/station/target/monster present). No health/food/slot/focus policy thresholds here:
 		// the brain (slow-brain strategy + learned GoalNet/IAUS weights) decides what is worth doing.
@@ -1909,7 +1910,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			"craft_tool":         obsVec[31] > 0.5,
 			"smelt_iron":         canSmelt,
 			"stash":              hasNearbyChest && len(ComputeStashPlan(invCopy)) > 0,
-			"drop_clutter":       trashSlots > 0,
+			"drop_clutter":       usedSlots >= gp.InvDiscardMinSlots && (trashSlots > 0 || lowestWeight <= gp.TrashWeightCutoff),
 			"pickup_drop":        hasNearbyDrop && usedSlots < 36,
 			"hunt":               isOverworld && hasFoodAnimal,
 			"farm":               isOverworld && hasMatureCrop,
@@ -1959,7 +1960,6 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 				goal = CruiseGoalCandidate{Kind: kind, Weight: 80}
 			}
 		}
-		gp := policy.Get().Goal
 		// PredictNeuralGoalScoresMasked only returns scores for a validated model + enabled meta.
 		// Without one, the IAUS/GOAP rule goal stays in control and no shadow inference runs.
 		if nnProbs := PredictNeuralGoalScoresMasked(obsVec, validNNMask); nnProbs != nil {

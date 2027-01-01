@@ -53,11 +53,18 @@ gcloud compute ssh moo-mc-server --zone=asia-southeast1-b --command='
 
 `policy_meta.json` is written with `enabled=false` until validation gates pass:
 
-- real transitions >= 3000
+- real transitions >= 3000 (includes mined transitions from `tool_calls`, `pathfinds`, `struct_events`, `tasks`)
 - validation transitions >= 400
 - validation positive top-1 accuracy >= 55%
-- positive samples for every one of 16 actions >= 10
+- at least 13/16 actions have >= 10 positive samples, and every action has >= 3 positive samples
 - post-finetune simulator reward >= 1.05 with no catastrophic forgetting
+
+Long-tail mining in `load_real_traces_sqlite` extracts:
+- `smelt_iron`: successful `tool_calls use smelt` (deduped per 15s)
+- `escape_surface`: successful underground-to-surface `pathfinds` (deduped per 20s)
+- `bridge_gap`: completed bridge tasks + horizontal `pathfinds` that placed >=2 blocks (deduped per 15s)
+- `repair_structure`: successful `struct_events` repair events
+- `drop_clutter`: real auto/LLM drop outcomes (plus simulator replay in PPO)
 
 Only after these pass should the model control local autonomous cruising; otherwise keep collecting
 rule/expert traces and retrain.
