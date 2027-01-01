@@ -860,10 +860,13 @@ func (tb *Toolbox) useSmeltCore(ctx context.Context, args map[string]any) map[st
 		return map[string]any{"ok": false, "reason": "rcon_unavailable", "hint": "RCON 未配置，无法操作熔炉。"}
 	}
 
-	if mv := tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 2.5, 0); mv.Reason == "interrupted_by_damage" {
-		return map[string]any{"ok": false, "reason": "interrupted_by_damage", "pos": [3]int{bx, by, bz}, "hint": "走近熔炉途中受到攻击，已中止。"}
-	}
 	px, py, pz := tb.World.Pos()
+	if dist3(float64(bx)+0.5, float64(by), float64(bz)+0.5, px, py, pz) > 2.5 {
+		if mv := tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 2.5, 0); mv.Reason == "interrupted_by_damage" {
+			return map[string]any{"ok": false, "reason": "interrupted_by_damage", "pos": [3]int{bx, by, bz}, "hint": "走近熔炉途中受到攻击，已中止。"}
+		}
+		px, py, pz = tb.World.Pos()
+	}
 	if dist3(float64(bx)+0.5, float64(by)+0.5, float64(bz)+0.5, px, py+1.62, pz) > 4.6 {
 		return map[string]any{"ok": false, "reason": "too_far", "pos": [3]int{bx, by, bz}, "hint": "走不到熔炉旁。"}
 	}

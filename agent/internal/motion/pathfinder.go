@@ -263,7 +263,7 @@ func (m *Movements) envPenalty(pos BlockPos) float64 {
 			// Never use farm irrigation trenches or 1-block canals as walkways / standing spots.
 			pen += 18.0
 		} else {
-			pen += 2.2
+			pen += 5.0
 		}
 	}
 	if feet == "pointed_dripstone" || feet == "icicle" || feet == "sulfur_spike" {
@@ -755,7 +755,7 @@ func (m *Movements) getMoveForward(node BlockPos, dir [2]int, neighbors *[]Move)
 	if curLiquid {
 		cost += m.LiquidCost
 	} else if blockC.liquid {
-		cost += 3.5
+		cost += 10.0
 	}
 
 	*neighbors = append(*neighbors, Move{
@@ -1065,7 +1065,9 @@ func (m *Movements) getMoveDropDown(node BlockPos, dir [2]int, neighbors *[]Move
 		return // dont go underwater
 	}
 	if !m.getBlock(node, 0, 0, 0).liquid && blockLand.liquid {
-		cost += 3.5
+		// Dropping into a water pit is risky and often hard to climb out of; prefer land/stairs/bridges
+		// unless water is genuinely required.
+		cost += 14.0
 	}
 	if drop := node.Y - blockLand.pos.Y; drop >= 2 {
 		// Discourage blindly dropping into deep pits/caves when a flat route exists.
@@ -2110,7 +2112,7 @@ func (ctl *Controller) Goto(ctx context.Context, gx, gy, gz float64, rangeDist f
 
 const (
 	navFailedTTL = 60 * time.Second
-	navStuckTTL  = 25 * time.Second
+	navStuckTTL  = 90 * time.Second
 )
 
 // navFailSnapshots returns non-expired failed break/place blocks and recently-stuck cells.
@@ -2128,7 +2130,7 @@ func (ctl *Controller) navFailSnapshots(now time.Time) (map[BlockPos]bool, map[B
 	visited := make(map[BlockPos]int)
 	for bp, exp := range ctl.navStuck {
 		if now.Before(exp) {
-			visited[bp] = 2
+			visited[bp] = 4
 		} else {
 			delete(ctl.navStuck, bp)
 		}
@@ -2200,6 +2202,15 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 	}
 	ctl.world.Mu.RUnlock()
 
+	// No-op navigation must not emit pathfind telemetry or run the whole planning loop:
+	// internal tools (smelt wait polling, chest/craft proximity checks) call Goto repeatedly while
+	// already in range; previously each poll created a fake pathfind row.
+	if goalPos != nil && rangeDist > 0 && math.Sqrt(distSq3(startPos, *goalPos)) <= rangeDist {
+		return GotoResult{OK: true, Arrived: true, Moved: 0, Pos: [3]int{startBP.X, startBP.Y, startBP.Z}}
+	}
+	if goal.IsEnd(startBP) {
+		return GotoResult{OK: true, Arrived: true, Moved: 0, Pos: [3]int{startBP.X, startBP.Y, startBP.Z}}
+	}
 	var deadline time.Time
 	hasDeadline := timeout > 0
 	if hasDeadline {
@@ -2217,7 +2228,16 @@ func (ctl *Controller) GotoGoal(ctx context.Context, goal Goal, goalPos *Vec3, r
 		ctl.fullStop()
 		if ret.Reason == "stuck" || ret.Reason == "no_path" {
 			px, py, pz := ctl.world.Pos()
-			ctl.markNavStuck(BlockPos{X: int(math.Floor(px)), Y: int(math.Floor(py)), Z: int(math.Floor(pz))})
+			curBP := BlockPos{X: int(math.Floor(px)), Y: int(math.Floor(py)), Z: int(math.Floor(pz))}
+			ctl.markNavStuck(curBP)
+			// Also penalize the failed next waypoint itself so retries don't pick the same
+			// stuck edge/corridor (e.g. farm<=>camp detour through a wet pit) over and over.
+			if len(path) > 0 {
+				nb := path[0].block
+				if nb != curBP {
+					ctl.markNavStuck(nb)
+				}
+			}
 		}
 		ctl.saveNavMemory()
 		if !ret.OK || ret.Reason != "" {
