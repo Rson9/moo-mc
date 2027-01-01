@@ -378,6 +378,64 @@ func verifyClearedCount(resp string, expected int) bool {
 }
 
 func (tb *Toolbox) useCraft(ctx context.Context, args map[string]any) map[string]any {
+	return tb.useCraftInternal(ctx, args, 0, map[string]bool{})
+}
+
+// missingConcreteForRecipe computes missing ingredient counts for one concrete recipe, using exact
+// keys for craftable intermediates and tag/alternative keys for unresolved group requirements.
+func missingConcreteForRecipe(inv map[string]int, rec craftRecipe, times int) map[string]int {
+	rem := make(map[string]int, len(inv))
+	for k, v := range inv {
+		rem[k] = v
+	}
+	missing := make(map[string]int)
+	var exactKeys, tagKeys []string
+	for key := range rec.Ingredients {
+		if !strings.HasPrefix(key, "#") && !strings.Contains(key, "|") {
+			exactKeys = append(exactKeys, key)
+		} else {
+			tagKeys = append(tagKeys, key)
+		}
+	}
+	sort.Strings(exactKeys)
+	sort.Strings(tagKeys)
+	for _, key := range exactKeys {
+		need := rec.Ingredients[key] * times
+		if rem[key] < need {
+			missing[key] += need - rem[key]
+			rem[key] = 0
+		} else {
+			rem[key] -= need
+		}
+	}
+	names := make([]string, 0, len(rem))
+	for name := range rem {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, key := range tagKeys {
+		need := rec.Ingredients[key] * times
+		got := 0
+		for _, itemName := range names {
+			avail := rem[itemName]
+			if avail <= 0 || !matchesRecipeKey(itemName, key) {
+				continue
+			}
+			take := min(avail, need-got)
+			rem[itemName] -= take
+			got += take
+			if got >= need {
+				break
+			}
+		}
+		if got < need {
+			missing[key] += need - got
+		}
+	}
+	return missing
+}
+
+func (tb *Toolbox) useCraftInternal(ctx context.Context, args map[string]any, depth int, seen map[string]bool) map[string]any {
 	itemKw := normalizeItemKeyword(strArg(args, "item"))
 	if itemKw == "" {
 		if _, hasItems := args["items"]; hasItems {
@@ -385,11 +443,15 @@ func (tb *Toolbox) useCraft(ctx context.Context, args map[string]any) map[string
 		}
 		return map[string]any{"ok": false, "reason": "missing_item", "hint": "请指定要合成的物品名称 item。"}
 	}
+	if seen[itemKw] {
+		return map[string]any{"ok": false, "reason": "craft_cycle", "item": itemKw, "hint": "检测到循环合成依赖，已停止递归合成。"}
+	}
+	seen[itemKw] = true
 	times := int(numArg(args, "count", 1))
 	if times < 1 {
 		times = 1
-	} else if times > 16 {
-		times = 16
+	} else if times > 64 {
+		times = 64
 	}
 	hasRCON := tb.RCON != nil && tb.RCON.Password != ""
 	if !hasRCON && tb.Client == nil {
@@ -414,10 +476,81 @@ func (tb *Toolbox) useCraft(ctx context.Context, args map[string]any) map[string
 			break
 		}
 	}
+	autoCrafted := []string{}
+	if chosen == nil && depth < 4 {
+		// Outcome-complete crafting: recursively craft missing intermediate items that themselves
+		// have crafting recipes (planks/sticks/tools/etc.) so the LLM doesn't need multiple craft calls.
+		bestIdx := -1
+		bestScore := math.MaxInt32
+		var bestMiss map[string]int
+		for i := range cands {
+			miss := missingConcreteForRecipe(inv, cands[i], times)
+			score := 0
+			for _, v := range miss {
+				score += v
+			}
+			if isDyeRecipe(cands[i]) {
+				score += 100000
+			}
+			if score < bestScore {
+				bestScore = score
+				bestIdx = i
+				bestMiss = miss
+			}
+		}
+		if bestIdx >= 0 {
+			names := make([]string, 0, len(bestMiss))
+			for name := range bestMiss {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			for _, name := range names {
+				if strings.HasPrefix(name, "#") || strings.Contains(name, "|") {
+					continue
+				}
+				need := bestMiss[name]
+				if need <= 0 || seen[name] {
+					continue
+				}
+				subCands := findMatchingRecipes(name)
+				if len(subCands) == 0 {
+					continue
+				}
+				yield := subCands[0].Yield
+				if yield < 1 {
+					yield = 1
+				}
+				subTimes := (need + yield - 1) / yield
+				sub := tb.useCraftInternal(ctx, map[string]any{"item": name, "count": float64(subTimes)}, depth+1, seen)
+				if okv, _ := sub["ok"].(bool); okv {
+					if cnt, ok := sub["count"]; ok {
+						autoCrafted = append(autoCrafted, fmt.Sprintf("%s×%v", name, cnt))
+					} else {
+						autoCrafted = append(autoCrafted, name)
+					}
+					tb.syncInventoryNow()
+					inv = tb.World.InvSummary()
+				}
+			}
+			if len(autoCrafted) > 0 {
+				for i := range cands {
+					plan, errMsg := resolveCraftPlan(inv, cands[i], times)
+					if errMsg == "" {
+						chosen = &cands[i]
+						consume = plan
+						break
+					}
+				}
+			}
+		}
+	}
 	if chosen == nil {
 		// Rank candidate recipes by fewest missing ingredients and compute recursive raw-material hints
 		// (Voyager failedCraftFeedback + Mindcraft getDetailedCraftingPlan).
 		bestMissing, bestHint := diagnoseMissingIngredients(inv, cands, times)
+		if len(autoCrafted) > 0 {
+			bestHint += "；已自动合成中间材料：" + strings.Join(autoCrafted, "、")
+		}
 		// Add factual acquisition context (e.g. nearby furnace + carried smelt precursors) so the brain
 		// can pick the next concrete step instead of retrying the same craft blindly.
 		var facts []string

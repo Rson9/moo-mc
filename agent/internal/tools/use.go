@@ -1678,6 +1678,33 @@ func (tb *Toolbox) useSleep(ctx context.Context, args map[string]any) map[string
 		return map[string]any{"ok": false, "reason": "too_far", "bed": [3]int{bx, by, bz}, "hint": "走不到床边（距离超过 3 格够不到）。"}
 	}
 
+	if boolArg(args, "wait_until_night", false) {
+		tb.World.Mu.RLock()
+		waitStartDmg := tb.World.DamageSeq
+		waitStartDeath := tb.World.DeathSeq
+		tb.World.Mu.RUnlock()
+		for {
+			if ctx.Err() != nil {
+				return map[string]any{"ok": false, "reason": "cancelled", "bed": [3]int{bx, by, bz}, "hint": "等待天黑入睡被取消。"}
+			}
+			tb.World.Mu.RLock()
+			mod := ((tb.World.DayTime % 24000) + 24000) % 24000
+			thunder := tb.World.ThunderLvl > 0
+			hurt := tb.World.DamageSeq > waitStartDmg || tb.World.DeathSeq > waitStartDeath
+			tb.World.Mu.RUnlock()
+			if hurt {
+				return map[string]any{"ok": false, "reason": "interrupted_by_damage", "bed": [3]int{bx, by, bz}, "hint": "等待天黑期间受到攻击/死亡，已中止睡眠。"}
+			}
+			if mod >= 12500 || thunder {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return map[string]any{"ok": false, "reason": "cancelled", "bed": [3]int{bx, by, bz}, "hint": "等待天黑入睡被取消。"}
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}
 	tb.World.Mu.RLock()
 	startDmgSeq := tb.World.DamageSeq
 	startDeathSeq := tb.World.DeathSeq
@@ -2026,6 +2053,35 @@ func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[str
 		// Auto-snap off-by-one y+1 air coordinates onto the tillable soil directly below (e.g. y=70 air over y=69 grass_block).
 		if isHoe && world.IsAir(tb.World.GetBlockName(bx, by, bz)) && isHoeTillable(tb.World.GetBlockName(bx, by-1, bz)) {
 			by--
+		}
+		// Outcome-complete planting: accept either the soil block or the air cell right above it.
+		// If the support block is raw dirt/grass, return the exact missing precondition once instead of
+		// a generic no_effect retry loop.
+		heldLow := strings.ToLower(held)
+		isSeedUse := strings.HasSuffix(heldLow, "_seeds") || heldLow == "carrot" || heldLow == "potato" ||
+			heldLow == "beetroot_seeds" || heldLow == "pitcher_pod" || heldLow == "torchflower_seeds" || heldLow == "nether_wart"
+		if isSeedUse {
+			soil := "farmland"
+			if heldLow == "nether_wart" {
+				soil = "soul_sand"
+			}
+			targetName := tb.World.GetBlockName(bx, by, bz)
+			belowName := tb.World.GetBlockName(bx, by-1, bz)
+			if world.IsAir(targetName) {
+				if belowName == soil {
+					by--
+				} else if belowName == "dirt" || belowName == "grass_block" || belowName == "rooted_dirt" || belowName == "coarse_dirt" {
+					return map[string]any{
+						"ok":     false,
+						"reason": "needs_farmland",
+						"action": "activate_block",
+						"block":  belowName,
+						"pos":    [3]int{bx, by - 1, bz},
+						"item":   equipped,
+						"hint":   fmt.Sprintf("种子目标下方 [%d,%d,%d] 是 %s，不是 %s：先用锄头翻成%s再播种。", bx, by-1, bz, belowName, soil, soil),
+					}
+				}
+			}
 		}
 
 		approachRange := 2.4

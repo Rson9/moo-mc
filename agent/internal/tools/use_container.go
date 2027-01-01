@@ -168,7 +168,8 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 			sub := map[string]any{"op": op, "item": spec.Item}
 			if hasXYZ(args) {
 				sub["x"], sub["y"], sub["z"] = args["x"], args["y"], args["z"]
-			} else if lastPos != nil {
+			} else if op == "put" && lastPos != nil {
+				// Keep puts in the same chest; for batch take let each item locate a remembered chest containing it.
 				if p, ok := lastPos.([3]int); ok {
 					sub["x"], sub["y"], sub["z"] = float64(p[0]), float64(p[1]), float64(p[2])
 				}
@@ -209,6 +210,20 @@ func (tb *Toolbox) useChest(ctx context.Context, args map[string]any) map[string
 		if world.IsContainer(tb.World.GetBlockName(rx, ry, rz)) {
 			bx, by, bz = rx, ry, rz
 			found = true
+		}
+	}
+	if !found && op == "take" && tb.WorldMem != nil {
+		if kw := normalizeItemKeyword(strArg(args, "item")); kw != "" {
+			px, py, pz := tb.World.Pos()
+			if poi, _, ok := tb.WorldMem.FindChestWithItem(tb.World.DimName(), px, py, pz, kw); ok {
+				bx, by, bz = poi.Pos[0], poi.Pos[1], poi.Pos[2]
+				if mv := tb.Ctrl.Goto(ctx, float64(bx)+0.5, float64(by), float64(bz)+0.5, 2.5, 0); mv.Reason == "interrupted_by_damage" {
+					return map[string]any{"ok": false, "reason": "interrupted_by_damage", "pos": [3]int{bx, by, bz}, "hint": "走近有该物品的记忆箱子途中受到攻击，已中止。"}
+				}
+				if world.IsContainer(tb.World.GetBlockName(bx, by, bz)) {
+					found = true
+				}
+			}
 		}
 	}
 	if !found {
