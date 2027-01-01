@@ -22,6 +22,7 @@ import struct
 import sys
 import time
 import numpy as np
+from collections import Counter
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -319,6 +320,47 @@ def export_moow_weights(goal_seq, inv_seq, out_path):
     print(f"\n[export] Wrote {out_path} ({sz:,} bytes / {sz/1024:.1f} KB)")
 
 
+def export_policy_meta(out_path, stats, sim_reward=0.0, sim_deaths=0):
+    """Write policy_meta.json beside weights. Runtime only trusts Enabled=true models."""
+    coverage = stats.get("action_coverage", {}) or {}
+    min_cov = min(coverage.values()) if coverage else 0
+    real_n = int(stats.get("real_transitions", 0))
+    val_n = int(stats.get("val_transitions", 0))
+    val_top1 = float(stats.get("val_pos_top1", 0.0))
+    reasons = []
+    if real_n < 3000:
+        reasons.append(f"real_transitions={real_n}<3000")
+    if val_n < 400:
+        reasons.append(f"val_transitions={val_n}<400")
+    if val_top1 < 0.55:
+        reasons.append(f"val_pos_top1={val_top1:.3f}<0.55")
+    if min_cov < 10:
+        reasons.append(f"min_action_coverage={min_cov}<10")
+    if sim_reward < 1.05:
+        reasons.append(f"sim_reward={sim_reward:.3f}<1.05")
+    enabled = len(reasons) == 0
+    meta = {
+        "enabled": enabled,
+        "obs_schema_ver": 2,
+        "action_count": NUM_ACTIONS,
+        "policy_ver": "moow-v2",
+        "trained_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "real_transitions": real_n,
+        "val_transitions": val_n,
+        "val_pos_top1": round(val_top1, 4),
+        "val_mean_pos_prob": round(float(stats.get("val_mean_pos_prob", 0.0)), 4),
+        "sim_reward": round(float(sim_reward), 4),
+        "sim_deaths": int(sim_deaths),
+        "action_coverage": coverage,
+        "gate_reason": "validated" if enabled else "; ".join(reasons),
+    }
+    meta_path = os.path.join(os.path.dirname(os.path.abspath(out_path)), "policy_meta.json")
+    with open(meta_path, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+    print(f"[export] Wrote {meta_path}: enabled={enabled} ({meta['gate_reason']})")
+    return meta
+
+
 def verify_key_scenarios(lib, goal_seq, inv_seq):
     print("\n[verify] Sanity-checking trained policies on critical Minecraft scenarios:")
     # Scenario 1: InvNet marginal cobblestone curve (Overworld vs Nether bridging)
@@ -489,12 +531,17 @@ def load_real_traces_sqlite(db_path, world_id="", since_ms=0, until_ms=0):
             FROM pathfinds WHERE {ts_where} ORDER BY ts_ms ASC""",
             (since_ms, until_ms),
         ).fetchall()
+        rl_cols = {row[1] for row in conn.execute("PRAGMA table_info(rl_traces)").fetchall()}
+        def opt_col(c, default_sql):
+            return c if c in rl_cols else default_sql
         rl_q = f"""SELECT ts_ms, dim, obs_blob, action, reward, source, delta_inv_val, delta_y, delta_hp,
-                   ok, valid_mask, obs_schema_ver
+                   ok, valid_mask, obs_schema_ver,
+                   {opt_col('chosen_by', "'goap'")},
+                   {opt_col('delta_food', '0')}, {opt_col('delta_sat', '0')},
+                   {opt_col('delta_slots', '0')}, {opt_col('meta_json', "''")}
             FROM rl_traces
             WHERE obs_schema_ver IN (3, 4)
               AND length(obs_blob) IN (128, 144)
-              AND chosen_by != 'explore'
               AND {ts_where}"""
         rl_args = [since_ms, until_ms]
         if world_id:
@@ -562,10 +609,16 @@ def load_real_traces_sqlite(db_path, world_id="", since_ms=0, until_ms=0):
     counts_summary = {"rl_v4": 0, "rl_v3_backfilled": 0, "mined_repair": 0, "mined_bridge": 0, "mined_expedition": 0, "filtered_offpolicy": 0}
 
     # 1. Ingest v3 (backfilled to 36-dim) & v4 binary rl_traces
-    for ts_ms, dim, blob, act, rew, src, d_inv, d_y, d_hp, ok_flag, vmask, sver in rl_rows:
+    for ts_ms, dim, blob, act, rew, src, d_inv, d_y, d_hp, ok_flag, vmask, sver, chosen_by, d_food, d_sat, d_slots, meta_json in rl_rows:
         idx = action_to_idx.get(act)
         if idx is None:
             continue
+        meta_obj = {}
+        if meta_json:
+            try:
+                meta_obj = json.loads(meta_json)
+            except Exception:
+                meta_obj = {}
         if ts_ms < CLEAN_FARM_TS_MS and act == "farm" and ok_flag == 0:
             counts_summary["filtered_offpolicy"] += 1
             continue
@@ -600,7 +653,14 @@ def load_real_traces_sqlite(db_path, world_id="", since_ms=0, until_ms=0):
             continue
         age_days = max(0.0, (max_ts - ts_ms) / 86_400_000.0)
         recency = 0.5 ** (age_days / 7.0)
-        src_boost = 1.35 if src == "brain_expert" else 1.0
+        if src == "brain_expert":
+            src_boost = 1.35
+        elif chosen_by in ("goap", "rule"):
+            src_boost = 1.15
+        elif chosen_by == "nn":
+            src_boost = 0.35  # legacy/unvalidated policy traces: keep as weak data, never dominant
+        else:  # explore / unknown
+            src_boost = 0.30
         build_boost = 1.35 if ts_ms >= CLEAN_FARM_TS_MS else 0.9
 
         m = np.ones(NUM_ACTIONS, dtype=np.float32)
@@ -620,10 +680,15 @@ def load_real_traces_sqlite(db_path, world_id="", since_ms=0, until_ms=0):
             # KPI-aligned weighting: favor transitions that improved real survival/value outcomes
             # (inventory value delta, HP delta, upward escape) instead of hand-authored per-action reward shaping.
             inv_term = 0.0 if act in ("stash", "drop_clutter") else 0.03 * max(-20.0, min(50.0, float(d_inv or 0.0)))
-            hp_term = 0.12 * float(d_hp or 0.0)
-            dyn_rew = 0.35 + inv_term + hp_term
+            hp_term = 0.15 * max(-10.0, min(10.0, float(d_hp or 0.0)))
+            food_term = 0.06 * max(-10.0, min(10.0, float(d_food or 0.0)))
+            slot_term = -0.02 * max(-15.0, min(15.0, float(d_slots or 0.0)))
+            dyn_rew = 0.35 + inv_term + hp_term + food_term + slot_term
             if act == "escape_surface" and (d_y or 0) > 0:
                 dyn_rew += min(1.0, 0.10 * float(d_y))
+            repeat_np = int(meta_obj.get("repeat_no_progress", 0) or 0) if meta_obj else 0
+            if repeat_np > 0:
+                dyn_rew -= min(1.2, 0.25 * repeat_np)
             if float(rew) < 0:  # keep explicit failure-labelled positives weak
                 dyn_rew *= 0.5
             if dyn_rew <= 0:
@@ -720,6 +785,7 @@ def load_real_traces_sqlite(db_path, world_id="", since_ms=0, until_ms=0):
             sign_list.append(-1.0)
             counts_summary["mined_expedition"] += 1
 
+    counts_summary["chosen_by"] = dict(Counter(r[12] for r in rl_rows))
     print(f"[real-data] Extracted {len(obs_list)} real 36-dim transitions: {counts_summary}")
     if not obs_list:
         return None
@@ -791,24 +857,34 @@ def sample_sim_replay_states(lib, prior_seq, n_states=16384):
 def finetune_goal_from_sqlite(lib, goal_seq, db_path, device, epochs=32, lr=7e-4, replay_kl_coef=0.85, world_id="", since_ms=0, until_ms=0):
     data = load_real_traces_sqlite(db_path, world_id=world_id, since_ms=since_ms, until_ms=until_ms)
     if data is None:
-        return goal_seq
+        return goal_seq, {"real_transitions": 0, "val_transitions": 0, "val_pos_top1": 0.0, "val_mean_pos_prob": 0.0, "action_coverage": {}}
     obs_np, act_np, w_np, mask_np, sign_np = data
     n_total = len(obs_np)
     n_pos = int((sign_np > 0).sum())
     n_neg = int((sign_np < 0).sum())
+    rng = np.random.default_rng(42)
+    perm_idx = rng.permutation(n_total)
+    val_n = max(1, int(n_total * 0.2)) if n_total >= 10 else 0
+    val_idx_np = perm_idx[:val_n]
+    tr_idx_np = perm_idx[val_n:] if val_n > 0 else perm_idx
+    if len(tr_idx_np) == 0:
+        tr_idx_np = perm_idx
+    obs_np_fit, act_np_fit, w_np_fit, mask_np_fit, sign_np_fit = obs_np[tr_idx_np], act_np[tr_idx_np], w_np[tr_idx_np], mask_np[tr_idx_np], sign_np[tr_idx_np]
+    obs_val_np, act_val_np, mask_val_np, sign_val_np = obs_np[val_idx_np], act_np[val_idx_np], mask_np[val_idx_np], sign_np[val_idx_np] if val_n > 0 else np.zeros(0, dtype=np.int64)
+    coverage = {ACTION_NAMES[i]: int((act_np[sign_np > 0] == i).sum()) for i in range(NUM_ACTIONS)}
 
     # Inverse-sqrt class frequency balancing on real positive transitions so high-volume `farm`/`expedition`
     # rows never bias global action logits or drown out `repair_structure`/`bridge_gap`/`craft_tool`.
-    w_bal = w_np.copy()
-    pos_indices = np.where(sign_np > 0)[0]
+    w_bal = w_np_fit.copy()
+    pos_indices = np.where(sign_np_fit > 0)[0]
     if len(pos_indices) > 0:
-        act_counts = np.bincount(act_np[pos_indices], minlength=NUM_ACTIONS)
+        act_counts = np.bincount(act_np_fit[pos_indices], minlength=NUM_ACTIONS)
         inv_freq = np.array([1.0 / math.sqrt(max(4.0, float(c))) for c in act_counts], dtype=np.float32)
-        raw_scales = inv_freq[act_np[pos_indices]]
+        raw_scales = inv_freq[act_np_fit[pos_indices]]
         raw_scales /= max(1e-6, float(raw_scales.mean()))
         w_bal[pos_indices] *= raw_scales
 
-    print(f"[bc-finetune] Joint Replay + Real Telemetry Fine-tuning on {n_total} real transitions (pos={n_pos}, neg={n_neg}, replay_kl={replay_kl_coef})")
+    print(f"[bc-finetune] Joint Replay + Real Telemetry Fine-tuning on {n_total} real transitions (fit={len(tr_idx_np)}, val={val_n}, pos={n_pos}, neg={n_neg}, replay_kl={replay_kl_coef})")
 
     import copy
     prior_seq = copy.deepcopy(goal_seq).to(device).eval()
@@ -822,27 +898,36 @@ def finetune_goal_from_sqlite(lib, goal_seq, db_path, device, epochs=32, lr=7e-4
         r_prior_log_probs = F.log_softmax(r_prior_logits, dim=-1)
 
     goal_seq = goal_seq.to(device)
-    x = torch.from_numpy(obs_np).to(device)
-    y = torch.from_numpy(act_np).to(device)
+    x = torch.from_numpy(obs_np_fit).to(device)
+    y = torch.from_numpy(act_np_fit).to(device)
     w = torch.from_numpy(w_bal).to(device)
-    mask = torch.from_numpy(mask_np).to(device)
-    sign = torch.from_numpy(sign_np).to(device)
+    mask = torch.from_numpy(mask_np_fit).to(device)
+    sign = torch.from_numpy(sign_np_fit).to(device)
+    xv = torch.from_numpy(obs_val_np).to(device)
+    yv = torch.from_numpy(act_val_np).to(device)
+    maskv = torch.from_numpy(mask_val_np).to(device)
+    signv = torch.from_numpy(sign_val_np).to(device)
 
     pos_all = sign > 0
     neg_all = sign < 0
+    vpos_all = signv > 0
+    vneg_all = signv < 0
 
-    def eval_metrics(net):
+    def eval_metrics(net, xx=x, yy=y, mm=mask, ss=sign, pos_m=pos_all, neg_m=neg_all):
         net.eval()
         with torch.no_grad():
-            lg = net(x).masked_fill(mask < 0.5, -1e9)
+            if len(xx) == 0:
+                return 0.0, 0.0, 0.0
+            lg = net(xx).masked_fill(mm < 0.5, -1e9)
             pr = F.softmax(lg, dim=-1)
-            pos_acc = (lg[pos_all].argmax(dim=-1) == y[pos_all]).float().mean().item() if pos_all.any() else 0.0
-            pos_prob = pr[pos_all].gather(1, y[pos_all].unsqueeze(1)).mean().item() if pos_all.any() else 0.0
-            neg_prob = pr[neg_all].gather(1, y[neg_all].unsqueeze(1)).mean().item() if neg_all.any() else 0.0
+            pos_acc = (lg[pos_m].argmax(dim=-1) == yy[pos_m]).float().mean().item() if pos_m.any() else 0.0
+            pos_prob = pr[pos_m].gather(1, yy[pos_m].unsqueeze(1)).mean().item() if pos_m.any() else 0.0
+            neg_prob = pr[neg_m].gather(1, yy[neg_m].unsqueeze(1)).mean().item() if neg_m.any() else 0.0
         return pos_acc, pos_prob, neg_prob
 
     acc0, pp0, np0 = eval_metrics(goal_seq)
-    print(f"  [before real finetune] pos_top1_acc={acc0*100:.1f}% | mean_pos_prob={pp0:.3f} | mean_fail_action_prob={np0:.3f}")
+    vacc0, vpp0, vnp0 = eval_metrics(goal_seq, xv, yv, maskv, signv, vpos_all, vneg_all)
+    print(f"  [before real finetune] train_acc={acc0*100:.1f}% val_acc={vacc0*100:.1f}% val_pos_prob={vpp0:.3f} val_fail_prob={vnp0:.3f}")
 
     opt = torch.optim.Adam(goal_seq.parameters(), lr=lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=1e-4)
@@ -853,7 +938,7 @@ def finetune_goal_from_sqlite(lib, goal_seq, db_path, device, epochs=32, lr=7e-4
 
     for ep in range(epochs):
         goal_seq.train()
-        perm = torch.randperm(n_total, device=device)
+        perm = torch.randperm(len(x), device=device)
         for s in range(0, n_total, mb_size):
             idx = perm[s:s + mb_size]
             bx, by, bw, bm, bsign = x[idx], y[idx], w[idx], mask[idx], sign[idx]
@@ -884,8 +969,16 @@ def finetune_goal_from_sqlite(lib, goal_seq, db_path, device, epochs=32, lr=7e-4
         sched.step()
 
     acc1, pp1, np1 = eval_metrics(goal_seq)
-    print(f"  [after  real finetune] pos_top1_acc={acc1*100:.1f}% | mean_pos_prob={pp1:.3f} | mean_fail_action_prob={np1:.3f} | loss={loss_val:.4f}")
-    return goal_seq.cpu()
+    vacc1, vpp1, vnp1 = eval_metrics(goal_seq, xv, yv, maskv, signv, vpos_all, vneg_all)
+    print(f"  [after  real finetune] train_acc={acc1*100:.1f}% val_acc={vacc1*100:.1f}% val_pos_prob={vpp1:.3f} val_fail_prob={vnp1:.3f} | loss={loss_val:.4f}")
+    meta = {
+        "real_transitions": int(n_total),
+        "val_transitions": int(val_n),
+        "val_pos_top1": float(vacc1),
+        "val_mean_pos_prob": float(vpp1),
+        "action_coverage": coverage,
+    }
+    return goal_seq.cpu(), meta
 
 
 def main():
@@ -922,14 +1015,17 @@ def main():
     goal_seq = train_goal_policy_ppo(lib, device, updates=260)
     sim_rew0, sim_deaths0 = eval_policy_on_sim(lib, goal_seq)
     print(f"[eval-sim] Pre-finetune greedy sim reward={sim_rew0:+.3f}/step (deaths={sim_deaths0}/256)")
+    stats = {"real_transitions": 0, "val_transitions": 0, "val_pos_top1": 0.0, "val_mean_pos_prob": 0.0, "action_coverage": {}}
+    sim_rew_final, sim_deaths_final = sim_rew0, sim_deaths0
     if db_path:
-        goal_seq = finetune_goal_from_sqlite(lib, goal_seq, db_path, device, world_id=world_id, since_ms=since_ms, until_ms=until_ms)
-        sim_rew1, sim_deaths1 = eval_policy_on_sim(lib, goal_seq)
-        print(f"[eval-sim] Post-finetune greedy sim reward={sim_rew1:+.3f}/step (deaths={sim_deaths1}/256)")
-        assert sim_rew1 >= 1.05, f"Catastrophic forgetting detected: sim_rew1={sim_rew1:+.3f}"
+        goal_seq, stats = finetune_goal_from_sqlite(lib, goal_seq, db_path, device, world_id=world_id, since_ms=since_ms, until_ms=until_ms)
+        sim_rew_final, sim_deaths_final = eval_policy_on_sim(lib, goal_seq)
+        print(f"[eval-sim] Post-finetune greedy sim reward={sim_rew_final:+.3f}/step (deaths={sim_deaths_final}/256)")
+        assert sim_rew_final >= 1.05, f"Catastrophic forgetting detected: sim_rew_final={sim_rew_final:+.3f}"
     inv_seq = train_inv_value_net(lib, device)
     verify_key_scenarios(lib, goal_seq, inv_seq)
     export_moow_weights(goal_seq, inv_seq, out_path)
+    export_policy_meta(out_path, stats, sim_reward=sim_rew_final, sim_deaths=sim_deaths_final)
 
 
 if __name__ == "__main__":

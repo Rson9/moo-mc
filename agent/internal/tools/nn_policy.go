@@ -86,11 +86,73 @@ func (net *mlpNet) Forward(in []float32) []float32 {
 //  1. GoalNet (32 -> ... -> 12): scores high-level survival cruise goals
 //  2. InvNet  (20 -> ... -> 1):  scores contextual marginal inventory slot utility [0..1]
 type NeuralPolicyBundle struct {
-	GoalNet *mlpNet
-	InvNet  *mlpNet
-	Loaded  bool
-	Path    string
-	ModTime time.Time
+	GoalNet     *mlpNet
+	InvNet      *mlpNet
+	Loaded      bool
+	Path        string
+	ModTime     time.Time
+	Meta        *PolicyMeta
+	MetaModTime time.Time
+}
+
+// PolicyMeta is the training/validation metadata written beside policy_weights.bin.
+// An untrained or unvalidated legacy weights file has no meta and is treated as shadow-only:
+// its scores are still logged for telemetry, but it cannot override the rule planner until a
+// validated model explicitly sets Enabled=true.
+type PolicyMeta struct {
+	Enabled         bool           `json:"enabled"`
+	ObsSchemaVer    int            `json:"obs_schema_ver"`
+	ActionCount     int            `json:"action_count"`
+	PolicyVer       string         `json:"policy_ver"`
+	TrainedAt       string         `json:"trained_at"`
+	RealTransitions int            `json:"real_transitions"`
+	ValTransitions  int            `json:"val_transitions"`
+	ValPosTop1      float64        `json:"val_pos_top1"`
+	ValMeanPosProb  float64        `json:"val_mean_pos_prob"`
+	SimReward       float64        `json:"sim_reward"`
+	SimDeaths       int            `json:"sim_deaths"`
+	ActionCoverage  map[string]int `json:"action_coverage,omitempty"`
+	GateReason      string         `json:"gate_reason,omitempty"`
+}
+
+func policyMetaPath(weightsPath string) string {
+	return filepath.Join(filepath.Dir(weightsPath), "policy_meta.json")
+}
+
+func loadPolicyMeta(weightsPath string) (*PolicyMeta, time.Time) {
+	mp := policyMetaPath(weightsPath)
+	st, err := os.Stat(mp)
+	if err != nil {
+		return &PolicyMeta{Enabled: false, GateReason: "policy_meta_missing"}, time.Time{}
+	}
+	raw, err := os.ReadFile(mp)
+	if err != nil {
+		return &PolicyMeta{Enabled: false, GateReason: "policy_meta_unreadable"}, st.ModTime()
+	}
+	var m PolicyMeta
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return &PolicyMeta{Enabled: false, GateReason: "policy_meta_invalid"}, st.ModTime()
+	}
+	return &m, st.ModTime()
+}
+
+// NeuralPolicyTrusted reports whether the loaded GoalNet has validated metadata permitting
+// runtime policy control. Untrusted models remain shadow-only (scores still logged).
+func NeuralPolicyTrusted() bool {
+	b := GetNeuralPolicy()
+	if b == nil || !b.Loaded || b.GoalNet == nil {
+		return false
+	}
+	if b.Meta == nil || !b.Meta.Enabled {
+		return false
+	}
+	if b.Meta.ObsSchemaVer != 0 && b.Meta.ObsSchemaVer != 2 {
+		return false
+	}
+	if b.Meta.ActionCount != 0 && b.Meta.ActionCount != nnGoalNumActions {
+		return false
+	}
+	return true
 }
 
 var (
@@ -214,10 +276,13 @@ func GetNeuralPolicy() *NeuralPolicyBundle {
 	if err != nil {
 		return nnPolicyGlobal
 	}
-	if nnPolicyGlobal != nil && nnPolicyGlobal.Path == p && nnPolicyGlobal.ModTime.Equal(st.ModTime()) {
+	meta, metaMod := loadPolicyMeta(p)
+	if nnPolicyGlobal != nil && nnPolicyGlobal.Path == p && nnPolicyGlobal.ModTime.Equal(st.ModTime()) && nnPolicyGlobal.MetaModTime.Equal(metaMod) {
 		return nnPolicyGlobal
 	}
 	if bundle, err := LoadNeuralPolicyFile(p); err == nil {
+		bundle.Meta = meta
+		bundle.MetaModTime = metaMod
 		nnPolicyGlobal = bundle
 	}
 	return nnPolicyGlobal

@@ -1711,6 +1711,8 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 
 	actions := 0
 	prevGoalKind := ""
+	lastTraceAct := ""
+	repeatNoProgress := 0
 	failedGoals := map[string]int{}
 	sessionDropped := make(map[string]time.Time)
 	var lastEscapeRewardAt time.Time
@@ -1958,6 +1960,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			}
 		}
 		gp := policy.Get().Goal
+		nnTrusted := NeuralPolicyTrusted()
 		if nnProbs := PredictNeuralGoalScoresMasked(obsVec, validNNMask); nnProbs != nil {
 			for k, p := range nnProbs {
 				if p > nnTopProb {
@@ -1965,11 +1968,16 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 					nnTopKind = k
 				}
 			}
-			if len(validList) > 1 && rand.Float64() < gp.ExploreEpsilon {
-				pick := validList[rand.Intn(len(validList))]
-				applyActionChoice(pick, "explore")
-			} else if nnTopKind != "" && failedGoals[nnTopKind] == 0 {
-				applyActionChoice(nnTopKind, "nn")
+			// Untrusted/old models are shadow-only: keep the IAUS/rule goal as a safe baseline and
+			// keep collecting (obs, nn_top, rule, outcome) traces. Only validated models with
+			// policy_meta.json Enabled=true may override the rule planner and drive exploration.
+			if nnTrusted {
+				if len(validList) > 1 && rand.Float64() < gp.ExploreEpsilon {
+					pick := validList[rand.Intn(len(validList))]
+					applyActionChoice(pick, "explore")
+				} else if nnTopKind != "" && failedGoals[nnTopKind] == 0 {
+					applyActionChoice(nnTopKind, "nn")
+				}
 			}
 		}
 
@@ -1979,6 +1987,9 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 		}
 		beforeStepY := bp.Y
 		beforeStepHP := hp
+		beforeStepFood := food
+		beforeStepSat := sat
+		beforeStepUsed := usedSlots
 		epID := fmt.Sprintf("%s-%s", id, dim)
 
 		// Record complete versioned MDP transition (obs, next_obs, raw deltas) into telemetry.db.
@@ -1994,7 +2005,9 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			hasNext := false
 			var deltaInvVal float32
 			deltaY := 0
-			var deltaHP float32
+			var deltaHP, deltaFood, deltaSat float32
+			deltaSlots := 0
+			var nextBP motion.BlockPos
 			if tb.World != nil {
 				nx, ny, nz := tb.World.Pos()
 				nbp := motion.BlockPos{X: int(math.Floor(nx)), Y: int(math.Floor(ny)), Z: int(math.Floor(nz))}
@@ -2016,9 +2029,13 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 						nlow = su.CarryUtility
 					}
 				}
+				nextBP = nbp
 				deltaInvVal = float32(math.Round((afterInvVal-beforeInvVal)*10) / 10)
 				deltaY = nbp.Y - beforeStepY
 				deltaHP = float32(math.Round(float64(nhp-beforeStepHP)*10) / 10)
+				deltaFood = float32(nfood - beforeStepFood)
+				deltaSat = float32(math.Round(float64(nsat-beforeStepSat)*10) / 10)
+				deltaSlots = tb.InventoryUsedSlots() - beforeStepUsed
 				nunder, _ := motion.IsUnderground(tb.World, nbp)
 				nNight := nIsOverworld && ((nday%24000+24000)%24000) >= 12500 && ((nday%24000+24000)%24000) <= 23000
 				nHasTable := len(tb.findBlocksByKeyword("crafting_table", 12, 1)) > 0
@@ -2057,6 +2074,45 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 				hasNext = true
 			}
 			durMs := time.Since(stepStart).Milliseconds()
+			// Outcome-aligned reward adjustment for data collection:
+			// raw_reward captures action-level success; outcome terms reward inventory/HP/food gains
+			// and penalize repeated no-progress behavior (e.g. same gather/pickup/explore loop in place).
+			rawReward := reward
+			adjReward := rawReward
+			if deltaInvVal > 0 {
+				adjReward += float32(math.Min(1.5, float64(deltaInvVal)*0.04))
+			} else if deltaInvVal < -1 {
+				adjReward += float32(math.Max(-1.0, float64(deltaInvVal)*0.03))
+			}
+			adjReward += float32(math.Max(-1.5, math.Min(1.0, float64(deltaHP)*0.20)))
+			adjReward += float32(math.Max(-0.8, math.Min(0.8, float64(deltaFood)*0.08)))
+			movedHoriz := 0.0
+			if hasNext {
+				movedHoriz = math.Hypot(float64(nextBP.X-bp.X), float64(nextBP.Z-bp.Z))
+			}
+			if act == lastTraceAct && math.Abs(float64(deltaInvVal)) < 0.05 && math.Abs(float64(deltaY)) < 1 && movedHoriz < 1.0 {
+				repeatNoProgress++
+				adjReward -= float32(math.Min(1.5, 0.35*float64(repeatNoProgress)))
+			} else {
+				repeatNoProgress = 0
+			}
+			if rawReward < 0 {
+				adjReward = rawReward
+			}
+			if adjReward < -3 {
+				adjReward = -3
+			}
+			if adjReward > 4 {
+				adjReward = 4
+			}
+			metaMap := map[string]any{
+				"rule_goal": ruleGoalKind, "chosen_by": chosenBy, "nn_top": nnTopKind,
+				"nn_prob": math.Round(nnTopProb*1000) / 1000, "focus": focus,
+				"raw_reward": rawReward, "reward": adjReward, "repeat_no_progress": repeatNoProgress,
+				"delta_food": deltaFood, "delta_sat": deltaSat, "delta_slots": deltaSlots,
+				"pos": [3]int{nextBP.X, nextBP.Y, nextBP.Z}, "cycle": cycle,
+			}
+			metaBytes, _ := json.Marshal(metaMap)
 			telemetry.EmitRLTraceFull(telemetry.RLTraceRecord{
 				Source:      "auto",
 				Dim:         dim,
@@ -2068,14 +2124,19 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 				HasNextObs:  hasNext,
 				NextObs:     nextObs,
 				Action:      act,
-				Reward:      reward,
+				Reward:      adjReward,
 				DeltaInvVal: deltaInvVal,
 				DeltaY:      deltaY,
 				DeltaHP:     deltaHP,
+				DeltaFood:   deltaFood,
+				DeltaSat:    deltaSat,
+				DeltaSlots:  deltaSlots,
+				MetaJSON:    string(metaBytes),
 				Done:        ctx.Err() != nil,
-				OK:          reward >= 0,
+				OK:          rawReward >= 0,
 				DurMs:       durMs,
 			})
+			lastTraceAct = act
 			telemetry.Emit("auto_step", map[string]any{
 				"cycle":       cycle,
 				"dim":         dim,
@@ -2091,7 +2152,7 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 				"nn_top_prob": math.Round(nnTopProb*1000) / 1000,
 				"chosen_goal": goal.Kind,
 				"action":      act,
-				"reward":      reward,
+				"reward":      adjReward,
 				"dur_ms":      durMs,
 				"focus":       focus,
 			})

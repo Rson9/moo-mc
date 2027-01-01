@@ -50,6 +50,10 @@ type RLTraceRecord struct {
 	DeltaInvVal   float32
 	DeltaY        int
 	DeltaHP       float32
+	DeltaFood     float32
+	DeltaSat      float32
+	DeltaSlots    int
+	MetaJSON      string
 	Done          bool
 	OK            bool
 	DurMs         int64
@@ -304,6 +308,10 @@ CREATE TABLE IF NOT EXISTS rl_traces (
 	delta_inv_val REAL NOT NULL DEFAULT 0,
 	delta_y INTEGER NOT NULL DEFAULT 0,
 	delta_hp REAL NOT NULL DEFAULT 0,
+	delta_food REAL NOT NULL DEFAULT 0,
+	delta_sat REAL NOT NULL DEFAULT 0,
+	delta_slots INTEGER NOT NULL DEFAULT 0,
+	meta_json TEXT NOT NULL DEFAULT '',
 	done INTEGER NOT NULL DEFAULT 0,
 	ok INTEGER NOT NULL DEFAULT 1,
 	dur_ms INTEGER NOT NULL DEFAULT 0
@@ -1076,6 +1084,10 @@ func migrateRLTracesColumns(db *sql.DB) {
 		{"delta_inv_val", "REAL NOT NULL DEFAULT 0"},
 		{"delta_y", "INTEGER NOT NULL DEFAULT 0"},
 		{"delta_hp", "REAL NOT NULL DEFAULT 0"},
+		{"delta_food", "REAL NOT NULL DEFAULT 0"},
+		{"delta_sat", "REAL NOT NULL DEFAULT 0"},
+		{"delta_slots", "INTEGER NOT NULL DEFAULT 0"},
+		{"meta_json", "TEXT NOT NULL DEFAULT ''"},
 		{"done", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	existing := make(map[string]bool)
@@ -1227,11 +1239,13 @@ func (l *logger) insertOne(tx *sql.Tx, ev *rawEvent) {
 			`INSERT INTO rl_traces(
 				ts_ms,source,dim,obs_schema_ver,action_exec_ver,policy_ver,model,episode_id,
 				chosen_by,valid_mask,obs_blob,next_obs_blob,action,reward,
-				delta_inv_val,delta_y,delta_hp,done,ok,dur_ms,world_id
-			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+				delta_inv_val,delta_y,delta_hp,delta_food,delta_sat,delta_slots,meta_json,
+				done,ok,dur_ms,world_id
+			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			ev.tsMs, r.Source, r.Dim, r.ObsSchemaVer, r.ActionExecVer, r.PolicyVer, r.Model, r.EpisodeID,
 			r.ChosenBy, r.ValidMask, encodeObsBlob(r.Obs), nextBlob, r.Action, r.Reward,
-			r.DeltaInvVal, r.DeltaY, r.DeltaHP, boolToInt(r.Done), boolToInt(r.OK), r.DurMs, WorldID(),
+			r.DeltaInvVal, r.DeltaY, r.DeltaHP, r.DeltaFood, r.DeltaSat, r.DeltaSlots, r.MetaJSON,
+			boolToInt(r.Done), boolToInt(r.OK), r.DurMs, WorldID(),
 		)
 		return
 	}
