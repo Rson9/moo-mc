@@ -1149,9 +1149,9 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 
 	bp := policy.Get().Brain
 	hasRCON := tb != nil && tb.RCON != nil && tb.RCON.Password != ""
-	observeMasked := false
-	if obsOnlyStreak >= bp.HardMaskObserveStreak {
-		maskNote := fmt.Sprintf("【行动提示】已连续 %d 轮仅调用 observe，请直接调用行动工具推进目标。", obsOnlyStreak)
+	observeMasked := obsOnlyStreak >= bp.HardMaskObserveStreak
+	if observeMasked {
+		maskNote := fmt.Sprintf("【硬性限制】已连续 %d 轮只调用 observe；本轮 observe 工具已从可用列表移除，必须直接调用行动工具或 task 推进目标。", obsOnlyStreak)
 		if reminderText != "" {
 			reminderText += "\n" + maskNote
 		} else {
@@ -1159,8 +1159,14 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 		}
 		reminderNames = append(reminderNames, "hard_mask_observe")
 	}
-	// Keep top-level tool schema 100% invariant across turns so LLM prefix cache never busts (3s vs 35s).
-	toolDefs := tools.DefinitionsFor(hasRCON)
+	// Keep tool schema stable on normal turns for prefix cache; only drop observe during stuck
+	// observe-only streaks so the model cannot keep burning turns re-observing unchanged state.
+	var toolDefs []tools.ToolDef
+	if observeMasked {
+		toolDefs = tools.DefinitionsFor(hasRCON, "observe")
+	} else {
+		toolDefs = tools.DefinitionsFor(hasRCON)
+	}
 
 	var pendingUser *Message
 	if strings.TrimSpace(userInput) != "" {
@@ -1429,6 +1435,18 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 			out := `{"ok":false,"reason":"interrupted_by_chat","hint":"本轮前序动作期间收到玩家/频道新消息，已暂停剩余排队动作，请先查看并回应消息。"}`
 			b.log("ACT", fmt.Sprintf("暂停排队动作 (%s) -> %s", fn, out))
 			emitAbortedToolCall("interrupted_by_chat", "prev_chat", out)
+			stepMsgs = append(stepMsgs, Message{
+				Role:       "tool",
+				ToolCallID: tc.ID,
+				Name:       fn,
+				Content:    out,
+			})
+			continue
+		}
+		if observeMasked && fn == "observe" {
+			out := `{"ok":false,"reason":"observe_masked","hint":"已连续多轮只调用 observe，本轮 observe 已禁用；请直接调用 go/use/dig/place/build/task 等行动工具推进目标，不要再重复查看相同状态。"}`
+			b.log("ACT", fmt.Sprintf("拦截无效观察 (%s) -> %s", fn, out))
+			emitAbortedToolCall("observe_masked", "hard_mask_observe", out)
 			stepMsgs = append(stepMsgs, Message{
 				Role:       "tool",
 				ToolCallID: tc.ID,
