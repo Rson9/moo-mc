@@ -702,7 +702,7 @@ func Definitions() []ToolDef {
 			Type: "function",
 			Function: ToolFunction{
 				Name:        "use",
-				Description: "全能交互：eat、attack(支持弓/弩/重锤风弹砸击/长矛冲刺/近战)、sleep(支持 op=reset_insomnia 单人摸床清零幻翼失眠计时)、chest(inspect/take/put，支持 items 批量存取)、craft、smelt(inspect/put/take/clear_input，按炉灶严格校验原版配方与燃料)、trade(list/buy)、enchant(附魔台 inspect/apply)、anvil(铁砧合成/修复穿戴或背包装备/重命名)、smith(锻造台升级，自动保护最后1张下界合金模板)、brew(酿造台 inspect/put/take)、grind(砂轮拆附魔/修复)、stonecut(切石机)、bundle(收纳袋 op=pack/unpack 归拢零散物品防爆仓)、breed(喂养配对牛/羊/猪/鸡可持续繁殖)、barter(穿金甲丢金锭与猪灵易物)、fly(鞘翅+无星烟花火箭飞行，自动拦截含烟花之星的自爆火箭)、boat_trap(目标脚下放船无伤困怪)、canopy(仅低护甲/残血遭凋灵骷髅或末影人围攻时应急搭2格防怪棚)、interact(投末影之眼/喝药水/抛喷溅药水/瞄准珍珠/钓鱼/打水/喂动物/开关)、equip(支持 items 批量、item=best / auto=true 一键穿回最优护甲与副手、op=unequip)、drop(支持 items，传 target 玩家名或坐标会自动走近对准队友身上投递)、dismount。",
+				Description: "全能交互：eat、attack(支持弓/弩/重锤风弹砸击/长矛冲刺/近战)、sleep(支持 op=reset_insomnia 单人摸床清零幻翼失眠计时)、chest(inspect/take/put，支持 items 批量存取)、craft、smelt(put 默认一次完成装料+等待+取出全部产物，wait=false 可只装料；也可用 task kind=smelt 后台批量；inspect/put/take/clear_input，按炉灶严格校验原版配方与燃料)、trade(list/buy)、enchant(附魔台 inspect/apply)、anvil(铁砧合成/修复穿戴或背包装备/重命名)、smith(锻造台升级，自动保护最后1张下界合金模板)、brew(酿造台 inspect/put/take)、grind(砂轮拆附魔/修复)、stonecut(切石机)、bundle(收纳袋 op=pack/unpack 归拢零散物品防爆仓)、breed(喂养配对牛/羊/猪/鸡可持续繁殖)、barter(穿金甲丢金锭与猪灵易物)、fly(鞘翅+无星烟花火箭飞行，自动拦截含烟花之星的自爆火箭)、boat_trap(目标脚下放船无伤困怪)、canopy(仅低护甲/残血遭凋灵骷髅或末影人围攻时应急搭2格防怪棚)、interact(投末影之眼/喝药水/抛喷溅药水/瞄准珍珠/钓鱼/打水/喂动物/开关；支持 positions=[[x,y,z],...] 一次批量锄地/播种/骨粉/浇水等)、equip(支持 items 批量、item=best / auto=true 一键穿回最优护甲与副手、op=unequip)、drop(支持 items，传 target 玩家名或坐标会自动走近对准队友身上投递)、dismount。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -726,9 +726,10 @@ func Definitions() []ToolDef {
 						"trade_index":      map[string]any{"type": "number"},
 						"count":            map[string]any{"type": "number"},
 						"wait_until_night": map[string]any{"type": "boolean", "description": "sleep 可选：本地等到夜晚/雷暴再尝试睡觉（默认 false）；避免白天反复 sleep_rejected 重试"},
-						"wait":             map[string]any{"type": "boolean", "description": "smelt take 可选：产物未好时本地等待（默认 false；最多 wait_seconds）"},
-						"wait_seconds":     map[string]any{"type": "number", "description": "smelt take wait 的最长等待秒数(默认30, 2~90)"},
+						"wait":             map[string]any{"type": "boolean", "description": "smelt 可选：put 默认 true（装料后本地等待并取出全部产物；false 只装料）；take 默认 true（产物未好时本地等待）"},
+						"wait_seconds":     map[string]any{"type": "number", "description": "smelt wait 的最长等待秒数(put 默认90，take 默认30；2~180)"},
 						"until_full":       map[string]any{"type": "boolean", "description": "eat 可选：本地连续吃到饱食度满或食物耗尽（默认 false）"},
+						"positions":        map[string]any{"type": "array", "description": "interact 可选批量坐标列表 [[x,y,z],...]（最多32个）：同一手持物品一次完成多格锄地/播种/施骨粉/浇水等"},
 						"x":                map[string]any{"type": "number"},
 						"y":                map[string]any{"type": "number"},
 						"z":                map[string]any{"type": "number"},

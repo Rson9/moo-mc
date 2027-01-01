@@ -2013,6 +2013,63 @@ func (tb *Toolbox) useSleep(ctx context.Context, args map[string]any) map[string
 }
 
 func (tb *Toolbox) useInteract(ctx context.Context, args map[string]any) map[string]any {
+	// Outcome-complete batch interaction: one call can till/plant/bonemeal/water many coordinates
+	// with the same held item instead of forcing the LLM to repeat one coordinate per turn.
+	if positions := parseBatchPositions(args); len(positions) > 0 {
+		if len(positions) > 32 {
+			positions = positions[:32]
+		}
+		results := make([]map[string]any, 0, len(positions))
+		okCount, failCount := 0, 0
+		for _, p := range positions {
+			if ctx.Err() != nil {
+				break
+			}
+			sub := make(map[string]any, len(args))
+			for k, v := range args {
+				if k == "positions" {
+					continue
+				}
+				sub[k] = v
+			}
+			sub["x"], sub["y"], sub["z"] = float64(p[0]), float64(p[1]), float64(p[2])
+			res := tb.useInteract(ctx, sub)
+			okv, _ := res["ok"].(bool)
+			if okv {
+				okCount++
+			} else {
+				failCount++
+			}
+			itemRes := map[string]any{
+				"pos": p,
+				"ok":  okv,
+			}
+			for _, k := range []string{"reason", "block", "action", "hint", "blockChanged", "itemChanged", "heldNow"} {
+				if v, exists := res[k]; exists {
+					itemRes[k] = v
+				}
+			}
+			results = append(results, itemRes)
+			if r, _ := res["reason"].(string); r == "interrupted_by_damage" || r == "cancelled" || r == "respawned" {
+				break
+			}
+		}
+		out := map[string]any{
+			"ok":       okCount > 0,
+			"action":   "batch_interact",
+			"total":    len(results),
+			"ok_count": okCount,
+			"failed":   failCount,
+			"results":  results,
+		}
+		if okCount > 0 {
+			out["hint"] = fmt.Sprintf("批量交互完成 %d/%d 个坐标。", okCount, len(results))
+		} else {
+			out["reason"] = "batch_all_failed"
+			out["hint"] = "批量交互没有坐标成功，请查看 results 里的首个失败原因。"
+		}
+		return out
+	}
 	var equipped string
 	itemKw := normalizeItemKeyword(strArg(args, "item"))
 	if itemKw != "" {
