@@ -136,10 +136,7 @@ func loadPolicyMeta(weightsPath string) (*PolicyMeta, time.Time) {
 	return &m, st.ModTime()
 }
 
-// NeuralPolicyTrusted reports whether the loaded GoalNet has validated metadata permitting
-// runtime policy control. Untrusted models remain shadow-only (scores still logged).
-func NeuralPolicyTrusted() bool {
-	b := GetNeuralPolicy()
+func neuralPolicyBundleTrusted(b *NeuralPolicyBundle) bool {
 	if b == nil || !b.Loaded || b.GoalNet == nil {
 		return false
 	}
@@ -153,6 +150,11 @@ func NeuralPolicyTrusted() bool {
 		return false
 	}
 	return true
+}
+
+// NeuralPolicyTrusted reports whether the loaded policy has validated metadata permitting runtime use.
+func NeuralPolicyTrusted() bool {
+	return GetNeuralPolicy() != nil
 }
 
 var (
@@ -258,14 +260,19 @@ func defaultWeightsPath() string {
 	return filepath.Join(dir, "policy_weights.bin")
 }
 
-// GetNeuralPolicy returns the hot-reloaded neural policy bundle if policy_weights.bin exists.
+// GetNeuralPolicy returns the hot-reloaded neural policy bundle ONLY when both weights and
+// validated policy_meta.json are present and enabled. Legacy/unvalidated weights are ignored
+// completely (no shadow inference, no inventory influence) until retrained and gated.
 func GetNeuralPolicy() *NeuralPolicyBundle {
 	nnPolicyMu.RLock()
 	cur := nnPolicyGlobal
 	fresh := time.Since(nnLastCheckAt) < 15*time.Second
 	nnPolicyMu.RUnlock()
 	if fresh {
-		return cur
+		if neuralPolicyBundleTrusted(cur) {
+			return cur
+		}
+		return nil
 	}
 
 	nnPolicyMu.Lock()
@@ -274,18 +281,25 @@ func GetNeuralPolicy() *NeuralPolicyBundle {
 	p := defaultWeightsPath()
 	st, err := os.Stat(p)
 	if err != nil {
-		return nnPolicyGlobal
+		nnPolicyGlobal = nil
+		return nil
 	}
 	meta, metaMod := loadPolicyMeta(p)
 	if nnPolicyGlobal != nil && nnPolicyGlobal.Path == p && nnPolicyGlobal.ModTime.Equal(st.ModTime()) && nnPolicyGlobal.MetaModTime.Equal(metaMod) {
-		return nnPolicyGlobal
+		if neuralPolicyBundleTrusted(nnPolicyGlobal) {
+			return nnPolicyGlobal
+		}
+		return nil
 	}
 	if bundle, err := LoadNeuralPolicyFile(p); err == nil {
 		bundle.Meta = meta
 		bundle.MetaModTime = metaMod
 		nnPolicyGlobal = bundle
 	}
-	return nnPolicyGlobal
+	if neuralPolicyBundleTrusted(nnPolicyGlobal) {
+		return nnPolicyGlobal
+	}
+	return nil
 }
 
 func clampF32(v, lo, hi float32) float32 {

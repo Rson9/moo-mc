@@ -1960,7 +1960,8 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 			}
 		}
 		gp := policy.Get().Goal
-		nnTrusted := NeuralPolicyTrusted()
+		// PredictNeuralGoalScoresMasked only returns scores for a validated model + enabled meta.
+		// Without one, the IAUS/GOAP rule goal stays in control and no shadow inference runs.
 		if nnProbs := PredictNeuralGoalScoresMasked(obsVec, validNNMask); nnProbs != nil {
 			for k, p := range nnProbs {
 				if p > nnTopProb {
@@ -1968,16 +1969,11 @@ func (tb *Toolbox) runAutoSurvivalTask(ctx context.Context, tr *TaskRunner, id, 
 					nnTopKind = k
 				}
 			}
-			// Untrusted/old models are shadow-only: keep the IAUS/rule goal as a safe baseline and
-			// keep collecting (obs, nn_top, rule, outcome) traces. Only validated models with
-			// policy_meta.json Enabled=true may override the rule planner and drive exploration.
-			if nnTrusted {
-				if len(validList) > 1 && rand.Float64() < gp.ExploreEpsilon {
-					pick := validList[rand.Intn(len(validList))]
-					applyActionChoice(pick, "explore")
-				} else if nnTopKind != "" && failedGoals[nnTopKind] == 0 {
-					applyActionChoice(nnTopKind, "nn")
-				}
+			if len(validList) > 1 && rand.Float64() < gp.ExploreEpsilon {
+				pick := validList[rand.Intn(len(validList))]
+				applyActionChoice(pick, "explore")
+			} else if nnTopKind != "" && failedGoals[nnTopKind] == 0 {
+				applyActionChoice(nnTopKind, "nn")
 			}
 		}
 

@@ -2,11 +2,11 @@
 
 ## Runtime policy safety gate
 
-`policy_weights.bin` is loaded by `agent/internal/tools/nn_policy.go`, but GoalNet only overrides the
-rule planner when a companion `policy_meta.json` exists with `"enabled": true` and matching schema.
-Without validated metadata the model is shadow-only (`nn_top_goal` / `nn_top_prob` still logged in
-`rl_traces` / `auto_steps`) and the IAUS/GOAP rule goal remains active. This prevents an old or
-out-of-distribution model from causing weird autonomous cruising during data collection.
+`policy_weights.bin` is loaded by `agent/internal/tools/nn_policy.go` ONLY when a companion
+`policy_meta.json` exists with `"enabled": true` and matching schema. Without validated metadata the
+weights file is ignored completely (no shadow inference; no GoalNet or InvNet influence) and the
+IAUS/GOAP rule planner remains active. Legacy weights are not kept on the server; retraining produces
+both `policy_weights.bin` and `policy_meta.json` together.
 
 ## Data accumulation
 
