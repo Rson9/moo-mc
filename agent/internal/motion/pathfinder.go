@@ -1069,9 +1069,11 @@ func (m *Movements) getMoveDropDown(node BlockPos, dir [2]int, neighbors *[]Move
 		// unless water is genuinely required.
 		cost += 14.0
 	}
-	if drop := node.Y - blockLand.pos.Y; drop >= 2 {
-		// Discourage blindly dropping into deep pits/caves when a flat route exists.
-		cost += float64(drop) * 1.15
+	if drop := node.Y - blockLand.pos.Y; drop >= 1 {
+		// Any drop can trap the bot in a pit (needing jump/stairs/water-exit to get back out). A 1-block
+		// drop previously cost only 1.0 — cheaper than walking around a single blocked tile (2 steps),
+		// so A* repeatedly chose drop-ins over trivial detours. Price drops above flat detours.
+		cost += 2.5 + float64(drop-1)*2.0
 	}
 
 	*neighbors = append(*neighbors, Move{
