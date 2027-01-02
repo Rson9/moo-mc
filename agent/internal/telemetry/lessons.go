@@ -35,8 +35,68 @@ type LessonUpdate struct {
 	Evidence string `json:"evidence,omitempty"`
 }
 
-// SaveLesson persists a reusable lesson into telemetry.db, deduplicating near-identical entries
-// on the same topic/text so the knowledge base stays high-signal and bounded.
+// normalizeLessonText strips whitespace/punctuation and lowercases for fuzzy dedupe/similarity.
+func normalizeLessonText(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || (r >= 0x4e00 && r <= 0x9fff) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func lessonBigrams(norm string) map[string]struct{} {
+	rs := []rune(norm)
+	out := make(map[string]struct{}, len(rs))
+	if len(rs) < 2 {
+		if norm != "" {
+			out[norm] = struct{}{}
+		}
+		return out
+	}
+	for i := 0; i+1 < len(rs); i++ {
+		out[string(rs[i:i+2])] = struct{}{}
+	}
+	return out
+}
+
+// lessonSimilarity returns a 0..1 similarity based on containment + character-bigram Jaccard.
+func lessonSimilarity(aNorm, bNorm string) float64 {
+	if aNorm == "" || bNorm == "" {
+		return 0
+	}
+	if aNorm == bNorm {
+		return 1
+	}
+	ra, rb := []rune(aNorm), []rune(bNorm)
+	if strings.Contains(aNorm, bNorm) || strings.Contains(bNorm, aNorm) {
+		short, long := len(ra), len(rb)
+		if short > long {
+			short, long = long, short
+		}
+		if long > 0 && float64(short)/float64(long) >= 0.55 {
+			return 0.90
+		}
+	}
+	ba, bb := lessonBigrams(aNorm), lessonBigrams(bNorm)
+	inter := 0
+	for k := range ba {
+		if _, ok := bb[k]; ok {
+			inter++
+		}
+	}
+	union := len(ba) + len(bb) - inter
+	if union == 0 {
+		return 0
+	}
+	return float64(inter) / float64(union)
+}
+
+// SaveLesson persists a reusable lesson into telemetry.db, merging near-identical text or
+// same-topic entries instead of appending duplicates. The library is capped at 80 entries;
+// curated rules are protected from eviction, while dynamic entries evict oldest-first (never
+// by used_count, which used to lock stale high-use entries in place forever).
 func SaveLesson(topic, lessonText, tags, source string) bool {
 	dbPath := DBPath()
 	topic = TruncateRunes(strings.TrimSpace(topic), 40)
@@ -56,19 +116,63 @@ func SaveLesson(topic, lessonText, tags, source string) bool {
 	defer db.Close()
 
 	nowMs := time.Now().UnixMilli()
-	// Deduplicate strictly by exact lesson text so distinct lessons sharing a stage/topic are preserved.
-	var existingID int64
-	if err := db.QueryRow(`SELECT id FROM lessons WHERE lesson = ? LIMIT 1`, lessonText).Scan(&existingID); err == nil && existingID > 0 {
-		_, _ = db.Exec(`UPDATE lessons SET ts_ms = ?, updated_ms = ?, hits = hits + 1 WHERE id = ?`, nowMs, nowMs, existingID)
-		return true
+	newNorm := normalizeLessonText(lessonText)
+	newTopicNorm := normalizeLessonText(topic)
+
+	rows, err := db.Query(`SELECT id, topic, lesson FROM lessons ORDER BY id`)
+	if err == nil {
+		type cmatch struct {
+			id    int64
+			topic string
+			score float64
+		}
+		var best cmatch
+		for rows.Next() {
+			var id int64
+			var et, el string
+			if rows.Scan(&id, &et, &el) != nil {
+				continue
+			}
+			oldNorm := normalizeLessonText(el)
+			if oldNorm == "" {
+				continue
+			}
+			if oldNorm == newNorm {
+				best = cmatch{id: id, topic: et, score: 2}
+				break
+			}
+			sim := lessonSimilarity(oldNorm, newNorm)
+			if newTopicNorm != "" && normalizeLessonText(et) == newTopicNorm {
+				if sim < 0.60 {
+					sim = 0.60
+				}
+			}
+			if sim > best.score {
+				best = cmatch{id: id, topic: et, score: sim}
+			}
+		}
+		rows.Close()
+		if best.id > 0 && best.score >= 0.55 {
+			// Merge: revise the existing entry in place instead of growing the library.
+			_, _ = db.Exec(`UPDATE lessons SET ts_ms = ?, updated_ms = ?, lesson = ?, topic = CASE WHEN ? <> '' THEN ? ELSE topic END,
+				tags = CASE WHEN ? <> '' THEN ? ELSE tags END, source = ?, hits = hits + 1 WHERE id = ?`,
+				nowMs, nowMs, lessonText, topic, topic, tags, tags, source, best.id)
+			return true
+		}
+	} else if rows != nil {
+		rows.Close()
 	}
+
 	_, err = db.Exec(`INSERT INTO lessons (ts_ms, updated_ms, topic, lesson, tags, source, hits) VALUES (?, ?, ?, ?, ?, ?, 0)`,
 		nowMs, nowMs, topic, lessonText, tags, source)
 	if err != nil {
 		return false
 	}
-	// Cap total stored lessons at 120 (keep most revised / most used / most recent).
-	_, _ = db.Exec(`DELETE FROM lessons WHERE id NOT IN (SELECT id FROM lessons ORDER BY used_count DESC, hits DESC, MAX(ts_ms, updated_ms) DESC LIMIT 120)`)
+	// Cap total stored lessons at 80: keep curated rules, then newest dynamic entries.
+	_, _ = db.Exec(`DELETE FROM lessons WHERE id NOT IN (
+		SELECT id FROM lessons
+		ORDER BY CASE WHEN source = 'curated' THEN 1 ELSE 0 END DESC, MAX(ts_ms, updated_ms) DESC, id DESC
+		LIMIT 80)`)
 	return true
 }
 
@@ -235,7 +339,9 @@ func RecallLessons(query string, limit int) []Lesson {
 		if matchScore <= 0 {
 			continue
 		}
-		s := matchScore + float64(len(all)-i)*0.01 + float64(l.Hits)*0.25 + float64(l.UsedCount)*0.05
+		// Ranking depends on current text relevance + recency only. used_count/hits are analytics,
+		// NOT ranking signals: rewarding historic injection frequency created a stale-lesson feedback loop.
+		s := matchScore + float64(len(all)-i)*0.01
 		sc = append(sc, scored{l: l, score: s})
 	}
 	sort.Slice(sc, func(i, j int) bool { return sc[i].score > sc[j].score })
@@ -311,6 +417,24 @@ func extractLessonTokens(q string) []string {
 		out = append(out, tok)
 	}
 	return out
+}
+
+// FormatLessonsMaintenance renders the full (bounded) lesson library for Slow-Brain maintenance:
+// id + topic + lesson only, without usage counters/evidence, so every entry is visible/editable.
+func FormatLessonsMaintenance(lessons []Lesson) string {
+	if len(lessons) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	for _, l := range lessons {
+		text := TruncateRunes(strings.TrimSpace(l.Lesson), 180)
+		if l.Topic != "" {
+			fmt.Fprintf(&sb, "- #%d [%s] %s\n", l.ID, l.Topic, text)
+		} else {
+			fmt.Fprintf(&sb, "- #%d %s\n", l.ID, text)
+		}
+	}
+	return strings.TrimSpace(sb.String())
 }
 
 // FormatLessons renders recalled lessons as compact bullet lines for prompts/snapshots.
