@@ -1047,101 +1047,6 @@ func countTrailingObserveOnlyTurns(history []Message) int {
 	return streak
 }
 
-// foldOldObserveOutputsLocked collapses oversized historical tool outputs (raw observe voxel
-// slices plus stale >450-byte non-observe tool JSONs) in periodic batches rather than every turn,
-// preserving 90%+ LLM prefix cache hits across turns while preventing long-run context bloat.
-func (b *Brain) foldOldObserveOutputsLocked() {
-	keptObs := 0
-	keptOther := 0
-	keptPerception := 0
-	for i := len(b.history) - 1; i >= 0; i-- {
-		m := &b.history[i]
-		if m.Role == "user" {
-			if s, ok := m.Content.(string); ok && strings.HasPrefix(strings.TrimSpace(s), "[感知帧]") {
-				keptPerception++
-				if keptPerception > 1 && len(s) > 120 {
-					// Older sensory snapshots are superseded by newer perception frames; keep only the latest full one.
-					m.Content = "[历史感知帧已折叠]"
-				}
-			}
-			continue
-		}
-		if m.Role != "tool" {
-			continue
-		}
-		s, ok := m.Content.(string)
-		if !ok || strings.Contains(s, `"folded_observe":true`) || strings.Contains(s, `"folded_tool":true`) {
-			continue
-		}
-		if m.Name == "observe" {
-			if len(s) <= 220 {
-				keptObs++
-				continue
-			}
-			if keptObs < 2 {
-				keptObs++
-				continue
-			}
-			var meta struct {
-				OK   *bool  `json:"ok"`
-				Mode string `json:"mode"`
-				Env  *struct {
-					Pos any    `json:"pos"`
-					Dim string `json:"dim"`
-				} `json:"env"`
-			}
-			_ = json.Unmarshal([]byte(s), &meta)
-			summary := map[string]any{
-				"folded_observe": true,
-				"orig_chars":     len(s),
-				"note":           "历史观察体素已折叠以节省上下文",
-			}
-			if meta.Mode != "" {
-				summary["mode"] = meta.Mode
-			}
-			if meta.Env != nil {
-				if meta.Env.Pos != nil {
-					summary["pos"] = meta.Env.Pos
-				}
-				if meta.Env.Dim != "" {
-					summary["dim"] = meta.Env.Dim
-				}
-			}
-			if raw, err := json.Marshal(summary); err == nil {
-				m.Content = string(raw)
-			}
-			continue
-		}
-		if keptOther < 8 {
-			keptOther++
-			continue
-		}
-		if len(s) > 450 {
-			var meta struct {
-				OK     *bool  `json:"ok"`
-				Reason string `json:"reason"`
-			}
-			_ = json.Unmarshal([]byte(s), &meta)
-			okVal := true
-			if meta.OK != nil {
-				okVal = *meta.OK
-			}
-			folded := map[string]any{
-				"folded_tool": true,
-				"tool":        m.Name,
-				"ok":          okVal,
-				"orig_chars":  len(s),
-			}
-			if meta.Reason != "" {
-				folded["reason"] = meta.Reason
-			}
-			if raw, err := json.Marshal(folded); err == nil {
-				m.Content = string(raw)
-			}
-		}
-	}
-}
-
 // Step executes a single LLM decision + tool call cycle.
 // If userInput is non-empty, it is committed as a user message along with the model response.
 // Returns (textReply, calledTools, err).
@@ -1171,14 +1076,10 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 		}
 		reminderNames = append(reminderNames, "hard_mask_observe")
 	}
-	// Keep tool schema stable on normal turns for prefix cache; only drop observe during stuck
-	// observe-only streaks so the model cannot keep burning turns re-observing unchanged state.
-	var toolDefs []tools.ToolDef
-	if observeMasked {
-		toolDefs = tools.DefinitionsFor(hasRCON, "observe")
-	} else {
-		toolDefs = tools.DefinitionsFor(hasRCON)
-	}
+	// Keep the tool schema byte-identical on EVERY turn for prefix cache stability. Stuck
+	// observe-only streaks are already hard-intercepted below (observe_masked), so removing the
+	// tool definition is unnecessary and would invalidate the entire cached prefix.
+	toolDefs := tools.DefinitionsFor(hasRCON)
 
 	var pendingUser *Message
 	if strings.TrimSpace(userInput) != "" {
@@ -1631,13 +1532,10 @@ func (b *Brain) Step(ctx context.Context, userInput string, tb *tools.Toolbox) (
 	}
 
 	b.mu.Lock()
+	// Append-only history: NEVER rewrite old messages in place (folding/perception trimming
+	// invalidated the provider prefix cache from the edited position, causing ~5M cache misses/12h).
+	// Context size is bounded by token-threshold compaction only.
 	b.history = append(b.history, stepMsgs...)
-	// Batch-fold old tool outputs periodically (instead of every turn!) so LLM prefix
-	// cache stays intact across consecutive turns while preventing unbounded context growth.
-	if len(b.history)-b.lastFoldHistLen >= bp.BatchFoldInterval {
-		b.foldOldObserveOutputsLocked()
-		b.lastFoldHistLen = len(b.history)
-	}
 	b.saveMemoryLocked()
 	b.mu.Unlock()
 	b.compactIfNeeded(ctx, 12)
