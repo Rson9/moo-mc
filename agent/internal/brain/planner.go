@@ -36,7 +36,7 @@ const strategicPlannerPrompt = `你是 Minecraft 原版生存自主玩家的战�
 原则：
 1. 依据你看到的事实与复盘做判断，而不是套用固定套路；制定当前阶段承诺项目（stage / strategy / done_criteria / next_steps）。
 2. 给出 cerebellum_focus：你希望本地小脑（空闲自主巡航）当前优先投入的方向，可选值如 survival / farm / mine / wood / hunt / build / base / expedition / bridge / climb（或简短方向词）。它只作为事实提示传给小脑，具体动作由小脑/快脑决定。
-3. 经验库可维护（全量带 #id 展示）：规则只写跨场景可复用的行为/策略，不写单次死亡次数、单次坐标、临时库存等会马上过期的快照；机械机制/配方以工具返回和 wiki 为准。若旧经验过时/矛盾或与另一条重复，必须用 lesson_updates（action=replace 或 delete 或 merge，附 evidence）修订/合并/删除；只有确实全新的教训才写入 lesson（1 句话，无则空串），相似内容优先合并到已有 #id，禁止追加近似重复。
+3. 经验库可维护（下方只按需注入与当前情境相关的经验，带 #id）：规则只写跨场景可复用的行为/策略，不写单次死亡次数、单次坐标、临时库存等会马上过期的快照；机械机制/配方以工具返回和 wiki 为准。若注入的旧经验过时/矛盾或重复，用 lesson_updates（action=replace/delete/merge，附 evidence）修订或删除；只有确实全新的教训才写入 lesson（1 句话，无则空串），相似内容应合并而不是追加。
 4. reset_todos 默认 false；死亡触发的复盘请保留在建长期待办；其他场景如果你根据事实判断旧待办确实过时/矛盾，可设为 true。
 5. 严格输出纯 JSON，不要 markdown 代码块或额外解释，格式：
 {"stage":"4~12字阶段名","strategy":"1~2句具体战略指导（<=90字）","done_criteria":"可观测的项目完成验收条件（<=60字）","cerebellum_focus":"survival|mine|wood|farm|hunt|build|base|expedition|bridge|climb","reset_todos":false,"next_steps":["可执行步骤1","步骤2","步骤3","步骤4"],"lesson":"可选：新增1句可复用经验，无则空串","lesson_updates":[{"id":12,"action":"replace","topic":"可选主题","lesson":"修订后的经验","tags":"可选标签","evidence":"来自复盘的事实依据"}]}`

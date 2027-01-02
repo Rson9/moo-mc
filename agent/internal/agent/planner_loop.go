@@ -122,11 +122,17 @@ func (a *MooAgent) buildStrategicSnapshot(tb *tools.Toolbox, diagSummary string)
 	if td := strings.TrimSpace(a.todos.RenderForPrompt()); td != "" {
 		sb.WriteString("\n【当前待办】\n" + td + "\n")
 	}
-	if lessons := telemetry.RecallLessons("", 60); len(lessons) > 0 {
-		// Slow Brain owns library maintenance: show the whole bounded library (id + topic + text),
-		// not just a 5-item recall slice, so it can merge/rewrite/delete duplicates systematically.
-		if formatted := telemetry.FormatLessonsMaintenance(lessons); formatted != "" {
-			fmt.Fprintf(&sb, "\n【已沉淀经验库（全量 %d 条，可维护，带 #id）】\n%s\n", len(lessons), formatted)
+	if lessons := telemetry.RecallLessonsWithRecent(dim+" "+wmSummary, 5); len(lessons) > 0 {
+		// Inject only on-demand relevant lessons (top 5 lexical matches + recent fill), not the whole
+		// library. Dedupe/eviction are enforced at write time; Slow Brain can still revise/merge any
+		// recalled #id via lesson_updates and can query specifics through Fast Brain mark(recall).
+		ids := make([]int64, 0, len(lessons))
+		for _, l := range lessons {
+			ids = append(ids, l.ID)
+		}
+		telemetry.RecordLessonUse(ids)
+		if formatted := telemetry.FormatLessons(lessons); formatted != "" {
+			sb.WriteString("\n【已沉淀经验库（按需召回，可维护，带 #id）】\n" + formatted + "\n")
 		}
 	}
 	if strings.TrimSpace(diagSummary) != "" {
@@ -137,7 +143,7 @@ func (a *MooAgent) buildStrategicSnapshot(tb *tools.Toolbox, diagSummary string)
 		sb.WriteString("\n【最近行动小结】\n" + strings.Join(a.recentSummary, "\n") + "\n")
 	}
 	a.mu.RUnlock()
-	return telemetry.TruncateRunes(sb.String(), 14000)
+	return telemetry.TruncateRunes(sb.String(), 9000)
 }
 
 // TriggerSlowBrain increments the macro phaseEpoch, immediately cancels any stale in-flight

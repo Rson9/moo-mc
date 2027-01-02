@@ -419,24 +419,6 @@ func extractLessonTokens(q string) []string {
 	return out
 }
 
-// FormatLessonsMaintenance renders the full (bounded) lesson library for Slow-Brain maintenance:
-// id + topic + lesson only, without usage counters/evidence, so every entry is visible/editable.
-func FormatLessonsMaintenance(lessons []Lesson) string {
-	if len(lessons) == 0 {
-		return ""
-	}
-	var sb strings.Builder
-	for _, l := range lessons {
-		text := TruncateRunes(strings.TrimSpace(l.Lesson), 180)
-		if l.Topic != "" {
-			fmt.Fprintf(&sb, "- #%d [%s] %s\n", l.ID, l.Topic, text)
-		} else {
-			fmt.Fprintf(&sb, "- #%d %s\n", l.ID, text)
-		}
-	}
-	return strings.TrimSpace(sb.String())
-}
-
 // FormatLessons renders recalled lessons as compact bullet lines for prompts/snapshots.
 func FormatLessons(lessons []Lesson) string {
 	if len(lessons) == 0 {
